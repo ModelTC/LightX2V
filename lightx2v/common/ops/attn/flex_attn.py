@@ -97,12 +97,13 @@ class FlexAttnWeight(AttnWeightTemplate):
     def __init__(self):
         if create_block_mask is None or torch_flex_attention is None:
             raise ImportError("Wan-Animate-2 requires torch.nn.attention.flex_attention; install a PyTorch build that provides FlexAttention.")
+        torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 64)
         self.config = {}
         self._masks = _FlexMaskCache()
         self._compiled_attention = torch.compile(
             torch_flex_attention,
             dynamic=False,
-            mode="max-autotune",
+            mode="max-autotune-no-cudagraphs",
             fullgraph=True,
             backend="inductor",
         )
