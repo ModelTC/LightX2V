@@ -5,16 +5,15 @@ import torch
 from diffusers import AutoencoderKLQwenImage, QwenImagePipeline, QwenImageTransformer2DModel
 from diffusers.image_processor import VaeImageProcessor
 from loguru import logger
-from torch.utils.checkpoint import checkpoint
 
 from lightx2v_train.model_capabilities import ConsistencyModelCapability, DistributionMatchingCapability, FlowMatchingSFTCapability
 from lightx2v_train.model_zoo.capability_adapters import SpatialLatentGeometry
 from lightx2v_train.model_zoo.capability_adapters.common import GenericDistributionMatchingCapability, GenericFlowMatchingCapability
 from lightx2v_train.model_zoo.qwen_image.capability_adapters import QwenImageConsistencyModelCapability
-from lightx2v_train.runtime.attention import configured_attention_backend, deterministic_training_attention_requested, prepare_diffusers_attention
+from lightx2v_train.runtime.attention import configured_attention_backend, prepare_diffusers_attention
 from lightx2v_train.runtime.backend import get_backend
-from lightx2v_train.runtime.config import validate_block_indices
 from lightx2v_train.runtime.fsdp import fsdp2_enabled
+from lightx2v_train.runtime.ops.fusion import apply_training_fusions
 from lightx2v_train.utils.registry import MODEL_REGISTER
 from lightx2v_train.utils.utils import is_cache_build, is_train_cache_dataset
 
@@ -136,17 +135,8 @@ class QwenImageModel(BaseModel):
             ).to(device)
 
         self._configure_attention_backend(transformer)
-        self._apply_training_fusions(transformer)
+        apply_training_fusions(transformer, self.config)
         return transformer
-
-    def _apply_training_fusions(self, transformer):
-        fusions = self._configured_training_fusions("qwen_image_fusions")
-        deterministic = deterministic_training_attention_requested(self.config)
-        if (fusions or deterministic) and self.config["model"]["name"] == "qwen_image" and get_backend().name == "metax_cuda":
-            from .training_fusions import configure_training_fusions
-
-            deterministic = deterministic or self.config.get("training", {}).get("attention_backend") == "flash_deterministic"
-            configure_training_fusions(transformer, fusions, deterministic)
 
     def _configure_attention_backend(self, transformer):
         """Apply the selected attention backend before FSDP wrapping.
@@ -249,36 +239,7 @@ class QwenImageModel(BaseModel):
 
     def enable_gradient_checkpointing(self):
         """Use a list of block indices or a half-open start/end range."""
-        option = "gradient_checkpointing_blocks"
-        indices = self.config.get("training", {}).get(option)
-        blocks = self._transformer_blocks()
-        if isinstance(indices, dict):
-            start = int(indices.get("start", 0))
-            end = int(indices.get("end", len(blocks)))
-            if not 0 <= start <= end <= len(blocks):
-                raise ValueError(f"{option} range must satisfy 0 <= start <= end <= {len(blocks)}.")
-            indices = list(range(start, end))
-
-        if indices is None:
-            selected_indices = tuple(range(len(blocks)))
-            super().enable_gradient_checkpointing()
-        else:
-            selected_indices = tuple(sorted(validate_block_indices(indices, len(blocks), option)))
-            selected = {blocks[i] for i in selected_indices}
-
-            def checkpoint_selected(block, *args, **kwargs):
-                # Both paths run Module.__call__, including FSDP's unshard hooks.
-                if block in selected:
-                    return checkpoint(block, *args, use_reentrant=False, **kwargs)
-                return block(*args, **kwargs)
-
-            if selected:
-                self.transformer.enable_gradient_checkpointing(gradient_checkpointing_func=checkpoint_selected)
-            else:
-                self.transformer.disable_gradient_checkpointing()
-
-        self.transformer._lightx2v_gradient_checkpointing_blocks = selected_indices
-        logger.info("[train] gradient_checkpointing blocks={} count={} use_reentrant=false", selected_indices, len(selected_indices))
+        self.transformer._lightx2v_gradient_checkpointing_blocks = self._enable_selective_gradient_checkpointing()
 
     def _latent_statistics(self, latents):
         config = self.vae.config

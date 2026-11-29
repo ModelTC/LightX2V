@@ -13,7 +13,8 @@ from lightx2v_train.model_zoo.capability_adapters import SpatialLatentGeometry
 from lightx2v_train.model_zoo.capability_adapters.common import GenericDistributionMatchingCapability, GenericFlowMatchingCapability
 from lightx2v_train.model_zoo.longcat_image.capability_adapters import LongCatImageConsistencyModelCapability
 from lightx2v_train.runtime.attention import prepare_diffusers_attention
-from lightx2v_train.runtime.config import validate_block_indices
+from lightx2v_train.runtime.config import checkpoint_block_indices
+from lightx2v_train.runtime.ops.fusion import apply_training_fusions
 from lightx2v_train.utils.registry import MODEL_REGISTER
 from lightx2v_train.utils.utils import is_cache_build, is_train_cache_dataset
 
@@ -125,15 +126,8 @@ class LongCatImageModel(BaseModel):
             ).to(self.device)
 
         transformer = prepare_diffusers_attention(transformer, self.config)
-        self._apply_training_fusions(transformer)
+        apply_training_fusions(transformer, self.config)
         return transformer
-
-    def _apply_training_fusions(self, transformer):
-        fusions = self._configured_training_fusions("longcat_image_fusions", full_sft_default=True)
-        if fusions != []:
-            from .training_fusions import configure_training_fusions
-
-            configure_training_fusions(transformer, fusions)
 
     def load_deferred_transformer_weights(self):
         """Read the base transformer after FSDP2 has created its local shards."""
@@ -152,9 +146,8 @@ class LongCatImageModel(BaseModel):
 
     def enable_gradient_checkpointing(self):
         blocks = self._transformer_blocks()
-        option = "gradient_checkpointing_blocks"
-        indices = self.config.get("training", {}).get(option)
-        selected = validate_block_indices(indices, len(blocks), option) if indices is not None else set(range(len(blocks)))
+        indices = self.config.get("training", {}).get("gradient_checkpointing_blocks")
+        selected = checkpoint_block_indices(indices, len(blocks))
         if selected:
             super().enable_gradient_checkpointing()
         else:

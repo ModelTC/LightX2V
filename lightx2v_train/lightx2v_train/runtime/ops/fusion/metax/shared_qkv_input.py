@@ -1,10 +1,10 @@
-"""Share the image input cast across BF16 base and LoRA Q/K/V projections."""
+"""Share BF16 projection input storage while accumulating each input gradient in FP32."""
 
 import torch
 from peft.tuners.lora.layer import Linear as LoraLinear
 
 
-class _BranchCast(torch.autograd.Function):
+class SharedInputCast(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, shared):
         ctx.input_dtype = x.dtype
@@ -12,7 +12,7 @@ class _BranchCast(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        # Eager promotes each branch's dX to FP32 before accumulating the six gradients.
+        # Eager promotes each branch's dX before accumulating gradients into the original input.
         return grad.to(ctx.input_dtype), None
 
 
@@ -48,8 +48,8 @@ def project_image_qkv(x, projections, share_input):
     outputs = []
     for projection in projections:
         (name,) = projection.active_adapters
-        base = projection.base_layer(_BranchCast.apply(x, shared))
-        adapter_input = projection.lora_dropout[name](_BranchCast.apply(x, shared))
+        base = projection.base_layer(SharedInputCast.apply(x, shared))
+        adapter_input = projection.lora_dropout[name](SharedInputCast.apply(x, shared))
         adapter = projection.lora_B[name](projection.lora_A[name](adapter_input))
         scale = projection.scaling[name]
         outputs.append(base + (adapter if scale == 1.0 else adapter * scale))

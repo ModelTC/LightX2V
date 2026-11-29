@@ -16,6 +16,7 @@ from peft.utils import get_peft_model_state_dict, set_peft_model_state_dict
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
+from torch.utils.checkpoint import checkpoint
 
 from lightx2v_train.model_capabilities import (
     CapabilityProvider,
@@ -29,6 +30,7 @@ from lightx2v_train.model_zoo.capability_adapters.common import (
     CommonTrainableCapability,
 )
 from lightx2v_train.runtime.backend import get_backend, get_device
+from lightx2v_train.runtime.config import checkpoint_block_indices, configured_training_fusions
 from lightx2v_train.runtime.config import validate_block_indices as validate_block_indices
 from lightx2v_train.runtime.distributed import is_main_process
 from lightx2v_train.runtime.fsdp import build_block_shard_plan, is_fsdp2_module
@@ -100,18 +102,7 @@ class BaseModel(CapabilityProvider):
         raise NotImplementedError(f"{self.__class__.__name__} must define denoiser_module().")
 
     def _configured_training_fusions(self, option, *, full_sft_default=False):
-        """Select this model's extra fusions for the current training mode."""
-        training = self.config.get("training")
-        if training is None:
-            return []
-        ops = self.config.get("runtime", {}).get("ops", {})
-        if training.get("train_type") == "full":
-            enabled = ops.get("enable_full_sft_fusions", full_sft_default)
-            if not isinstance(enabled, bool):
-                raise ValueError("runtime.ops.enable_full_sft_fusions must be a boolean.")
-            if not enabled:
-                return []
-        return ops.get(option, [])
+        return configured_training_fusions(self.config, option, full_sft_default=full_sft_default)
 
     def load_deferred_transformer_weights(self):
         """Finish loading weights staged by meta initialization after FSDP2 wraps the model."""
@@ -195,6 +186,28 @@ class BaseModel(CapabilityProvider):
         denoiser = self.denoiser_module()
         if hasattr(denoiser, "enable_gradient_checkpointing"):
             denoiser.enable_gradient_checkpointing()
+
+    def _enable_selective_gradient_checkpointing(self):
+        """Enable a Diffusers checkpoint callback without bypassing FSDP hooks."""
+        denoiser = self.denoiser_module()
+        indices = self.config.get("training", {}).get("gradient_checkpointing_blocks")
+        blocks = self._transformer_blocks()
+        selected_indices = tuple(sorted(checkpoint_block_indices(indices, len(blocks))))
+        if indices is None:
+            denoiser.enable_gradient_checkpointing()
+        elif selected_indices:
+            selected = {blocks[index] for index in selected_indices}
+
+            def checkpoint_selected(block, *args, **kwargs):
+                if block in selected:
+                    return checkpoint(block, *args, use_reentrant=False, **kwargs)
+                return block(*args, **kwargs)
+
+            denoiser.enable_gradient_checkpointing(gradient_checkpointing_func=checkpoint_selected)
+        else:
+            denoiser.disable_gradient_checkpointing()
+        logger.info("[train] gradient_checkpointing blocks={} count={} use_reentrant=false", selected_indices, len(selected_indices))
+        return selected_indices
 
     def set_denoiser_eval(self):
         self.denoiser_module().eval()

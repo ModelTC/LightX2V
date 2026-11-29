@@ -10,6 +10,9 @@ def load_plugins(modules):
             raise ValueError(f"Invalid plugin module name: {name!r}.")
 
     for name in modules:
+        # Both Z-Image config spellings must register the same model and processor.
+        if name == "lightx2v_train.model_zoo.z_image":
+            name = "lightx2v_train_plugin.z_image"
         try:
             importlib.import_module(name)
         except Exception as exc:

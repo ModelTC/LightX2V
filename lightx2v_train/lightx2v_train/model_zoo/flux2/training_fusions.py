@@ -6,20 +6,13 @@ import torch
 from diffusers.models.transformers import transformer_flux2 as flux_layers
 from loguru import logger
 
-from ..qwen_image.shared_qkv_input import project_image_qkv
-
+from lightx2v_train.runtime.ops.fusion.metax.shared_qkv_input import project_image_qkv
 
 FUSIONS = {"joint_rope", "modulated_layer_norm", "shared_qkv_input"}
 
 
 def _bf16_training(module, states):
-    return (
-        module.training
-        and states.is_cuda
-        and states.size(0) == 1
-        and torch.is_autocast_enabled("cuda")
-        and torch.get_autocast_dtype("cuda") == torch.bfloat16
-    )
+    return module.training and states.is_cuda and states.size(0) == 1 and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
 
 
 def _rotate(q, k, text_q, text_k, frequencies, fused):
@@ -45,12 +38,7 @@ class _TrainingAttention:
         self.deterministic = deterministic
 
     def supported(self, attn, hidden_states, attention_mask):
-        return (
-            _bf16_training(attn, hidden_states)
-            and attention_mask is None
-            and self._parallel_config is None
-            and (not self.deterministic or self._attention_backend in (None, "native", "flash"))
-        )
+        return _bf16_training(attn, hidden_states) and attention_mask is None and self._parallel_config is None and (not self.deterministic or self._attention_backend in (None, "native", "flash"))
 
     def attend(self, q, k, v):
         if self.deterministic and q.dtype == k.dtype == v.dtype == torch.bfloat16:
@@ -64,12 +52,7 @@ class _TrainingAttention:
 
 class DoubleStreamTrainingAttention(_TrainingAttention, flux_layers.Flux2AttnProcessor):
     def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, image_rotary_emb=None):
-        if (
-            not self.supported(attn, hidden_states, attention_mask)
-            or attn.fused_projections
-            or attn.added_kv_proj_dim is None
-            or encoder_hidden_states is None
-        ):
+        if not self.supported(attn, hidden_states, attention_mask) or attn.fused_projections or attn.added_kv_proj_dim is None or encoder_hidden_states is None:
             return super().__call__(attn, hidden_states, encoder_hidden_states, attention_mask, image_rotary_emb)
 
         projections = (attn.to_q, attn.to_k, attn.to_v)
@@ -78,10 +61,7 @@ class DoubleStreamTrainingAttention(_TrainingAttention, flux_layers.Flux2AttnPro
         text_k = attn.add_k_proj(encoder_hidden_states)
         text_v = attn.add_v_proj(encoder_hidden_states)
 
-        q, k, v, text_q, text_k, text_v = (
-            tensor.unflatten(-1, (-1, attn.head_dim))
-            for tensor in (q, k, v, text_q, text_k, text_v)
-        )
+        q, k, v, text_q, text_k, text_v = (tensor.unflatten(-1, (-1, attn.head_dim)) for tensor in (q, k, v, text_q, text_k, text_v))
         q, k = attn.norm_q(q), attn.norm_k(k)
         text_q, text_k = attn.norm_added_q(text_q), attn.norm_added_k(text_k)
         q, k = _rotate(q, k, text_q, text_k, image_rotary_emb, "joint_rope" in self.fusions)
@@ -119,14 +99,13 @@ def _modulate(norm, states, shift, scale):
         and shift.shape == scale.shape == (1, 1, states.size(-1))
         and all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in (states, shift, scale))
     ):
-        from ..qwen_image.modulated_layer_norm import _ModulatedLayerNorm
+        from lightx2v_train.runtime.ops.fusion.metax.normalization import ModulatedLayerNorm
 
-        return _ModulatedLayerNorm.apply(states, scale, shift, norm.eps, torch.float32)
+        return ModulatedLayerNorm.apply(states, scale, shift, norm.eps, torch.float32)
     return norm(states) * (1 + scale) + shift
 
 
-def _double_modulated(original, block, hidden_states, encoder_hidden_states, temb_mod_img, temb_mod_txt,
-                      image_rotary_emb=None, joint_attention_kwargs=None):
+def _double_modulated(original, block, hidden_states, encoder_hidden_states, temb_mod_img, temb_mod_txt, image_rotary_emb=None, joint_attention_kwargs=None):
     if not _bf16_training(block, hidden_states):
         return original(hidden_states, encoder_hidden_states, temb_mod_img, temb_mod_txt, image_rotary_emb, joint_attention_kwargs)
 
@@ -141,16 +120,13 @@ def _double_modulated(original, block, hidden_states, encoder_hidden_states, tem
     hidden_states = hidden_states + gate_attn * image
     hidden_states = hidden_states + gate_ff * block.ff(_modulate(block.norm2, hidden_states, shift_ff, scale_ff))
     encoder_hidden_states = encoder_hidden_states + text_gate_attn * text
-    encoder_hidden_states = encoder_hidden_states + text_gate_ff * block.ff_context(
-        _modulate(block.norm2_context, encoder_hidden_states, text_shift_ff, text_scale_ff)
-    )
+    encoder_hidden_states = encoder_hidden_states + text_gate_ff * block.ff_context(_modulate(block.norm2_context, encoder_hidden_states, text_shift_ff, text_scale_ff))
     if encoder_hidden_states.dtype == torch.float16:
         encoder_hidden_states = encoder_hidden_states.clip(-65504, 65504)
     return encoder_hidden_states, hidden_states
 
 
-def _single_modulated(original, block, hidden_states, encoder_hidden_states, temb_mod, image_rotary_emb=None,
-                      joint_attention_kwargs=None, split_hidden_states=False, text_seq_len=None):
+def _single_modulated(original, block, hidden_states, encoder_hidden_states, temb_mod, image_rotary_emb=None, joint_attention_kwargs=None, split_hidden_states=False, text_seq_len=None):
     if not _bf16_training(block, hidden_states) or encoder_hidden_states is not None or split_hidden_states:
         return original(hidden_states, encoder_hidden_states, temb_mod, image_rotary_emb, joint_attention_kwargs, split_hidden_states, text_seq_len)
 

@@ -7,13 +7,9 @@ from diffusers.models.attention_dispatch import dispatch_attention_fn
 from diffusers.models.embeddings import apply_rotary_emb
 from diffusers.models.normalization import AdaLayerNormZero, AdaLayerNormZeroSingle
 from diffusers.models.transformers.transformer_longcat_image import LongCatImageAttnProcessor
-from loguru import logger
 
-from lightx2v_train.model_zoo.qwen_image.modulated_layer_norm import _ModulatedLayerNorm
-from lightx2v_train.model_zoo.qwen_image.shared_qkv_input import project_image_qkv
-from lightx2v_train.runtime.backend import get_backend
-
-from .rotary import LongCatRotary, supports_rotary
+from ..rms_norm_weight_grad import enable_text_qk_fp32_weight_grad
+from ..shared_qkv_input import project_image_qkv
 
 
 def _bf16_autocast(tensor):
@@ -40,7 +36,9 @@ def _modulate(norm, states, shift, scale):
         and scale.is_contiguous()
         and states.dtype == scale.dtype == shift.dtype == torch.bfloat16
     ):
-        return _ModulatedLayerNorm.apply(states, scale, shift, norm.eps, torch.float32)
+        from ..normalization import ModulatedLayerNorm
+
+        return ModulatedLayerNorm.apply(states, scale, shift, norm.eps, torch.float32)
     return norm(states) * (1 + scale[:, None]) + shift[:, None]
 
 
@@ -59,6 +57,30 @@ def _ada_layer_norm_single(self, x, emb=None):
     return _modulate(self.norm, x, shift, scale), gate
 
 
+def _normalize_and_rotate(attn, query, key, text_q, text_k, frequencies, fusions):
+    if "trainable_norm_rope" in fusions:
+        from ..trainable_norm_rope import trainable_norm_rope
+
+        joined = trainable_norm_rope(attn, query, key, text_q, text_k, frequencies)
+        if joined is not None:
+            return joined
+
+    query, key = attn.norm_q(query), attn.norm_k(key)
+    if text_q is not None:
+        text_q, text_k = attn.norm_added_q(text_q), attn.norm_added_k(text_k)
+    if "joint_rope" in fusions:
+        from ..longcat_rotary import LongCatRotary, supports_rotary
+
+        if supports_rotary(query, key, text_q, text_k, frequencies):
+            return LongCatRotary.apply(query, key, text_q, text_k, *frequencies)
+    if text_q is not None:
+        query, key = torch.cat((text_q, query), dim=1), torch.cat((text_k, key), dim=1)
+    if frequencies is not None:
+        query = apply_rotary_emb(query, frequencies, sequence_dim=1)
+        key = apply_rotary_emb(key, frequencies, sequence_dim=1)
+    return query, key
+
+
 class LongCatTrainingAttnProcessor(LongCatImageAttnProcessor):
     def __init__(self, original, fusions):
         super().__init__()
@@ -75,22 +97,13 @@ class LongCatTrainingAttnProcessor(LongCatImageAttnProcessor):
 
         projections = (attn.to_q, attn.to_k, attn.to_v)
         query, key, value = map(heads, project_image_qkv(hidden_states, projections, "shared_qkv_input" in self.fusions))
-        query, key = attn.norm_q(query), attn.norm_k(key)
         text_q = text_k = None
         if encoder_hidden_states is not None:
-            text_q = attn.norm_added_q(heads(attn.add_q_proj(encoder_hidden_states)))
-            text_k = attn.norm_added_k(heads(attn.add_k_proj(encoder_hidden_states)))
+            text_q = heads(attn.add_q_proj(encoder_hidden_states))
+            text_k = heads(attn.add_k_proj(encoder_hidden_states))
             value = torch.cat((heads(attn.add_v_proj(encoder_hidden_states)), value), dim=1)
 
-        if "joint_rope" in self.fusions and supports_rotary(query, key, text_q, text_k, image_rotary_emb):
-            query, key = LongCatRotary.apply(query, key, text_q, text_k, *image_rotary_emb)
-        else:
-            if text_q is not None:
-                query, key = torch.cat((text_q, query), dim=1), torch.cat((text_k, key), dim=1)
-            if image_rotary_emb is not None:
-                query = apply_rotary_emb(query, image_rotary_emb, sequence_dim=1)
-                key = apply_rotary_emb(key, image_rotary_emb, sequence_dim=1)
-
+        query, key = _normalize_and_rotate(attn, query, key, text_q, text_k, image_rotary_emb, self.fusions)
         result = dispatch_attention_fn(query, key, value, attn_mask=attention_mask, backend=self._attention_backend, parallel_config=self._parallel_config)
         result = result.flatten(2, 3).to(query.dtype)
         if encoder_hidden_states is None:
@@ -100,15 +113,17 @@ class LongCatTrainingAttnProcessor(LongCatImageAttnProcessor):
         return attn.to_out[1](attn.to_out[0](image)), attn.to_add_out(text)
 
 
-def configure_training_fusions(transformer, fusions):
-    supported = {"joint_rope", "modulated_layer_norm", "shared_qkv_input"}
-    if not isinstance(fusions, list) or any(not isinstance(name, str) or name not in supported for name in fusions):
-        raise ValueError(f"longcat_image_fusions must be a list of names from {sorted(supported)}.")
-    if get_backend().name != "metax_cuda":
-        raise ValueError("longcat_image_fusions require the metax_cuda backend.")
-    features = frozenset(fusions)
+def configure(transformer, features):
+    # Preserve the correct trainable text gradient on the ordinary fallback path.
+    if features & {"text_rms_norm_fp32_grad", "trainable_norm_rope"}:
+        enable_text_qk_fp32_weight_grad(transformer.transformer_blocks)
+    if "single_shared_projection_input" in features:
+        from .shared_projection_input import share_single_block_projection_input
+
+        for block in transformer.single_transformer_blocks:
+            share_single_block_projection_input(block)
     for block in (*transformer.transformer_blocks, *transformer.single_transformer_blocks):
-        if features - {"modulated_layer_norm"} and type(block.attn.processor) is LongCatImageAttnProcessor:
+        if features & {"joint_rope", "shared_qkv_input", "trainable_norm_rope"} and type(block.attn.processor) is LongCatImageAttnProcessor:
             block.attn.set_processor(LongCatTrainingAttnProcessor(block.attn.processor, features))
         if "modulated_layer_norm" in features:
             for norm in (getattr(block, name, None) for name in ("norm1", "norm1_context", "norm")):
@@ -116,4 +131,3 @@ def configure_training_fusions(transformer, fusions):
                     norm.forward = MethodType(_ada_layer_norm, norm)
                 elif type(norm) is AdaLayerNormZeroSingle:
                     norm.forward = MethodType(_ada_layer_norm_single, norm)
-    logger.info("[train] longcat_image_fusions={}", sorted(features))
