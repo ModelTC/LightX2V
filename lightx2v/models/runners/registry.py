@@ -11,6 +11,7 @@ class ModelEntry:
 
 
 RUNNER_MODULES = {
+    "yingmusic": ModelEntry("yingmusic.yingmusic_runner", "yingmusic.config.load_config"),
     "yue2": ModelEntry("yue2.yue2_runner", "yue2.config.load_config"),
     "seedvc": ModelEntry("seedvc.seedvc_runner", "seedvc.config.load_config"),
     "bagel": ModelEntry("bagel.bagel_runner"),

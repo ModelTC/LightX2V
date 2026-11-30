@@ -1,0 +1,16 @@
+{
+  "model_cls": "yingmusic",
+  "task": "a2a",
+  "cpu_offload": true,
+  "use_compile": false,
+  "warmup": false,
+  "request_defaults": {
+    "diffusion_steps": 100,
+    "cfg_rate": 0.7,
+    "length_adjust": 1.0,
+    "semitone_shift": 0,
+    "auto_f0_adjust": false,
+    "seed": 2026
+  },
+  "offload_granularity": "block"
+}
