@@ -16,7 +16,7 @@
     "fused_block_ops": false,
     "enable_cfg": false,
     "sample_guide_scale": 1.0,
-    "warmup": true,
+    "warmup": false,
     "request_defaults": {
         "resolution": 1024
     }
