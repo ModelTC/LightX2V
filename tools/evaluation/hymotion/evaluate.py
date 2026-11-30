@@ -1078,6 +1078,11 @@ def score(expected, generated, paths, output):
     # The upstream wrapper expects checkpoints_dir/t2m/text_mot_match/model/finest.tar.
     options.checkpoints_dir = paths["metric_checkpoints"]
     evaluator = EvaluatorModelWrapper(options)
+    if os.getenv("PLATFORM") == "ascend_npu":
+        sys.path.insert(0, str(HERE / "scripts/platform/ascend_npu"))
+        from variable_gru import install
+
+        install(evaluator)
     vectorizer = WordVectorizer(str(assets / "glove"), "our_vab")
     references = load_references(expected)
     canonical = next(item for item in expected if item["motion_name"] == "000021")

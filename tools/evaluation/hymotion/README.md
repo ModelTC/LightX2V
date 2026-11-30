@@ -137,6 +137,15 @@ dataset has finished. Original NVIDIA, MLU and MetaX entries remain available.
 
 The original learned HumanML3D evaluator runs in FP32 on NPU, including its variable-length bidirectional GRUs. Preserve the `t2m/text_mot_match/model/finest.tar` layout under `metric_checkpoints`; it must resolve to the same hashed checkpoint under `metric_assets`. All 4,384 requests remain in latency coverage; the original 4,198-reference quality eligibility rule is unchanged.
 
+On Ascend, the metric wrapper uses `scripts/platform/ascend_npu/variable_gru.py`
+for its one-layer bidirectional GRUs. This computes the original FP32 GRU
+equations with the checkpoint's weights and learned initial state, updating each
+sequence only at valid timesteps. It addresses an observed discrepancy in the
+Ascend packed-sequence/GRU execution path; the underlying cause has not been
+isolated. It changes neither inference nor the NVIDIA, MLU or MetaX evaluation
+paths. See `tests/test_ascend_variable_gru.py` for comparisons with the packed
+PyTorch GRU.
+
 Complete C500 BF16 HumanML3D measurement: all 4,384 inputs generated and timed; 4,198 eligible references scored with the original 186 explicit reference-length exclusions. R-Precision@1 is 0.536922, FID 0.491118, mean end-to-end 2.841573 s and P95 3.103997 s. [Full results and exact measured revisions](results/metax/bf16/full-results.json) include per-input timing/output hashes and closed-capture audit fingerprints.
 
 
@@ -192,8 +201,16 @@ between native precision and PR BF16. Smoke results remain explicitly partial.
 
 Complete Ascend 910B2C BF16 measurement (original FP32 scopes retained):
 
-- humanml3d: 4,384 inputs, mean end-to-end 3.011186 s, P95 3.154947 s. FID 0.262765, matching score 14.388596; 4,198 references meet the original metric eligibility rule, and all 4,384 inputs remain in latency coverage.
+- humanml3d: 4,384 inputs, mean end-to-end 3.011186 s, P95 3.154947 s. The original scoring pass produced FID 0.262765 and matching score 14.388596; these historical quality numbers predate the Ascend GRU scoring correction. 4,198 references meet the original metric eligibility rule, and all 4,384 inputs remain in latency coverage.
 
 [Full results, measured revisions and evidence fingerprints](results/ascend_npu/bf16/full-results.json) include every formal input’s latency and output SHA. Independent verification checks complete coverage, output hashes, original metric aggregation, NPU process attribution and cleanup. Raw artifacts and device observations remain outside git. No native equality or A100 latency ratio is claimed.
+
+The existing generated outputs were subsequently verified and rescored with the
+corrected Ascend FP32 GRUs, without regenerating motions. The resulting
+R-Precision@1/2/3 is 0.536922/0.743926/0.830634, matching score 2.804780,
+FID 0.490420 and diversity 9.197227. See the separately labeled
+[corrected rescore](results/ascend_npu/bf16/corrected-rescore-20261129.json).
+The historical end-to-end latency remains the original measurement: scoring is
+outside its timing boundary, and inference was not rerun for this rescore.
 
 <!-- /ascend-full-results-20261127 -->

@@ -1,0 +1,23 @@
+{
+  "kind": "corrected_ascend_fp32_gru_rescore_of_existing_generated_outputs",
+  "original_measurement": "full-results.json",
+  "generated_count": 4384,
+  "evaluated_count": 4198,
+  "excluded_reference_length_count": 186,
+  "evaluator_batch_size": 32,
+  "seed": 42,
+  "quality": {
+    "r_precision_top1_top2_top3": [0.5369223439733206, 0.7439256788947117, 0.8306336350643163],
+    "matching_score": 2.8047799287153574,
+    "fid": 0.49041972243419707,
+    "diversity": 9.197226524353027,
+    "native_length_complete_fraction": 1.0,
+    "requested_length_complete_fraction": 0.9958941605839416
+  },
+  "output_set_sha256": "9e918a263eeb3a31213bdbb326782a63953e35f625789529527a3138f22c8f75",
+  "evaluation_sha256": "957cd3ec82c58a64640d2088f2fd77eb8cc666d137d527d95d09211d9955adc8",
+  "variable_gru_sha256": "a2029d2dfe5fd4d45d4e3f09ded9a2d1c4c60198493a250c078041a59db20ecd",
+  "original_quality_sha256": "a24d892ca2e95ac9fabf25150be3c99d8b01b2c2a0e963f43bff51e933a914f5",
+  "rescore_quality_sha256": "d4ee9ad5046e67b631c1b262e5ded415d0598a151e357429d35261058b002d07",
+  "latency_note": "Inference was not rerun; the original full-results latency is historical and excludes offline scoring."
+}
