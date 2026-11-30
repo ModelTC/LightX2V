@@ -117,13 +117,21 @@ class MMWeightWint8channelAint8tokenRocm(MMWeightQuantTemplate):
             raise RuntimeError("int8-rocm requires torch._int_mm, which is absent from this PyTorch/ROCm build.")
 
     def load(self, weight_dict):
-        weight = weight_dict[self.weight_name].to(AI_DEVICE)
+        weight = weight_dict[self.weight_name]
+        if self.create_cuda_buffer:
+            # Device slots are filled by load_state_dict; the CPU owner consumes the checkpoint.
+            n, k = weight.shape
+            self.weight_cuda_buffer = torch.empty((k, n), dtype=torch.int8, device=AI_DEVICE).t()
+            self.weight_scale_cuda_buffer = torch.empty((n, 1), dtype=torch.float32, device=AI_DEVICE)
+            if self.bias_name is not None:
+                self.bias_cuda_buffer = torch.empty_like(weight_dict[self.bias_name], device=AI_DEVICE, dtype=self.infer_dtype)
+            return
         if weight.dtype == torch.int8:
             scale = weight_dict[self.weight_scale_name]
             if scale.shape not in ((weight.shape[0],), (weight.shape[0], 1)):
                 raise ValueError(f"{self.weight_scale_name}: expected one scale per output channel, got {tuple(scale.shape)}")
             self.weight = weight
-            self.weight_scale = scale.to(device=AI_DEVICE, dtype=torch.float32).reshape(-1, 1)
+            self.weight_scale = scale.to(device=weight.device, dtype=torch.float32).reshape(-1, 1)
             del weight_dict[self.weight_scale_name]
         else:
             weight = weight.float()
@@ -134,9 +142,15 @@ class MMWeightWint8channelAint8tokenRocm(MMWeightQuantTemplate):
         self.weight = self.weight.t().contiguous().t()
         del weight_dict[self.weight_name]
         if self.bias_name is not None:
-            self.bias = weight_dict[self.bias_name].to(AI_DEVICE).to(self.infer_dtype)
+            self.bias = weight_dict[self.bias_name].to(device=weight.device, dtype=self.infer_dtype)
         else:
             self.bias = None
+
+        if weight.device.type == "cpu":
+            self.weight = self.weight.pin_memory()
+            self.weight_scale = self.weight_scale.pin_memory()
+            if self.bias is not None:
+                self.bias = self.bias.pin_memory()
 
     def apply(self, input_tensor):
         if input_tensor.shape[0] <= 16:
