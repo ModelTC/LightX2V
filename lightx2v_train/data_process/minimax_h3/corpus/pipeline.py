@@ -15,6 +15,7 @@ import time
 from .media import CLIP_DURATION, CLIP_FRAMES, FPS, MAX_PIXELS, IncompleteClipError, choose_geometry, extract_first_frame, probe_video, transcode_segment
 from .prompts import PROMPT_SCHEMA_VERSION, TokenHubRewriter, atomic_json, finalize_rewrite, prepare_guides, render_cinedance_excerpt, render_prompt, validate_rewrite
 from .segments import audit_annotated_cuts, duration_bucket, parse_shot_prompt, plan_clip_windows, slice_annotations
+from .sources import DEFAULT_DOWNLOAD_WORKERS
 
 
 PIPELINE_VERSION = 7
@@ -110,7 +111,7 @@ def download_sources(args):
     else:
         sources = prepare_sources(args.sources.split(","), root, parse_parts(args.cinedance_parts),
                                   args.max_records_per_source, keep_archives=not args.delete_extracted_archives,
-                                  miradata_limit=args.miradata_limit)
+                                  miradata_limit=args.miradata_limit, download_workers=args.download_workers)
     print(f"Stage 1: {len(sources)} source records in {root / 'sources.jsonl'}", flush=True)
     return sources
 
@@ -599,6 +600,8 @@ def parser():
     result.add_argument("--cinedance-parts", default="0-10")
     result.add_argument("--local-manifest", type=Path)
     result.add_argument("--max-records-per-source", type=int)
+    result.add_argument("--download-workers", type=int, default=DEFAULT_DOWNLOAD_WORKERS,
+                        help="Number of parallel dataset file downloads (default: %(default)s)")
     result.add_argument("--miradata-limit", type=int, default=300, help="Maximum accepted MiraData source videos")
     result.add_argument("--delete-extracted-archives", action="store_true",
                         help="Remove a CineDance video tar after its full extraction")

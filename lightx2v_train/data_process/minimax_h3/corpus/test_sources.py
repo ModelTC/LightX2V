@@ -25,10 +25,11 @@ SPEC.loader.exec_module(sources)
 
 
 class FakeRepository:
-    def __init__(self, root, name="goku"):
+    def __init__(self, root, name="goku", workers=1):
         self.root = root / name
         self.root.mkdir(parents=True, exist_ok=True)
         self.name = name
+        self.workers = workers
         self.repo_id = sources.REPOSITORIES[name]
         self.revision = "a" * 40
         self.files = {}
@@ -163,6 +164,19 @@ class SourceTests(unittest.TestCase):
         self.assertIn("503", str(caught.exception))
         self.assertNotIn("sensitive request details", log.getvalue() + str(caught.exception))
 
+    def test_xet_progress_keeps_rate_updates_quiet_and_flushes_final_bytes(self):
+        log = io.StringIO()
+        with redirect_stdout(log), sources._DownloadBytes("clip.mp4", total=100) as bar:
+            bar.update(40)
+            bar.set_postfix_str("  20 B/s  ", refresh=False)
+            self.assertEqual(log.getvalue(), "")
+            bar.refresh()
+            self.assertIn("40 B / 100 B (40.0%) · 20 B/s", log.getvalue())
+            bar.update(60)
+            bar.set_postfix_str("50 B/s", refresh=False)
+            bar.close()
+        self.assertEqual(log.getvalue().count("100 B / 100 B (100.0%) · 50 B/s"), 1)
+
     def test_large_hub_file_reports_real_bytes_with_and_without_callback(self):
         payload = b"existing" + b"sent" * 32
         for native_callback in (True, False):
@@ -262,6 +276,32 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn("无", repo.downloads)
         self.assertNotIn("filmbench_prompts_en.csv", repo.downloads)
 
+    def test_filmbench_limit_counts_unique_videos_before_download(self):
+        repo = FakeRepository(self.root, "filmbench")
+        repo.add("filmbench_prompts_zh.csv", b"uid,task,zh_prompt\na,t2v,script\n")
+        paths = ["v/a.mp4", "v/copy.mp4", "v/b.mp4", "v/c.mp4"]
+        rows = "".join(f"a,t2v,{path}\n" for path in paths)
+        repo.add("filmbench_videos.csv", ("uid,task,video_path\n" + rows).encode())
+        for path, content in zip(paths, (b"A", b"A", b"B", b"C")):
+            repo.add(path, content)
+        records = list(sources._filmbench(repo, 2))
+        self.assertEqual([r["source_id"] for r in records], ["filmbench:a", "filmbench:b"])
+        self.assertNotIn("v/copy.mp4", repo.downloads)
+        self.assertNotIn("v/c.mp4", repo.downloads)
+
+    def test_goku_limit_preserves_reference_order_and_duplicates_in_prompt(self):
+        repo = FakeRepository(self.root)
+        refs = ["r/b.png", "r/a.png", "r/b.png"]
+        rows = [{"id": uid, "raw_p": uid, "model_info": {"name": "seedance", "version": "2.0"},
+                 "media": {"v": uid + ".mp4", "ref_images": refs}} for uid in ("first", "second")]
+        repo.add("metadata.jsonl", "\n".join(json.dumps(row) for row in rows).encode())
+        for path in ("first.mp4", "second.mp4", *set(refs)):
+            repo.add(path, path.encode())
+        record, = sources._goku(repo, 1)
+        self.assertEqual(record["source_id"], "goku:first")
+        self.assertEqual(record["reference_images"], [str(repo.root / "files" / ref) for ref in refs])
+        self.assertNotIn("second.mp4", repo.downloads)
+
     def cine_repo(self):
         repo = FakeRepository(self.root, "cinedance")
         add_tar(repo, sources.ANNOTATION_PATH,
@@ -332,7 +372,7 @@ class SourceTests(unittest.TestCase):
                 video.write_bytes(b"video")
                 yield sources._record(repo.name, str(i), video, "prompt", "t2av", [], {})
 
-        with patch.object(sources, "_Repository", side_effect=lambda name, root, revision: FakeRepository(root, name)), \
+        with patch.object(sources, "_Repository", side_effect=lambda name, root, revision, workers: FakeRepository(root, name, workers)), \
                 patch.object(sources, "_filmbench", records), patch.object(sources, "_goku", records):
             result = sources.prepare_sources(["FilmBench", "GokuScraper"], self.root, list(range(11)), 2)
         self.assertEqual(len(result), 4)

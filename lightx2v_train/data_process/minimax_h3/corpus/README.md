@@ -30,10 +30,12 @@ STAGES=lightx2v_train/data_process/minimax_h3/corpus/scripts
 On the CPU machine, use `hf auth login` with an account approved for CineDance, or export its `HF_TOKEN`. The downloader transfers and extracts the video archives, uses FFmpeg for the MiraData source intervals, and builds `raw/sources.jsonl`. If GPU time is billed, prefetch the Omni and both H3 rewriter checkpoints in the same CPU job.
 
 ```bash
-CUDA_VISIBLE_DEVICES="" bash "$STAGES/01_download.sh" --delete-extracted-archives --prefetch-models
+CUDA_VISIBLE_DEVICES="" bash "$STAGES/01_download.sh" --download-workers 8 --delete-extracted-archives --prefetch-models
 ```
 
 Omit `--prefetch-models` to download the datasets alone. During dataset ingestion a temporary network failure retries the same pinned file or repository index after 5, 10, 20, 40 and 60 seconds. If the machine has lost its outbound route, restore connectivity and rerun the same command with the same corpus root. Already downloaded files are reused.
+
+`--download-workers` defaults to 8. FilmBench and GokuScraper download separate videos and reference images in worker processes. The parent writes each dataset's manifest rows in source order. MiraData uses the same concurrency setting for its direct downloads and FFmpeg work. During full CineDance ingestion, extraction can overlap the download of the next tar when disk space permits. Use `--download-workers 1` for serial ingestion. To change the worker count during a run, interrupt the foreground downloader with Ctrl+C, wait for the shell prompt, then restart with the same corpus root and the new worker count.
 
 After `01_download completed` appears in `$CORPUS_ROOT/logs/stages/01_download.log`, run the common setup above in each GPU shell, then:
 

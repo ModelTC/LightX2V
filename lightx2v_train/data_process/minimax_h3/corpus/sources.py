@@ -1,4 +1,4 @@
-"""Pinned, resumable single-process ingestion for the four public corpora.
+"""Pinned, resumable ingestion for the four public corpora.
 
 This module deliberately does not import torch. Call ``prepare_sources`` before
 starting GPU workers; they should consume its ``sources.jsonl``. ``max_records``
@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import inspect
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -22,8 +23,10 @@ import sqlite3
 import ssl
 import tarfile
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager, nullcontext
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from threading import Event, Thread
 from typing import Iterator
@@ -46,6 +49,7 @@ CINEDANCE_PART_COUNT = 150
 LARGE_FILE_BYTES = 32 * 1024**2
 TRANSFER_REPORT_SECONDS = 15
 HUB_RETRY_DELAYS = (5, 10, 20, 40, 60)
+DEFAULT_DOWNLOAD_WORKERS = 8
 
 
 def _log(source, message):
@@ -108,19 +112,29 @@ def _hub_request(name, label, call, *args, **kwargs):
 
 
 class _DownloadBytes:
-    """Report real byte callbacks in ordinary logs (including redirected stdout)."""
+    """Line-oriented progress for Hub HTTP, Xet file reconstruction and MiraData."""
 
     def __init__(self, desc, total=None, initial=0, **kwargs):
         self.label = "Hub file" if "://" in desc else desc
         self.total = total
         self.n = initial
+        self.postfix = ""
+        self.closed = False
         self.last = time.monotonic()
         if initial:
             self.report()
 
     def report(self):
         total = f" / {self.total:,} B ({100 * self.n / self.total:.1f}%)" if self.total else ""
-        _log("transfer", f"{self.label}: {int(self.n):,} B{total}")
+        rate = f" · {self.postfix}" if self.postfix else ""
+        _log("transfer", f"{self.label}: {int(self.n):,} B{total}{rate}")
+
+    refresh = report
+
+    def set_postfix_str(self, s="", refresh=True):
+        self.postfix = s.strip()
+        if refresh:
+            self.refresh()
 
     def update(self, increment):
         self.n += increment
@@ -132,8 +146,13 @@ class _DownloadBytes:
     def __enter__(self):
         return self
 
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.report()
+
     def __exit__(self, *_):
-        self.report()
+        self.close()
 
 
 def _partial_bytes(directories, etag):
@@ -238,11 +257,12 @@ def _field(obj, key, default=None):
 class _Repository:
     """Keep metadata and downloads local to an immutable dataset revision."""
 
-    def __init__(self, name: str, root: Path, revision: str | None = None):
+    def __init__(self, name: str, root: Path, revision: str | None = None, *, workers=DEFAULT_DOWNLOAD_WORKERS):
         self.name = name
         self.repo_id = REPOSITORIES[name]
         self.root = root / name
         self.downloaded = self.reused = 0
+        self.workers = workers
         self.root.mkdir(parents=True, exist_ok=True)
         self.token = os.environ.get("HF_TOKEN") or None
         pin_path = self.root / "repository.json"
@@ -360,6 +380,60 @@ def _record(dataset: str, identifier: str, video: Path, prompt: str, task: str, 
     }
 
 
+def _init_download_worker(repo):
+    global _worker_repo
+    _worker_repo = repo
+
+
+def _download_asset(relative):
+    # Each process owns its Hub client, retry loop and transfer counters.
+    before = _worker_repo.downloaded
+    path = _worker_repo.download(relative)
+    return path, _worker_repo.downloaded - before
+
+
+def _materialize_record(dataset, plan, resolve):
+    identifier, video, prompt, task, references, provenance = plan
+    return _record(dataset, identifier, resolve(video), prompt, task, [resolve(ref) for ref in references], provenance)
+
+
+def _download_records(repo, plans):
+    """Download distinct files in parallel; publish records in the source order."""
+    if repo.workers == 1:
+        for plan in plans:
+            yield _materialize_record(repo.name, plan, repo.download)
+        return
+
+    pool = ProcessPoolExecutor(max_workers=repo.workers, mp_context=multiprocessing.get_context("spawn"),
+                               initializer=_init_download_worker, initargs=(repo,))
+    resolved, pending = {}, {}
+    records = deque()
+
+    def resolve(relative):
+        if relative not in resolved:
+            path, downloaded = pending.pop(relative).result()
+            resolved[relative] = path
+            repo.downloaded += downloaded
+            repo.reused += 1 - downloaded
+        return resolved[relative]
+
+    try:
+        for plan in plans:
+            _, video, _, _, references, _ = plan
+            for relative in (video, *references):
+                if relative not in pending and relative not in resolved:
+                    pending[relative] = pool.submit(_download_asset, relative)
+            records.append(plan)
+            if len(records) >= 2 * repo.workers:
+                yield _materialize_record(repo.name, records.popleft(), resolve)
+        while records:
+            yield _materialize_record(repo.name, records.popleft(), resolve)
+    finally:
+        for job in pending.values():
+            job.cancel()
+        pool.shutdown()
+
+
 def _csv_rows(path: Path) -> Iterator[dict]:
     with path.open(encoding="utf-8-sig", newline="") as handle:
         for line_number, row in enumerate(csv.DictReader(handle), 2):
@@ -377,7 +451,7 @@ def _filmbench_field(*values):
     return None
 
 
-def _filmbench(repo: _Repository, limit: int | None) -> Iterator[dict]:
+def _filmbench_jobs(repo: _Repository):
     prompts = {}
     for row in _csv_rows(repo.download("filmbench_prompts_zh.csv", verify_hash=True)):
         uid = row["uid"]
@@ -385,7 +459,6 @@ def _filmbench(repo: _Repository, limit: int | None) -> Iterator[dict]:
             raise ValueError("Duplicate FilmBench prompt uid: " + uid)
         prompts[uid] = row
     seen = set()
-    emitted = 0
     video_index = repo.download("filmbench_videos.csv", verify_hash=True)
     _log(repo.name, f"Joined {len(prompts):,} prompts; selecting unique videos from {video_index}")
     for row in _csv_rows(video_index):
@@ -412,7 +485,7 @@ def _filmbench(repo: _Repository, limit: int | None) -> Iterator[dict]:
             reference = _filmbench_field(row.get("image_path"), prompt_row.get("ref_image_path"), prompt_row.get("image_path"))
             if not reference:
                 raise ValueError("FilmBench R2V record has no reference: " + uid)
-            refs.append(repo.download(reference))
+            refs.append(reference)
             reference_type = _filmbench_field(prompt_row.get("reference_type"), row.get("reference_type"))
         provenance = repo.provenance(relative)
         provenance.update({
@@ -422,13 +495,15 @@ def _filmbench(repo: _Repository, limit: int | None) -> Iterator[dict]:
             "reference_type": reference_type,
             "audio_presence": "requires media probe", "deduplication": "published video SHA256, path fallback",
         })
-        yield _record("filmbench", Path(relative).stem, repo.download(relative), prompt, task, refs, provenance)
-        emitted += 1
-        if limit is not None and emitted >= limit:
-            return
+        yield Path(relative).stem, relative, prompt, task, refs, provenance
 
 
-def _goku(repo: _Repository, limit: int | None) -> Iterator[dict]:
+def _filmbench(repo: _Repository, limit: int | None) -> Iterator[dict]:
+    jobs = islice(_filmbench_jobs(repo), limit)
+    yield from _download_records(repo, jobs)
+
+
+def _goku_jobs(repo: _Repository, limit: int | None):
     groups = defaultdict(list)
     with repo.download("metadata.jsonl", verify_hash=True).open(encoding="utf-8-sig") as handle:
         for line_number, line in enumerate(handle, 1):
@@ -452,9 +527,7 @@ def _goku(repo: _Repository, limit: int | None) -> Iterator[dict]:
             groups[repo.content_key(relative)].append((row, relative, refs, line_number))
     selected = min(limit, len(groups)) if limit is not None else len(groups)
     _log(repo.name, f"Found {len(groups):,} unique Seedance 2.0 videos; collecting {selected:,} plus their published reference images")
-    for index, aliases in enumerate(groups.values()):
-        if limit is not None and index >= limit:
-            return
+    for aliases in islice(groups.values(), limit):
         # Prefer an actual published conditioning set when byte-identical videos
         # appear under several metadata rows. Never merge conflicting prompts.
         row, relative, refs, line_number = max(aliases, key=lambda item: bool(item[2]))
@@ -474,8 +547,11 @@ def _goku(repo: _Repository, limit: int | None) -> Iterator[dict]:
                 for alias in aliases
             ],
         })
-        yield _record("goku", str(row["id"]), repo.download(relative), row["raw_p"],
-                      "ref2av" if refs else "t2av", [repo.download(ref) for ref in refs], provenance)
+        yield str(row["id"]), relative, row["raw_p"], "ref2av" if refs else "t2av", refs, provenance
+
+
+def _goku(repo: _Repository, limit: int | None) -> Iterator[dict]:
+    yield from _download_records(repo, _goku_jobs(repo, limit))
 
 
 def _annotation_index(repo: _Repository) -> Path:
@@ -562,14 +638,39 @@ def _cinedance_record(repo: _Repository, video: Path, annotation: dict, relative
     return record
 
 
+def _cinedance_paths(repo, part):
+    return (f"video/cinedance-video-part{part:04d}.tar",
+            repo.root / "extracted" / f"part{part:04d}.complete.jsonl")
+
+
+def _prefetch_cinedance_tar(repo, pool, part, extraction_bytes):
+    relative, index = _cinedance_paths(repo, part)
+    if index.is_file() or _inside(repo.root / "files", relative).is_file():
+        return None
+    # Reserve space for both the current uncompressed tar's payload and the next
+    # download. The next shard's ordinary download reports a missing/invalid entry.
+    size = repo.files.get(relative, {}).get("size")
+    if not size:
+        return None
+    if shutil.disk_usage(repo.root).free < extraction_bytes + size:
+        _log(repo.name, f"Downloading {relative} after current extraction to conserve disk space")
+        return None
+    _log(repo.name, f"Prefetching {relative} ({size:,} B)")
+    return pool.submit(repo.download, relative)
+
+
 def _cinedance(repo: _Repository, parts: list[int], limit: int | None, keep_archives: bool) -> Iterator[dict]:
+    from concurrent.futures import ThreadPoolExecutor
+
     connection = sqlite3.connect(str(_annotation_index(repo)))
+    pool = ThreadPoolExecutor(max_workers=1) if limit is None and len(parts) > 1 and repo.workers > 1 else None
+    next_download = None
     seen = set()
     emitted = 0
     try:
         for part_number, part in enumerate(parts, 1):
-            relative = f"video/cinedance-video-part{part:04d}.tar"
-            completed_index = repo.root / "extracted" / f"part{part:04d}.complete.jsonl"
+            current_download, next_download = next_download, None
+            relative, completed_index = _cinedance_paths(repo, part)
             prefix = f"Shard {part_number}/{len(parts)} (part{part:04d})"
             _log(repo.name, f"{prefix} · {completed_index.parent / f'part{part:04d}'}")
             # A completed per-shard record index allows restarting after a later
@@ -595,12 +696,14 @@ def _cinedance(repo: _Repository, parts: list[int], limit: int | None, keep_arch
                         if retained.is_file():
                             retained.unlink()
                     continue
-            archive = repo.download(relative)
+            archive = current_download.result() if current_download is not None else repo.download(relative)
             extraction_root = repo.root / "extracted" / f"part{part:04d}"
             part_records = []
             without_audio = reused = scanned = 0
             next_log = time.monotonic() + 15
             archive_size = archive.stat().st_size
+            if pool is not None and part_number < len(parts):
+                next_download = _prefetch_cinedance_tar(repo, pool, parts[part_number], archive_size)
             _log(repo.name, f"{prefix}: extracting {archive.name} ({archive_size:,} B) → {extraction_root}")
             with tarfile.open(archive, "r|") as handle:
                 for member in handle:
@@ -660,11 +763,16 @@ def _cinedance(repo: _Repository, parts: list[int], limit: int | None, keep_arch
             _log(repo.name, f"{prefix} complete: {scanned:,} video members, {len(part_records):,} ready, {without_audio:,} without audio; {archive_state} · {completed_index}")
     finally:
         connection.close()
+        if pool is not None:
+            if next_download is not None:
+                next_download.cancel()
+            pool.shutdown()
 
 
 def prepare_sources(
     sources: list[str], raw_root: Path, cinedance_parts: list[int], max_records: int | None = None,
     *, revisions: dict[str, str] | None = None, keep_archives: bool = True, miradata_limit: int = 300,
+    download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
 ) -> list[dict]:
     """Download selected sources, normalize records, and atomically publish JSONL.
 
@@ -686,6 +794,8 @@ def prepare_sources(
         raise ValueError("At least one CineDance part is required")
     if max_records is not None and (type(max_records) is not int or max_records <= 0):
         raise ValueError("max_records must be a positive per-source integer or None")
+    if download_workers < 1:
+        raise ValueError("download_workers must be positive")
     if "miradata" in names and miradata_limit <= 0:
         raise ValueError("miradata_limit must be positive")
     revisions = revisions or {}
@@ -726,8 +836,8 @@ def prepare_sources(
         identifiers = set()
         with temporary.open("w", encoding="utf-8") as output:
             for number, name in enumerate(names, 1):
-                _log(name, f"Source {number}/{len(names)} · {root / name}")
-                repo = _Repository(name, root, revisions.get(name))
+                _log(name, f"Source {number}/{len(names)} · up to {download_workers} download workers · {root / name}")
+                repo = _Repository(name, root, revisions.get(name), workers=download_workers)
                 before = len(records)
                 next_log = time.monotonic() + 15
                 if name == "miradata":

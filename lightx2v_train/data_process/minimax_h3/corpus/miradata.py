@@ -154,9 +154,9 @@ def source_rows(repo, limit):
     inspected = cache_hits = 0
     rejected = Counter()
     next_log = time.monotonic() + 15
-    with audit_file.open("w") as audit, ThreadPoolExecutor(max_workers=6) as pool:
+    with audit_file.open("w") as audit, ThreadPoolExecutor(max_workers=repo.workers) as pool:
         while emitted < limit:
-            batch = list(islice(candidates, min(6, limit - emitted)))
+            batch = list(islice(candidates, min(repo.workers, limit - emitted)))
             if not batch:
                 break
             for decision, record in pool.map(prepare, batch):
