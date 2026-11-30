@@ -167,6 +167,15 @@ Service requests follow the same size rules. For automatic image-to-image sizing
 
 Set `"resolution": 2048` in `message` to override the startup config for that request; omit it or use `null` to keep the config. The image form endpoint and `/v1/images/generations` and `/v1/images/edits` also accept `resolution`.
 
+### BF16 Turbo on a 24 GiB RTX laptop GPU
+
+Use the original Qwen-Image-2.1-Turbo model with
+`--config_json configs/qwen_image_21/qwen_image_21_turbo_bf16_24gb.json`.
+This single-GPU profile offloads the text encoder after encoding, then loads
+the complete DiT for all eight denoising steps and offloads it before VAE
+decode. Allow host RAM for the BF16 weights. The profile was tested on an
+RTX 5090 Laptop GPU with 64 GB system RAM.
+
 ### Turbo with prequantized INT8 DiT weights
 
 Use the [Qwen-Image-2.1-Turbo-INT8 checkpoint](https://huggingface.co/lightx2v/Qwen-Image-2.1-Turbo-INT8)
