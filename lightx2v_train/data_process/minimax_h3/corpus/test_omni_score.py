@@ -1,0 +1,169 @@
+import base64
+from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from . import omni_score as scoring
+from . import score_evidence as evidence
+
+
+class OmniScoreTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.video = self.root / "video.mp4"
+        self.video.write_bytes(b"real target bytes")
+        self.record = {
+            "sample_id": "s_t2av", "task": "t2av", "training_prompt": "A dog barks as it runs.",
+            "prompt_path": str(self.root / "prompt_t2av.txt"), "teacher_video": str(self.video),
+            "duration": 124 / 24, "num_frames": 124, "fps": 24, "width": 1344, "height": 768,
+            "shots": [{"start": 0, "end": 124 / 24, "text": "ANNOTATION IS NOT EVIDENCE"}],
+        }
+        self.args = SimpleNamespace(omni_model="Qwen/test", omni_concurrency=2)
+        self.result = {name: {"score": score, "evidence": "具体片段证据"} for name, score in
+                       [("visual", 8), ("temporal", 10), ("audio", 2)]}
+
+    def test_content_hash_changes_for_final_prompt_video_and_ordered_references(self):
+        one, two = self.root / "a.png", self.root / "b.png"
+        one.write_bytes(b"first")
+        two.write_bytes(b"second")
+        row = dict(self.record, task="ref2av", reference_images=[one, two])
+        before = scoring.fingerprint(row, "test")
+        self.assertEqual(scoring.fingerprint(dict(row, prompt={"window": "different draft"}), "test"), before)
+        for fields in [{"training_prompt": "new prompt"}, {"reference_images": [two, one]}]:
+            self.assertNotEqual(scoring.fingerprint(dict(row, **fields), "test"), before)
+        one.write_bytes(b"third")
+        self.assertNotEqual(scoring.fingerprint(row, "test"), before)
+        one.write_bytes(b"first")
+        self.video.write_bytes(b"replaced soundtrack")
+        self.assertNotEqual(scoring.fingerprint(row, "test"), before)
+        with patch.object(evidence, "BLIND", "updated blind observer prompt"):
+            changed = scoring.fingerprint(row, "test")
+        self.assertNotEqual(changed, scoring.fingerprint(row, "test"))
+
+    def test_extended_budget_only_after_two_incomplete_drafts(self):
+        def simulate(reasons, **options):
+            requests = []
+            replies = iter(reasons)
+
+            def post(url, json, timeout):
+                requests.append((json["max_tokens"], json.get("seed"), json["temperature"]))
+                reason = next(replies)
+                result = Mock(ok=True)
+                result.json.return_value = {"choices": [{"finish_reason": reason, "message": {
+                    "content": '{"done":true}' if reason == "stop" else "{"
+                }}]}
+                return result
+
+            session = Mock(post=post)
+            if reasons[-1] == "stop":
+                self.assertEqual(scoring.call(session, "endpoint", "Observe.", [], {}, seed=0, max_tokens=500,
+                                              **options), {"done": True})
+            else:
+                with self.assertRaisesRegex(ValueError, "Incomplete Omni response"):
+                    scoring.call(session, "endpoint", "Observe.", [], {}, seed=0, max_tokens=500, **options)
+            return requests
+
+        previous = [(500, 0, 0), (500, 37, .35)]
+        self.assertEqual(simulate(["length", "length"]), previous)
+        self.assertEqual(simulate(["length", "stop"], length_retry_tokens=1200), previous)
+        extended = [*previous, (1200, 41, .35)]
+        self.assertEqual(simulate(["length", "length", "stop"], length_retry_tokens=1200), extended)
+        self.assertEqual(simulate(["length"] * 3, length_retry_tokens=1200), extended)
+        self.assertEqual(simulate(["content_filter"], length_retry_tokens=1200), previous[:1])
+
+    def test_task_inputs_and_scores(self):
+        result = scoring.quality(self.result, "test", "digest")
+        self.assertEqual(result["score"], 6.4)
+        self.assertEqual(len(result["reasons"]), 2)
+        self.assertFalse(any(reason.startswith("temporal") for reason in result["reasons"]))
+        extra = dict(self.result, conditioning={"score": 0, "evidence": "首帧中的主体不同"})
+        self.assertEqual(scoring.quality(extra, "test", "digest")["score"], 5.8)
+        for value in (True, 11, 6.9, -1):
+            with self.assertRaises(ValueError):
+                scoring.checked_dimensions({"audio": {"score": value, "evidence": "声音"}}, ["audio"])
+        with self.assertRaises(ValueError):
+            scoring.conditions(dict(self.record, task="ref2av", reference_images=[]))
+
+    def test_judge_reads_video_independent_wav_and_actual_refs(self):
+        row = dict(self.record, task="ref2av", reference_images=["r2.png", "r1.png"])
+        with patch.object(scoring, "image_panel", return_value=b"actual panel") as panel, patch.object(
+            scoring.subprocess, "run", return_value=SimpleNamespace(stdout=b"actual wav")
+        ) as wav, patch.object(scoring, "call", side_effect=[
+            {"visual": self.result["visual"], "temporal": self.result["temporal"],
+             "conditioning": {"score": 7, "evidence": "图2比视频中的手包小"}},
+            {"audio": self.result["audio"]},
+        ]) as http:
+            score = scoring.judge(row, "http://test/v1", {"last_frame": "A bag is visible."})
+        self.assertEqual(score["conditioning"]["score"], 7)
+        panel.assert_called_once_with(["r2.png", "r1.png"])
+        self.assertIn(str(self.video), wav.call_args.args[0])
+        vis, aud = http.call_args_list
+        self.assertEqual(vis.kwargs["media_io_kwargs"]["video"]["num_frames"], 42)
+        self.assertEqual(vis.kwargs["mm_processor_kwargs"]["fps"], 8)
+        for call, k, real in [(vis, "video", self.video.read_bytes()),
+                              (vis, "image", b"actual panel"), (aud, "audio", b"actual wav")]:
+            parts = call.args[3]
+            url = next(p for p in parts if p["type"] == k + "_url")[k + "_url"]["url"]
+            self.assertEqual(base64.b64decode(url.split(",", 1)[1]), real)
+            self.assertEqual(json.loads(parts[-1]["text"])["candidate"], row["training_prompt"])
+            self.assertNotIn("ANNOTATION IS NOT EVIDENCE", str(parts))
+            self.assertNotIn("shots_s", str(parts))
+        self.assertEqual([p["type"] for p in aud.args[3]], ["audio_url", "text"])
+
+    def test_cache_skips_service_and_failed_update_leaves_no_stale_manifest_score(self):
+        errors = []
+        sidecar = self.root / "score_t2av.json"
+        with patch.object(scoring, "serve_omni", return_value=nullcontext(["http://test/v1"])) as server, patch.object(
+            scoring, "judge", return_value=self.result
+        ) as judge, patch.object(evidence, "observe_blind", return_value={"actions": "dog runs"}) as observe, patch.dict(
+            "sys.modules", {"cv2": Mock()}
+        ):
+            scoring.score_records([self.record], self.args, errors)
+            self.assertEqual(self.record["quality"], json.loads(sidecar.read_text()))
+            scoring.score_records([self.record], self.args, errors)
+            self.assertEqual(judge.call_count, 1)
+            self.assertEqual(server.call_count, 1)
+            self.record["training_prompt"] = "Someone sings."
+            server.return_value = nullcontext(["http://test/v1"])
+            judge.side_effect = ValueError("uncertain malformed result")
+            result = scoring.score_records([self.record], self.args, errors)
+            self.assertIsNone(result[0]["quality"])
+            self.assertEqual(errors[-1]["stage"], "score")
+            self.assertEqual(observe.call_count, 1)
+            self.assertNotEqual(json.loads(sidecar.read_text())["fingerprint"],
+                                scoring.fingerprint(self.record, self.args.omni_model))
+
+    def test_visual_observation_deduplicated_across_simultaneous_tasks(self):
+        blind_cache = evidence.BlindEvidenceCache("model")
+        t2av = self.record
+        i2av = dict(t2av, task="i2av", sample_id="s_i2av", training_prompt="The very different I2AV prompt.")
+        with patch.object(evidence, "observe_blind", return_value={"actions": "dog runs"}) as observe:
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                results = list(workers.map(lambda row: blind_cache.get(row, "clip_hash", "test_endpoint"),
+                                          [t2av, i2av]))
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(observe.call_count, 1)
+            blind_cache.get(t2av, "new_video_hash", "test_endpoint")
+            self.assertEqual(observe.call_count, 2)
+
+    def test_motion_accepts_consistent_distributed_displacement_and_abstains_on_blank_frames(self):
+        import numpy as np
+        rng = np.random.default_rng(18)
+        image = rng.integers(0, 255, (160, 240), dtype=np.uint8)
+        frames = {i: np.roll(image, -6 * i, axis=1) for i in range(6)}
+        directions = evidence.stable_drift(frames, list(frames))
+        self.assertEqual(len(directions), 1)
+        self.assertTrue(directions[0].startswith("left"))
+        flat = dict.fromkeys(frames, np.zeros_like(image))
+        self.assertEqual(evidence.stable_drift(flat, list(flat)), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

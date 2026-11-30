@@ -1,0 +1,123 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from . import distributed_tasks as dt
+from . import pipeline
+
+
+class DistributedTaskTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def run_nodes(self, stage, mode="local"):
+        rendezvous = Barrier(2, timeout=8)
+        directory = self.root / stage
+        sync = SimpleNamespace(directory=directory, barrier=lambda name: rendezvous.wait())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ranks = [pool.submit(dt.distributed_tasks,
+                                 SimpleNamespace(node_rank=r, num_nodes=2, root=self.root, stage=stage,
+                                                 rewriter_model_dir=None, prompt_mode=mode,
+                                                 vllm_log_dir=directory / str(r)), sync)
+                     for r in [1, 0]]
+            return [f.result() for f in ranks]
+
+    def test_manifest_reader_crosses_chunks_and_accepts_pretty_edited_records(self):
+        rows = [{"asset_id": "a", "caption": '逗号, 括号{}，转义符"和\\'},
+                {"nested": [{"timeline": [1, 2]}, {"audio": "speech"}]}]
+        path = self.root / "dataset.json"
+        for indent in (None, 3):
+            path.write_text(json.dumps(rows, indent=indent, ensure_ascii=False))
+            for chunk in (1, 5, 17, 256):
+                self.assertEqual(list(pipeline.iter_manifest(path, chunk)), rows)
+        for broken in ('[{"x":1},]', '[{"x":1}', '[{"x":1}] []'):
+            path.write_text(broken)
+            with self.assertRaises(ValueError):
+                list(pipeline.iter_manifest(path, 3))
+
+    def test_shared_clip_ownership_and_single_stage3_publication(self):
+        samples = [{"key": str(i), "asset_id": key, "family": family, "duration_bucket": 6, "has_audio": True}
+                   for i, (key, family) in enumerate([("c", "fl2av"), ("a", "ref2av"), ("b", "fl2av")])]
+        (self.root / ".pipeline").mkdir()
+        pipeline.write_records(self.root / ".pipeline" / "captioned.jsonl", samples)
+        pipeline.atomic_json(self.root / ".pipeline" / "caption_report.json",
+                             {"media_version": pipeline.PIPELINE_VERSION, "prepared": 5})
+        seen = {}
+
+        def run(shard, args, errors):
+            seen[args.node_rank] = [s["asset_id"] for s in shard]
+            return [dict(sample_id=s["asset_id"] + "_" + t, asset_id=s["asset_id"], task=t,
+                         split="train", quality=None, training_prompt="written")
+                    for s in shard for t in pipeline.FAMILY_TASKS[s["family"]]]
+
+        with patch.object(pipeline, "rewrite_batch", side_effect=run), \
+                patch(f"{dt.__package__}.local_rewriter.checkpoint_paths") as prepare, \
+                patch.object(pipeline, "write_manifests", wraps=pipeline.write_manifests) as publish:
+            self.assertEqual(self.run_nodes("rewrite"), [0, 0])
+        self.assertEqual(prepare.call_count, 1)
+        self.assertEqual(publish.call_count, 1)
+        self.assertEqual(set(seen), {0, 1})
+        self.assertFalse(set(seen[0]) & set(seen[1]))
+        rows = pipeline.read_records(self.root / "dataset.json")
+        self.assertEqual(len(rows), 5)
+        self.assertEqual([r["sample_id"] for r in rows], sorted(r["sample_id"] for r in rows))
+        self.assertEqual(pipeline.read_records(self.root / "report.json")["prepared_video_assets"], 5)
+
+    def test_scores_return_in_original_order_even_for_separated_siblings_and_failed_rows(self):
+        rows = [dict(sample_id=a + "_" + t, asset_id=a, task=t, training_prompt="prompt", quality={"score": 0},
+                     split=s, final_frames=[12, 45])
+                for a, t, s in [("b", "i2av", "validation"), ("c", "ref2av", "train"),
+                                ("a", "t2av", "review"), ("b", "t2av", "validation")]]
+        pipeline.write_manifests(self.root, rows)
+        owners = {}
+        def score(shard, args, errors):
+            for row in shard:
+                self.assertIsNone(row["quality"])
+                owners.setdefault(row["asset_id"], set()).add(args.node_rank)
+                row["training_prompt"] = "must never be published"
+                row["final_frames"].clear()
+                if row["asset_id"] == "a":
+                    errors.append({"stage": "score", "key": row["sample_id"], "error": "model failed"})
+                else:
+                    row["quality"] = {"score": 7}
+            return shard
+
+        with patch(f"{dt.__package__}.omni_score.score_records", side_effect=score), \
+                patch.object(pipeline, "write_manifests", wraps=pipeline.write_manifests) as publish:
+            self.assertEqual(self.run_nodes("score"), [1, 1])
+        self.assertTrue(all(len(ranks) == 1 for ranks in owners.values()))
+        self.assertEqual(set.union(*owners.values()), {0, 1})
+        self.assertEqual(publish.call_count, 1)
+        final = pipeline.read_records(self.root / "dataset.json")
+        self.assertEqual(final, [dict(r, quality=None if r["asset_id"] == "a" else {"score": 7}) for r in rows])
+        summary = pipeline.read_records(self.root / "report.json")["scoring"]
+        self.assertEqual((summary["scored"], summary["unscored"], summary["mean_score"]), (3, 1, 7))
+        self.assertEqual(len(pipeline.read_records(self.root / "logs/score_errors.jsonl")), 1)
+        self.assertEqual(pipeline.read_records(self.root / "fl2av_dataset/validation.json"), [final[0], final[3]])
+
+    def test_empty_node_skips_model_and_incomplete_shard_cannot_publish(self):
+        row = dict(asset_id="a", sample_id="a_t2av", task="t2av", split="train", quality=None)
+        pipeline.write_manifests(self.root, [row])
+        def score(shard, args, errors):
+            return [dict(shard[0], quality={"score": 10})]
+        with patch(f"{dt.__package__}.omni_score.score_records", side_effect=score) as call:
+            self.assertEqual(self.run_nodes("score"), [0, 0])
+        self.assertEqual(call.call_count, 1)
+        path = self.root / "score" / "rank-0000" / "result.jsonl"
+        path.write_text("")
+        out = self.root / "dataset.json"
+        before = out.read_bytes()
+        with self.assertRaisesRegex(ValueError, "row count"):
+            dt._publish(SimpleNamespace(stage="score", root=self.root, num_nodes=2), self.root / "score", 0)
+        self.assertEqual(out.read_bytes(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
