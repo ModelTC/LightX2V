@@ -166,36 +166,3 @@ Edit `url`, `message`, and `output_path` directly; for image-to-image, also set 
 Service requests follow the same size rules. For automatic image-to-image sizing, remove `size` from `message`.
 
 Set `"resolution": 2048` in `message` to override the startup config for that request; omit it or use `null` to keep the config. The image form endpoint and `/v1/images/generations` and `/v1/images/edits` also accept `resolution`.
-
-### BF16 Turbo on a 24 GiB RTX laptop GPU
-
-Use the original Qwen-Image-2.1-Turbo model with
-`--config_json configs/qwen_image_21/qwen_image_21_turbo_bf16_24gb.json`.
-This single-GPU profile offloads the text encoder after encoding, then loads
-the complete DiT for all eight denoising steps and offloads it before VAE
-decode. Allow host RAM for the BF16 weights. The profile was tested on an
-RTX 5090 Laptop GPU with 64 GB system RAM.
-
-### Turbo with prequantized INT8 DiT weights
-
-Use the [Qwen-Image-2.1-Turbo-INT8 checkpoint](https://huggingface.co/lightx2v/Qwen-Image-2.1-Turbo-INT8)
-as the model directory. For single-GPU inference, select
-`configs/qwen_image_21/qwen_image_21_turbo_int8.json` on NVIDIA CUDA
-or `configs/platforms/amd_rocm/qwen_image_21_turbo_int8.json` with
-`PLATFORM=amd_rocm` on AMD ROCm. Set `dit_quantized_ckpt` in the selected
-config to the checkpoint's `transformer` directory. From the repository root:
-
-```shell
-python -m lightx2v.infer --model_cls qwen_image_21 --task t2i --model_path models/Qwen-Image-2.1-Turbo-INT8 --config_json configs/qwen_image_21/qwen_image_21_turbo_int8.json --prompt "A red bicycle beside a wall." --size 1024 1024 --seed 42 --save_result_path bicycle.png
-```
-
-Both backends use the checkpoint's per-channel scales. The text encoder and VAE
-use their original precision. The ROCm W7900 config also supports quantizing
-the original BF16 model during loading.
-
-On Windows with an embedded CUDA Python, install the matching CPython
-development headers and import library so Triton can compile its launcher.
-On gfx1151 with Windows ROCm 7.14.1, use the PyTorch math SDPA backend for
-causal text attention. Launch the same arguments with
-`python -c "from torch.nn.attention import SDPBackend, sdpa_kernel; from lightx2v.infer import main; sdpa_kernel(SDPBackend.MATH)(main)()"`
-in place of `python -m lightx2v.infer`.
