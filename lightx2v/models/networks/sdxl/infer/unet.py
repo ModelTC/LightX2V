@@ -1,5 +1,7 @@
 """SDXL base UNet: residual CNN, spatial transformers and conditioning."""
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -27,9 +29,31 @@ class SDXLUNetInfer:
     def __init__(self, config):
         self.config = config
         self.attention = Attention()
+        self.ascend_bsh_attention = os.environ.get("LIGHTX2V_SDXL_ASCEND_BSH_ATTN") == "1"
+        self.ascend_mixed_layer_norm = os.environ.get("LIGHTX2V_SDXL_ASCEND_MIXED_LN") == "1"
+
+    def transformer_norm(self, w, name, x):
+        norm = w.norm(name)
+        if (self.ascend_mixed_layer_norm and not torch.is_grad_enabled() and x.device.type == "npu"
+                and x.dtype == torch.bfloat16 and tuple(x.shape) == (2, 1024, 1280) and x.is_contiguous()):
+            weight = norm.op._get_actual_weight()
+            bias = norm.op._get_actual_bias()
+            if (weight is not None and bias is not None and weight.dtype == torch.float32
+                    and bias.dtype == torch.float32 and tuple(weight.shape) == (1280,)
+                    and tuple(bias.shape) == (1280,) and norm.op.eps == 1e-5):
+                with torch.autocast(x.device.type, enabled=False):
+                    return F.layer_norm(x, (1280,), weight, bias, norm.op.eps)
+        return norm(x)
 
     def attend(self, w, p, x, context, heads):
         b, n, c = x.shape
+        if self.ascend_bsh_attention and x.device.type == "npu" and x.dtype == torch.bfloat16 and context.dtype == torch.bfloat16 and c % heads == 0 and c // heads == 64:
+            import torch_npu
+
+            q = w.linear(p + ".to_q")(x)
+            k, v = [w.linear(p + ".to_" + t)(context) for t in ("k", "v")]
+            y = torch_npu.npu_fusion_attention(q, k, v, heads, "BSH", scale=(c // heads) ** -0.5, keep_prob=1.0)[0]
+            return w.linear(p + ".to_out.0")(y)
         q = w.linear(p + ".to_q")(x).reshape(b, n, heads, -1).transpose(1, 2)
         k, v = [w.linear(p + ".to_" + t)(context).reshape(b, context.shape[1], heads, -1).transpose(1, 2) for t in ("k", "v")]
         y = self.attention(q, k, v).transpose(1, 2).reshape(b, n, c)
@@ -42,11 +66,11 @@ class SDXLUNetInfer:
         x = w.linear(p + ".proj_in")(x.flatten(2).transpose(1, 2))
         for j in range(depth):
             q = p + f".transformer_blocks.{j}"
-            y = w.norm(q + ".norm1")(x)
+            y = self.transformer_norm(w, q + ".norm1", x)
             x = x + self.attend(w, q + ".attn1", y, y, heads)
-            y = w.norm(q + ".norm2")(x)
+            y = self.transformer_norm(w, q + ".norm2", x)
             x = x + self.attend(w, q + ".attn2", y, context, heads)
-            y = w.linear(q + ".ff.net.0.proj")(w.norm(q + ".norm3")(x))
+            y = w.linear(q + ".ff.net.0.proj")(self.transformer_norm(w, q + ".norm3", x))
             value, gate = y.chunk(2, dim=-1)
             x = x + w.linear(q + ".ff.net.2")(value * F.gelu(gate))
         return residual + w.linear(p + ".proj_out")(x).transpose(1, 2).reshape(b, c, h, width)

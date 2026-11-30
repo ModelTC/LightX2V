@@ -46,3 +46,39 @@ and the model/input environment variables documented above.
 The original BF16 neural computation and FP32 numerical boundaries are preserved.
 The NPU request disables HF32 convolution/matmul and restores the previous flags
 afterwards. No weights or inputs are globally recast and no quantization is used.
+
+### Optional Ascend inference optimizations
+
+Both paths are disabled by default. To enable them for an Ascend request:
+
+```bash
+LIGHTX2V_SDXL_ASCEND_BSH_ATTN=1 \
+LIGHTX2V_SDXL_ASCEND_MIXED_LN=1 \
+ASCEND_RT_VISIBLE_DEVICES=0 PYTHON_BIN=/path/to/python \
+bash scripts/platforms/ascend_npu/run_sdxl.sh
+```
+
+- `LIGHTX2V_SDXL_ASCEND_BSH_ATTN=1` sends BF16 Q/K/V directly to NPU
+  fusion attention in BSH layout when the head dimension is 64, reducing
+  layout conversions. Projection weights, attention scale and dropout semantics
+  are unchanged.
+- `LIGHTX2V_SDXL_ASCEND_MIXED_LN=1` enables the mixed-input LayerNorm path
+  only for contiguous BF16 tensors of shape `[2, 1024, 1280]` during inference,
+  with FP32 affine parameters and epsilon `1e-5`. It avoids explicit input/output
+  casts while retaining FP32 normalization statistics. Other inputs use the
+  original normalization path.
+
+These switches do not enable the paths on NVIDIA, MLU or MetaX devices, change
+sampling seeds, or modify checkpoint precision. Validation used Ascend 910B2C
+with CANN 9.1.0 and seed 42. The BSH path reduced fixed-input UNet latency from
+128.373 to 117.618 ms and a three-prompt, two-repeat paired generation mean from
+4.603813 to 4.250641 s. With BSH enabled in both arms, the LayerNorm path reduced
+a separate paired generation mean from 4.272927 to 4.154945 s. Paired PNG hashes
+were identical in both experiments; the LayerNorm check also found identical
+outputs and FP32 mean/rstd for 180 target calls. The two experiments were run
+separately, so their gains must not be added directly.
+
+These are diagnostic samples, not full-dataset accuracy or latency measurements.
+Generation timings include PNG output, file synchronization and final device
+synchronization; they do not replace evaluation PR #1760's official results.
+Full-dataset validation is still required before making either path the default.
