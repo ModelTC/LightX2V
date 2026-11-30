@@ -1886,6 +1886,16 @@ class MMWeightWint8channelAint8channeldynamicTriton(MMWeightQuantTemplate):
         self._gemm_bias = int8_gemm_bias_triton
         self.weight_need_transpose = False
         self.bias_force_fp32 = True
+        self.scale_force_fp32 = True
+
+    def load(self, weight_dict):
+        if not self.lazy_load and not self.create_cpu_buffer and not isinstance(weight_dict, BlockLoadContext):
+            weight = weight_dict[self.weight_name]
+            scale = weight_dict[self.weight_scale_name]
+            require_dtype(self.weight_name, weight.dtype, (torch.int8,))
+            if scale.shape not in ((weight.shape[0],), (weight.shape[0], 1)):
+                raise ValueError(f"{self.weight_scale_name}: expected one scale per output channel")
+        super().load(weight_dict)
 
     def apply(self, input_tensor):
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)

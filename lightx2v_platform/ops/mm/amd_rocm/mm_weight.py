@@ -94,8 +94,7 @@ class MMWeightWint8channelAint8tokenRocm(MMWeightQuantTemplate):
     """W-int8-channel-sym / A-int8-token-dynamic via torch._int_mm.
 
     RDNA3 (gfx1100, e.g. W7900) has no FP8 tensor path, but torch._int_mm drives
-    a working INT8 WMMA GEMM there. Weights are quantized from the released BF16
-    checkpoint on load (no prequantized checkpoint needed).
+    a working INT8 WMMA GEMM there. Accepts per-channel INT8 checkpoints or quantizes BF16 weights on load.
     """
 
     INT8_MAX = 127.0
@@ -118,12 +117,20 @@ class MMWeightWint8channelAint8tokenRocm(MMWeightQuantTemplate):
             raise RuntimeError("int8-rocm requires torch._int_mm, which is absent from this PyTorch/ROCm build.")
 
     def load(self, weight_dict):
-        weight = weight_dict[self.weight_name].to(AI_DEVICE).to(torch.float32)  # (N, K)
-        scale = weight.abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / self.INT8_MAX  # (N, 1)
-        self.weight = (weight / scale).round().clamp(-self.INT8_MAX, self.INT8_MAX).to(torch.int8)
-        self.weight_scale = scale.to(torch.float32)
-        del weight
-        weight_dict.pop(self.weight_name, None)
+        weight = weight_dict[self.weight_name].to(AI_DEVICE)
+        if weight.dtype == torch.int8:
+            scale = weight_dict[self.weight_scale_name]
+            if scale.shape not in ((weight.shape[0],), (weight.shape[0], 1)):
+                raise ValueError(f"{self.weight_scale_name}: expected one scale per output channel, got {tuple(scale.shape)}")
+            self.weight = weight
+            self.weight_scale = scale.to(device=AI_DEVICE, dtype=torch.float32).reshape(-1, 1)
+            del weight_dict[self.weight_scale_name]
+        else:
+            weight = weight.float()
+            scale = weight.abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / self.INT8_MAX
+            self.weight = (weight / scale).round().clamp(-self.INT8_MAX, self.INT8_MAX).to(torch.int8)
+            self.weight_scale = scale
+        del weight_dict[self.weight_name]
         if self.bias_name is not None:
             self.bias = weight_dict[self.bias_name].to(AI_DEVICE).to(self.infer_dtype)
         else:
