@@ -639,6 +639,9 @@ class BaseTransformerModel(ABC):
             self.device = _saved_device
         return weight_dict
 
+    def _keep_fp32_weight_scale(self, key):
+        return key.endswith("weight_scale") and self.config.get("dit_quant_scheme") in ("int8-metal", "int8-triton", "int8-rocm", "fp8-musa")
+
     def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
         """Load quantized checkpoint weights.
 
@@ -704,7 +707,7 @@ class BaseTransformerModel(ABC):
                 for k in f.keys():
                     if any(remove_key in k for remove_key in remove_keys):
                         continue
-                    if self.config.get("dit_quant_scheme") in ("int8-metal", "fp8-musa") and k.endswith("weight_scale"):
+                    if self._keep_fp32_weight_scale(k):
                         weight_dict[k] = f.get_tensor(k).to(device=self.device, dtype=torch.float32)
                     elif f.get_tensor(k).dtype in [torch.float16, torch.bfloat16, torch.float]:
                         if unified_dtype or all(s not in k for s in sensitive_layer):
