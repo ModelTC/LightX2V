@@ -27,7 +27,7 @@ export REWRITER_MODELS=/mnt/miaohua/gushiqiao/models/h3_rewriters
 STAGES=lightx2v_train/data_process/minimax_h3/corpus/scripts
 ```
 
-On the CPU machine, use Hugging Face credentials approved for CineDance. The downloader transfers and extracts the video archives, uses FFmpeg for the MiraData source intervals, and builds `raw/sources.jsonl`. If GPU time is billed, prefetch the Omni and both H3 rewriter checkpoints in the same CPU job.
+On the CPU machine, use `hf auth login` with an account approved for CineDance, or export its `HF_TOKEN`. The downloader transfers and extracts the video archives, uses FFmpeg for the MiraData source intervals, and builds `raw/sources.jsonl`. If GPU time is billed, prefetch the Omni and both H3 rewriter checkpoints in the same CPU job.
 
 ```bash
 CUDA_VISIBLE_DEVICES="" bash "$STAGES/01_download.sh" --delete-extracted-archives --prefetch-models
@@ -58,7 +58,7 @@ Stage logs are in `logs/stages/node-0/` and `logs/stages/node-1/`. Engine logs a
 
 Use CUDA PyTorch, `requests`, `huggingface_hub`, NumPy, Pillow, PyAV, OpenCV, FFmpeg and FFprobe. Install the media dependencies in the preprocessing environment with `python -m pip install transnetv2-pytorch==1.0.5 av opencv-python-headless`. The TransNetV2 wheel includes its weights. An existing OpenCV installation providing `cv2` also works. The vLLM environment must support the Qwen Omni Thinker, Qwen3.5 multimodal rewriting and online `fp8_per_block`. The H200 trial used vLLM `0.21.1rc1.dev170+g905b97adf.d20260521`.
 
-Set the following in the shell on the preprocessing machine. For gated CineDance downloads, use an approved Hugging Face account. Export its `HF_TOKEN` through your existing environment or enter it at the hidden prompt below.
+Set the following in the shell on the preprocessing machine. For gated CineDance downloads, use an approved Hugging Face account through `hf auth login` or `HF_TOKEN`.
 
 ```bash
 cd /mnt/lm_data_afs/gushiqiao/codes/news/LightX2V
@@ -70,11 +70,6 @@ export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export VLLM_PYTHON="${VLLM_PYTHON:-$VIRTUAL_ENV/bin/python}"
 STAGES=lightx2v_train/data_process/minimax_h3/corpus/scripts
 
-if [[ -z ${HF_TOKEN:-} ]]; then
-    read -rsp 'Hugging Face token: ' HF_TOKEN
-    echo
-    export HF_TOKEN
-fi
 ```
 
 Run any one of the four scripts independently, or paste this block to advance after each successful stage.

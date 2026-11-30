@@ -185,7 +185,7 @@ class _Repository:
         self.root = root / name
         self.downloaded = self.reused = 0
         self.root.mkdir(parents=True, exist_ok=True)
-        self.token = os.environ.get("HF_TOKEN") or False
+        self.token = os.environ.get("HF_TOKEN") or None
         pin_path = self.root / "repository.json"
         saved = json.loads(pin_path.read_text()) if pin_path.exists() else {}
         requested = revision or saved.get("revision") or DEFAULT_REVISIONS.get(name) or "main"
@@ -328,6 +328,15 @@ def _csv_rows(path: Path) -> Iterator[dict]:
             yield row
 
 
+def _filmbench_field(*values):
+    """The Chinese prompt CSV uses 无 for an absent reference field."""
+    for value in values:
+        text = (value or "").strip()
+        if text and text != "无":
+            return text
+    return None
+
+
 def _filmbench(repo: _Repository, limit: int | None) -> Iterator[dict]:
     prompts = {}
     for row in _csv_rows(repo.download("filmbench_prompts_zh.csv", verify_hash=True)):
@@ -357,16 +366,20 @@ def _filmbench(repo: _Repository, limit: int | None) -> Iterator[dict]:
         if key in seen:
             continue
         seen.add(key)
-        reference = row.get("image_path") or prompt_row.get("ref_image_path") or prompt_row.get("image_path")
-        if task == "ref2av" and not reference:
-            raise ValueError("FilmBench R2V record has no reference: " + uid)
-        refs = [repo.download(reference)] if reference else []
+        refs = []
+        reference_type = None
+        if task == "ref2av":
+            reference = _filmbench_field(row.get("image_path"), prompt_row.get("ref_image_path"), prompt_row.get("image_path"))
+            if not reference:
+                raise ValueError("FilmBench R2V record has no reference: " + uid)
+            refs.append(repo.download(reference))
+            reference_type = _filmbench_field(prompt_row.get("reference_type"), row.get("reference_type"))
         provenance = repo.provenance(relative)
         provenance.update({
             "prompt_uid": uid, "model": row.get("model"),
             "prompt_field": "filmbench_prompts_zh.csv:zh_prompt",
             "original_task": row["task"], "task_basis": "published FilmBench task mapped to AV build view",
-            "reference_type": prompt_row.get("reference_type") or row.get("reference_type"),
+            "reference_type": reference_type,
             "audio_presence": "requires media probe", "deduplication": "published video SHA256, path fallback",
         })
         yield _record("filmbench", Path(relative).stem, repo.download(relative), prompt, task, refs, provenance)
@@ -619,7 +632,7 @@ def prepare_sources(
     keeps downloaded archives. Explicit ``keep_archives=False`` removes each video
     tar after fully traversing it (never a partially consumed smoke-test tar).
     A smoke limit is per dataset and avoids downloading later CineDance shards.
-    Credentials are read solely from HF_TOKEN; no token is persisted or printed.
+    Hugging Face uses HF_TOKEN or the active Hub login.
     """
     root = Path(raw_root).expanduser().resolve()
     names = list(dict.fromkeys(ALIASES.get(name.lower(), name.lower()) for name in sources))

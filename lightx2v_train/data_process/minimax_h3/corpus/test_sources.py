@@ -148,25 +148,37 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(len(result["provenance"]["duplicate_metadata"]), 2)
         self.assertNotIn("v/one.mp4", repo.downloads)
 
-    def test_filmbench_joins_valid_chinese_prompt_and_published_task(self):
+    def test_filmbench_joins_prompts_and_only_downloads_references_for_r2v(self):
         repo = FakeRepository(self.root, "filmbench")
-        for name, fields, row in [
-            ("filmbench_prompts_zh.csv", ["uid", "task", "zh_prompt", "ref_image_path"],
-             ["r2v-1", "r2v", "中文原始提示", "r/ref.png"]),
+        for name, fields, rows in [
+            ("filmbench_prompts_zh.csv", ["uid", "task", "zh_prompt", "ref_image_path", "reference_type"],
+             [["t2v-1", "t2v", "文字提示", "无", "无"], ["r2v-1", "r2v", "中文原始提示", "r/ref.png", "角色"],
+              ["r2v-2", "r2v", "缺少参考图", " 无 ", "无"]]),
             ("filmbench_videos.csv", ["uid", "task", "zh_prompt", "video_path", "image_path", "model"],
-             ["r2v-1", "r2v", "stale prompt", "video/model_r2v-1.mp4", "r/ref.png", "Model"]),
+             [["t2v-1", "t2v", "stale prompt", "video/t2v-1.mp4", "", "Model"],
+              ["r2v-1", "r2v", "stale prompt", "video/model_r2v-1.mp4", "无", "Model"],
+              ["r2v-2", "r2v", "stale prompt", "video/r2v-2.mp4", "", "Model"]]),
         ]:
             output = io.StringIO()
             writer = csv.writer(output)
             writer.writerow(fields)
-            writer.writerow(row)
+            writer.writerows(rows)
             repo.add(name, output.getvalue().encode("utf-8-sig"))
         repo.add("r/ref.png", b"reference")
+        repo.add("video/t2v-1.mp4", b"text video")
         repo.add("video/model_r2v-1.mp4", b"video")
-        record = list(sources._filmbench(repo, None))[0]
+        repo.add("video/r2v-2.mp4", b"missing ref video")
+        records = sources._filmbench(repo, None)
+        text = next(records)
+        self.assertEqual((text["task"], text["reference_images"], text["provenance"]["reference_type"]), ("t2av", [], None))
+        record = next(records)
         self.assertEqual(record["original_prompt"], "中文原始提示")
         self.assertEqual(record["task"], "ref2av")
         self.assertEqual(record["provenance"]["original_task"], "r2v")
+        self.assertEqual(record["reference_images"], [str(repo.root / "files/r/ref.png")])
+        with self.assertRaisesRegex(ValueError, "R2V record has no reference: r2v-2"):
+            next(records)
+        self.assertNotIn("无", repo.downloads)
         self.assertNotIn("filmbench_prompts_en.csv", repo.downloads)
 
     def cine_repo(self):
