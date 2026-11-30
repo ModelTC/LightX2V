@@ -9,6 +9,7 @@ never extracted into hundreds of thousands of individual JSON files.
 from __future__ import annotations
 
 import csv
+import errno
 import fcntl
 import hashlib
 import inspect
@@ -16,7 +17,9 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
+import ssl
 import tarfile
 import time
 from collections import Counter, defaultdict
@@ -42,10 +45,66 @@ SCHEMA_VERSION = 2
 CINEDANCE_PART_COUNT = 150
 LARGE_FILE_BYTES = 32 * 1024**2
 TRANSFER_REPORT_SECONDS = 15
+HUB_RETRY_DELAYS = (5, 10, 20, 40, 60)
 
 
 def _log(source, message):
     print(f"[download/{source}] {message}", flush=True)
+
+
+def _hub_failure(error):
+    """Extract a log-safe reason and decide if another Hub request could succeed."""
+    import requests
+
+    transport = (ConnectionError, TimeoutError, socket.gaierror, requests.ConnectionError,
+                 requests.Timeout, requests.exceptions.ChunkedEncodingError)
+    try:
+        import httpx
+    except ImportError:  # Hub 0.x uses requests.
+        pass
+    else:
+        transport += (httpx.NetworkError, httpx.TimeoutException, httpx.ProxyError, httpx.RemoteProtocolError)
+
+    chain = []
+    exc = error
+    while exc is not None and exc not in chain:
+        chain.append(exc)
+        exc = exc.__cause__ or exc.__context__
+    for exc in chain:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status is not None:
+            return f"HTTP {status}", status in (408, 429, 500, 502, 503, 504)
+        if isinstance(exc, (ssl.SSLError, requests.exceptions.SSLError)) or "CERTIFICATE_VERIFY_FAILED" in str(exc):
+            return "TLS certificate or SSL error", False
+        if type(exc).__name__ == "OfflineModeIsEnabled":
+            return "Hugging Face offline mode is enabled", False
+    for exc in reversed(chain):
+        if isinstance(exc, OSError) and exc.errno is not None:
+            network = isinstance(exc, transport) or exc.errno in (
+                errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EHOSTDOWN, errno.EPIPE,
+            )
+            reason = "DNS lookup failed" if isinstance(exc, socket.gaierror) else os.strerror(exc.errno)
+            return f"{reason} (errno {exc.errno})", network
+        if isinstance(exc, transport):
+            return f"network transport error ({type(exc).__name__})", True
+        # Some Hub 1.x versions close their shared HTTPX client after a connect
+        # failure, then reuse the closed client for their own internal retry.
+        if isinstance(exc, RuntimeError) and str(exc) == "Cannot send a request, as the client has been closed.":
+            return "Hub HTTP client closed during the request", True
+    return type(error).__name__, False
+
+
+def _hub_request(name, label, call, *args, **kwargs):
+    for attempt in range(len(HUB_RETRY_DELAYS) + 1):
+        try:
+            return call(*args, **kwargs)
+        except Exception as error:
+            reason, retry = _hub_failure(error)
+            if not retry or attempt == len(HUB_RETRY_DELAYS):
+                raise RuntimeError(f"{label} failed: {reason}") from None
+            delay = HUB_RETRY_DELAYS[attempt]
+            _log(name, f"{label}: {reason}. Retry {attempt + 1}/{len(HUB_RETRY_DELAYS)} in {delay}s")
+            time.sleep(delay)
 
 
 class _DownloadBytes:
@@ -204,13 +263,8 @@ class _Repository:
             from huggingface_hub import HfApi
         except ImportError:
             raise RuntimeError("Install huggingface_hub to prepare remote datasets") from None
-        try:
-            info = HfApi(token=self.token).dataset_info(self.repo_id, revision=requested, files_metadata=True)
-        except Exception as error:
-            # Do not surface request headers or token-bearing transport exceptions.
-            raise RuntimeError(
-                f"Cannot read {self.repo_id} ({type(error).__name__}); check HF_TOKEN and dataset access"
-            ) from None
+        info = _hub_request(name, f"Read index {self.repo_id}@{requested}", HfApi(token=self.token).dataset_info,
+                            self.repo_id, revision=requested, files_metadata=True)
         self.revision = info.sha
         if not re.fullmatch(r"[0-9a-fA-F]{40,64}", self.revision or ""):
             raise ValueError("Hugging Face did not return an immutable commit SHA")
@@ -245,40 +299,26 @@ class _Repository:
         meta = self.metadata(relative)
         destination = _inside(self.root / "files", relative)
         if not destination.is_file() or destination.stat().st_size != meta["size"]:
-            try:
-                from huggingface_hub import hf_hub_download
+            from huggingface_hub import hf_hub_download
 
-                progress = {}
-                monitor = nullcontext()
-                large = meta["size"] >= LARGE_FILE_BYTES
-                if large or self.downloaded == 0:
-                    _log(self.name, f"Fetching {relative} ({meta['size']:,} B) → {destination}")
-                # Newer Hub versions expose byte callbacks for both HTTP and Xet.
-                # Older clients keep their native progress and log their partial blob on disk.
-                if large and "tqdm_class" in inspect.signature(hf_hub_download).parameters:
-                    progress["tqdm_class"] = _DownloadBytes
-                elif large:
-                    monitor = _legacy_transfer(self, relative, meta)
-                # The hub client resumes .incomplete files automatically. local_dir
-                # keeps one physical archive, rather than a second cache copy.
-                with monitor:
-                    downloaded = hf_hub_download(
-                        repo_id=self.repo_id,
-                        filename=relative,
-                        repo_type="dataset",
-                        revision=self.revision,
-                        token=self.token,
-                        local_dir=str(self.root / "files"),
-                        force_download=destination.exists(),
-                        **progress,
-                    )
-                destination = Path(downloaded)
-                self.downloaded += 1
-            except Exception as error:
-                raise RuntimeError(
-                    f"Download failed: {self.repo_id}/{relative} ({type(error).__name__}); "
-                    "rerun to resume; verify HF_TOKEN and dataset access"
-                ) from None
+            progress = {}
+            monitor = nullcontext()
+            large = meta["size"] >= LARGE_FILE_BYTES
+            if large or self.downloaded == 0:
+                _log(self.name, f"Fetching {relative} ({meta['size']:,} B) → {destination}")
+            if large and "tqdm_class" in inspect.signature(hf_hub_download).parameters:
+                progress["tqdm_class"] = _DownloadBytes
+            elif large:
+                monitor = _legacy_transfer(self, relative, meta)
+            with monitor:
+                downloaded = _hub_request(
+                    self.name, f"Download {self.repo_id}/{relative}", hf_hub_download,
+                    repo_id=self.repo_id, filename=relative, repo_type="dataset", revision=self.revision,
+                    token=self.token, local_dir=str(self.root / "files"), force_download=destination.exists(),
+                    **progress,
+                )
+            destination = Path(downloaded)
+            self.downloaded += 1
         else:
             self.reused += 1
         if destination.stat().st_size != meta["size"]:

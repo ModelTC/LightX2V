@@ -3,6 +3,7 @@
 import csv
 from collections import Counter
 from contextlib import redirect_stdout
+import errno
 import hashlib
 import importlib.util
 import io
@@ -15,7 +16,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SPEC = importlib.util.spec_from_file_location("corpus_sources", Path(__file__).with_name("sources.py"))
@@ -81,6 +82,86 @@ class SourceTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def pinned_video(self):
+        asset = "video/clip.mp4"
+        folder = self.root / "filmbench"
+        revision = sources.DEFAULT_REVISIONS["filmbench"]
+        sources._json_write(folder / "repository.json", {"repo_id": sources.REPOSITORIES["filmbench"], "revision": revision})
+        sources._json_write(folder / "files.json", {asset: {"size": 5}})
+        destination = folder / "files" / asset
+        destination.parent.mkdir(parents=True)
+        return sources._Repository("filmbench", self.root), asset, destination
+
+    def test_network_outage_and_closed_client_resume_same_file(self):
+        repo, asset, destination = self.pinned_video()
+        wrapped = RuntimeError("Hub metadata request failed")
+        wrapped.__cause__ = OSError(errno.ENETUNREACH, "Network is unreachable")
+        closed = RuntimeError("Cannot send a request, as the client has been closed.")
+        partial = destination.with_suffix(".incomplete")
+        failures = iter((wrapped, closed))
+
+        def transfer(**kwargs):
+            self.assertEqual((kwargs["filename"], kwargs["revision"]), (asset, repo.revision))
+            self.assertFalse(kwargs["force_download"])
+            if not partial.exists():
+                partial.write_bytes(b"vi")
+            else:
+                self.assertEqual(partial.read_bytes(), b"vi")
+            error = next(failures, None)
+            if error:
+                raise error
+            with partial.open("ab") as handle:
+                handle.write(b"deo")
+            return partial.replace(destination)
+
+        hub = SimpleNamespace(hf_hub_download=Mock(side_effect=transfer))
+        with patch.dict(sys.modules, {"huggingface_hub": hub}), patch.object(sources.time, "sleep") as sleep:
+            self.assertEqual(repo.download(asset).read_bytes(), b"video")
+            self.assertEqual(repo.download(asset), destination)
+        self.assertEqual(hub.hf_hub_download.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual((repo.downloaded, repo.reused), (1, 1))
+
+    def test_auth_and_disk_errors_do_not_retry_or_expose_request(self):
+        from requests import HTTPError, Response
+
+        repo, asset, _ = self.pinned_video()
+        secret = "dummy-sensitive-token"
+        errors = [OSError(errno.ENOSPC, secret)]
+        for status in (401, 403, 404, 407):
+            response = Response()
+            response.status_code = status
+            errors.append(HTTPError(secret, response=response))
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                hub = SimpleNamespace(hf_hub_download=Mock(side_effect=error))
+                log = io.StringIO()
+                with patch.dict(sys.modules, {"huggingface_hub": hub}), patch.object(sources.time, "sleep") as sleep, \
+                        redirect_stdout(log), self.assertRaises((RuntimeError, OSError)) as caught:
+                    repo.download(asset)
+                self.assertEqual(hub.hf_hub_download.call_count, 1)
+                sleep.assert_not_called()
+                message = str(caught.exception)
+                if isinstance(error, HTTPError):
+                    self.assertIn(str(error.response.status_code), message)
+                self.assertNotIn(secret, log.getvalue() + message)
+
+    def test_http_503_retries_until_budget_is_exhausted(self):
+        from requests import HTTPError, Response
+
+        repo, asset, _ = self.pinned_video()
+        response = Response()
+        response.status_code = 503
+        hub = SimpleNamespace(hf_hub_download=Mock(side_effect=HTTPError("sensitive request details", response=response)))
+        log = io.StringIO()
+        with patch.dict(sys.modules, {"huggingface_hub": hub}), patch.object(sources, "HUB_RETRY_DELAYS", (5, 10)), \
+                patch.object(sources.time, "sleep") as sleep, redirect_stdout(log), self.assertRaises(RuntimeError) as caught:
+            repo.download(asset)
+        self.assertEqual(hub.hf_hub_download.call_count, 3)
+        self.assertEqual([wait.args[0] for wait in sleep.call_args_list], [5, 10])
+        self.assertIn("503", str(caught.exception))
+        self.assertNotIn("sensitive request details", log.getvalue() + str(caught.exception))
 
     def test_large_hub_file_reports_real_bytes_with_and_without_callback(self):
         payload = b"existing" + b"sent" * 32

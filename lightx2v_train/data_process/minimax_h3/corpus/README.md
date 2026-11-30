@@ -33,7 +33,7 @@ On the CPU machine, use `hf auth login` with an account approved for CineDance, 
 CUDA_VISIBLE_DEVICES="" bash "$STAGES/01_download.sh" --delete-extracted-archives --prefetch-models
 ```
 
-Omit `--prefetch-models` to download the datasets alone. The source catalog and model downloads can be resumed by running the same command again.
+Omit `--prefetch-models` to download the datasets alone. During dataset ingestion a temporary network failure retries the same pinned file or repository index after 5, 10, 20, 40 and 60 seconds. If the machine has lost its outbound route, restore connectivity and rerun the same command with the same corpus root. Already downloaded files are reused.
 
 After `01_download completed` appears in `$CORPUS_ROOT/logs/stages/01_download.log`, run the common setup above in each GPU shell, then:
 
