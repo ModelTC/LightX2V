@@ -130,6 +130,8 @@ class MMWeightWint8channelAint8tokenRocm(MMWeightQuantTemplate):
             scale = weight.abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / self.INT8_MAX
             self.weight = (weight / scale).round().clamp(-self.INT8_MAX, self.INT8_MAX).to(torch.int8)
             self.weight_scale = scale
+        # Keep the logical [N, K] shape with contiguous [K, N] storage for _int_mm.
+        self.weight = self.weight.t().contiguous().t()
         del weight_dict[self.weight_name]
         if self.bias_name is not None:
             self.bias = weight_dict[self.bias_name].to(AI_DEVICE).to(self.infer_dtype)
@@ -145,7 +147,7 @@ class MMWeightWint8channelAint8tokenRocm(MMWeightQuantTemplate):
         else:
             x_scale = (input_tensor.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / self.INT8_MAX).float()  # (M, 1)
             x_q = (input_tensor / x_scale).round().clamp(-self.INT8_MAX, self.INT8_MAX).to(torch.int8).contiguous()  # (M, K)
-            out = torch._int_mm(x_q, self.weight.t().contiguous())  # (M, N) int32
+            out = torch._int_mm(x_q, self.weight.t())  # (M, N) int32
             out = (out.to(torch.float32) * x_scale * self.weight_scale.t()).to(input_tensor.dtype)  # dequant
         if self.bias is not None:
             out = out + self.bias

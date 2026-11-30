@@ -29,6 +29,8 @@ class QwenImage21Int8CheckpointTest(unittest.TestCase):
             self.model.config["dit_quantized_ckpt"] = directory
             tensors = self.model._load_quant_ckpt(True, [])
             self.operator.load(tensors)
+        if torch.version.hip:
+            self.assertTrue(self.operator.weight.t().is_contiguous())
         torch.testing.assert_close(self.operator.weight.cpu(), self.weight, rtol=0, atol=0)
         torch.testing.assert_close(self.operator.weight_scale.cpu(), self.scale, rtol=0, atol=0)
 
@@ -57,6 +59,7 @@ class QwenImage21Int8CheckpointTest(unittest.TestCase):
     def test_online_bf16(self):
         weight = self.weight.cuda().bfloat16()
         self.operator.load({"proj.weight": weight})
+        self.assertTrue(self.operator.weight.t().is_contiguous())
         scale = weight.float().abs().amax(dim=1, keepdim=True) / 127
         torch.testing.assert_close(self.operator.weight_scale, scale)
         torch.testing.assert_close(self.operator.weight, (weight / scale).round().to(torch.int8))
