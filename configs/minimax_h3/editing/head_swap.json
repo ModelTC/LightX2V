@@ -1,0 +1,28 @@
+{
+  "model_variant": "ref2av",
+  "edit_mode": "head_swap",
+  "lora_mode": "merge",
+  "infer_steps": 8,
+  "scheduler_type": "euler",
+  "video_flow_shift": 12.0,
+  "audio_flow_shift": 3.0,
+  "enable_cfg": false,
+  "fps": 24,
+  "attn_type": "flash_attn3",
+  "rms_type": "torch",
+  "rope_type": "torch_real_rope",
+  "text_encoder_cpu_offload": true,
+  "text_encoder_load_on_init": false,
+  "vae_cpu_offload": true,
+  "feature_caching": "NoCaching",
+  "lora_configs": [
+    {
+      "path": "loras/minimax_h3_ref2v_turbo_fusion_8step_v1.0.safetensors",
+      "strength": 1.0
+    },
+    {
+      "path": "loras/h3/minimax_h3_head_swap_v1.0_r32.safetensors",
+      "strength": 1.0
+    }
+  ]
+}

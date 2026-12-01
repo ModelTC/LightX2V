@@ -1,0 +1,35 @@
+{
+  "model_variant": "fl2av",
+  "edit_mode": "remake",
+  "lora_mode": "merge",
+  "infer_steps": 8,
+  "scheduler_type": "euler",
+  "video_flow_shift": 12.0,
+  "audio_flow_shift": 3.0,
+  "enable_cfg": false,
+  "fps": 24,
+  "attn_type": "flash_attn3",
+  "rms_type": "torch",
+  "rope_type": "torch_real_rope",
+  "text_encoder_cpu_offload": true,
+  "text_encoder_load_on_init": false,
+  "vae_cpu_offload": true,
+  "feature_caching": "NoCaching",
+  "lora_configs": [
+    {
+      "path": "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors",
+      "strength": 1.0
+    },
+    {
+      "path": "loras/viggle/lora/swap/pytorch_lora_weights.safetensors",
+      "strength": 1.0
+    }
+  ],
+  "request_defaults": {
+    "num_frames": 124,
+    "size": [
+      544,
+      960
+    ]
+  }
+}

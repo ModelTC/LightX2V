@@ -14,6 +14,7 @@ from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import 
 from lightx2v.models.networks.minimax_h3.lora import MiniMaxH3LoraAdapter
 from lightx2v.models.networks.minimax_h3.model import MiniMaxH3Model
 from lightx2v.models.networks.minimax_h3.packing import (
+    FPS,
     TEXT_TAG,
     align_num_frames,
     audio_latent_num_frames,
@@ -40,6 +41,8 @@ from lightx2v.models.networks.minimax_h3.packing_ref2av import (
     trim_reference_num_frames,
 )
 from lightx2v.models.runners.default_runner import DefaultRunner
+from lightx2v.models.runners.minimax_h3.editing.head_swap import H3HeadSwapMixin
+from lightx2v.models.runners.minimax_h3.editing.removal import H3PersonRemovalMixin
 from lightx2v.models.schedulers.minimax_h3 import MiniMaxH3Scheduler
 from lightx2v.models.schedulers.minimax_h3.resampling import validate_draft_steps, validate_resample_start_step
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
@@ -82,7 +85,6 @@ def build_minimax_h3_model_with_lora(config, model_kwargs, lora_configs):
     return model
 
 
-@RUNNER_REGISTER("minimax_h3")
 class MiniMaxH3Runner(DefaultRunner):
     """Native MiniMax-H3 audio-video runner.
 
@@ -123,7 +125,7 @@ class MiniMaxH3Runner(DefaultRunner):
             logger.info("MiniMax-H3 pre/post weights will remain on the accelerator across requests")
 
     def get_warmup_feature_caching_modes(self):
-        if self.config["model_cls"] == "minimax_h3":
+        if self.config["model_cls"] == "minimax_h3" and not self.config.get("edit_mode"):
             return ("NoCaching", "DPCache")
         return super().get_warmup_feature_caching_modes()
 
@@ -601,6 +603,7 @@ class MiniMaxH3Runner(DefaultRunner):
             condition_video_latents=self.condition_video_latents,
             condition_audio_latents=self.condition_audio_latents,
             references=self.prepared_references,
+            target_audio_latents=self.inputs.get("target_audio_latents"),
             source_video_latents=self.source_video_latents,
             source_audio_latents=self.source_audio_latents,
             resample_start_step=self._resample_option("resample_start_step", 1),
@@ -707,7 +710,6 @@ class MiniMaxH3Runner(DefaultRunner):
             channels=int(self.config.get("in_channels", 24)),
             patch_size=tuple(self.config.get("patch_size", (1, 2, 2))),
         )
-        audio_latents = unpack_audio_tokens(audio_rows, self.scheduler.num_audio_latents)
         self.set_vae_decode_tile_shape()
 
         with ProfilingContext4DebugL1("Run Video VAE Decoder"):
@@ -715,8 +717,12 @@ class MiniMaxH3Runner(DefaultRunner):
         audio = None
         if not self.video_vae.decode_parallel or dist.get_rank() == 0:
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
-                audio = self.audio_vae.decode(audio_latents)
+                audio = self.decode_output_audio(audio_rows)
         return video, audio
+
+    def decode_output_audio(self, audio_rows):
+        latents = unpack_audio_tokens(audio_rows, self.scheduler.num_audio_latents)
+        return self.audio_vae.decode(latents)
 
     @staticmethod
     def _video_to_uint8_frames(video):
@@ -764,8 +770,7 @@ class MiniMaxH3Runner(DefaultRunner):
             logger.info(f"MiniMax-H3 output saved to {output_path}")
         return {"video": None, "audio": None}
 
-    @ProfilingContext4DebugL2("Run DiT")
-    def run_main(self):
+    def run_denoising_window(self):
         should_offload_transformer = self.config.get("cpu_offload", False)
         transformer_offloaded = not should_offload_transformer
         try:
@@ -778,8 +783,7 @@ class MiniMaxH3Runner(DefaultRunner):
                     self._offload_transformer()
                     transformer_offloaded = True
 
-            self.gen_video, self.gen_audio = self.run_vae_decoder(video_rows, audio_rows)
-            return self.process_images_after_vae_decoder()
+            return self.run_vae_decoder(video_rows, audio_rows)
         finally:
             # ``init_run`` can fail after a partial device transfer. Preserve
             # the original exception while still making a best-effort return
@@ -787,6 +791,13 @@ class MiniMaxH3Runner(DefaultRunner):
             if should_offload_transformer and not transformer_offloaded:
                 with suppress(Exception):
                     self._offload_transformer()
+
+    @ProfilingContext4DebugL2("Run DiT")
+    def run_main(self):
+        try:
+            self.gen_video, self.gen_audio = self.run_denoising_window()
+            return self.process_images_after_vae_decoder()
+        finally:
             try:
                 self._release_low_memory_vae()
             finally:
@@ -796,3 +807,55 @@ class MiniMaxH3Runner(DefaultRunner):
                 # the runner should not retain another request-sized result.
                 self.gen_video = None
                 self.gen_audio = None
+
+
+class MiniMaxH3RemakeRunner(MiniMaxH3Runner):
+    """Apply the Viggle adapter with H3's native first/last-frame conditioning."""
+
+    supported_lora_modes = ("merge",)
+
+    def _run_input_encoder_local_h3(self):
+        inputs = super()._run_input_encoder_local_h3()
+        request = self.input_info
+        path = request.audio_path or request.video_path
+        if not path:
+            return inputs
+
+        duration = self.request_num_frames / FPS
+        rate = self.audio_vae.sampling_rate
+        samples = round(duration * rate)
+        soundtrack = decode_reference_audio(path, max_duration=duration, optional_stream=not request.audio_path)
+        if soundtrack is None:
+            waveform = torch.zeros(2, samples)
+        else:
+            waveform = prepare_reference_waveform(*soundtrack, rate, duration)
+            waveform = torch.nn.functional.pad(waveform[:, :samples], (0, max(0, samples - waveform.shape[-1])))
+        inputs["soundtrack"] = waveform.unsqueeze(0)
+        latent_samples = audio_latent_num_frames(self.request_num_frames) * self.audio_vae.hop_length
+        aligned = torch.nn.functional.pad(waveform, (0, latent_samples - samples))
+        inputs["target_audio_latents"] = self.audio_vae.encode(aligned)
+        return inputs
+
+    def decode_output_audio(self, audio_rows):
+        if "soundtrack" in self.inputs:
+            return self.inputs["soundtrack"]
+        return super().decode_output_audio(audio_rows)
+
+
+class MiniMaxH3HeadSwapRunner(H3HeadSwapMixin, MiniMaxH3Runner):
+    """Replace a head using an identity portrait and a time-aligned Ref2AV video guide."""
+
+
+class MiniMaxH3PersonRemovalRunner(H3PersonRemovalMixin, MiniMaxH3Runner):
+    """Remove a masked person using a clean frame and a Ref2AV video guide."""
+
+
+@RUNNER_REGISTER("minimax_h3")
+def build_minimax_h3_runner(config):
+    runners = {
+        None: MiniMaxH3Runner,
+        "remake": MiniMaxH3RemakeRunner,
+        "head_swap": MiniMaxH3HeadSwapRunner,
+        "person_removal": MiniMaxH3PersonRemovalRunner,
+    }
+    return runners[config.get("edit_mode")](config)

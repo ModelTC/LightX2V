@@ -212,6 +212,7 @@ LightX2V 支持多种图像、视频与世界模型，并提供量化权重、�
 | 模型 / 变体与权重 | 使用指南 / 脚本 |
 | --- | --- |
 | [MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3)（Causal 分支支持 RefA2V，需专用权重） | [使用指南](scripts/minimax_h3/README_zh.md) · [Causal](scripts/minimax_h3_causal) |
+| [Viggle-Remake](https://huggingface.co/Viggle/Viggle-Remake)、[BFS Head Swap](https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap-Video/tree/main/h3)、[H3 Person Remover](https://huggingface.co/akatz-ai/MiniMax-H3-Person-Remover-LoRA) | [MiniMax-H3 视频编辑](scripts/minimax_h3/README_zh.md#视频编辑) |
 | TaoMate-H3（自回归 T2AV） | [推理脚本](scripts/taomate_h3/run_t2av_3step.sh) |
 | StreamRender-H3（自回归 RefV2V） | [推理脚本](scripts/streamrender_h3/run_refv2v_2step.sh) |
 | [LTX-2](https://huggingface.co/Lightricks/LTX-2) / [LTX-2.3](https://huggingface.co/Lightricks/LTX-2.3) / [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5)（蒸馏版） | [使用指南](scripts/ltx2/README_zh.md) |

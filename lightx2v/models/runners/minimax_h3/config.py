@@ -7,6 +7,20 @@ from lightx2v.utils.set_config import merge_config
 
 def load_config(deployment_config):
     model_cls = deployment_config["model_cls"]
+    edit_mode = deployment_config.get("edit_mode")
+    if edit_mode is not None:
+        variants = {"remake": "fl2av", "head_swap": "ref2av", "person_removal": "ref2av"}
+        if model_cls != "minimax_h3" or edit_mode not in variants:
+            raise ValueError(f"Unsupported edit_mode {edit_mode!r} for {model_cls}")
+        variant = variants[edit_mode]
+        if deployment_config.get("model_variant") != variant:
+            raise ValueError(f"edit_mode={edit_mode!r} requires model_variant={variant!r}")
+        deployment_config = dict(deployment_config)
+        deployment_config["lora_configs"] = [
+            adapter | {"path": os.path.join(deployment_config["model_path"], adapter["path"])}
+            for adapter in deployment_config.get("lora_configs", ())
+        ]
+
     causal = model_cls == "minimax_h3_causal"
     if causal:
         if deployment_config.get("task") not in {"refa2v", "refa2av"}:
@@ -33,5 +47,5 @@ def load_config(deployment_config):
     config.update(VAE_CONFIG)
     config = merge_config(config, deployment_config)
     prepare_h3_config(config)
-    config.pop("model_variant" if config["model_cls"] == "minimax_h3_causal" else "task", None)
+    config.pop("model_variant" if causal else "task", None)
     return config

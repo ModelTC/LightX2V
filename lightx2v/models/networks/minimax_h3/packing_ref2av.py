@@ -3,6 +3,7 @@
 import math
 import os
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any
 
 import numpy as np
@@ -87,7 +88,7 @@ def _decode_skipping_invalid_packets(av, container, stream):
         logger.warning("Skipped {} undecodable {} packet(s) in MiniMax-H3 reference {}", skipped, stream.type, container.name)
 
 
-def _decode_reference_soundtrack(av, container, stream) -> tuple[torch.Tensor, int]:
+def _decode_reference_soundtrack(av, container, stream, max_duration=None) -> tuple[torch.Tensor, int]:
     """Decode one container stream as planar float at its native rate."""
 
     sample_rate = int(stream.codec_context.sample_rate)
@@ -97,16 +98,21 @@ def _decode_reference_soundtrack(av, container, stream) -> tuple[torch.Tensor, i
         rate=sample_rate,
     )
     chunks = []
+    limit = math.ceil(max_duration * sample_rate) if max_duration is not None else None
+    samples = 0
     for frame in _decode_skipping_invalid_packets(av, container, stream):
         chunks.extend(torch.from_numpy(value.to_ndarray()) for value in resampler.resample(frame))
+        samples += frame.samples
+        if limit is not None and samples >= limit:
+            break
     chunks.extend(torch.from_numpy(value.to_ndarray()) for value in resampler.resample(None))
     if not chunks:
         raise ValueError("The MiniMax-H3 reference audio stream contains no samples")
-    return torch.cat(chunks, dim=-1).to(torch.float32), sample_rate
+    return torch.cat(chunks, dim=-1)[:, :limit].to(torch.float32), sample_rate
 
 
-def decode_reference_video(media) -> tuple[np.ndarray, float, tuple[torch.Tensor, int] | None]:
-    """Decode local reference video frames and its optional soundtrack."""
+def decode_reference_video(media, *, max_duration: float | None = None, include_audio: bool = True) -> tuple[np.ndarray, float, tuple[torch.Tensor, int] | None]:
+    """Decode RGB frames and optionally the soundtrack. max_duration caps both streams in seconds."""
 
     path = os.fspath(media)
     if not os.path.isfile(path):
@@ -121,14 +127,17 @@ def decode_reference_video(media) -> tuple[np.ndarray, float, tuple[torch.Tensor
             raise ValueError(f"No video stream to decode in {path}")
         stream = container.streams.video[0]
         frames, rotation = [], 0.0
-        for frame in _decode_skipping_invalid_packets(av, container, stream):
+        frame_rate = float(stream.average_rate or stream.guessed_rate)
+        decoded = _decode_skipping_invalid_packets(av, container, stream)
+        if max_duration is not None:
+            decoded = islice(decoded, math.ceil(max_duration * frame_rate))
+        for frame in decoded:
             rotation = frame.rotation
             frames.append(frame.to_ndarray(format="rgb24"))
-        frame_rate = float(stream.average_rate or stream.guessed_rate)
         soundtrack = None
-        if container.streams.audio:
+        if include_audio and container.streams.audio:
             container.seek(0)
-            soundtrack = _decode_reference_soundtrack(av, container, container.streams.audio[0])
+            soundtrack = _decode_reference_soundtrack(av, container, container.streams.audio[0], max_duration)
 
     if not frames:
         raise ValueError(f"No video frames to decode in {path}")
@@ -139,7 +148,7 @@ def decode_reference_video(media) -> tuple[np.ndarray, float, tuple[torch.Tensor
     return frames, frame_rate, soundtrack
 
 
-def decode_reference_audio(media) -> tuple[torch.Tensor, int]:
+def decode_reference_audio(media, *, max_duration=None, optional_stream=False) -> tuple[torch.Tensor, int] | None:
     """Decode a local audio reference at the sample rate it carries."""
 
     path = os.fspath(media)
@@ -152,8 +161,10 @@ def decode_reference_audio(media) -> tuple[torch.Tensor, int]:
 
     with av.open(path) as container:
         if not container.streams.audio:
+            if optional_stream:
+                return None
             raise ValueError(f"No audio stream to decode in {path}")
-        return _decode_reference_soundtrack(av, container, container.streams.audio[0])
+        return _decode_reference_soundtrack(av, container, container.streams.audio[0], max_duration)
 
 
 def _temporal_position_span(num_latent_frames: int) -> float:
@@ -258,7 +269,7 @@ def build_ref2av_packed_sequence(
     )
 
 
-def prepare_reference_image(image: Image.Image, *, target_width: int, target_height: int, mode: str) -> Image.Image:
+def prepare_reference_image(image: Image.Image, *, target_width: int, target_height: int, mode: str, short_edge: int = REFERENCE_IMAGE_SHORT_EDGE) -> Image.Image:
     width, height = image.size
     if min(width, height, target_width, target_height) <= 0:
         raise ValueError(f"Reference and target dimensions must be positive, got {width}x{height} -> {target_width}x{target_height}")
@@ -279,9 +290,9 @@ def prepare_reference_image(image: Image.Image, *, target_width: int, target_hei
         if mode == "match":
             scale = min(1.0, math.sqrt((target_width * target_height) / (width * height)))
         elif mode == "max":
-            scale = min(1.0, REFERENCE_IMAGE_SHORT_EDGE / min(width, height))
+            scale = min(1.0, short_edge / min(width, height))
         else:
-            scale = REFERENCE_IMAGE_SHORT_EDGE / min(width, height)
+            scale = short_edge / min(width, height)
         size = tuple(max(CANVAS_MULTIPLE, round(edge * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE) for edge in image.size)
     return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
 

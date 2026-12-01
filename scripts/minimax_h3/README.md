@@ -18,9 +18,80 @@ Download Diffusers-format weights from the official Hugging Face repository [Min
 
 Set `--model-variant` at startup: `fl2av` supports the first four tasks in the table; `ref2av` supports reference generation. Select the request's `task`; switching base tasks requires no reload. Both variants can share an inference JSON, but LoRA and quantized weights must match the variant.
 
+## Video editing
+
+Use `--model_cls minimax_h3` for all three editing modes. The inference JSON selects `edit_mode` at startup. Omit the field for ordinary H3 generation. Each preset merges its editing LoRA and a LightX2V accelerator into the BF16 transformer at strength 1.0. All four use eight Euler steps with video and audio flow shifts of 12 and 3. [Editing configs](../../configs/minimax_h3/editing)
+
+| `edit_mode` | JSON preset | Request task | Inputs and output |
+| --- | --- | --- | --- |
+| `remake` | `remake_swap.json` or `remake_edit.json` | `i2av` or `fl2av` | Supply an edited first frame and a prompt. The swap adapter changes the character, and the edit adapter changes the scene or object. Add an edited last frame to control the ending. Both use FL2V Turbo v1.2. |
+| `head_swap` | `head_swap.json` | `ref2av` | Supply the driving video and a portrait of the replacement head. The output retains the driving clip's soundtrack for the rendered duration. Uses Ref2V Turbo Fusion v1.0. |
+| `person_removal` | `person_removal.json` | `ref2av` | Supply a 24 fps guide with the person covered in solid green and a clean first frame. The output reconstructs the masked area and has a silent audio track. Uses Ref2V Turbo Fusion v1.0. |
+
+For person removal, the guide and clean first frame must have the same dimensions, both divisible by 32. The runner processes longer guides in overlapping 22-frame windows and trims the result to the input length. Set `--num_frames` to limit the output length.
+
+**Weights.** Use a native [MiniMax-H3 checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-H3) with the `transformer` partition for Remake or `transformer_ref` for the reference tasks. Run the commands for the presets you need. Relative adapter paths in the JSON resolve under `--model_path`. Point them at existing copies if the weights are already installed elsewhere.
+
+```bash
+export H3_MODEL_PATH=/path/to/MiniMax-H3
+
+# Remake
+hf download lightx2v/Minimax-h3-Turbo minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+hf download Viggle/Viggle-Remake lora/swap/pytorch_lora_weights.safetensors lora/edit/pytorch_lora_weights.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras/viggle"
+
+# Shared accelerator for head swap and person removal
+hf download lightx2v/Minimax-H3-Turbo-Fusion minimax_h3_ref2v_turbo_fusion_8step_v1.0.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+hf download Alissonerdx/BFS-Best-Face-Swap-Video h3/minimax_h3_head_swap_v1.0_r32.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+hf download akatz-ai/MiniMax-H3-Person-Remover-LoRA H3-Person-Remover-V1.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+```
+
+**Offline inference**
+
+Set the repository, checkpoint and input paths in the script for your edit, then run it from the repository root.
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_remake.sh
+bash scripts/minimax_h3/run_minimax_h3_head_swap.sh
+bash scripts/minimax_h3/run_minimax_h3_person_removal.sh
+```
+
+The Remake script defaults to `remake_swap.json` and `--task i2av`. Select `remake_edit.json` for a scene or object edit. With either preset, set `--task fl2av` and add `--last_frame_path` to use both keyframes. Describe movement and camera work in the prompt. Optional `--video_path` supplies the soundtrack, and `--audio_path` overrides it. H3 generates audio when both are omitted. A source video with no audio track yields silence.
+
+**HTTP service**
+
+Start the server with the preset you want to serve. This example loads head swap on one GPU. Run it from the repository root using the checkpoint directory from the download step.
+
+```bash
+lightx2v_path="$PWD"
+model_path="$H3_MODEL_PATH"
+source "${lightx2v_path}/scripts/base/base.sh"
+export CUDA_VISIBLE_DEVICES=0
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+python -m lightx2v.server \
+  --model_cls minimax_h3 \
+  --model-variant ref2av \
+  --model_path "${model_path}" \
+  --config_json "${lightx2v_path}/configs/minimax_h3/editing/head_swap.json" \
+  --host 127.0.0.1 --port 8000
+```
+
+In a second shell, submit files visible to the server. Head swap and person removal each serve one task, so the request body contains the file paths and prompt. A Remake server uses `--model-variant fl2av` and the selected Remake JSON. Include `"task": "i2av"` or `"task": "fl2av"` in Remake requests.
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/tasks/video/ -H 'Content-Type: application/json' \
+  -d '{"video_path":"/data/driving.mp4","image_path":"/data/portrait.png","prompt":"The person turns toward the camera."}'
+```
+
+Poll `GET /v1/tasks/{task_id}/status` and download the MP4 from `GET /v1/tasks/{task_id}/result`.
+
 ## AdaLN cache
 
-The AdaLN cache stores reusable computation results to avoid repeating work during inference. **Example configs already enable caching. Generate the cache before your first inference run or server startup; skip this step if a matching cache exists.**
+The AdaLN cache stores reusable computation results to avoid repeating work during inference. For configs with `use_adaln_cache: true`, generate the cache before first inference or server startup. The video editing presets compute AdaLN online.
 
 1. **Check the cache settings.** Keep these fields in your inference JSON (already included in the example configs):
 
@@ -323,4 +394,4 @@ python scripts/minimax_h3/server/post_ref2av.py
 - **Startup and requests**: set model paths, variant, weights/LoRA, kernels, offload, parallelism, compile, and warmup at startup. Pass `prompt`, media paths, `seed`, and the output path through Python, CLI, or POST.
 - **Output settings**: The JSON `request_defaults` object provides defaults for `num_frames` and `size`; requests can override them. `size` is `[height, width]`, with both dimensions divisible by 32. Frame counts round up to `17*n+5` (e.g. 125 → 141). The aligned count must be 22–362 frames. Output is MP4 with 24 FPS video and 32 kHz stereo audio.
 - **Random seed**: an omitted or `null` `seed` uses 42. You can specify any non-negative integer, including 0.
-- **Saving results**: CLI skips saving when no output path is supplied. For service requests, prefer a relative `save_result_path` such as `./minimax_h3_t2av.mp4`, resolved under the service output directory. Omitted or `null` paths skip saving; saved results can be downloaded.
+- **Saving results**: CLI skips saving when no output path is supplied. For service requests, prefer a relative `save_result_path` such as `./minimax_h3_t2av.mp4`, resolved under the service output directory. For asynchronous video requests with no output path, the server generates an MP4 in the task output directory for download.
