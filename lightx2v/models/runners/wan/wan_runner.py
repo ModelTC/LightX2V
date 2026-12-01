@@ -931,8 +931,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
         # Calculate initial latent dimensions
         ori_latent_h, ori_latent_w = image_latent_size((h, w), (target_height, target_width), self.config["vae_stride"], self.config["patch_size"])
 
-        # Adjust latent dimensions for optimal 2D grid splitting when using distributed processing
-        if dist.is_initialized() and dist.get_world_size() > 1:
+        # Only the parallel VAE needs spatial dimensions divisible by its grid.
+        if self.get_vae_parallel() and dist.is_initialized() and dist.get_world_size() > 1:
             latent_h, latent_w, world_size_h, world_size_w = self._adjust_latent_for_grid_splitting(ori_latent_h, ori_latent_w, dist.get_world_size())
             logger.info(f"ori latent: {ori_latent_h}x{ori_latent_w}, adjust_latent: {latent_h}x{latent_w}, grid: {world_size_h}x{world_size_w}")
         else:

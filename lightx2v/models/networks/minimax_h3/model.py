@@ -557,12 +557,10 @@ class MiniMaxH3Model(BaseTransformerModel):
             raise ValueError("MiniMax-H3 does not execute an unconditional pass")
         prompt_embeds = inputs["text_encoder_output"]["prompt_embeds"]
         pre = self.pre_infer.infer(self.pre_weight, prompt_embeds)
-        if self.config.get("seq_parallel", False):
+        if self.seq_p_group is not None:
             pre = self._seq_parallel_pre_process(pre)
         hidden_states = self.transformer_infer.infer(self.transformer_weights, pre)
-        if self.config.get("seq_parallel", False):
-            hidden_states = self._seq_parallel_post_process(hidden_states, pre)
-        return self.post_infer.infer(self.post_weight, hidden_states, pre)
+        return self.post_infer.infer(self.post_weight, hidden_states, pre, self._seq_parallel_post_process)
 
     @torch.no_grad()
     def infer(self, inputs):
