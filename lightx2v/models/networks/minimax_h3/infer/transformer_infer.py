@@ -61,6 +61,7 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
                 raise ValueError(f"Unknown seq_p_quant_scheme={self.seq_p_quant_scheme!r}; expected None, 'fp8', or 'fp4'.")
             self.seq_p_tensor_fusion = parallel.get("seq_p_tensor_fusion", False)
             self.seq_p_head_parallel = parallel.get("seq_p_head_parallel", False)
+            self.seq_p_head_parallel_group_size = parallel.get("seq_p_head_parallel_group_size", 1)
         else:
             self.seq_p_group = None
         self.infer_func = self.infer_without_offload
@@ -156,6 +157,7 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
                 quant_scheme=self.seq_p_quant_scheme,
                 tensor_fusion=self.seq_p_tensor_fusion,
                 head_parallel=self.seq_p_head_parallel,
+                head_parallel_group_size=self.seq_p_head_parallel_group_size,
                 aux_first=True,
                 attention_kwargs=attention_kwargs,
                 **parallel_kwargs,
