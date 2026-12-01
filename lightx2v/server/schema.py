@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
@@ -71,12 +71,22 @@ class BaseTaskRequest(TaskRequest):
 
 class ReconstructionTaskRequest(TaskRequest):
     input_path: str | list[str] = Field(..., min_length=1, description="Server-local image file, image directory, or ordered list of image files")
+    prediction_mode: Optional[Literal["Pointmap Branch", "Depthmap and Camera Branch"]] = Field(None, description="VGGT GLB branch; defaults to Depthmap and Camera Branch")
+    preprocess_mode: Optional[Literal["crop", "pad", "square"]] = Field(None, description="Official preprocessing mode; defaults to crop")
+    query_points: Optional[list[list[float]] | list[list[list[float]]]] = Field(None, description="Optional [N,2] or [B,N,2] tracking queries in preprocessed image pixel coordinates")
+    conf_thres: Optional[float] = Field(None, ge=0, le=100, description="Percentage of low-confidence points to filter from GLB; defaults to 50")
+    filter_by_frames: Optional[str] = Field(None, pattern=r"^(all|All|[0-9]+(:.*)?)$", description="GLB frame selection: all, an index, or index:filename")
+    mask_black_bg: Optional[bool] = Field(None, description="Filter black pixels from GLB")
+    mask_white_bg: Optional[bool] = Field(None, description="Filter white pixels from GLB")
+    show_cam: Optional[bool] = Field(None, description="Include camera meshes in GLB; defaults to true")
+    mask_sky: Optional[bool] = Field(None, description="Filter sky from GLB using a local ONNX model")
+    skyseg_model_path: Optional[str] = Field(None, description="Server-local skyseg.onnx path; required when mask_sky is true")
 
     @field_validator("save_result_path")
     @classmethod
-    def validate_npz_path(cls, value):
-        if value and Path(value).suffix not in {"", ".npz"}:
-            raise ValueError("Reconstruction output must use the .npz extension")
+    def validate_output_path(cls, value):
+        if value and Path(value).suffix not in {"", ".npz", ".glb"}:
+            raise ValueError("Reconstruction output must use the .npz or .glb extension")
         return value
 
 

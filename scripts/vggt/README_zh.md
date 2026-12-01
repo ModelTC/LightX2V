@@ -34,7 +34,7 @@ weights/vggt/
 
 ## 推理
 
-`INPUT_PATH` 支持单张图片或图片目录。进行多视图重建时，使用同一场景中有重叠区域的图片。目录内按文件名排序读取 JPG、JPEG、PNG、WEBP 图片，并补齐为正方形、缩放至 518 × 518。无需提供相机参数或真值文件。
+`INPUT_PATH` 支持单张图片或图片目录。进行多视图重建时，使用同一场景中有重叠区域的图片。目录内按文件名排序读取 JPG、JPEG、PNG、WEBP 图片，默认采用官方 demo 的预处理：宽度缩放为 518，高度调整为 14 的倍数，超过 518 时居中裁剪；不同尺寸图片混合输入时用白色补齐。`--preprocess_mode pad` 使用官方正方形补齐模式，`square` 使用其独立的居中补齐辅助函数。无需提供相机参数或真值文件。
 
 设置权重、输入和输出路径：
 
@@ -75,13 +75,50 @@ ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_vggt.sh
 | --- | --- |
 | `MODEL_PATH` | 包含 `model.pt` 的权重目录 |
 | `INPUT_PATH` | 输入图片或图片目录，必填 |
-| `SAVE_RESULT_PATH` | 输出 NPZ 文件路径 |
+| `SAVE_RESULT_PATH` | 输出 NPZ 文件或 GLB 场景路径 |
 | `CONFIG_JSON` | 覆盖默认配置文件路径 |
 | `SEED` | 本次请求的随机种子，默认 42 |
 
 JSON 中的 `preprocess_workers` 控制图片加载线程数；输入、输出和种子作为本次请求的参数，由启动脚本传入。
 
 未设置 `SAVE_RESULT_PATH` 时，NVIDIA、MLU、MetaX 默认保存到 `save_results/vggt/reconstruction.npz`，Ascend 默认保存到 `../outputs/vggt/reconstruction.npz`。这两个路径均相对仓库根目录。
+
+## 场景导出
+
+将输出路径设为 `.glb`，即可导出带相机的彩色点云场景：
+
+```bash
+pip install trimesh matplotlib
+SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
+  CUDA_VISIBLE_DEVICES=0 bash scripts/vggt/run_vggt.sh \
+  --prediction_mode "Depthmap and Camera Branch" --conf_thres 50 --mask_black_bg
+```
+
+导出过程沿用 VGGT 原版可视化处理：输入图片着色、按置信度百分位筛选、可选的背景与帧筛选、相机绘制，以及按第一台相机对齐场景。这些操作作用于 GLB 场景；NPZ 中的稠密预测保持未筛选状态。
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `--prediction_mode` | `Depthmap and Camera Branch` | 与官方 GUI 一致：`Pointmap Branch` 或 `Depthmap and Camera Branch` |
+| `--preprocess_mode` | `crop` | 官方 `crop`/`pad` 预处理，或其独立的 `square` 辅助函数 |
+| `--query_points` | 未设置 | JSON `[N,2]` 或 `[B,N,2]` 查询点，坐标对应预处理后的第一帧像素 |
+| `--conf_thres` | `50` | 去除低置信度点的百分比，取值 0–100 |
+| `--filter_by_frames` | `all` | 所有帧、从 0 开始的帧编号，或 `编号:文件名` |
+| `--mask_black_bg`、`--mask_white_bg` | 关闭 | 去除图片中的黑色、白色像素 |
+| `--show_cam` / `--no-show_cam` | 开启 | 显示或隐藏相机模型 |
+| `--mask_sky` | 关闭 | 使用原版可选天空分割模型去除天空 |
+| `--skyseg_model_path` | 未设置 | 本地 `skyseg.onnx` 路径，启用 `--mask_sky` 时必填 |
+
+使用天空过滤时，显式准备其可选依赖和权重：
+
+```bash
+pip install onnxruntime
+hf download JianyuanWang/skyseg skyseg.onnx --local-dir weights/skyseg
+SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
+  CUDA_VISIBLE_DEVICES=0 bash scripts/vggt/run_vggt.sh \
+  --mask_sky --skyseg_model_path weights/skyseg/skyseg.onnx
+```
+
+天空模型使用 CPU 执行，跨请求复用会话；推理过程中不会自动下载权重。NPZ 输出沿用现有推理依赖，GLB 输出额外需要 `trimesh` 和 `matplotlib`。
 
 ## HTTP 服务
 
@@ -110,7 +147,7 @@ python scripts/vggt/server/post_reconstruction.py \
 | --- | --- | --- |
 | POST | `/v1/tasks/reconstruction/` | 提交请求，返回任务 ID |
 | GET | `/v1/tasks/{task_id}/status` | 查询任务状态和错误信息 |
-| GET | `/v1/tasks/{task_id}/result` | 下载已完成任务的 NPZ 文件 |
+| GET | `/v1/tasks/{task_id}/result` | 下载已完成任务的 NPZ 文件或 GLB 场景 |
 
 任务状态变为 `completed` 后下载结果：
 
@@ -120,21 +157,27 @@ curl "http://localhost:8000/v1/tasks/${TASK_ID}/status"
 curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
 ```
 
-相对输出路径保存在服务管理的输出目录下，默认为 `save_results/server_cache/outputs`。每次请求使用不同的输出路径，可以保留之前的结果。输出文件名使用 `.npz` 后缀；没有后缀时自动补齐。与其他任务接口一致，省略 `save_result_path` 或设为 `null` 时只运行推理，不保存可下载文件。NPZ 字段与命令行推理相同。
+相对输出路径保存在服务管理的输出目录下，默认为 `save_results/server_cache/outputs`。每次请求使用不同的输出路径，可以保留之前的结果。输出文件名支持 `.npz` 或 `.glb`；没有后缀时自动补齐 `.npz`。与其他任务接口一致，省略 `save_result_path` 或设为 `null` 时只运行推理，不保存可下载文件。NPZ 字段与官方 `demo_gradio.run_model` 返回一致，命令行推理使用相同格式。导出 GLB 时使用 `--save_result_path vggt/scene.glb`；客户端和 JSON 接口也支持上表中的场景导出参数，字段名相同，默认值由服务器端决定。
 
 ## 输出结果
 
-NPZ 文件包含以下数组。`S` 表示输入图片数量，`H = W = 518`。
+`.glb` 产物包含筛选后的彩色点云和可选的相机模型。`.npz` 文件包含以下数组。`S` 表示输入图片数量，`H`、`W` 为预处理后的尺寸。NPZ 按官方 demo 移除批次维度，使用单数相机字段，并将 `pose_enc_list` 保存为 `None`；模型接口本身保留原版 `[B,S,...]` 张量及完整的相机迭代列表。
 
 | 字段 | 形状 | 含义 |
 | --- | --- | --- |
-| `pose_enc` | `[1, S, 9]` | 平移、四元数和视场角 |
-| `extrinsics` | `[1, S, 3, 4]` | 世界坐标到相机坐标的外参 |
-| `intrinsics` | `[1, S, 3, 3]` | 对应缩放后图片的相机内参 |
-| `depth` | `[1, S, H, W, 1]` | 深度图 |
-| `world_points` | `[1, S, H, W, 3]` | 世界坐标系下的三维点图 |
-| `depth_conf`、`world_points_conf` | `[1, S, H, W]` | 预测置信度 |
-| `original_coords` | `[S, 6]` | 原图内容在缩放后图片中的边界框，以及原图宽、高 |
+| `pose_enc` | `[S, 9]` | 平移、四元数和视场角 |
+| `extrinsic` | `[S, 3, 4]` | 世界坐标到相机坐标的外参 |
+| `intrinsic` | `[S, 3, 3]` | 对应缩放后图片的相机内参 |
+| `depth` | `[S, H, W, 1]` | 深度图 |
+| `world_points` | `[S, H, W, 3]` | 世界坐标系下的三维点图 |
+| `world_points_from_depth` | `[S, H, W, 3]` | 根据预测相机参数，将深度反投影到世界坐标系的点图 |
+| `images` | `[S, 3, H, W]` | 取值为 [0, 1] 的预处理 RGB 图片，用于点云着色 |
+| `depth_conf`、`world_points_conf` | `[S, H, W]` | 预测置信度 |
+| `pose_enc_list` | 标量 `None` | 官方 demo 的占位项；完整相机迭代结果通过模型接口获取 |
+| `track` | `[S, N, 2]` | 提供查询点时返回的像素轨迹 |
+| `vis`、`conf` | `[S, N]` | 提供查询点时返回的可见性和跟踪置信度 |
+
+点跟踪时，在启动脚本或客户端命令后添加 `--query_points '[[128,128],[258,258]]'`。坐标对应预处理后的第一帧；跟踪沿用原版四次细化过程和 checkpoint 参数。
 
 使用 NumPy 读取结果：
 
@@ -142,10 +185,12 @@ NPZ 文件包含以下数组。`S` 表示输入图片数量，`H = W = 518`。
 import numpy as np
 
 with np.load("save_results/vggt/reconstruction.npz") as result:
-    depth = result["depth"][0]
-    points = result["world_points"][0]
-    cameras = result["extrinsics"][0]
+    depth = result["depth"]
+    points = result["world_points"]
+    cameras = result["extrinsic"]
     print(depth.shape, points.shape, cameras.shape)
 ```
+
+官方 `pose_enc_list=None` 条目是对象标量。读取这一项时，仅对可信的结果文件使用 `np.load(path, allow_pickle=True)`；其他数值数组不需要启用 pickle。
 
 上游项目：[facebookresearch/vggt](https://github.com/facebookresearch/vggt)。许可证见 [VGGT License](../../lightx2v/models/networks/vggt/LICENSE.txt)。

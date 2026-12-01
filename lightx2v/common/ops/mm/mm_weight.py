@@ -174,6 +174,8 @@ except ImportError:
 
 
 class MMWeightTemplate(metaclass=ABCMeta):
+    supports_nd_input = False
+
     def __init__(
         self,
         weight_name,
@@ -419,6 +421,16 @@ class MMWeight(FloatingWeightStorage, MMWeightTemplate):
                 bias_tensor = lazy_load_file.get_tensor(self.bias_name)
                 self.pin_bias.copy_(bias_tensor)
                 del bias_tensor
+
+
+@MM_WEIGHT_REGISTER("torch-linear-autocast")
+class MMWeightLinearAutocast(MMWeight):
+    """Use nn.Linear's autocast policy with the shared checkpoint storage."""
+
+    supports_nd_input = True
+
+    def apply(self, input_tensor):
+        return torch.nn.functional.linear(input_tensor, self._get_actual_weight().t(), self._get_actual_bias())
 
 
 @MM_WEIGHT_REGISTER("Default-ForceFp32")

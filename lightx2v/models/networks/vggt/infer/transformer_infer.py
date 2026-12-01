@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
+from lightx2v.models.networks.vggt.infer.tracking_infer import VGGTTrackingInfer
 from lightx2v_platform.ops.utils.image import get_image_ops
 
 
@@ -119,7 +120,7 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch
     return x * (1 + scale) + shift
 
 
-class VGGTTransformerInfer(BaseTransformerInfer):
+class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
     """VGGT computation with explicit checkpoint-weight arguments."""
 
     def __init__(self):
@@ -132,7 +133,7 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             x = self.infer_block(block, x)
         return x
 
-    def infer(self, weights, images):
+    def infer(self, weights, images, query_points=None):
         if images.ndim == 4:
             images = images.unsqueeze(0)
         (tokens, patch_start) = self.infer_aggregator(weights.aggregator, images)
@@ -140,7 +141,15 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             poses = self.infer_camera(weights.camera_head, tokens)
             (depth, depth_conf) = self.infer_dpt(weights.depth_head, tokens, images=images, patch_start_idx=patch_start)
             (points, points_conf) = self.infer_dpt(weights.point_head, tokens, images=images, patch_start_idx=patch_start)
-        return {"pose_enc": poses[-1], "depth": depth, "depth_conf": depth_conf, "world_points": points, "world_points_conf": points_conf}
+        predictions = {"pose_enc": poses[-1], "pose_enc_list": poses, "depth": depth, "depth_conf": depth_conf, "world_points": points, "world_points_conf": points_conf}
+        if query_points is not None:
+            if query_points.ndim == 2:
+                query_points = query_points.unsqueeze(0)
+            features = self.infer_dpt(weights.track_head.feature_extractor, tokens, images, patch_start)
+            tracks, vis, conf = self.infer_tracker(weights.track_head.tracker, query_points, features)
+            predictions.update(track=tracks[-1], vis=vis, conf=conf)
+        predictions["images"] = images
+        return predictions
 
     def infer_aggregator(self, weights, images):
         (batch, views, channels, height, width) = images.shape
@@ -197,6 +206,8 @@ class VGGTTransformerInfer(BaseTransformerInfer):
         return x + self.infer_layer_scale(weights.ls2, self.infer_mlp(weights.mlp, weights.norm2.apply(x)))
 
     def infer_linear(self, weights, x):
+        if weights.supports_nd_input:
+            return weights.apply(x)
         shape = x.shape
         x = x.reshape(-1, shape[-1]).to(weights.weight.dtype).contiguous()
         return weights.apply(x).reshape(*shape[:-1], weights.weight.shape[1])
@@ -296,7 +307,9 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             pred_pose_enc_list.append(activated_pose)
         return pred_pose_enc_list
 
-    def infer_dpt(self, weights, aggregated_tokens_list: List[torch.Tensor], images: torch.Tensor, patch_start_idx: int, frames_chunk_size: int = 8) -> Tuple[torch.Tensor, torch.Tensor]:
+    def infer_dpt(
+        self, weights, aggregated_tokens_list: List[torch.Tensor], images: torch.Tensor, patch_start_idx: int, frames_chunk_size: int = 8
+    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
         """Forward pass through the DPT head, supports processing by chunking frames.
         Args:
             aggregated_tokens_list (List[Tensor]): List of token tensors from different transformer layers.
@@ -313,14 +326,20 @@ class VGGTTransformerInfer(BaseTransformerInfer):
         all_conf = []
         for frames_start_idx in range(0, S, frames_chunk_size):
             frames_end_idx = min(frames_start_idx + frames_chunk_size, S)
-            (chunk_preds, chunk_conf) = self._dpt_forward_impl(weights, aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx)
-            all_preds.append(chunk_preds)
-            all_conf.append(chunk_conf)
+            result = self._dpt_forward_impl(weights, aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx)
+            if weights.feature_only:
+                all_preds.append(result)
+            else:
+                chunk_preds, chunk_conf = result
+                all_preds.append(chunk_preds)
+                all_conf.append(chunk_conf)
+        if weights.feature_only:
+            return torch.cat(all_preds, dim=1)
         return (torch.cat(all_preds, dim=1), torch.cat(all_conf, dim=1))
 
     def _dpt_forward_impl(
         self, weights, aggregated_tokens_list: List[torch.Tensor], images: torch.Tensor, patch_start_idx: int, frames_start_idx: int = None, frames_end_idx: int = None
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
         """Implementation of the forward pass through the DPT head."""
         if frames_start_idx is not None and frames_end_idx is not None:
             images = images[:, frames_start_idx:frames_end_idx].contiguous()
@@ -336,7 +355,8 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             x = weights.norm.apply(x)
             x = x.permute(0, 2, 1).reshape((x.shape[0], x.shape[-1], patch_h, patch_w))
             x = weights.projects[dpt_idx].apply(x)
-            x = self._dpt_apply_pos_embed(weights, x, W, H)
+            if weights.pos_embed:
+                x = self._dpt_apply_pos_embed(weights, x, W, H)
             resize = weights.resize_layers[dpt_idx]
             if dpt_idx < 2:
                 x = F.conv_transpose2d(x, resize.weight.tensor, resize.bias.tensor, stride=resize.stride)
@@ -345,8 +365,11 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             out.append(x)
             dpt_idx += 1
         out = self._dpt_scratch_forward(weights, out)
-        out = self.image_ops.interpolate(out, (patch_h * weights.patch_size, patch_w * weights.patch_size), mode="bilinear", align_corners=True)
-        out = self._dpt_apply_pos_embed(weights, out, W, H)
+        out = self.image_ops.interpolate(out, (int(patch_h * weights.patch_size / weights.down_ratio), int(patch_w * weights.patch_size / weights.down_ratio)), mode="bilinear", align_corners=True)
+        if weights.pos_embed:
+            out = self._dpt_apply_pos_embed(weights, out, W, H)
+        if weights.feature_only:
+            return out.view(B, S, *out.shape[1:])
         out = weights.scratch.output_conv2[0].apply(out)
         out = F.relu(out, inplace=True)
         out = weights.scratch.output_conv2[1].apply(out)

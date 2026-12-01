@@ -31,7 +31,7 @@ class VGGTModel(BaseTransformerModel):
     def load_vggt(self, model_path, device):
         checkpoint = Path(model_path) / "model.pt"
         state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        state = {key: value for (key, value) in state.items() if not key.startswith("track_head.") and key != "aggregator.patch_embed.mask_token"}
+        state = {key: value for (key, value) in state.items() if key != "aggregator.patch_embed.mask_token"}
         model = VGGTWeights()
         state = {key: value.to(device) for key, value in state.items()}
         # Preserve the existing BF16 matrix weights and FP32 heads/norms.
@@ -46,8 +46,8 @@ class VGGTModel(BaseTransformerModel):
         return model
 
     @torch.no_grad()
-    def infer(self, images):
-        return self.transformer_infer.infer(self.weights, images)
+    def infer(self, images, query_points=None):
+        return self.transformer_infer.infer(self.weights, images, query_points)
 
-    def __call__(self, images):
-        return self.infer(images)
+    def __call__(self, images, query_points=None):
+        return self.infer(images, query_points)

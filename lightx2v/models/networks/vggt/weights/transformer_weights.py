@@ -9,8 +9,8 @@ from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER, CONV2D_WEIGHT_REGISTER, LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, TENSOR_REGISTER
 
 
-def _linear(prefix, in_features, out_features, bias=True):
-    op = MM_WEIGHT_REGISTER["Default"](f"{prefix}.weight", f"{prefix}.bias" if bias else None)
+def _linear(prefix, in_features, out_features, bias=True, backend="Default"):
+    op = MM_WEIGHT_REGISTER[backend](f"{prefix}.weight", f"{prefix}.bias" if bias else None)
     op.weight_shape = (out_features, in_features)
     op.bias_shape = (out_features,)
     return op
@@ -60,13 +60,13 @@ class RotaryPositionEmbedding2DWeights:
 
 
 class MlpWeights(WeightModule):
-    def __init__(self, prefix, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU, bias=True):
+    def __init__(self, prefix, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU, bias=True, backend="Default"):
         super().__init__()
         hidden_features = hidden_features or in_features
         out_features = out_features or in_features
-        self.add_module("fc1", _linear(f"{prefix}.fc1", in_features, hidden_features, bias))
+        self.add_module("fc1", _linear(f"{prefix}.fc1", in_features, hidden_features, bias, backend))
         self.act = act_layer()
-        self.add_module("fc2", _linear(f"{prefix}.fc2", hidden_features, out_features, bias))
+        self.add_module("fc2", _linear(f"{prefix}.fc2", hidden_features, out_features, bias, backend))
 
 
 class AttentionWeights(WeightModule):
@@ -161,24 +161,27 @@ class ResidualConvUnitWeights(WeightModule):
 
 
 class FeatureFusionBlockWeights(WeightModule):
-    def __init__(self, prefix, has_residual=True):
+    def __init__(self, prefix, has_residual=True, features=256):
         super().__init__()
         self.align_corners = True
         self.has_residual = has_residual
-        self.add_module("out_conv", _conv(f"{prefix}.out_conv", 256, 256))
+        self.add_module("out_conv", _conv(f"{prefix}.out_conv", features, features))
         if has_residual:
-            self.add_module("resConfUnit1", ResidualConvUnitWeights(f"{prefix}.resConfUnit1"))
-        self.add_module("resConfUnit2", ResidualConvUnitWeights(f"{prefix}.resConfUnit2"))
+            self.add_module("resConfUnit1", ResidualConvUnitWeights(f"{prefix}.resConfUnit1", features))
+        self.add_module("resConfUnit2", ResidualConvUnitWeights(f"{prefix}.resConfUnit2", features))
 
 
 class DPTHeadWeights(WeightModule):
     """Multi-scale features decoded into dense predictions."""
 
-    def __init__(self, prefix, dim_in=2048, patch_size=14, output_dim=4, activation="inv_log", conf_activation="expp1"):
+    def __init__(self, prefix, dim_in=2048, patch_size=14, output_dim=4, activation="inv_log", conf_activation="expp1", features=256, feature_only=False):
         super().__init__()
         self.patch_size = patch_size
         self.activation = activation
         self.conf_activation = conf_activation
+        self.feature_only = feature_only
+        self.pos_embed = not feature_only
+        self.down_ratio = 2 if feature_only else 1
         self.intermediate_layer_idx = [4, 11, 17, 23]
         channels = (256, 512, 1024, 1024)
         self.register_parameter("norm", _norm(dim_in, f"{prefix}.norm"))
@@ -196,11 +199,70 @@ class DPTHeadWeights(WeightModule):
         )
         scratch = WeightModule()
         for i in range(1, 5):
-            scratch.add_module(f"layer{i}_rn", _conv(f"{prefix}.scratch.layer{i}_rn", channels[i - 1], 256, 3, padding=1, bias=False))
-            scratch.add_module(f"refinenet{i}", FeatureFusionBlockWeights(f"{prefix}.scratch.refinenet{i}", has_residual=i != 4))
-        scratch.add_module("output_conv1", _conv(f"{prefix}.scratch.output_conv1", 256, 128, 3, padding=1))
-        scratch.add_module("output_conv2", WeightModuleList([_conv(f"{prefix}.scratch.output_conv2.0", 128, 32, 3, padding=1), _conv(f"{prefix}.scratch.output_conv2.2", 32, output_dim)]))
+            scratch.add_module(f"layer{i}_rn", _conv(f"{prefix}.scratch.layer{i}_rn", channels[i - 1], features, 3, padding=1, bias=False))
+            scratch.add_module(f"refinenet{i}", FeatureFusionBlockWeights(f"{prefix}.scratch.refinenet{i}", has_residual=i != 4, features=features))
+        scratch.add_module("output_conv1", _conv(f"{prefix}.scratch.output_conv1", features, features if feature_only else features // 2, 3, padding=1))
+        if not feature_only:
+            scratch.add_module(
+                "output_conv2", WeightModuleList([_conv(f"{prefix}.scratch.output_conv2.0", features // 2, 32, 3, padding=1), _conv(f"{prefix}.scratch.output_conv2.2", 32, output_dim)])
+            )
         self.add_module("scratch", scratch)
+
+
+class TrackingAttentionWeights(WeightModule):
+    """Packed PyTorch MHA tensors; preserve the source attention execution path."""
+
+    def __init__(self, prefix):
+        super().__init__()
+        self.register_parameter("in_proj_weight", _tensor(f"{prefix}.in_proj_weight", (1152, 384)))
+        self.register_parameter("in_proj_bias", _tensor(f"{prefix}.in_proj_bias", (1152,)))
+        self.add_module("out_proj", _linear(f"{prefix}.out_proj", 384, 384, backend="torch-linear-autocast"))
+
+
+class TrackingBlockWeights(WeightModule):
+    def __init__(self, prefix, cross=False):
+        super().__init__()
+        self.register_parameter("norm1", _norm(384, f"{prefix}.norm1"))
+        self.register_parameter("norm2", _norm(384, f"{prefix}.norm2"))
+        if cross:
+            self.register_parameter("norm_context", _norm(384, f"{prefix}.norm_context"))
+        self.add_module("attention", TrackingAttentionWeights(f"{prefix}.{'cross_attn' if cross else 'attn'}"))
+        self.add_module("mlp", MlpWeights(f"{prefix}.mlp", 384, 1536, backend="torch-linear-autocast"))
+
+
+class TrackingUpdateWeights(WeightModule):
+    def __init__(self, prefix):
+        super().__init__()
+        self.num_virtual_tracks = 64
+        self.register_parameter("input_norm", _norm(388, f"{prefix}.input_norm"))
+        self.register_parameter("output_norm", _norm(384, f"{prefix}.output_norm"))
+        self.add_module("input_transform", _linear(f"{prefix}.input_transform", 388, 384, backend="torch-linear-autocast"))
+        self.add_module("flow_head", _linear(f"{prefix}.flow_head", 384, 130, backend="torch-linear-autocast"))
+        self.register_parameter("virual_tracks", _tensor(f"{prefix}.virual_tracks", (1, 64, 1, 384)))
+        for name in ("time_blocks", "space_virtual_blocks", "space_point2virtual_blocks", "space_virtual2point_blocks"):
+            self.add_module(name, WeightModuleList([TrackingBlockWeights(f"{prefix}.{name}.{i}", cross="2" in name) for i in range(6)]))
+
+
+class TrackerWeights(WeightModule):
+    def __init__(self, prefix):
+        super().__init__()
+        self.stride, self.latent_dim, self.corr_levels, self.corr_radius = 2, 128, 7, 4
+        self.flows_emb_dim, self.max_scale, self.transformer_dim = 64, 518, 388
+        self.add_module("corr_mlp", MlpWeights(f"{prefix}.corr_mlp", 567, 384, 128, backend="torch-linear-autocast"))
+        self.register_parameter("query_ref_token", _tensor(f"{prefix}.query_ref_token", (1, 2, 388)))
+        self.add_module("updateformer", TrackingUpdateWeights(f"{prefix}.updateformer"))
+        self.register_parameter("fmap_norm", _norm(128, f"{prefix}.fmap_norm"))
+        for name in ("ffeat_norm.weight", "ffeat_norm.bias"):
+            self.register_parameter(name.replace(".", "_"), _tensor(f"{prefix}.{name}", (128,)))
+        for name, dim in (("ffeat_updater", 128), ("vis_predictor", 1), ("conf_predictor", 1)):
+            self.add_module(name, _linear(f"{prefix}.{name}.0", 128, dim, backend="torch-linear-autocast"))
+
+
+class TrackHeadWeights(WeightModule):
+    def __init__(self):
+        super().__init__()
+        self.add_module("feature_extractor", DPTHeadWeights("track_head.feature_extractor", features=128, feature_only=True))
+        self.add_module("tracker", TrackerWeights("track_head.tracker"))
 
 
 class VGGTWeights(WeightModule):
@@ -212,6 +274,7 @@ class VGGTWeights(WeightModule):
         self.add_module("camera_head", CameraHeadWeights(dim_in=2 * embed_dim))
         self.add_module("point_head", DPTHeadWeights("point_head", dim_in=2 * embed_dim, activation="inv_log"))
         self.add_module("depth_head", DPTHeadWeights("depth_head", dim_in=2 * embed_dim, output_dim=2, activation="exp"))
+        self.add_module("track_head", TrackHeadWeights())
 
     def load(self, weight_dict):
         expected = {}

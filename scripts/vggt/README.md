@@ -34,7 +34,7 @@ weights/vggt/
 
 ## Inference
 
-`INPUT_PATH` accepts a single image or an image directory. For multi-view reconstruction, use overlapping views of the same scene. Directory inputs are sorted by filename; supported directory extensions are JPG, JPEG, PNG, and WEBP. Images are padded to square and resized to 518 × 518. No camera parameters or ground-truth files are required.
+`INPUT_PATH` accepts a single image or an image directory. For multi-view reconstruction, use overlapping views of the same scene. Directory inputs are sorted by filename; supported directory extensions are JPG, JPEG, PNG, and WEBP. The default preprocessing matches the official demo: resize to width 518 with height divisible by 14, center-crop heights above 518, and pad mixed image sizes with white. `--preprocess_mode pad` selects the official square padding mode; `square` selects its separate center-padding helper. No camera parameters or ground-truth files are required.
 
 Set the model, input, and output paths:
 
@@ -75,13 +75,50 @@ The launchers accept these environment variables:
 | --- | --- |
 | `MODEL_PATH` | Directory containing `model.pt` |
 | `INPUT_PATH` | Input image or image directory; required |
-| `SAVE_RESULT_PATH` | Output NPZ file |
+| `SAVE_RESULT_PATH` | Output NPZ file or GLB scene |
 | `CONFIG_JSON` | Override the default configuration path |
 | `SEED` | Request seed; defaults to 42 |
 
 The JSON field `preprocess_workers` controls image-loading threads. The input, output, and seed are request parameters passed by the launcher.
 
 When `SAVE_RESULT_PATH` is unset, NVIDIA, MLU, and MetaX write `save_results/vggt/reconstruction.npz`; Ascend writes `../outputs/vggt/reconstruction.npz`. These paths are relative to the repository root.
+
+## Scene export
+
+Use a `.glb` output path to export a colored point cloud with cameras:
+
+```bash
+pip install trimesh matplotlib
+SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
+  CUDA_VISIBLE_DEVICES=0 bash scripts/vggt/run_vggt.sh \
+  --prediction_mode "Depthmap and Camera Branch" --conf_thres 50 --mask_black_bg
+```
+
+The export follows VGGT's visualization: RGB colors from the preprocessed images, confidence percentile filtering, optional background/frame filtering, camera meshes, and alignment to the first camera. These operations affect the GLB scene; the dense predictions in NPZ remain unfiltered.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--prediction_mode` | `Depthmap and Camera Branch` | Official GUI choices: `Pointmap Branch` or `Depthmap and Camera Branch` |
+| `--preprocess_mode` | `crop` | Official `crop`/`pad` preprocessing, or its separate `square` helper |
+| `--query_points` | Unset | Optional JSON `[N,2]` or `[B,N,2]` tracking queries in preprocessed first-frame pixel coordinates |
+| `--conf_thres` | `50` | Percentage of low-confidence points to remove, from 0 to 100 |
+| `--filter_by_frames` | `all` | All frames, a zero-based index, or `index:filename` |
+| `--mask_black_bg`, `--mask_white_bg` | Off | Remove black/white image pixels |
+| `--show_cam` / `--no-show_cam` | On | Include or hide camera meshes |
+| `--mask_sky` | Off | Remove sky using the original optional sky segmentation model |
+| `--skyseg_model_path` | Unset | Local path to `skyseg.onnx`, required with `--mask_sky` |
+
+For sky filtering, prepare its optional dependency and weights explicitly:
+
+```bash
+pip install onnxruntime
+hf download JianyuanWang/skyseg skyseg.onnx --local-dir weights/skyseg
+SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
+  CUDA_VISIBLE_DEVICES=0 bash scripts/vggt/run_vggt.sh \
+  --mask_sky --skyseg_model_path weights/skyseg/skyseg.onnx
+```
+
+The sky model runs on CPU and its session is reused across requests. No weights are downloaded during inference. NPZ output only needs the existing inference dependencies; GLB output additionally needs `trimesh` and `matplotlib`.
 
 ## HTTP service
 
@@ -110,7 +147,7 @@ The launcher accepts `MODEL_PATH`, `CONFIG_JSON`, `PLATFORM`, `HOST`, and `PORT`
 | --- | --- | --- |
 | POST | `/v1/tasks/reconstruction/` | Submit a request and receive a task ID |
 | GET | `/v1/tasks/{task_id}/status` | Query task status and errors |
-| GET | `/v1/tasks/{task_id}/result` | Download the completed NPZ file |
+| GET | `/v1/tasks/{task_id}/result` | Download the completed NPZ file or GLB scene |
 
 After the task status becomes `completed`, download its result:
 
@@ -120,21 +157,27 @@ curl "http://localhost:8000/v1/tasks/${TASK_ID}/status"
 curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
 ```
 
-Relative output paths are resolved under the server's managed output directory, which defaults to `save_results/server_cache/outputs`. Use a different output path for each request to retain previous results. Specify a `.npz` filename or omit the suffix to have it added. As with other task APIs, omitting `save_result_path` or setting it to `null` runs inference without saving a downloadable file. The NPZ fields are the same as in command-line inference.
+Relative output paths are resolved under the server's managed output directory, which defaults to `save_results/server_cache/outputs`. Use a different output path for each request to retain previous results. Specify `.npz` or `.glb`; omitting the suffix adds `.npz`. As with other task APIs, omitting `save_result_path` or setting it to `null` runs inference without saving a downloadable file. The NPZ fields match the official `demo_gradio.run_model` result and are the same as in command-line inference. For a GLB result, use `--save_result_path vggt/scene.glb`. The client and JSON API accept the scene export options above with the same names and server-side defaults.
 
 ## Outputs
 
-The NPZ file contains the following arrays. `S` is the number of input images; `H = W = 518`.
+A `.glb` result contains the filtered colored point cloud and optional camera meshes. A `.npz` result contains the following arrays. `S` is the number of input images; `H` and `W` are the preprocessed dimensions. NPZ follows the official demo: tensors lose the batch dimension, camera keys are singular, and `pose_enc_list` is saved as `None`. The model API itself retains the original `[B,S,...]` tensors and the full camera iteration list.
 
 | Field | Shape | Meaning |
 | --- | --- | --- |
-| `pose_enc` | `[1, S, 9]` | Translation, quaternion, and field of view |
-| `extrinsics` | `[1, S, 3, 4]` | World-to-camera matrices |
-| `intrinsics` | `[1, S, 3, 3]` | Camera intrinsics for the resized images |
-| `depth` | `[1, S, H, W, 1]` | Depth maps |
-| `world_points` | `[1, S, H, W, 3]` | 3D point maps in world coordinates |
-| `depth_conf`, `world_points_conf` | `[1, S, H, W]` | Prediction confidence |
-| `original_coords` | `[S, 6]` | Content box in the resized image, followed by original width and height |
+| `pose_enc` | `[S, 9]` | Translation, quaternion, and field of view |
+| `extrinsic` | `[S, 3, 4]` | World-to-camera matrices |
+| `intrinsic` | `[S, 3, 3]` | Camera intrinsics for the resized images |
+| `depth` | `[S, H, W, 1]` | Depth maps |
+| `world_points` | `[S, H, W, 3]` | 3D point maps in world coordinates |
+| `world_points_from_depth` | `[S, H, W, 3]` | Depth unprojected into world coordinates with the predicted cameras |
+| `images` | `[S, 3, H, W]` | Preprocessed RGB images in [0, 1], used to color the point cloud |
+| `depth_conf`, `world_points_conf` | `[S, H, W]` | Prediction confidence |
+| `pose_enc_list` | Scalar `None` | Official demo placeholder; camera iterations are available from the model API |
+| `track` | `[S, N, 2]` | Point trajectories, present only when query points are supplied |
+| `vis`, `conf` | `[S, N]` | Tracking visibility and confidence, present only with query points |
+
+For point tracking, add `--query_points '[[128,128],[258,258]]'` to the launcher or client. Coordinates refer to the first preprocessed frame. Tracking uses the original four refinement iterations and checkpoint parameters.
 
 Read the results with NumPy:
 
@@ -142,10 +185,12 @@ Read the results with NumPy:
 import numpy as np
 
 with np.load("save_results/vggt/reconstruction.npz") as result:
-    depth = result["depth"][0]
-    points = result["world_points"][0]
-    cameras = result["extrinsics"][0]
+    depth = result["depth"]
+    points = result["world_points"]
+    cameras = result["extrinsic"]
     print(depth.shape, points.shape, cameras.shape)
 ```
+
+The official `pose_enc_list=None` NPZ entry is an object scalar. If reading that entry, use `np.load(path, allow_pickle=True)` only for trusted results. Other numeric arrays can be read without enabling pickle.
 
 Upstream: [facebookresearch/vggt](https://github.com/facebookresearch/vggt). See the [VGGT license](../../lightx2v/models/networks/vggt/LICENSE.txt).
