@@ -2,355 +2,234 @@
 # See lightx2v/models/networks/vggt/LICENSE.txt.
 # ViT layer portions retain the Apache-2.0 licensing of the source implementation.
 
-from functools import partial
-from typing import Callable, Dict, List, Optional, Tuple, Union
-
 import torch
-from torch import Tensor, nn
+from torch import nn
 
-from lightx2v.common.ops.inference_module import InferenceAttention
-from lightx2v.models.networks.vggt.utils.position import PositionGetter
+from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
+from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER, CONV2D_WEIGHT_REGISTER, LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, TENSOR_REGISTER
 
 
-class LayerScaleWeights(nn.Module):
-    def __init__(self, dim: int, init_values: Union[float, Tensor] = 1e-05, inplace: bool = False) -> None:
+def _linear(prefix, in_features, out_features, bias=True):
+    op = MM_WEIGHT_REGISTER["Default"](f"{prefix}.weight", f"{prefix}.bias" if bias else None)
+    op.weight_shape = (out_features, in_features)
+    op.bias_shape = (out_features,)
+    return op
+
+
+def _norm(dim, prefix=None, eps=1e-5):
+    op = LN_WEIGHT_REGISTER["torch"](f"{prefix}.weight" if prefix else None, f"{prefix}.bias" if prefix else None, eps=eps)
+    # Keep the source LayerNorm policy: no additional input or output cast.
+    op.infer_dtype = op.sensitive_layer_dtype = torch.float32
+    op.weight_shape = op.bias_shape = (dim,)
+    return op
+
+
+def _conv(prefix, in_channels, out_channels, kernel_size=1, stride=1, padding=0, bias=True):
+    op = CONV2D_WEIGHT_REGISTER["Default"](f"{prefix}.weight", f"{prefix}.bias" if bias else None, stride=stride, padding=padding)
+    op.weight_shape = (out_channels, in_channels, kernel_size, kernel_size)
+    op.bias_shape = (out_channels,)
+    return op
+
+
+def _tensor(name, shape):
+    op = TENSOR_REGISTER["Default"](name)
+    op.tensor_shape = shape
+    return op
+
+
+class LayerScaleWeights(WeightModule):
+    def __init__(self, prefix, dim, inplace=False):
         super().__init__()
         self.inplace = inplace
-        self.gamma = nn.Parameter(init_values * torch.ones(dim))
+        self.register_parameter("gamma", _tensor(f"{prefix}.gamma", (dim,)))
 
 
-def make_2tuple(x):
-    if isinstance(x, tuple):
-        assert len(x) == 2
-        return x
-    assert isinstance(x, int)
-    return (x, x)
-
-
-class PatchEmbedWeights(nn.Module):
-    """
-    2D image to patch embedding: (B,C,H,W) -> (B,N,D)
-
-    Args:
-        img_size: Image size.
-        patch_size: Patch token size.
-        in_chans: Number of input image channels.
-        embed_dim: Number of linear projection output channels.
-        norm_layer: Normalization layer.
-    """
-
-    def __init__(
-        self,
-        img_size: Union[int, Tuple[int, int]] = 224,
-        patch_size: Union[int, Tuple[int, int]] = 16,
-        in_chans: int = 3,
-        embed_dim: int = 768,
-        norm_layer: Optional[Callable] = None,
-        flatten_embedding: bool = True,
-    ) -> None:
+class PatchEmbedWeights(WeightModule):
+    def __init__(self, prefix, img_size=518, patch_size=14, embed_dim=1024):
         super().__init__()
-        image_HW = make_2tuple(img_size)
-        patch_HW = make_2tuple(patch_size)
-        patch_grid_size = (image_HW[0] // patch_HW[0], image_HW[1] // patch_HW[1])
-        self.img_size = image_HW
-        self.patch_size = patch_HW
-        self.patches_resolution = patch_grid_size
-        self.num_patches = patch_grid_size[0] * patch_grid_size[1]
-        self.in_chans = in_chans
+        self.patch_size = (patch_size, patch_size)
+        self.num_patches = (img_size // patch_size) ** 2
         self.embed_dim = embed_dim
-        self.flatten_embedding = flatten_embedding
-        self.proj = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_HW, stride=patch_HW)
-        self.norm = norm_layer(embed_dim) if norm_layer else nn.Identity()
+        self.flatten_embedding = True
+        self.add_module("proj", _conv(f"{prefix}.proj", 3, embed_dim, patch_size, stride=self.patch_size))
 
 
-class RotaryPositionEmbedding2DWeights(nn.Module):
-    """2D Rotary Position Embedding implementation.
-
-    This module applies rotary position embeddings to input tokens based on their
-    2D spatial positions. It handles the position-dependent rotation of features
-    separately for vertical and horizontal dimensions.
-
-    Args:
-        frequency: Base frequency for the position embeddings. Default: 100.0
-        scaling_factor: Scaling factor for frequency computation. Default: 1.0
-
-    Attributes:
-        base_frequency: Base frequency for computing position embeddings.
-        scaling_factor: Factor to scale the computed frequencies.
-        frequency_cache: Cache for storing precomputed frequency components.
-    """
-
-    def __init__(self, frequency: float = 100.0, scaling_factor: float = 1.0):
-        """Initializes the 2D RoPE module."""
-        super().__init__()
+class RotaryPositionEmbedding2DWeights:
+    def __init__(self, frequency=100.0, scaling_factor=1.0):
         self.base_frequency = frequency
         self.scaling_factor = scaling_factor
-        self.frequency_cache: Dict[Tuple, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self.frequency_cache = {}
 
 
-class MlpWeights(nn.Module):
-    def __init__(
-        self, in_features: int, hidden_features: Optional[int] = None, out_features: Optional[int] = None, act_layer: Callable[..., nn.Module] = nn.GELU, drop: float = 0.0, bias: bool = True
-    ) -> None:
+class MlpWeights(WeightModule):
+    def __init__(self, prefix, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU, bias=True):
         super().__init__()
-        out_features = out_features or in_features
         hidden_features = hidden_features or in_features
-        self.fc1 = nn.Linear(in_features, hidden_features, bias=bias)
+        out_features = out_features or in_features
+        self.add_module("fc1", _linear(f"{prefix}.fc1", in_features, hidden_features, bias))
         self.act = act_layer()
-        self.fc2 = nn.Linear(hidden_features, out_features, bias=bias)
-        self.drop = nn.Dropout(drop)
+        self.add_module("fc2", _linear(f"{prefix}.fc2", hidden_features, out_features, bias))
 
 
-class AttentionWeights(nn.Module):
-    def __init__(self, dim, num_heads=8, qkv_bias=True, proj_bias=True, norm_layer=nn.LayerNorm, qk_norm=False, rope=None):
+class AttentionWeights(WeightModule):
+    def __init__(self, prefix, dim, num_heads=8, qkv_bias=True, proj_bias=True, qk_norm=False, rope=None):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
-        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
-        self.q_norm = norm_layer(self.head_dim) if qk_norm else nn.Identity()
-        self.k_norm = norm_layer(self.head_dim) if qk_norm else nn.Identity()
-        self.proj = nn.Linear(dim, dim, bias=proj_bias)
+        self.add_module("qkv", _linear(f"{prefix}.qkv", dim, dim * 3, qkv_bias))
+        self.register_parameter("q_norm", _norm(self.head_dim, f"{prefix}.q_norm") if qk_norm else None)
+        self.register_parameter("k_norm", _norm(self.head_dim, f"{prefix}.k_norm") if qk_norm else None)
+        self.add_module("proj", _linear(f"{prefix}.proj", dim, dim, proj_bias))
         self.rope = rope
-        self.attention = InferenceAttention("torch_sdpa")
+        self.add_module("attention", ATTN_WEIGHT_REGISTER["torch_sdpa"]())
 
 
-class BlockWeights(nn.Module):
-    def __init__(
-        self,
-        dim,
-        num_heads,
-        mlp_ratio=4.0,
-        qkv_bias=True,
-        proj_bias=True,
-        ffn_bias=True,
-        init_values=None,
-        act_layer=nn.GELU,
-        norm_layer=nn.LayerNorm,
-        attn_class=AttentionWeights,
-        ffn_layer=MlpWeights,
-        qk_norm=False,
-        rope=None,
-    ):
+class BlockWeights(WeightModule):
+    def __init__(self, prefix, dim, num_heads, init_values=None, norm_eps=1e-5, qk_norm=False, rope=None):
         super().__init__()
-        self.norm1 = norm_layer(dim)
-        self.attn = attn_class(dim, num_heads=num_heads, qkv_bias=qkv_bias, proj_bias=proj_bias, qk_norm=qk_norm, rope=rope)
-        self.ls1 = LayerScaleWeights(dim, init_values=init_values) if init_values else nn.Identity()
-        self.norm2 = norm_layer(dim)
-        self.mlp = ffn_layer(in_features=dim, hidden_features=int(dim * mlp_ratio), act_layer=act_layer, bias=ffn_bias)
-        self.ls2 = LayerScaleWeights(dim, init_values=init_values) if init_values else nn.Identity()
+        self.register_parameter("norm1", _norm(dim, f"{prefix}.norm1", norm_eps))
+        self.add_module("attn", AttentionWeights(f"{prefix}.attn", dim, num_heads=num_heads, qk_norm=qk_norm, rope=rope))
+        self.add_module("ls1", LayerScaleWeights(f"{prefix}.ls1", dim) if init_values else None)
+        self.register_parameter("norm2", _norm(dim, f"{prefix}.norm2", norm_eps))
+        self.add_module("mlp", MlpWeights(f"{prefix}.mlp", dim, hidden_features=dim * 4))
+        self.add_module("ls2", LayerScaleWeights(f"{prefix}.ls2", dim) if init_values else None)
 
 
-class DinoVisionTransformerWeights(nn.Module):
+class DinoVisionTransformerWeights(WeightModule):
     """The ViT-L/14 patch encoder from the released VGGT-1B checkpoint."""
 
-    def __init__(self, img_size=518, patch_size=14):
+    def __init__(self, prefix, img_size=518, patch_size=14):
         super().__init__()
         self.patch_size = patch_size
-        self.patch_embed = PatchEmbedWeights(img_size=img_size, patch_size=patch_size, embed_dim=1024)
-        self.cls_token = nn.Parameter(torch.empty(1, 1, 1024))
-        self.pos_embed = nn.Parameter(torch.empty(1, self.patch_embed.num_patches + 1, 1024))
-        self.register_tokens = nn.Parameter(torch.empty(1, 4, 1024))
-        self.blocks = nn.ModuleList([BlockWeights(1024, num_heads=16, norm_layer=partial(nn.LayerNorm, eps=1e-06), init_values=1.0) for _ in range(24)])
-        self.norm = nn.LayerNorm(1024, eps=1e-06)
+        self.add_module("patch_embed", PatchEmbedWeights(f"{prefix}.patch_embed", img_size=img_size, patch_size=patch_size))
+        for name, shape in (("cls_token", (1, 1, 1024)), ("pos_embed", (1, self.patch_embed.num_patches + 1, 1024)), ("register_tokens", (1, 4, 1024))):
+            self.register_parameter(name, _tensor(f"{prefix}.{name}", shape))
+        self.add_module("blocks", WeightModuleList([BlockWeights(f"{prefix}.blocks.{i}", 1024, num_heads=16, norm_eps=1e-6, init_values=1.0) for i in range(24)]))
+        self.register_parameter("norm", _norm(1024, f"{prefix}.norm", eps=1e-6))
 
 
-class AggregatorWeights(nn.Module):
+class AggregatorWeights(WeightModule):
     """Alternate frame and global attention, retaining the four DPT feature levels."""
 
-    def __init__(self, img_size=518, patch_size=14, embed_dim=1024):
+    def __init__(self, prefix="aggregator", img_size=518, patch_size=14, embed_dim=1024):
         super().__init__()
         self.patch_size = patch_size
-        self.patch_embed = DinoVisionTransformerWeights(img_size=img_size, patch_size=patch_size)
+        self.add_module("patch_embed", DinoVisionTransformerWeights(f"{prefix}.patch_embed", img_size=img_size, patch_size=patch_size))
         self.rope = RotaryPositionEmbedding2DWeights(frequency=100)
-        self.position_getter = PositionGetter()
-        self.frame_blocks = nn.ModuleList([BlockWeights(embed_dim, num_heads=16, init_values=0.01, qk_norm=True, rope=self.rope) for _ in range(24)])
-        self.global_blocks = nn.ModuleList([BlockWeights(embed_dim, num_heads=16, init_values=0.01, qk_norm=True, rope=self.rope) for _ in range(24)])
-        self.camera_token = nn.Parameter(torch.empty(1, 2, 1, embed_dim))
-        self.register_token = nn.Parameter(torch.empty(1, 2, 4, embed_dim))
+        for name in ("frame_blocks", "global_blocks"):
+            self.add_module(name, WeightModuleList([BlockWeights(f"{prefix}.{name}.{i}", embed_dim, num_heads=16, init_values=0.01, qk_norm=True, rope=self.rope) for i in range(24)]))
+        for name, shape in (("camera_token", (1, 2, 1, embed_dim)), ("register_token", (1, 2, 4, embed_dim))):
+            self.register_parameter(name, _tensor(f"{prefix}.{name}", shape))
         self.patch_start_idx = 5
         self.cached_layers = {4, 11, 17, 23}
-        for name, values in (("_resnet_mean", [0.485, 0.456, 0.406]), ("_resnet_std", [0.229, 0.224, 0.225])):
-            self.register_buffer(name, torch.tensor(values).view(1, 1, 3, 1, 1), persistent=False)
 
 
-class CameraHeadWeights(nn.Module):
-    """
-    CameraHead predicts camera parameters from token representations using iterative refinement.
+class CameraHeadWeights(WeightModule):
+    """Camera parameters and the weights for iterative pose refinement."""
 
-    It applies a series of transformer blocks (the "trunk") to dedicated camera tokens.
-    """
-
-    def __init__(
-        self,
-        dim_in: int = 2048,
-        trunk_depth: int = 4,
-        pose_encoding_type: str = "absT_quaR_FoV",
-        num_heads: int = 16,
-        mlp_ratio: int = 4,
-        init_values: float = 0.01,
-        trans_act: str = "linear",
-        quat_act: str = "linear",
-        fl_act: str = "relu",
-    ):
+    def __init__(self, prefix="camera_head", dim_in=2048, trunk_depth=4, num_heads=16):
         super().__init__()
-        if pose_encoding_type == "absT_quaR_FoV":
-            self.target_dim = 9
-        else:
-            raise ValueError(f"Unsupported camera encoding type: {pose_encoding_type}")
-        self.trans_act = trans_act
-        self.quat_act = quat_act
-        self.fl_act = fl_act
+        self.target_dim = 9
+        self.trans_act = "linear"
+        self.quat_act = "linear"
+        self.fl_act = "relu"
         self.trunk_depth = trunk_depth
-        self.trunk = nn.Sequential(*[BlockWeights(dim=dim_in, num_heads=num_heads, mlp_ratio=mlp_ratio, init_values=init_values) for _ in range(trunk_depth)])
-        self.token_norm = nn.LayerNorm(dim_in)
-        self.trunk_norm = nn.LayerNorm(dim_in)
-        self.empty_pose_tokens = nn.Parameter(torch.zeros(1, 1, self.target_dim))
-        self.embed_pose = nn.Linear(self.target_dim, dim_in)
-        self.poseLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(dim_in, 3 * dim_in, bias=True))
-        self.adaln_norm = nn.LayerNorm(dim_in, elementwise_affine=False, eps=1e-06)
-        self.pose_branch = MlpWeights(in_features=dim_in, hidden_features=dim_in // 2, out_features=self.target_dim, drop=0)
+        self.add_module("trunk", WeightModuleList([BlockWeights(f"{prefix}.trunk.{i}", dim_in, num_heads=num_heads, init_values=0.01) for i in range(trunk_depth)]))
+        self.register_parameter("token_norm", _norm(dim_in, f"{prefix}.token_norm"))
+        self.register_parameter("trunk_norm", _norm(dim_in, f"{prefix}.trunk_norm"))
+        self.register_parameter("empty_pose_tokens", _tensor(f"{prefix}.empty_pose_tokens", (1, 1, self.target_dim)))
+        self.add_module("embed_pose", _linear(f"{prefix}.embed_pose", self.target_dim, dim_in))
+        self.add_module("poseLN_modulation", _linear(f"{prefix}.poseLN_modulation.1", dim_in, 3 * dim_in))
+        self.register_parameter("adaln_norm", _norm(dim_in, eps=1e-6))
+        self.add_module("pose_branch", MlpWeights(f"{prefix}.pose_branch", dim_in, hidden_features=dim_in // 2, out_features=self.target_dim))
 
 
-class DPTHeadWeights(nn.Module):
-    """
-    DPT  Head for dense prediction tasks.
+class TransposeConvWeights(WeightModule):
+    """Checkpoint tensors for the DPT resize convolution."""
 
-    This implementation follows the architecture described in "Vision Transformers for Dense Prediction"
-    (https://arxiv.org/abs/2103.13413). The DPT head processes features from a vision transformer
-    backbone and produces dense predictions by fusing multi-scale features.
+    def __init__(self, prefix, channels, stride):
+        super().__init__()
+        self.stride = stride
+        self.register_parameter("weight", _tensor(f"{prefix}.weight", (channels, channels, stride, stride)))
+        self.register_parameter("bias", _tensor(f"{prefix}.bias", (channels,)))
 
-    Args:
-        dim_in (int): Input dimension (channels).
-        patch_size (int, optional): Patch size. Default is 14.
-        output_dim (int, optional): Number of output channels. Default is 4.
-        activation (str, optional): Activation type. Default is "inv_log".
-        conf_activation (str, optional): Confidence activation type. Default is "expp1".
-        features (int, optional): Feature channels for intermediate representations. Default is 256.
-        out_channels (List[int], optional): Output channels for each intermediate layer.
-        intermediate_layer_idx (List[int], optional): Indices of layers from aggregated tokens used for DPT.
-        pos_embed (bool, optional): Whether to use positional embedding. Default is True.
-        feature_only (bool, optional): If True, return features only without the last several layers and activation head. Default is False.
-        down_ratio (int, optional): Downscaling factor for the output resolution. Default is 1.
-    """
 
-    def __init__(
-        self,
-        dim_in: int,
-        patch_size: int = 14,
-        output_dim: int = 4,
-        activation: str = "inv_log",
-        conf_activation: str = "expp1",
-        features: int = 256,
-        out_channels: List[int] = [256, 512, 1024, 1024],
-        intermediate_layer_idx: List[int] = [4, 11, 17, 23],
-        pos_embed: bool = True,
-        feature_only: bool = False,
-        down_ratio: int = 1,
-    ) -> None:
-        super(DPTHeadWeights, self).__init__()
+class ResidualConvUnitWeights(WeightModule):
+    def __init__(self, prefix, features=256):
+        super().__init__()
+        self.add_module("conv1", _conv(f"{prefix}.conv1", features, features, 3, padding=1))
+        self.add_module("conv2", _conv(f"{prefix}.conv2", features, features, 3, padding=1))
+        self.activation = nn.ReLU(inplace=True)
+
+
+class FeatureFusionBlockWeights(WeightModule):
+    def __init__(self, prefix, has_residual=True):
+        super().__init__()
+        self.align_corners = True
+        self.has_residual = has_residual
+        self.size = None
+        self.add_module("out_conv", _conv(f"{prefix}.out_conv", 256, 256))
+        if has_residual:
+            self.add_module("resConfUnit1", ResidualConvUnitWeights(f"{prefix}.resConfUnit1"))
+        self.add_module("resConfUnit2", ResidualConvUnitWeights(f"{prefix}.resConfUnit2"))
+
+
+class DPTHeadWeights(WeightModule):
+    """Multi-scale features decoded into dense predictions."""
+
+    def __init__(self, prefix, dim_in=2048, patch_size=14, output_dim=4, activation="inv_log", conf_activation="expp1"):
+        super().__init__()
         self.patch_size = patch_size
         self.activation = activation
         self.conf_activation = conf_activation
-        self.pos_embed = pos_embed
-        self.feature_only = feature_only
-        self.down_ratio = down_ratio
-        self.intermediate_layer_idx = intermediate_layer_idx
-        self.norm = nn.LayerNorm(dim_in)
-        self.projects = nn.ModuleList([nn.Conv2d(in_channels=dim_in, out_channels=oc, kernel_size=1, stride=1, padding=0) for oc in out_channels])
-        self.resize_layers = nn.ModuleList(
-            [
-                nn.ConvTranspose2d(in_channels=out_channels[0], out_channels=out_channels[0], kernel_size=4, stride=4, padding=0),
-                nn.ConvTranspose2d(in_channels=out_channels[1], out_channels=out_channels[1], kernel_size=2, stride=2, padding=0),
-                nn.Identity(),
-                nn.Conv2d(in_channels=out_channels[3], out_channels=out_channels[3], kernel_size=3, stride=2, padding=1),
-            ]
+        self.pos_embed = True
+        self.feature_only = False
+        self.down_ratio = 1
+        self.intermediate_layer_idx = [4, 11, 17, 23]
+        channels = (256, 512, 1024, 1024)
+        self.register_parameter("norm", _norm(dim_in, f"{prefix}.norm"))
+        self.add_module("projects", WeightModuleList([_conv(f"{prefix}.projects.{i}", dim_in, channel) for i, channel in enumerate(channels)]))
+        self.add_module(
+            "resize_layers",
+            WeightModuleList(
+                [
+                    TransposeConvWeights(f"{prefix}.resize_layers.0", channels[0], stride=4),
+                    TransposeConvWeights(f"{prefix}.resize_layers.1", channels[1], stride=2),
+                    None,
+                    _conv(f"{prefix}.resize_layers.3", channels[3], channels[3], 3, stride=2, padding=1),
+                ]
+            ),
         )
-        self.scratch = _make_scratch(out_channels, features, expand=False)
-        self.scratch.refinenet1 = _make_fusion_block(features)
-        self.scratch.refinenet2 = _make_fusion_block(features)
-        self.scratch.refinenet3 = _make_fusion_block(features)
-        self.scratch.refinenet4 = _make_fusion_block(features, has_residual=False)
-        head_features_1 = features
-        head_features_2 = 32
-        if feature_only:
-            self.scratch.output_conv1 = nn.Conv2d(head_features_1, head_features_1, kernel_size=3, stride=1, padding=1)
-        else:
-            self.scratch.output_conv1 = nn.Conv2d(head_features_1, head_features_1 // 2, kernel_size=3, stride=1, padding=1)
-            conv2_in_channels = head_features_1 // 2
-            self.scratch.output_conv2 = nn.Sequential(
-                nn.Conv2d(conv2_in_channels, head_features_2, kernel_size=3, stride=1, padding=1), nn.ReLU(inplace=True), nn.Conv2d(head_features_2, output_dim, kernel_size=1, stride=1, padding=0)
-            )
+        scratch = WeightModule()
+        for i in range(1, 5):
+            scratch.add_module(f"layer{i}_rn", _conv(f"{prefix}.scratch.layer{i}_rn", channels[i - 1], 256, 3, padding=1, bias=False))
+            scratch.add_module(f"refinenet{i}", FeatureFusionBlockWeights(f"{prefix}.scratch.refinenet{i}", has_residual=i != 4))
+        scratch.add_module("output_conv1", _conv(f"{prefix}.scratch.output_conv1", 256, 128, 3, padding=1))
+        scratch.add_module("output_conv2", WeightModuleList([_conv(f"{prefix}.scratch.output_conv2.0", 128, 32, 3, padding=1), _conv(f"{prefix}.scratch.output_conv2.2", 32, output_dim)]))
+        self.add_module("scratch", scratch)
 
 
-def _make_fusion_block(features: int, size: int = None, has_residual: bool = True, groups: int = 1) -> nn.Module:
-    return FeatureFusionBlockWeights(features, nn.ReLU(inplace=True), deconv=False, bn=False, expand=False, align_corners=True, size=size, has_residual=has_residual, groups=groups)
-
-
-def _make_scratch(in_shape: List[int], out_shape: int, groups: int = 1, expand: bool = False) -> nn.Module:
-    scratch = nn.Module()
-    out_shape1 = out_shape
-    out_shape2 = out_shape
-    out_shape3 = out_shape
-    if len(in_shape) >= 4:
-        out_shape4 = out_shape
-    if expand:
-        out_shape1 = out_shape
-        out_shape2 = out_shape * 2
-        out_shape3 = out_shape * 4
-        if len(in_shape) >= 4:
-            out_shape4 = out_shape * 8
-    scratch.layer1_rn = nn.Conv2d(in_shape[0], out_shape1, kernel_size=3, stride=1, padding=1, bias=False, groups=groups)
-    scratch.layer2_rn = nn.Conv2d(in_shape[1], out_shape2, kernel_size=3, stride=1, padding=1, bias=False, groups=groups)
-    scratch.layer3_rn = nn.Conv2d(in_shape[2], out_shape3, kernel_size=3, stride=1, padding=1, bias=False, groups=groups)
-    if len(in_shape) >= 4:
-        scratch.layer4_rn = nn.Conv2d(in_shape[3], out_shape4, kernel_size=3, stride=1, padding=1, bias=False, groups=groups)
-    return scratch
-
-
-class ResidualConvUnitWeights(nn.Module):
-    """Residual convolution module."""
-
-    def __init__(self, features, activation, bn, groups=1):
-        """Init."""
-        super().__init__()
-        self.bn = bn
-        self.groups = groups
-        self.conv1 = nn.Conv2d(features, features, kernel_size=3, stride=1, padding=1, bias=True, groups=self.groups)
-        self.conv2 = nn.Conv2d(features, features, kernel_size=3, stride=1, padding=1, bias=True, groups=self.groups)
-        self.norm1 = None
-        self.norm2 = None
-        self.activation = activation
-        self.skip_add = nn.quantized.FloatFunctional()
-
-
-class FeatureFusionBlockWeights(nn.Module):
-    """Feature fusion block."""
-
-    def __init__(self, features, activation, deconv=False, bn=False, expand=False, align_corners=True, size=None, has_residual=True, groups=1):
-        """Init."""
-        super(FeatureFusionBlockWeights, self).__init__()
-        self.deconv = deconv
-        self.align_corners = align_corners
-        self.groups = groups
-        self.expand = expand
-        out_features = features
-        if self.expand:
-            out_features = features // 2
-        self.out_conv = nn.Conv2d(features, out_features, kernel_size=1, stride=1, padding=0, bias=True, groups=self.groups)
-        if has_residual:
-            self.resConfUnit1 = ResidualConvUnitWeights(features, activation, bn, groups=self.groups)
-        self.has_residual = has_residual
-        self.resConfUnit2 = ResidualConvUnitWeights(features, activation, bn, groups=self.groups)
-        self.skip_add = nn.quantized.FloatFunctional()
-        self.size = size
-
-
-class VGGTWeights(nn.Module):
-    """Checkpoint layout for VGGT-1B camera, depth and point-map weights."""
+class VGGTWeights(WeightModule):
+    """Registered operators and checkpoint tensors for VGGT-1B."""
 
     def __init__(self, img_size=518, patch_size=14, embed_dim=1024):
         super().__init__()
-        self.aggregator = AggregatorWeights(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim)
-        self.camera_head = CameraHeadWeights(dim_in=2 * embed_dim)
-        self.point_head = DPTHeadWeights(dim_in=2 * embed_dim, output_dim=4, activation="inv_log", conf_activation="expp1")
-        self.depth_head = DPTHeadWeights(dim_in=2 * embed_dim, output_dim=2, activation="exp", conf_activation="expp1")
+        self.add_module("aggregator", AggregatorWeights(img_size=img_size, patch_size=patch_size, embed_dim=embed_dim))
+        self.add_module("camera_head", CameraHeadWeights(dim_in=2 * embed_dim))
+        self.add_module("point_head", DPTHeadWeights("point_head", dim_in=2 * embed_dim, activation="inv_log"))
+        self.add_module("depth_head", DPTHeadWeights("depth_head", dim_in=2 * embed_dim, output_dim=2, activation="exp"))
+
+    def load(self, weight_dict):
+        expected = {}
+        for _, op in self.named_weight_leaves():
+            for attr in ("weight_name", "bias_name", "tensor_name"):
+                name = getattr(op, attr, None)
+                if name is not None:
+                    expected[name] = getattr(op, attr.replace("_name", "_shape"))
+        missing, unexpected = expected.keys() - weight_dict.keys(), weight_dict.keys() - expected.keys()
+        if missing or unexpected:
+            raise ValueError(f"VGGT checkpoint keys differ: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
+        for name, shape in expected.items():
+            if tuple(weight_dict[name].shape) != shape:
+                raise ValueError(f"VGGT checkpoint shape differs for {name}: expected {shape}, got {tuple(weight_dict[name].shape)}")
+        super().load(weight_dict)
