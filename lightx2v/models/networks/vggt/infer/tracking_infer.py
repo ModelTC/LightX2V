@@ -144,18 +144,7 @@ def compute_corr_level(fmap1, fmap2s, C):
 
 class VGGTTrackingInfer:
     def _tracking_attention(self, weights, query, context=None, mask=None):
-        projection = weights.in_proj_weight.tensor
-        bias = weights.in_proj_bias.tensor
-        out_weight, out_bias = (weights.out_proj.weight.t(), weights.out_proj.bias)
-        if context is None and torch.backends.mha.get_fastpath_enabled() and (not torch.is_autocast_enabled()) and (query.dtype == projection.dtype):
-            return torch._native_multi_head_attention(query, query, query, 384, 8, projection, bias, out_weight, out_bias, mask, True, True, None)[0]
-        if context is None:
-            q = k = v = query.transpose(1, 0)
-        else:
-            q, k = (query.transpose(1, 0), context.transpose(1, 0))
-            v = k
-        output, _ = F.multi_head_attention_forward(q, k, v, 384, 8, projection, bias, None, None, False, 0.0, out_weight, out_bias, training=False, attn_mask=mask)
-        return output.transpose(1, 0)
+        return weights.attention.apply(query, weights.in_proj_weight.tensor, weights.in_proj_bias.tensor, weights.out_proj.weight.t(), weights.out_proj.bias, context=context, attn_mask=mask)
 
     def infer_tracking_block(self, weights, x):
         x = weights.norm1.apply(x)

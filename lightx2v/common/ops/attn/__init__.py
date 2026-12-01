@@ -20,6 +20,7 @@ from .sparse_mask_generator import NbhdMaskGenerator, SlaMaskGenerator, SpargeMa
 from .sparse_operator import FlashinferOperator, FlexBlockOperator, MagiOperator, SlaTritonOperator, SparseFlashAttentionV4Operator, SparseSageAttentionV2Operator, SparseSageAttentionV3Operator
 from .svg2_attn import Svg2AttnWeight
 from .svg_attn import SvgAttnWeight
+from .torch_mha import TorchMHAWeight
 from .torch_sdpa import TorchSDPAWeight
 from .torch_sdpa_mps import TorchSDPAMPSWeight
 from .ulysses_attn import UlyssesAttnWeight

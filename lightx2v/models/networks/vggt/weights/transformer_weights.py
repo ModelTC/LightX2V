@@ -217,6 +217,7 @@ class TrackingAttentionWeights(WeightModule):
         self.register_parameter("in_proj_weight", _tensor(f"{prefix}.in_proj_weight", (1152, 384)))
         self.register_parameter("in_proj_bias", _tensor(f"{prefix}.in_proj_bias", (1152,)))
         self.add_module("out_proj", _linear(f"{prefix}.out_proj", 384, 384, backend="torch-linear-autocast"))
+        self.add_module("attention", ATTN_WEIGHT_REGISTER["torch_mha"](embed_dim=384, num_heads=8))
 
 
 class TrackingBlockWeights(WeightModule):
