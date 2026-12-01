@@ -45,4 +45,4 @@ COPY LightX2V-pr-1675/lightx2v/ ./lightx2v/
 COPY LightX2V-pr-1675/configs/ ./configs/
 COPY LightX2V-pr-1675/scripts/ ./scripts/
 COPY LightX2V-pr-1675/assets/ ./assets/
-CMD ["bash", "scripts/platform/ascend_npu/run_vggt.sh"]
+CMD ["bash", "scripts/platforms/ascend_npu/run_vggt.sh"]

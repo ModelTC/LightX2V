@@ -1,17 +1,15 @@
-# MetaX C500, linux/amd64. This Dockerfile does not require local source files.
-# From this PR snapshot directory:
-#   mkdir -p /tmp/lightx2v-empty-context
-#   docker build -f dockerfiles/platforms/Dockerfile_metax_vggt -t lightx2v-vggt-metax /tmp/lightx2v-empty-context
+# MetaX C500, linux/amd64. Build from the complete checkout of this PR:
+#   docker build -f dockerfiles/platforms/Dockerfile_metax_vggt -t lightx2v-vggt-metax .
 # Optional: --build-arg PYPI_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
-# Build downloads public Ubuntu, MetaX SDK/PyTorch, cu-bridge and PR 1675 (d5b31a8a3955e1c6eda8ce15225e875feda9f5ba).
+# Build downloads public Ubuntu, MetaX SDK/PyTorch and cu-bridge; application sources come from the build context.
 # Host prerequisites: compatible C500 driver, /dev/mxcd, /dev/dri, and model weights.
-# Prepare weights: https://github.com/ModelTC/LightX2V/blob/d5b31a8a3955e1c6eda8ce15225e875feda9f5ba/scripts/vggt/README.md
+# Prepare weights as described in scripts/vggt/README.md.
 # Run (replace host paths; the weights remain outside the image):
 #   docker run --rm --ipc=host --device /dev/mxcd --device /dev/dri \
 #     -v /path/to/vggt-weights:/weights:ro -v /path/to/output:/results \
 #     -e MODEL_PATH=/weights -e SAVE_RESULT_PATH=/results/reconstruction.npz \
 #     -e CUDA_VISIBLE_DEVICES=0 -e MACA_VISIBLE_DEVICES=0 lightx2v-vggt-metax
-# Runtime PR source, MetaX launcher and config are generated and verified during build.
+# The image uses the model code, launcher and configuration from the same checkout.
 ARG OS_BASE=ubuntu:22.04@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11
 FROM ${OS_BASE} AS metax_sdk
 ENV DEBIAN_FRONTEND=noninteractive
@@ -47,13 +45,15 @@ COPY --from=bridge /lib/x86_64-linux-gnu/libelf-0.186.so /lib/x86_64-linux-gnu/l
 COPY --from=bridge /usr/lib/x86_64-linux-gnu/libpng16.so.16* /usr/lib/x86_64-linux-gnu/
 COPY --from=bridge /usr/lib/x86_64-linux-gnu/libjpeg.so.8* /usr/lib/x86_64-linux-gnu/
 RUN ln -s libelf-0.186.so /lib/x86_64-linux-gnu/libelf.so.1
-RUN curl -fL https://github.com/ModelTC/LightX2V/archive/d5b31a8a3955e1c6eda8ce15225e875feda9f5ba.tar.gz -o /tmp/source.tar.gz \
-    && echo '603332cfc04801c940ebeb1814f1dd9ee2b54092c1977515d4a20d9f61a83d1c  /tmp/source.tar.gz' | sha256sum -c - \
-    && tar -xzf /tmp/source.tar.gz --strip-components=1 -C /workspace/LightX2V \
-    && rm /tmp/source.tar.gz
-RUN python -c 'from pathlib import Path; import shutil; a=Path('"'"'scripts/platform/metax/run_vggt.sh'"'"'); b=Path('"'"'configs/platform/metax/vggt_recon_bf16.json'"'"'); a.parent.mkdir(parents=True,exist_ok=True); b.parent.mkdir(parents=True,exist_ok=True); s=Path('"'"'scripts/platform/mlu/run_vggt.sh'"'"').read_text().replace("configs/platform/mlu/","configs/platform/metax/").replace("scripts/platform/mlu/","scripts/platform/metax/"); old='"'"'export PLATFORM=cambricon_mlu\nexport MLU_VISIBLE_DEVICES="${MLU_VISIBLE_DEVICES:-0}"\nexport NEUWARE_HOME="${NEUWARE_HOME:-/usr/local/neuware}"\nexport LD_LIBRARY_PATH="${NEUWARE_HOME}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"\nexport PYTORCH_MLU_ALLOC_CONF="${PYTORCH_MLU_ALLOC_CONF:-expandable_segments:True}"'"'"'; new='"'"'export PLATFORM=metax_cuda\nexport CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"\nexport MACA_VISIBLE_DEVICES="${MACA_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES}}"\nexport MACA_PATH="${MACA_PATH:-/opt/maca}"\nexport LD_LIBRARY_PATH="/opt/mxdriver/lib:${MACA_PATH}/lib:${MACA_PATH}/mxgpu_llvm/lib:${MACA_PATH}/ompi/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"\nexport PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"'"'"'; assert old in s; a.write_text(s.replace(old,new)); a.chmod(0o755); shutil.copyfile('"'"'configs/platform/mlu/vggt_recon_bf16.json'"'"',b)' && echo '7cc08655b34f0b015cfe88c5cd80f65cdb92717a12899586334df73ccae7d601  scripts/platform/metax/run_vggt.sh' | sha256sum -c - && echo '6a1bb2ce670c63b8a36360115dc1837f9226fae91eb6aabcec59afe427c95769  configs/platform/metax/vggt_recon_bf16.json' | sha256sum -c -
+# Use the current checkout, including its platform launchers and configs.
+COPY lightx2v lightx2v
+COPY lightx2v_platform lightx2v_platform
+COPY lightx2v_kernel lightx2v_kernel
+COPY configs configs
+COPY scripts scripts
+COPY assets assets
 # Required for MetaX SDPA to select fused attention instead of math+bmm.
 RUN python -m pip install --no-cache-dir --no-deps --index-url https://repos.metax-tech.com/r/maca-pypi/simple \
     "flash-attn==2.6.3+metax3.5.3.9torch2.8"
 
-CMD ["bash", "scripts/platform/metax/run_vggt.sh"]
+CMD ["bash", "scripts/platforms/metax/run_vggt.sh"]
