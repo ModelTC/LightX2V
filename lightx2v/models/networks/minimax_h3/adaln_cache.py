@@ -116,7 +116,9 @@ def resolve_adaln_cache(config) -> tuple[Path, dict]:
     else:
         spec = _video_cache_spec(config, plan)
     name = plan.cache_name
-    if config["model_cls"] == "minimax_h3":
+    # Editing uses the same modulation as H3 for matching weights, LoRAs and timesteps.
+    cache_model = "minimax_h3" if config["model_cls"] == "minimax_h3_edit" else config["model_cls"]
+    if cache_model == "minimax_h3":
         spec["checkpoint"] = [_file_identity(path) for path in checkpoint_files(config["dit_original_ckpt"])]
         spec["lora_configs"] = _modulation_loras(config)
         if spec["lora_configs"]:
@@ -130,7 +132,7 @@ def resolve_adaln_cache(config) -> tuple[Path, dict]:
                 spec["lora_merge_device"] = config.get("lora_merge_device", AI_DEVICE)
         fingerprint = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
         name += f"_{fingerprint}"
-    cache_path = _cache_root(config) / config["model_cls"] / name
+    cache_path = _cache_root(config) / cache_model / name
     return cache_path, spec
 
 

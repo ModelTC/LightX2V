@@ -20,13 +20,13 @@ Set `--model-variant` at startup: `fl2av` supports the first four tasks in the t
 
 ## Video editing
 
-Use `--model_cls minimax_h3` for all three editing modes. The inference JSON selects `edit_mode` at startup. Omit the field for ordinary H3 generation. Each preset merges its editing LoRA and a LightX2V accelerator into the BF16 transformer at strength 1.0. All four use eight Euler steps with video and audio flow shifts of 12 and 3. [Editing configs](../../configs/minimax_h3/editing)
+Use `--model_cls minimax_h3_edit` for editing and select the required `edit_mode` in the inference JSON. For ordinary generation, use `--model_cls minimax_h3`. Each preset merges its editing LoRA and a LightX2V accelerator into the BF16 transformer at strength 1.0. All four use eight Euler steps with video and audio flow shifts of 12 and 3. [Editing configs](../../configs/minimax_h3/editing)
 
 | `edit_mode` | JSON preset | Request task | Inputs and output |
 | --- | --- | --- | --- |
 | `remake` | `remake_swap.json` or `remake_edit.json` | `i2av` or `fl2av` | Supply an edited first frame and a prompt. The swap adapter changes the character, and the edit adapter changes the scene or object. Add an edited last frame to control the ending. Both use FL2V Turbo v1.2. |
-| `head_swap` | `head_swap.json` | `ref2av` | Supply the driving video and a portrait of the replacement head. The output retains the driving clip's soundtrack for the rendered duration. Uses Ref2V Turbo Fusion v1.0. |
-| `person_removal` | `person_removal.json` | `ref2av` | Supply a 24 fps guide with the person covered in solid green and a clean first frame. The output reconstructs the masked area and has a silent audio track. Uses Ref2V Turbo Fusion v1.0. |
+| `swap` | `head_swap.json` | `ref2av` | Supply the driving video and a portrait of the replacement head. The output retains the driving clip's soundtrack for the rendered duration. Uses Ref2V Turbo Fusion v1.0. |
+| `removal` | `person_removal.json` | `ref2av` | Supply a 24 fps guide with the person covered in solid green and a clean first frame. The output reconstructs the masked area and has a silent audio track. Uses Ref2V Turbo Fusion v1.0. |
 
 For person removal, the guide and clean first frame must have the same dimensions, both divisible by 32. The runner processes longer guides in overlapping 22-frame windows and trims the result to the input length. Set `--num_frames` to limit the output length.
 
@@ -73,7 +73,7 @@ source "${lightx2v_path}/scripts/base/base.sh"
 export CUDA_VISIBLE_DEVICES=0
 export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
 python -m lightx2v.server \
-  --model_cls minimax_h3 \
+  --model_cls minimax_h3_edit \
   --model-variant ref2av \
   --model_path "${model_path}" \
   --config_json "${lightx2v_path}/configs/minimax_h3/editing/head_swap.json" \
@@ -109,6 +109,7 @@ The AdaLN cache stores reusable computation results to avoid repeating work duri
    | `lightx2v_path`, `model_path` | Use the same repository and model paths as inference. |
    | `CUDA_VISIBLE_DEVICES` | Select a GPU, e.g. `0`; cache generation only needs one GPU. |
    | `--config_json` | Use the inference JSON. |
+   | `--model_cls` | Use the inference model class (`minimax_h3` or `minimax_h3_edit`). |
    | `--model-variant` | Use `fl2av` for `t2av`, `i2av`, `l2av`, and `fl2av`; use `ref2av` for reference generation. |
 
 3. **Generate the cache.** Run from the repository root:

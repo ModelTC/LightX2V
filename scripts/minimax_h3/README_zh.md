@@ -20,13 +20,13 @@
 
 ## 视频编辑
 
-三种编辑模式统一使用 `--model_cls minimax_h3`。启动时由推理 JSON 中的 `edit_mode` 选择模式，普通 H3 生成可省略该字段。每份配置将编辑 LoRA 和 LightX2V 加速 LoRA 合并到 BF16 Transformer，强度均为 1.0，使用 Euler 采样 8 步，视频和音频的 flow shift 分别为 12 和 3。[编辑配置](../../configs/minimax_h3/editing)
+视频编辑使用 `--model_cls minimax_h3_edit`，在推理 JSON 中用必填字段 `edit_mode` 选择模式。普通生成使用 `--model_cls minimax_h3`。每份配置将编辑 LoRA 和 LightX2V 加速 LoRA 合并到 BF16 Transformer，强度均为 1.0，使用 Euler 采样 8 步，视频和音频的 flow shift 分别为 12 和 3。[编辑配置](../../configs/minimax_h3/editing)
 
 | `edit_mode` | JSON 配置 | 请求任务 | 输入与输出 |
 | --- | --- | --- | --- |
 | `remake` | `remake_swap.json` 或 `remake_edit.json` | `i2av` 或 `fl2av` | 输入改好的首帧和提示词，可提供尾帧控制结尾。角色替换用 swap LoRA，场景或物体编辑用 edit LoRA，两者都搭配 FL2V Turbo v1.2。 |
-| `head_swap` | `head_swap.json` | `ref2av` | 输入驱动视频和目标人像，替换头部，保留对应时长的驱动视频原声。使用 Ref2V Turbo Fusion v1.0。 |
-| `person_removal` | `person_removal.json` | `ref2av` | 输入用纯绿色遮住待移除人物的 24 fps 视频，以及一张已去人、补好背景的干净首帧。输出补全遮挡区域，音轨静音。使用 Ref2V Turbo Fusion v1.0。 |
+| `swap` | `head_swap.json` | `ref2av` | 输入驱动视频和目标人像，替换头部，保留对应时长的驱动视频原声。使用 Ref2V Turbo Fusion v1.0。 |
+| `removal` | `person_removal.json` | `ref2av` | 输入用纯绿色遮住待移除人物的 24 fps 视频，以及一张已去人、补好背景的干净首帧。输出补全遮挡区域，音轨静音。使用 Ref2V Turbo Fusion v1.0。 |
 
 人物移除要求引导视频与干净首帧尺寸一致，宽、高均为 32 的倍数。长视频按 22 帧的重叠窗口处理，拼接后还原输入时长，也可用 `--num_frames` 限制长度。
 
@@ -73,7 +73,7 @@ source "${lightx2v_path}/scripts/base/base.sh"
 export CUDA_VISIBLE_DEVICES=0
 export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
 python -m lightx2v.server \
-  --model_cls minimax_h3 \
+  --model_cls minimax_h3_edit \
   --model-variant ref2av \
   --model_path "${model_path}" \
   --config_json "${lightx2v_path}/configs/minimax_h3/editing/head_swap.json" \
@@ -109,6 +109,7 @@ AdaLN 缓存会预先保存推理中可复用的计算结果，减少重复计�
    | `lightx2v_path`、`model_path` | 与推理脚本使用相同的仓库路径和模型路径。 |
    | `CUDA_VISIBLE_DEVICES` | 选择用于生成缓存的 GPU，例如 `0`；生成缓存只需单卡。 |
    | `--config_json` | 指向推理使用的 JSON。 |
+   | `--model_cls` | 与推理一致，使用 `minimax_h3` 或 `minimax_h3_edit`。 |
    | `--model-variant` | `t2av`、`i2av`、`l2av`、`fl2av` 均填 `fl2av`；参考任务填 `ref2av`。 |
 
 3. **生成缓存。** 在仓库根目录运行：

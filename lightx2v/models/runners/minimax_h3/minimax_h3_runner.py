@@ -14,7 +14,6 @@ from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import 
 from lightx2v.models.networks.minimax_h3.lora import MiniMaxH3LoraAdapter
 from lightx2v.models.networks.minimax_h3.model import MiniMaxH3Model
 from lightx2v.models.networks.minimax_h3.packing import (
-    FPS,
     TEXT_TAG,
     align_num_frames,
     audio_latent_num_frames,
@@ -41,8 +40,6 @@ from lightx2v.models.networks.minimax_h3.packing_ref2av import (
     trim_reference_num_frames,
 )
 from lightx2v.models.runners.default_runner import DefaultRunner
-from lightx2v.models.runners.minimax_h3.editing.head_swap import H3HeadSwapMixin
-from lightx2v.models.runners.minimax_h3.editing.removal import H3PersonRemovalMixin
 from lightx2v.models.schedulers.minimax_h3 import MiniMaxH3Scheduler
 from lightx2v.models.schedulers.minimax_h3.resampling import validate_draft_steps, validate_resample_start_step
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
@@ -85,6 +82,7 @@ def build_minimax_h3_model_with_lora(config, model_kwargs, lora_configs):
     return model
 
 
+@RUNNER_REGISTER("minimax_h3")
 class MiniMaxH3Runner(DefaultRunner):
     """Native MiniMax-H3 audio-video runner.
 
@@ -125,7 +123,7 @@ class MiniMaxH3Runner(DefaultRunner):
             logger.info("MiniMax-H3 pre/post weights will remain on the accelerator across requests")
 
     def get_warmup_feature_caching_modes(self):
-        if self.config["model_cls"] == "minimax_h3" and not self.config.get("edit_mode"):
+        if self.config["model_cls"] == "minimax_h3":
             return ("NoCaching", "DPCache")
         return super().get_warmup_feature_caching_modes()
 
@@ -792,10 +790,13 @@ class MiniMaxH3Runner(DefaultRunner):
                 with suppress(Exception):
                     self._offload_transformer()
 
+    def _generate_video_audio(self):
+        return self.run_denoising_window()
+
     @ProfilingContext4DebugL2("Run DiT")
     def run_main(self):
         try:
-            self.gen_video, self.gen_audio = self.run_denoising_window()
+            self.gen_video, self.gen_audio = self._generate_video_audio()
             return self.process_images_after_vae_decoder()
         finally:
             try:
@@ -807,55 +808,3 @@ class MiniMaxH3Runner(DefaultRunner):
                 # the runner should not retain another request-sized result.
                 self.gen_video = None
                 self.gen_audio = None
-
-
-class MiniMaxH3RemakeRunner(MiniMaxH3Runner):
-    """Apply the Viggle adapter with H3's native first/last-frame conditioning."""
-
-    supported_lora_modes = ("merge",)
-
-    def _run_input_encoder_local_h3(self):
-        inputs = super()._run_input_encoder_local_h3()
-        request = self.input_info
-        path = request.audio_path or request.video_path
-        if not path:
-            return inputs
-
-        duration = self.request_num_frames / FPS
-        rate = self.audio_vae.sampling_rate
-        samples = round(duration * rate)
-        soundtrack = decode_reference_audio(path, max_duration=duration, optional_stream=not request.audio_path)
-        if soundtrack is None:
-            waveform = torch.zeros(2, samples)
-        else:
-            waveform = prepare_reference_waveform(*soundtrack, rate, duration)
-            waveform = torch.nn.functional.pad(waveform[:, :samples], (0, max(0, samples - waveform.shape[-1])))
-        inputs["soundtrack"] = waveform.unsqueeze(0)
-        latent_samples = audio_latent_num_frames(self.request_num_frames) * self.audio_vae.hop_length
-        aligned = torch.nn.functional.pad(waveform, (0, latent_samples - samples))
-        inputs["target_audio_latents"] = self.audio_vae.encode(aligned)
-        return inputs
-
-    def decode_output_audio(self, audio_rows):
-        if "soundtrack" in self.inputs:
-            return self.inputs["soundtrack"]
-        return super().decode_output_audio(audio_rows)
-
-
-class MiniMaxH3HeadSwapRunner(H3HeadSwapMixin, MiniMaxH3Runner):
-    """Replace a head using an identity portrait and a time-aligned Ref2AV video guide."""
-
-
-class MiniMaxH3PersonRemovalRunner(H3PersonRemovalMixin, MiniMaxH3Runner):
-    """Remove a masked person using a clean frame and a Ref2AV video guide."""
-
-
-@RUNNER_REGISTER("minimax_h3")
-def build_minimax_h3_runner(config):
-    runners = {
-        None: MiniMaxH3Runner,
-        "remake": MiniMaxH3RemakeRunner,
-        "head_swap": MiniMaxH3HeadSwapRunner,
-        "person_removal": MiniMaxH3PersonRemovalRunner,
-    }
-    return runners[config.get("edit_mode")](config)

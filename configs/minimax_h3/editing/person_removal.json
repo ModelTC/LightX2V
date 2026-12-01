@@ -1,6 +1,6 @@
 {
   "model_variant": "ref2av",
-  "edit_mode": "person_removal",
+  "edit_mode": "removal",
   "lora_mode": "merge",
   "infer_steps": 8,
   "scheduler_type": "euler",

@@ -1,6 +1,6 @@
 {
   "model_variant": "ref2av",
-  "edit_mode": "head_swap",
+  "edit_mode": "swap",
   "lora_mode": "merge",
   "infer_steps": 8,
   "scheduler_type": "euler",

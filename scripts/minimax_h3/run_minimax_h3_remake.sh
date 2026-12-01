@@ -2,7 +2,7 @@
 
 # AdaLN cache setup:
 # If the inference JSON config enables "use_adaln_cache": true, generate the cache before inference:
-# 1. Set lightx2v_path, model_path, --config_json, and --model-variant in
+# 1. Set --model_cls minimax_h3_edit, lightx2v_path, model_path, --config_json and --model-variant in
 #    tools/cache_minimax_h3_adaln/run_cache_minimax_h3_adaln.sh.
 # 2. Use --model-variant fl2av for t2av/i2av/l2av/fl2av,
 #    or --model-variant ref2av for ref2av.
@@ -26,7 +26,7 @@ export SENSITIVE_LAYER_DTYPE=BF16
 # change --task to fl2av and add --last_frame_path "/path/to/edited_last_frame.png".
 # To reuse a soundtrack, add --video_path "/path/to/source.mp4" or --audio_path "/path/to/soundtrack.wav".
 python -m lightx2v.infer \
-  --model_cls minimax_h3 \
+  --model_cls minimax_h3_edit \
   --model-variant fl2av \
   --task i2av \
   --model_path "${model_path}" \
