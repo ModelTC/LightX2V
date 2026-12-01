@@ -3,7 +3,7 @@
 # ViT layer portions retain the Apache-2.0 licensing of the source implementation.
 
 import math
-from typing import Dict, List, Tuple, Union
+from typing import Dict, List, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -189,10 +189,7 @@ class VGGTTransformerInfer(BaseTransformerInfer):
         assert H % patch_H == 0, f"Input image height {H} is not a multiple of patch height {patch_H}"
         assert W % patch_W == 0, f"Input image width {W} is not a multiple of patch width: {patch_W}"
         x = weights.proj.apply(x)
-        (H, W) = (x.size(2), x.size(3))
         x = x.flatten(2).transpose(1, 2)
-        if not weights.flatten_embedding:
-            x = x.reshape(-1, H, W, weights.embed_dim)
         return x
 
     def infer_block(self, weights, x, pos=None):
@@ -299,9 +296,7 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             pred_pose_enc_list.append(activated_pose)
         return pred_pose_enc_list
 
-    def infer_dpt(
-        self, weights, aggregated_tokens_list: List[torch.Tensor], images: torch.Tensor, patch_start_idx: int, frames_chunk_size: int = 8
-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    def infer_dpt(self, weights, aggregated_tokens_list: List[torch.Tensor], images: torch.Tensor, patch_start_idx: int, frames_chunk_size: int = 8) -> Tuple[torch.Tensor, torch.Tensor]:
         """Forward pass through the DPT head, supports processing by chunking frames.
         Args:
             aggregated_tokens_list (List[Tensor]): List of token tensors from different transformer layers.
@@ -310,7 +305,7 @@ class VGGTTransformerInfer(BaseTransformerInfer):
                 Used to separate patch tokens from other tokens (e.g., camera or register tokens).
             frames_chunk_size (int, optional): Number of frames to process in each chunk.
                 If None or larger than S, all frames are processed at once. Default: 8."""
-        (B, S, _, H, W) = images.shape
+        S = images.shape[1]
         if frames_chunk_size is None or frames_chunk_size >= S:
             return self._dpt_forward_impl(weights, aggregated_tokens_list, images, patch_start_idx)
         assert frames_chunk_size > 0
@@ -318,21 +313,14 @@ class VGGTTransformerInfer(BaseTransformerInfer):
         all_conf = []
         for frames_start_idx in range(0, S, frames_chunk_size):
             frames_end_idx = min(frames_start_idx + frames_chunk_size, S)
-            if weights.feature_only:
-                chunk_output = self._dpt_forward_impl(weights, aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx)
-                all_preds.append(chunk_output)
-            else:
-                (chunk_preds, chunk_conf) = self._dpt_forward_impl(weights, aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx)
-                all_preds.append(chunk_preds)
-                all_conf.append(chunk_conf)
-        if weights.feature_only:
-            return torch.cat(all_preds, dim=1)
-        else:
-            return (torch.cat(all_preds, dim=1), torch.cat(all_conf, dim=1))
+            (chunk_preds, chunk_conf) = self._dpt_forward_impl(weights, aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx)
+            all_preds.append(chunk_preds)
+            all_conf.append(chunk_conf)
+        return (torch.cat(all_preds, dim=1), torch.cat(all_conf, dim=1))
 
     def _dpt_forward_impl(
         self, weights, aggregated_tokens_list: List[torch.Tensor], images: torch.Tensor, patch_start_idx: int, frames_start_idx: int = None, frames_end_idx: int = None
-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Implementation of the forward pass through the DPT head."""
         if frames_start_idx is not None and frames_end_idx is not None:
             images = images[:, frames_start_idx:frames_end_idx].contiguous()
@@ -348,8 +336,7 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             x = weights.norm.apply(x)
             x = x.permute(0, 2, 1).reshape((x.shape[0], x.shape[-1], patch_h, patch_w))
             x = weights.projects[dpt_idx].apply(x)
-            if weights.pos_embed:
-                x = self._dpt_apply_pos_embed(weights, x, W, H)
+            x = self._dpt_apply_pos_embed(weights, x, W, H)
             resize = weights.resize_layers[dpt_idx]
             if dpt_idx < 2:
                 x = F.conv_transpose2d(x, resize.weight.tensor, resize.bias.tensor, stride=resize.stride)
@@ -358,11 +345,8 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             out.append(x)
             dpt_idx += 1
         out = self._dpt_scratch_forward(weights, out)
-        out = self.image_ops.interpolate(out, (int(patch_h * weights.patch_size / weights.down_ratio), int(patch_w * weights.patch_size / weights.down_ratio)), mode="bilinear", align_corners=True)
-        if weights.pos_embed:
-            out = self._dpt_apply_pos_embed(weights, out, W, H)
-        if weights.feature_only:
-            return out.view(B, S, *out.shape[1:])
+        out = self.image_ops.interpolate(out, (patch_h * weights.patch_size, patch_w * weights.patch_size), mode="bilinear", align_corners=True)
+        out = self._dpt_apply_pos_embed(weights, out, W, H)
         out = weights.scratch.output_conv2[0].apply(out)
         out = F.relu(out, inplace=True)
         out = weights.scratch.output_conv2[1].apply(out)
@@ -409,12 +393,7 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             res = self._residual_conv(weights.resConfUnit1, xs[1])
             output = torch.add(output, res)
         output = self._residual_conv(weights.resConfUnit2, output)
-        if size is None and weights.size is None:
-            modifier = {"scale_factor": 2}
-        elif size is None:
-            modifier = {"size": weights.size}
-        else:
-            modifier = {"size": size}
+        modifier = {"scale_factor": 2} if size is None else {"size": size}
         output = self.image_ops.interpolate(output, **modifier, mode="bilinear", align_corners=weights.align_corners)
         output = weights.out_conv.apply(output)
         return output

@@ -49,8 +49,6 @@ class PatchEmbedWeights(WeightModule):
         super().__init__()
         self.patch_size = (patch_size, patch_size)
         self.num_patches = (img_size // patch_size) ** 2
-        self.embed_dim = embed_dim
-        self.flatten_embedding = True
         self.add_module("proj", _conv(f"{prefix}.proj", 3, embed_dim, patch_size, stride=self.patch_size))
 
 
@@ -167,7 +165,6 @@ class FeatureFusionBlockWeights(WeightModule):
         super().__init__()
         self.align_corners = True
         self.has_residual = has_residual
-        self.size = None
         self.add_module("out_conv", _conv(f"{prefix}.out_conv", 256, 256))
         if has_residual:
             self.add_module("resConfUnit1", ResidualConvUnitWeights(f"{prefix}.resConfUnit1"))
@@ -182,9 +179,6 @@ class DPTHeadWeights(WeightModule):
         self.patch_size = patch_size
         self.activation = activation
         self.conf_activation = conf_activation
-        self.pos_embed = True
-        self.feature_only = False
-        self.down_ratio = 1
         self.intermediate_layer_idx = [4, 11, 17, 23]
         channels = (256, 512, 1024, 1024)
         self.register_parameter("norm", _norm(dim_in, f"{prefix}.norm"))
