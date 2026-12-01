@@ -1,5 +1,0 @@
-{
-    "model_cls": "vggt",
-    "task": "recon",
-    "preprocess_workers": 8
-}

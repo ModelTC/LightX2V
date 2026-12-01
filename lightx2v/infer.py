@@ -8,12 +8,12 @@ from loguru import logger
 from lightx2v.models.runners.runner_factory import RUNNER_MODULES, build_runner
 from lightx2v.utils.envs import *
 from lightx2v.utils.profiler import *
-from lightx2v.utils.set_config import build_cli_inputs, init_parallel, print_config, print_request
+from lightx2v.utils.set_config import add_config_argument, build_cli_inputs, init_parallel, print_config, print_request
 from lightx2v.utils.utils import validate_config_paths
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 
-def build_parser():
+def build_parser(argv=None):
     """Declare CLI options; request values are separated by build_cli_inputs."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=None, help="The seed for random generator")
@@ -57,7 +57,7 @@ def build_parser():
         default=None,
     )
     parser.add_argument("--model_path", type=str, required=True)
-    parser.add_argument("--config_json", type=str, required=True)
+    add_config_argument(parser, argv)
     parser.add_argument("--prompt", type=str, default=None, help="The input prompt for text-to-video generation")
     parser.add_argument("--action_prompts", type=json.loads, default=None, help="MiniMax-H3 causal timed actions as a JSON object or list")
     parser.add_argument("--ref_video_prompt", type=str, default=None, help="Reference/driving-video prompt for Wan-Animate-2.")

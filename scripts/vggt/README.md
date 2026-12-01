@@ -60,14 +60,14 @@ CUDA_VISIBLE_DEVICES=0 MACA_VISIBLE_DEVICES=0 bash scripts/platforms/metax/run_v
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_vggt.sh
 ```
 
-Each launcher selects its platform and configuration:
+Each launcher selects its device backend. VGGT uses defaults defined in code and does not accept a configuration file.
 
-| Platform | Default configuration |
-| --- | --- |
-| NVIDIA | `configs/vggt/vggt_recon_bf16.json` |
-| MLU | `configs/platforms/mlu/vggt_recon_bf16.json` |
-| MetaX | `configs/platforms/metax/vggt_recon_bf16.json` |
-| Ascend | `configs/platforms/ascend_npu/vggt_recon_bf16.json` |
+| Platform | `PLATFORM` | Device visibility |
+| --- | --- | --- |
+| NVIDIA | `cuda` | `CUDA_VISIBLE_DEVICES` |
+| MLU | `cambricon_mlu` | `MLU_VISIBLE_DEVICES` |
+| MetaX | `metax_cuda` | `CUDA_VISIBLE_DEVICES`, `MACA_VISIBLE_DEVICES` |
+| Ascend | `ascend_npu` | `ASCEND_RT_VISIBLE_DEVICES` |
 
 The launchers accept these environment variables:
 
@@ -76,10 +76,9 @@ The launchers accept these environment variables:
 | `MODEL_PATH` | Directory containing `model.pt` |
 | `INPUT_PATH` | Input image or image directory; required |
 | `SAVE_RESULT_PATH` | Output NPZ file or GLB scene |
-| `CONFIG_JSON` | Override the default configuration path |
 | `SEED` | Request seed; defaults to 42 |
 
-The JSON field `preprocess_workers` controls image-loading threads. The input, output, and seed are request parameters passed by the launcher.
+Image loading uses eight worker threads, fixed in the runner. The input, output, and seed are request parameters passed by the launcher.
 
 When `SAVE_RESULT_PATH` is unset, NVIDIA, MLU, and MetaX write `save_results/vggt/reconstruction.npz`; Ascend writes `../outputs/vggt/reconstruction.npz`. These paths are relative to the repository root.
 
@@ -139,7 +138,7 @@ python scripts/vggt/server/post_reconstruction.py \
   --seed 42
 ```
 
-The launcher accepts `MODEL_PATH`, `CONFIG_JSON`, `PLATFORM`, `HOST`, and `PORT`. It defaults to CUDA, host `0.0.0.0`, and port `8000`. For another platform, set `PLATFORM`, its device visibility variable, and the corresponding `CONFIG_JSON` from the table above.
+The launcher accepts `MODEL_PATH`, `PLATFORM`, `HOST`, and `PORT`. It defaults to CUDA, host `0.0.0.0`, and port `8000`. For another platform, set `PLATFORM` and the device visibility variables from the table above.
 
 `input_path` must be accessible to the server. The JSON API also accepts an ordered list of server-local image files. Directory inputs are sorted by filename, as in command-line inference.
 
@@ -161,7 +160,7 @@ Relative output paths are resolved under the server's managed output directory, 
 
 ## Outputs
 
-A `.glb` result contains the filtered colored point cloud and optional camera meshes. A `.npz` result contains the following arrays. `S` is the number of input images; `H` and `W` are the preprocessed dimensions. NPZ follows the official demo: tensors lose the batch dimension, camera keys are singular, and `pose_enc_list` is saved as `None`. The model API itself retains the original `[B,S,...]` tensors and the full camera iteration list.
+A `.glb` result contains the filtered colored point cloud and optional camera meshes. A `.npz` result contains the following arrays. `S` is the number of input images; `H` and `W` are the preprocessed dimensions. NPZ follows the official demo: tensors lose the batch dimension, camera keys are singular, and `pose_enc_list` is saved as `None`. The model API itself retains the original `[B,S,...]` tensors and the full camera iteration list. The default depth GLB branch uses `world_points_from_depth`; `world_points` remains the direct pointmap prediction.
 
 | Field | Shape | Meaning |
 | --- | --- | --- |
@@ -187,8 +186,9 @@ import numpy as np
 with np.load("save_results/vggt/reconstruction.npz") as result:
     depth = result["depth"]
     points = result["world_points"]
+    depth_points = result["world_points_from_depth"]
     cameras = result["extrinsic"]
-    print(depth.shape, points.shape, cameras.shape)
+    print(depth.shape, points.shape, depth_points.shape, cameras.shape)
 ```
 
 The official `pose_enc_list=None` NPZ entry is an object scalar. If reading that entry, use `np.load(path, allow_pickle=True)` only for trusted results. Other numeric arrays can be read without enabling pickle.

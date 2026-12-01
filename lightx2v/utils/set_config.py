@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 from dataclasses import fields
@@ -61,6 +62,14 @@ def get_default_config():
             "use_image_encoder": True,
         }
     )
+
+
+def add_config_argument(parser, argv=None):
+    """Keep deployment JSON arguments on models that use configuration files."""
+    selector = argparse.ArgumentParser(add_help=False)
+    selector.add_argument("--model_cls")
+    if selector.parse_known_args(argv)[0].model_cls != "vggt":
+        parser.add_argument("--config_json", type=str, required=True, help="Path to startup config")
 
 
 def build_startup_config(config_data):

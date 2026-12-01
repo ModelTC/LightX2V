@@ -60,14 +60,14 @@ CUDA_VISIBLE_DEVICES=0 MACA_VISIBLE_DEVICES=0 bash scripts/platforms/metax/run_v
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_vggt.sh
 ```
 
-各启动脚本会选择对应的平台及配置：
+各启动脚本选择对应的设备后端。VGGT 的默认值定义在代码中，不接受配置文件。
 
-| 平台 | 默认配置 |
-| --- | --- |
-| NVIDIA | `configs/vggt/vggt_recon_bf16.json` |
-| MLU | `configs/platforms/mlu/vggt_recon_bf16.json` |
-| MetaX | `configs/platforms/metax/vggt_recon_bf16.json` |
-| Ascend | `configs/platforms/ascend_npu/vggt_recon_bf16.json` |
+| 平台 | `PLATFORM` | 设备可见性变量 |
+| --- | --- | --- |
+| NVIDIA | `cuda` | `CUDA_VISIBLE_DEVICES` |
+| MLU | `cambricon_mlu` | `MLU_VISIBLE_DEVICES` |
+| MetaX | `metax_cuda` | `CUDA_VISIBLE_DEVICES`、`MACA_VISIBLE_DEVICES` |
+| Ascend | `ascend_npu` | `ASCEND_RT_VISIBLE_DEVICES` |
 
 启动脚本支持以下环境变量：
 
@@ -76,10 +76,9 @@ ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_vggt.sh
 | `MODEL_PATH` | 包含 `model.pt` 的权重目录 |
 | `INPUT_PATH` | 输入图片或图片目录，必填 |
 | `SAVE_RESULT_PATH` | 输出 NPZ 文件或 GLB 场景路径 |
-| `CONFIG_JSON` | 覆盖默认配置文件路径 |
 | `SEED` | 本次请求的随机种子，默认 42 |
 
-JSON 中的 `preprocess_workers` 控制图片加载线程数；输入、输出和种子作为本次请求的参数，由启动脚本传入。
+图片加载在 Runner 中固定使用 8 个线程；输入、输出和种子作为本次请求的参数，由启动脚本传入。
 
 未设置 `SAVE_RESULT_PATH` 时，NVIDIA、MLU、MetaX 默认保存到 `save_results/vggt/reconstruction.npz`，Ascend 默认保存到 `../outputs/vggt/reconstruction.npz`。这两个路径均相对仓库根目录。
 
@@ -139,7 +138,7 @@ python scripts/vggt/server/post_reconstruction.py \
   --seed 42
 ```
 
-启动脚本支持 `MODEL_PATH`、`CONFIG_JSON`、`PLATFORM`、`HOST`、`PORT`，默认使用 CUDA，监听 `0.0.0.0:8000`。其他平台设置对应的 `PLATFORM`、设备可见性变量，以及上表中的 `CONFIG_JSON`。
+启动脚本支持 `MODEL_PATH`、`PLATFORM`、`HOST`、`PORT`，默认使用 CUDA，监听 `0.0.0.0:8000`。其他平台按照上表设置 `PLATFORM` 和设备可见性变量。
 
 `input_path` 必须是服务器可访问的路径。JSON 接口也接受按顺序排列的服务器图片文件列表。输入目录时，与命令行推理一样按文件名排序。
 
@@ -161,7 +160,7 @@ curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction
 
 ## 输出结果
 
-`.glb` 产物包含筛选后的彩色点云和可选的相机模型。`.npz` 文件包含以下数组。`S` 表示输入图片数量，`H`、`W` 为预处理后的尺寸。NPZ 按官方 demo 移除批次维度，使用单数相机字段，并将 `pose_enc_list` 保存为 `None`；模型接口本身保留原版 `[B,S,...]` 张量及完整的相机迭代列表。
+`.glb` 产物包含筛选后的彩色点云和可选的相机模型。`.npz` 文件包含以下数组。`S` 表示输入图片数量，`H`、`W` 为预处理后的尺寸。NPZ 按官方 demo 移除批次维度，使用单数相机字段，并将 `pose_enc_list` 保存为 `None`；模型接口本身保留原版 `[B,S,...]` 张量及完整的相机迭代列表。默认深度 GLB 分支使用 `world_points_from_depth`，`world_points` 则保留直接预测的点图。
 
 | 字段 | 形状 | 含义 |
 | --- | --- | --- |
@@ -187,8 +186,9 @@ import numpy as np
 with np.load("save_results/vggt/reconstruction.npz") as result:
     depth = result["depth"]
     points = result["world_points"]
+    depth_points = result["world_points_from_depth"]
     cameras = result["extrinsic"]
-    print(depth.shape, points.shape, cameras.shape)
+    print(depth.shape, points.shape, depth_points.shape, cameras.shape)
 ```
 
 官方 `pose_enc_list=None` 条目是对象标量。读取这一项时，仅对可信的结果文件使用 `np.load(path, allow_pickle=True)`；其他数值数组不需要启用 pickle。

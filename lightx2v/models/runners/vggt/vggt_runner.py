@@ -224,7 +224,7 @@ class VGGTRunner(BaseRunner):
         else:
             path = Path(source)
             paths = sorted((p for p in path.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"})) if path.is_dir() else [path]
-        images, _ = load_images(paths, target_size=518, workers=self.config.get("preprocess_workers", 1), mode=input_info.preprocess_mode)
+        images, _ = load_images(paths, target_size=518, workers=8, mode=input_info.preprocess_mode)
         images = images.to(self.device)
         with torch.autocast(self.device.type, dtype=torch.bfloat16), ProfilingContext4DebugL2("Run VGGT"):
             query_points = torch.as_tensor(input_info.query_points, device=self.device, dtype=torch.float32) if input_info.query_points is not None else None

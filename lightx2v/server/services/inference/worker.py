@@ -47,7 +47,7 @@ class TorchrunInferenceWorker:
 
             config = build_startup_config(
                 {
-                    "config_json": args.config_json,
+                    "config_json": getattr(args, "config_json", None),
                     "model_cls": args.model_cls,
                     "model_variant": args.model_variant,
                     "model_path": args.model_path,
