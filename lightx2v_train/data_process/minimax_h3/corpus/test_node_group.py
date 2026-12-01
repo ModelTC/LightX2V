@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from .node_group import NodeGroup
 
@@ -18,8 +19,15 @@ def participate(root, rank, mode, results):
     try:
         with group.session({"model": rank if mode == "mismatch" else "Omni"}) as sync:
             sync.barrier("started")
-            if mode == "exit" and rank == 1:
+            if mode == f"exit-{rank}":
                 os._exit(12)
+            if mode == "duplicate" and rank == 0:
+                try:
+                    with NodeGroup(options).session({"model": "Omni"}):
+                        raise AssertionError("A second leader entered the active group")
+                except RuntimeError as exc:
+                    if "already active" not in str(exc):
+                        raise
             sync.barrier("work")
             token = sync.directory.name
         results.put((rank, token, ""))
@@ -27,11 +35,17 @@ def participate(root, rank, mode, results):
         results.put((rank, "", str(exc)))
 
 
+def participate_without_shared_flock(*args):
+    # Both hosts can acquire a lock on the same shared file independently.
+    with patch("fcntl.flock", return_value=None):
+        participate(*args)
+
+
 class NodeGroupTest(unittest.TestCase):
-    def run_group(self, root, mode):
+    def run_group(self, root, mode, *, worker=participate):
         context = get_context("spawn")
         results = context.Queue()
-        peers = [context.Process(target=participate, args=(root, rank, mode, results)) for rank in (1, 0)]
+        peers = [context.Process(target=worker, args=(root, rank, mode, results)) for rank in (1, 0)]
         try:
             for peer in peers:
                 peer.start()
@@ -46,6 +60,20 @@ class NodeGroupTest(unittest.TestCase):
                     peer.kill()
                 peer.join()
             results.close()
+
+    def test_both_nodes_finish_when_flock_is_local_to_each_host(self):
+        with TemporaryDirectory() as root:
+            rows = self.run_group(root, "ok", worker=participate_without_shared_flock)
+            self.assertEqual(sorted(rank for rank, _, _ in rows), [0, 1])
+            self.assertEqual([error for _, _, error in rows], ["", ""])
+            self.assertEqual(rows[0][1], rows[1][1])
+
+    def test_duplicate_rank_cannot_replace_the_active_group(self):
+        with TemporaryDirectory() as root:
+            for mode in ("duplicate", "ok"):
+                rows = self.run_group(root, mode, worker=participate_without_shared_flock)
+                self.assertEqual(sorted(rank for rank, _, _ in rows), [0, 1])
+                self.assertEqual([error for _, _, error in rows], ["", ""])
 
     def test_worker_first_then_repeat_with_new_membership(self):
         with TemporaryDirectory() as root:
@@ -62,11 +90,15 @@ class NodeGroupTest(unittest.TestCase):
             self.assertFalse(any(p.is_dir() for p in directory.iterdir()))
 
     def test_ungraceful_exit_does_not_satisfy_next_run(self):
-        with TemporaryDirectory() as root:
-            failed = self.run_group(root, "exit")
-            self.assertEqual(len(failed), 1)
-            self.assertIn("Node 1 exited", failed[0][2])
-            self.assertTrue(all(not error for _, _, error in self.run_group(root, "ok")))
+        for rank in (0, 1):
+            with self.subTest(rank=rank), TemporaryDirectory() as root:
+                failed = self.run_group(root, f"exit-{rank}")
+                self.assertEqual(len(failed), 1)
+                self.assertEqual(failed[0][0], 1 - rank)
+                self.assertIn(f"Node {rank} exited", failed[0][2])
+                recovered = self.run_group(root, "ok")
+                self.assertEqual(sorted(row[0] for row in recovered), [0, 1])
+                self.assertFalse(any(error for _, _, error in recovered))
 
     def test_inconsistent_settings_reach_both_ranks(self):
         with TemporaryDirectory() as root:

@@ -16,7 +16,7 @@ All four scripts use the same `CORPUS_ROOT`. Stage 3 publishes the full record l
 
 ### Download on CPU, then process on two 8-GPU machines
 
-Use the same code revision and absolute corpus path on all three machines. Both GPU workers need read/write access to the shared corpus and read access to each other's output files. The corpus mount must support atomic rename and POSIX file locks across machines. Set these variables in each Bash shell. `HF_HUB_CACHE` and `REWRITER_MODELS` point to shared storage so both GPU nodes can reuse the downloaded weights.
+Use the same code revision and absolute corpus path on all three machines. Both GPU workers need read/write access to the shared corpus. GPU stages coordinate through exclusive file creation, atomic rename and visible heartbeat file updates on that mount. Set these variables in each Bash shell. `HF_HUB_CACHE` and `REWRITER_MODELS` point to shared storage so both GPU nodes can reuse the downloaded weights.
 
 ```bash
 cd /mnt/lm_data_afs/gushiqiao/codes/news/LightX2V
@@ -51,6 +51,8 @@ bash "$STAGES/run_gpu_stages.sh" 0
 ```
 
 On the second machine use the same GPU settings and run `bash "$STAGES/run_gpu_stages.sh" 1`. Start the two commands within 30 minutes of each other. Each node runs stages 2, 3 and 4 in order. Coordination uses the corpus mount. The vLLM endpoints listen on each node's loopback interface.
+
+At startup, look for `Node 0/2 joined preprocess` and `Node 1/2 joined preprocess` in the two stage logs. Each worker refreshes its own lease every five seconds with the default settings. After an abrupt exit, allow up to two minutes for a replacement worker to detect a stale lease. Run one job per corpus root. When upgrading the coordinator, stop the previous job before restarting both nodes with the same corpus root.
 
 Both nodes process different videos. Stage 2 distributes every prepared window across the nodes for captioning. Stage 3 uses the available GPUs for FL2VA, then for Ref2VA. Stage 4 keeps all task variants of a video on one node, so they share the visual evidence. Each model uses one vLLM replica per local GPU, with 4 concurrent Omni jobs or 16 concurrent H3 rewrite jobs per replica by default. Set `OMNI_CONCURRENCY` and `REWRITER_CONCURRENCY` in the two GPU shells to tune these limits. Throughput also depends on CPU decoding, shared storage and the number of pending samples.
 

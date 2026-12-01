@@ -1,9 +1,9 @@
 """Coordinate independent GPU workers using the corpus's shared POSIX filesystem."""
 
 from contextlib import contextmanager
-import fcntl
 import json
 import shutil
+from threading import Event, Thread
 import time
 from uuid import uuid4
 
@@ -56,20 +56,57 @@ class NodeGroup:
         self.directory = None
         self.members = []
         self.poll_seconds = 0.5
+        self.heartbeat_timeout = min(120, self.timeout / 3)
+        self.heartbeat_interval = min(5, self.heartbeat_timeout / 5)
+        self.observations = {}
 
-    def lock_path(self, rank):
-        return self.base / f"node-{rank}.lock"
+    def lease_path(self, rank, generation):
+        return self.base / f"node-{rank}-{generation:012d}.lease"
 
-    def live(self, rank, token):
+    def lease_status(self, rank, generation):
+        """Measure changes in the peer's heartbeat using our own monotonic clock."""
+        path = self.lease_path(rank, generation)
         try:
-            with self.lock_path(rank).open("r+") as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return lock.read() == token
+            heartbeat = path.read_text()
         except FileNotFoundError:
-            pass
-        return False
+            return "expired"
+        if heartbeat == "null" or self.lease_path(rank, generation + 1).exists():
+            return "expired"
+        now = time.monotonic()
+        previous = self.observations.get(path)
+        if previous is None or previous[0] != heartbeat:
+            self.observations[path] = (heartbeat, now, previous is not None)
+        _, last_change, seen_heartbeat = self.observations[path]
+        if now - last_change > self.heartbeat_timeout:
+            return "expired"
+        return "active" if seen_heartbeat else "pending"
+
+    def claim_rank(self):
+        """Claim the next generation exclusively so two restarts cannot take the same rank."""
+        generations = self.base.glob(f"node-{self.rank}-*.lease")
+        generation = max((int(path.stem.rsplit("-", 1)[1]) for path in generations), default=0)
+        while True:
+            if generation:
+                status = self.lease_status(self.rank, generation)
+                if status == "active":
+                    raise RuntimeError(f"Node rank {self.rank} is already active in {self.stage} at {self.base}")
+                if status == "pending":
+                    time.sleep(self.poll_seconds)
+                    continue
+            generation += 1
+            try:
+                self.lease_path(self.rank, generation).touch(exist_ok=False)
+                return generation
+            except FileExistsError:
+                continue
+
+    def heartbeat(self, path, stop):
+        while not stop.wait(self.heartbeat_interval):
+            publish(path, time.monotonic_ns())
+
+    def check_ownership(self):
+        if self.lease_path(self.rank, self.generation + 1).exists():
+            raise RuntimeError(f"Node {self.rank} was replaced in {self.stage}")
 
     def check_failure(self):
         for rank in range(self.size):
@@ -80,20 +117,22 @@ class NodeGroup:
     def join(self, settings):
         deadline = time.monotonic() + self.timeout
         pointer = self.base / "active.json"
+        self.check_ownership()
         if self.rank == 0:
             self.directory = self.base / self.token
             self.directory.mkdir()
-            publish(pointer, {"session": self.token, "nodes": self.size, "settings": settings})
+            publish(pointer, {"session": self.token, "lease": self.generation, "nodes": self.size, "settings": settings})
             print(f"Waiting for {self.size} nodes in {self.stage} at {self.base}", flush=True)
         while True:
+            self.check_ownership()
             active = read_if_present(pointer)
             if self.rank == 0:
                 arrivals = [read_if_present(self.directory / f"join-{i}.json") for i in range(1, self.size)]
-                if all(arrivals):
-                    self.members = [self.token, *arrivals]
+                if all(arrivals) and all(self.lease_status(rank, lease) == "active" for rank, lease in enumerate(arrivals, 1)):
+                    self.members = [self.generation, *arrivals]
                     publish(self.directory / "members.json", self.members)
                     return
-            elif active and self.live(0, active["session"]):
+            elif active and "lease" in active and self.lease_status(0, active["lease"]) == "active":
                 directory = self.base / active["session"]
                 if directory != self.directory:
                     # A fast worker may already be launching the next attempt while
@@ -102,11 +141,11 @@ class NodeGroup:
                         self.directory = directory
                         if active["nodes"] != self.size or active["settings"] != settings:
                             raise ValueError(f"Node {self.rank} settings differ from node 0 for {self.stage}")
-                        publish(directory / f"join-{self.rank}.json", self.token)
+                        publish(directory / f"join-{self.rank}.json", self.generation)
                 if self.directory == directory:
                     self.check_failure()
                     members = read_if_present(directory / "members.json")
-                    if members and members[self.rank] == self.token:
+                    if members and members[self.rank] == self.generation:
                         self.members = members
                         return
             if self.directory is not None:
@@ -122,37 +161,39 @@ class NodeGroup:
     def wait(self, label):
         remaining = set(range(self.size))
         while remaining:
+            self.check_ownership()
             self.check_failure()
             for peer in remaining.copy():
                 marker = self.directory / f"{label}-{peer}.done"
                 if marker.exists():
                     remaining.remove(peer)
-                elif not self.live(peer, self.members[peer]) and not marker.exists():
+                elif self.lease_status(peer, self.members[peer]) == "expired" and not marker.exists():
                     raise RuntimeError(f"Node {peer} exited before {self.stage}/{label}")
             if remaining:
                 time.sleep(self.poll_seconds)
 
     @contextmanager
     def session(self, settings):
-        with self.lock_path(self.rank).open("a+") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError(f"Node rank {self.rank} is already active in {self.stage} at {self.base}") from None
-            lock.seek(0)
-            lock.truncate()
-            lock.write(self.token)
-            lock.flush()
-            try:
-                self.join(settings)
-                print(f"Node {self.rank}/{self.size} joined {self.stage}", flush=True)
-                yield self
-                (self.directory / f"depart-{self.rank}.done").touch()
-                if self.rank == 0:
-                    self.wait("depart")
-                    (self.base / "active.json").unlink()
-                    shutil.rmtree(self.directory)
-            except BaseException as exc:
-                if self.directory is not None and self.directory.is_dir():
-                    publish(self.directory / f"failure-{self.rank}.json", str(exc) or type(exc).__name__)
-                raise
+        self.generation = self.claim_rank()
+        path = self.lease_path(self.rank, self.generation)
+        stop = Event()
+        thread = Thread(target=self.heartbeat, args=(path, stop), daemon=True)
+        thread.start()
+        try:
+            self.join(settings)
+            print(f"Node {self.rank}/{self.size} joined {self.stage}", flush=True)
+            yield self
+            self.check_ownership()
+            (self.directory / f"depart-{self.rank}.done").touch()
+            if self.rank == 0:
+                self.wait("depart")
+                (self.base / "active.json").unlink()
+                shutil.rmtree(self.directory)
+        except BaseException as exc:
+            if self.directory is not None and self.directory.is_dir():
+                publish(self.directory / f"failure-{self.rank}.json", str(exc) or type(exc).__name__)
+            raise
+        finally:
+            stop.set()
+            thread.join()
+            publish(path, None)
