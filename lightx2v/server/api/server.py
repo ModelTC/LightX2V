@@ -123,10 +123,12 @@ class ApiServer:
                 task_manager.fail_task(task_id, "Task cancelled")
                 return
 
-            from ..schema import ImageTaskRequest
+            from ..schema import ImageTaskRequest, ReconstructionTaskRequest
 
             if isinstance(message, ImageTaskRequest):
                 generation_service = services.image_service
+            elif isinstance(message, ReconstructionTaskRequest):
+                generation_service = services.reconstruction_service
             else:
                 generation_service = services.video_service
 

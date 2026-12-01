@@ -1,6 +1,7 @@
+from pathlib import Path
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from ..utils.generate_task_id import generate_task_id
 
@@ -37,7 +38,7 @@ class TalkObject(BaseModel):
     mask: str = Field(..., description="Mask path")
 
 
-class BaseTaskRequest(BaseModel):
+class TaskRequest(BaseModel):
     """HTTP envelope. Only submitted fields become runner overrides.
 
     Schema defaults initialize this envelope; inference defaults come from the
@@ -48,21 +49,35 @@ class BaseTaskRequest(BaseModel):
 
     task_id: str = Field(default_factory=generate_task_id, description="Task ID (auto-generated)")
     task: Optional[str] = Field(None, description="Required for multi-task runners; single-task services use their only supported task")
+    save_result_path: Optional[str] = Field(None, description="Output path; omitted or null skips file saving")
+    seed: Optional[int] = Field(None, description="Non-negative seed; omitted or null defaults to 42")
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+
+class BaseTaskRequest(TaskRequest):
     prompt: str = Field("", description="Generation prompt")
     negative_prompt: Optional[str] = Field("", description="Negative prompt")
     image_path: str = Field("", description="Base64 encoded image or URL")
     last_frame_path: str = Field("", description="Last frame image path (base64, or local path)")
     image_mask_path: str = Field("", description="Mask image path (supports URL, base64, or local path)")
-    save_result_path: Optional[str] = Field(None, description="Output path; omitted or null skips file saving")
     presigned_url: str = Field("", description="Optional presigned URL for uploading final sync result")
-    seed: Optional[int] = Field(None, description="Non-negative seed; omitted or null defaults to 42")
     reuse: bool = Field(False, description="Reuse the previous successful request")
     size: list[int] = Field([], description="Output size in pixels: [height, width]")
     lora_name: Optional[str] = Field(None, description="LoRA filename to load from lora_dir, None to disable LoRA")
     lora_strength: float = Field(1.0, description="LoRA strength")
 
-    def get(self, key, default=None):
-        return getattr(self, key, default)
+
+class ReconstructionTaskRequest(TaskRequest):
+    input_path: str | list[str] = Field(..., min_length=1, description="Server-local image file, image directory, or ordered list of image files")
+
+    @field_validator("save_result_path")
+    @classmethod
+    def validate_npz_path(cls, value):
+        if value and Path(value).suffix not in {"", ".npz"}:
+            raise ValueError("Reconstruction output must use the .npz extension")
+        return value
 
 
 class VideoTaskRequest(BaseTaskRequest):

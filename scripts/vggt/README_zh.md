@@ -83,6 +83,45 @@ JSON 中的 `preprocess_workers` 控制图片加载线程数；输入、输出�
 
 未设置 `SAVE_RESULT_PATH` 时，NVIDIA、MLU、MetaX 默认保存到 `save_results/vggt/reconstruction.npz`，Ascend 默认保存到 `../outputs/vggt/reconstruction.npz`。这两个路径均相对仓库根目录。
 
+## HTTP 服务
+
+服务复用 LightX2V 的任务队列、推理 Worker 和 Runner。环境安装时一并安装仓库声明的服务依赖。
+
+启动服务，然后在另一终端提交请求：
+
+```bash
+MODEL_PATH="$PWD/weights/vggt" CUDA_VISIBLE_DEVICES=0 \
+  bash scripts/vggt/server/start_server.sh
+```
+
+```bash
+python scripts/vggt/server/post_reconstruction.py \
+  --url http://localhost:8000 \
+  --input_path /path/on/server/to/images \
+  --save_result_path vggt/reconstruction.npz \
+  --seed 42
+```
+
+启动脚本支持 `MODEL_PATH`、`CONFIG_JSON`、`PLATFORM`、`HOST`、`PORT`，默认使用 CUDA，监听 `0.0.0.0:8000`。其他平台设置对应的 `PLATFORM`、设备可见性变量，以及上表中的 `CONFIG_JSON`。
+
+`input_path` 必须是服务器可访问的路径。JSON 接口也接受按顺序排列的服务器图片文件列表。输入目录时，与命令行推理一样按文件名排序。
+
+| 方法 | 接口 | 用途 |
+| --- | --- | --- |
+| POST | `/v1/tasks/reconstruction/` | 提交请求，返回任务 ID |
+| GET | `/v1/tasks/{task_id}/status` | 查询任务状态和错误信息 |
+| GET | `/v1/tasks/{task_id}/result` | 下载已完成任务的 NPZ 文件 |
+
+任务状态变为 `completed` 后下载结果：
+
+```bash
+TASK_ID="task-id-returned-by-the-server"
+curl "http://localhost:8000/v1/tasks/${TASK_ID}/status"
+curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
+```
+
+相对输出路径保存在服务管理的输出目录下，默认为 `save_results/server_cache/outputs`。每次请求使用不同的输出路径，可以保留之前的结果。输出文件名使用 `.npz` 后缀；没有后缀时自动补齐。与其他任务接口一致，省略 `save_result_path` 或设为 `null` 时只运行推理，不保存可下载文件。NPZ 字段与命令行推理相同。
+
 ## 输出结果
 
 NPZ 文件包含以下数组。`S` 表示输入图片数量，`H = W = 518`。

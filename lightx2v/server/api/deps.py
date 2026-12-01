@@ -9,6 +9,7 @@ from ..services import (
     DistributedInferenceService,
     FileService,
     ImageGenerationService,
+    ReconstructionGenerationService,
     VideoGenerationService,
 )
 
@@ -21,6 +22,7 @@ class ServiceContainer:
         self.inference_service: Optional[DistributedInferenceService] = None
         self.video_service: Optional[VideoGenerationService] = None
         self.image_service: Optional[ImageGenerationService] = None
+        self.reconstruction_service: Optional[ReconstructionGenerationService] = None
         self.max_queue_size: int = 10
 
     @classmethod
@@ -34,6 +36,7 @@ class ServiceContainer:
         self.inference_service = inference_service
         self.video_service = VideoGenerationService(self.file_service, inference_service)
         self.image_service = ImageGenerationService(self.file_service, inference_service)
+        self.reconstruction_service = ReconstructionGenerationService(self.file_service, inference_service)
         self.max_queue_size = max_queue_size
 
 

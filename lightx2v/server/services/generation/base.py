@@ -139,11 +139,11 @@ class BaseGenerationService(ABC):
                 logger.info(f"Task {message.task_id} cancelled before processing")
                 return None
 
-            if message.image_path:
+            if getattr(message, "image_path", None):
                 task_data["image_path"] = await self._resolve_image_path(message.image_path)
                 logger.info(f"Task {message.task_id} image path: {task_data.get('image_path')}")
 
-            if message.last_frame_path:
+            if getattr(message, "last_frame_path", None):
                 task_data["last_frame_path"] = await self._resolve_image_path(message.last_frame_path)
                 logger.info(f"Task {message.task_id} last frame path: {task_data.get('last_frame_path')}")
 

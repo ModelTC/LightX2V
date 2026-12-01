@@ -83,6 +83,45 @@ The JSON field `preprocess_workers` controls image-loading threads. The input, o
 
 When `SAVE_RESULT_PATH` is unset, NVIDIA, MLU, and MetaX write `save_results/vggt/reconstruction.npz`; Ascend writes `../outputs/vggt/reconstruction.npz`. These paths are relative to the repository root.
 
+## HTTP service
+
+The service reuses LightX2V's task queue, inference worker, and runner. Install the repository's server dependencies as part of environment setup.
+
+Start the server, then submit a request from another terminal:
+
+```bash
+MODEL_PATH="$PWD/weights/vggt" CUDA_VISIBLE_DEVICES=0 \
+  bash scripts/vggt/server/start_server.sh
+```
+
+```bash
+python scripts/vggt/server/post_reconstruction.py \
+  --url http://localhost:8000 \
+  --input_path /path/on/server/to/images \
+  --save_result_path vggt/reconstruction.npz \
+  --seed 42
+```
+
+The launcher accepts `MODEL_PATH`, `CONFIG_JSON`, `PLATFORM`, `HOST`, and `PORT`. It defaults to CUDA, host `0.0.0.0`, and port `8000`. For another platform, set `PLATFORM`, its device visibility variable, and the corresponding `CONFIG_JSON` from the table above.
+
+`input_path` must be accessible to the server. The JSON API also accepts an ordered list of server-local image files. Directory inputs are sorted by filename, as in command-line inference.
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| POST | `/v1/tasks/reconstruction/` | Submit a request and receive a task ID |
+| GET | `/v1/tasks/{task_id}/status` | Query task status and errors |
+| GET | `/v1/tasks/{task_id}/result` | Download the completed NPZ file |
+
+After the task status becomes `completed`, download its result:
+
+```bash
+TASK_ID="task-id-returned-by-the-server"
+curl "http://localhost:8000/v1/tasks/${TASK_ID}/status"
+curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
+```
+
+Relative output paths are resolved under the server's managed output directory, which defaults to `save_results/server_cache/outputs`. Use a different output path for each request to retain previous results. Specify a `.npz` filename or omit the suffix to have it added. As with other task APIs, omitting `save_result_path` or setting it to `null` runs inference without saving a downloadable file. The NPZ fields are the same as in command-line inference.
+
 ## Outputs
 
 The NPZ file contains the following arrays. `S` is the number of input images; `H = W = 518`.

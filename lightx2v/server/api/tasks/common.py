@@ -88,7 +88,6 @@ async def get_task_status(task_id: str):
 @router.get("/{task_id}/result")
 async def get_task_result(task_id: str):
     services = get_services()
-    assert services.video_service is not None, "Video service is not initialized"
     assert services.file_service is not None, "File service is not initialized"
 
     try:
