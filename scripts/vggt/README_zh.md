@@ -105,7 +105,6 @@ SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
 | `--mask_black_bg`、`--mask_white_bg` | 关闭 | 去除图片中的黑色、白色像素 |
 | `--show_cam` / `--no-show_cam` | 开启 | 显示或隐藏相机模型 |
 | `--mask_sky` | 关闭 | 使用原版可选天空分割模型去除天空 |
-| `--skyseg_model_path` | 未设置 | 本地 `skyseg.onnx` 路径，启用 `--mask_sky` 时必填 |
 
 使用天空过滤时，显式准备其可选依赖和权重：
 
@@ -117,7 +116,7 @@ SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
   --mask_sky --skyseg_model_path weights/skyseg/skyseg.onnx
 ```
 
-天空模型使用 CPU 执行，跨请求复用会话；推理过程中不会自动下载权重。NPZ 输出沿用现有推理依赖，GLB 输出额外需要 `trimesh` 和 `matplotlib`。
+`--skyseg_model_path` 是启动参数，在 CPU 上一次性加载天空模型；请求通过 `--mask_sky` 选择是否过滤天空，并复用同一会话。推理过程中不会自动下载权重。NPZ 输出沿用现有推理依赖，GLB 输出额外需要 `trimesh` 和 `matplotlib`。
 
 ## HTTP 服务
 
@@ -157,6 +156,8 @@ curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction
 ```
 
 相对输出路径保存在服务管理的输出目录下，默认为 `save_results/server_cache/outputs`。每次请求使用不同的输出路径，可以保留之前的结果。输出文件名支持 `.npz` 或 `.glb`；没有后缀时自动补齐 `.npz`。与其他任务接口一致，省略 `save_result_path` 或设为 `null` 时只运行推理，不保存可下载文件。NPZ 字段与官方 `demo_gradio.run_model` 返回一致，命令行推理使用相同格式。导出 GLB 时使用 `--save_result_path vggt/scene.glb`；客户端和 JSON 接口也支持上表中的场景导出参数，字段名相同，默认值由服务器端决定。
+
+如需在 HTTP 服务中启用天空过滤，使用 `bash scripts/vggt/server/start_server.sh --skyseg_model_path weights/skyseg/skyseg.onnx` 启动服务，再通过 `--mask_sky` 提交请求。天空模型路径在启动时固定，请求中不能传入该路径。
 
 ## 输出结果
 

@@ -105,7 +105,6 @@ The export follows VGGT's visualization: RGB colors from the preprocessed images
 | `--mask_black_bg`, `--mask_white_bg` | Off | Remove black/white image pixels |
 | `--show_cam` / `--no-show_cam` | On | Include or hide camera meshes |
 | `--mask_sky` | Off | Remove sky using the original optional sky segmentation model |
-| `--skyseg_model_path` | Unset | Local path to `skyseg.onnx`, required with `--mask_sky` |
 
 For sky filtering, prepare its optional dependency and weights explicitly:
 
@@ -117,7 +116,7 @@ SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
   --mask_sky --skyseg_model_path weights/skyseg/skyseg.onnx
 ```
 
-The sky model runs on CPU and its session is reused across requests. No weights are downloaded during inference. NPZ output only needs the existing inference dependencies; GLB output additionally needs `trimesh` and `matplotlib`.
+`--skyseg_model_path` is a startup parameter: it loads the optional sky model once on CPU. Requests select sky filtering with `--mask_sky` and reuse that session. No weights are downloaded during inference. NPZ output only needs the existing inference dependencies; GLB output additionally needs `trimesh` and `matplotlib`.
 
 ## HTTP service
 
@@ -156,7 +155,7 @@ curl "http://localhost:8000/v1/tasks/${TASK_ID}/status"
 curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
 ```
 
-Relative output paths are resolved under the server's managed output directory, which defaults to `save_results/server_cache/outputs`. Use a different output path for each request to retain previous results. Specify `.npz` or `.glb`; omitting the suffix adds `.npz`. As with other task APIs, omitting `save_result_path` or setting it to `null` runs inference without saving a downloadable file. The NPZ fields match the official `demo_gradio.run_model` result and are the same as in command-line inference. For a GLB result, use `--save_result_path vggt/scene.glb`. The client and JSON API accept the scene export options above with the same names and server-side defaults.
+Relative output paths are resolved under the server's managed output directory, which defaults to `save_results/server_cache/outputs`. Use a different output path for each request to retain previous results. Specify `.npz` or `.glb`; omitting the suffix adds `.npz`. As with other task APIs, omitting `save_result_path` or setting it to `null` runs inference without saving a downloadable file. The NPZ fields match the official `demo_gradio.run_model` result and are the same as in command-line inference. For a GLB result, use `--save_result_path vggt/scene.glb`. The client and JSON API accept the scene export options above with the same names and server-side defaults. To enable sky filtering, start the server with `bash scripts/vggt/server/start_server.sh --skyseg_model_path weights/skyseg/skyseg.onnx`, then submit requests with `--mask_sky`. The model path is fixed at startup and is not accepted in requests.
 
 ## Outputs
 

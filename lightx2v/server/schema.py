@@ -80,7 +80,6 @@ class ReconstructionTaskRequest(TaskRequest):
     mask_white_bg: Optional[bool] = Field(None, description="Filter white pixels from GLB")
     show_cam: Optional[bool] = Field(None, description="Include camera meshes in GLB; defaults to true")
     mask_sky: Optional[bool] = Field(None, description="Filter sky from GLB using a local ONNX model")
-    skyseg_model_path: Optional[str] = Field(None, description="Server-local skyseg.onnx path; required when mask_sky is true")
 
     @field_validator("save_result_path")
     @classmethod

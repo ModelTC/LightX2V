@@ -45,15 +45,16 @@ class TorchrunInferenceWorker:
                 else:
                     logger.info(f"LoRA directory set to: {self.lora_dir}")
 
-            config = build_startup_config(
-                {
-                    "config_json": getattr(args, "config_json", None),
-                    "model_cls": args.model_cls,
-                    "model_variant": args.model_variant,
-                    "model_path": args.model_path,
-                    "task": args.task,
-                }
-            )
+            startup_options = {
+                "config_json": getattr(args, "config_json", None),
+                "model_cls": args.model_cls,
+                "model_variant": args.model_variant,
+                "model_path": args.model_path,
+                "task": args.task,
+            }
+            if getattr(args, "skyseg_model_path", None) is not None:
+                startup_options["skyseg_model_path"] = args.skyseg_model_path
+            config = build_startup_config(startup_options)
 
             if config["parallel"]:
                 init_parallel(config)

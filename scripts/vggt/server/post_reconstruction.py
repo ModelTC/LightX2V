@@ -19,7 +19,6 @@ if __name__ == "__main__":
     parser.add_argument("--mask_white_bg", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--show_cam", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--mask_sky", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--skyseg_model_path", default=None)
     args = parser.parse_args()
 
     response = requests.post(

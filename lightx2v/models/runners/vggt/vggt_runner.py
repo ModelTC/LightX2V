@@ -181,7 +181,6 @@ class VGGTInputInfo(InputInfo):
     mask_white_bg: bool = False
     show_cam: bool = True
     mask_sky: bool = False
-    skyseg_model_path: str | None = None
 
 
 @RUNNER_REGISTER("vggt")
@@ -189,7 +188,7 @@ class VGGTRunner(BaseRunner):
     input_info_cls_by_task = {"recon": VGGTInputInfo}
     supported_request_fields_by_task = {
         "recon": COMMON_REQUEST_FIELDS
-        | {"input_path", "preprocess_mode", "query_points", "prediction_mode", "conf_thres", "filter_by_frames", "mask_black_bg", "mask_white_bg", "show_cam", "mask_sky", "skyseg_model_path"}
+        | {"input_path", "preprocess_mode", "query_points", "prediction_mode", "conf_thres", "filter_by_frames", "mask_black_bg", "mask_white_bg", "show_cam", "mask_sky"}
     }
 
     def init_modules(self):
@@ -201,18 +200,16 @@ class VGGTRunner(BaseRunner):
         self.device = torch.device(AI_DEVICE)
         self.model = VGGTModel(self.config, self.device)
         self.skyseg_session = None
-        self.skyseg_model_path = None
+        if self.config.get("skyseg_model_path"):
+            import onnxruntime
 
-    def _sky_masks(self, paths, input_info, image_size):
+            self.skyseg_session = onnxruntime.InferenceSession(self.config["skyseg_model_path"], providers=["CPUExecutionProvider"])
+
+    def _sky_masks(self, paths, image_size):
         import cv2
 
-        if not input_info.skyseg_model_path:
-            raise ValueError("mask_sky requires a local skyseg_model_path")
-        import onnxruntime
-
-        if self.skyseg_model_path != input_info.skyseg_model_path:
-            self.skyseg_session = onnxruntime.InferenceSession(input_info.skyseg_model_path, providers=["CPUExecutionProvider"])
-            self.skyseg_model_path = input_info.skyseg_model_path
+        if self.skyseg_session is None:
+            raise ValueError("mask_sky requires --skyseg_model_path at startup")
         return np.stack([cv2.resize(segment_sky(path, self.skyseg_session), (image_size[1], image_size[0])) for path in paths])
 
     @torch.inference_mode()
@@ -250,7 +247,7 @@ class VGGTRunner(BaseRunner):
                     mask_white_bg=input_info.mask_white_bg,
                     show_cam=input_info.show_cam,
                     prediction_mode=input_info.prediction_mode,
-                    sky_masks=self._sky_masks(paths, input_info, images.shape[-2:]) if input_info.mask_sky else None,
+                    sky_masks=self._sky_masks(paths, images.shape[-2:]) if input_info.mask_sky else None,
                 )
                 scene.export(output)
             else:

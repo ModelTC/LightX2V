@@ -162,7 +162,7 @@ def build_parser(argv=None):
     parser.add_argument("--mask_white_bg", action=argparse.BooleanOptionalAction, default=None, help="(vggt/recon) Filter white pixels from GLB.")
     parser.add_argument("--show_cam", action=argparse.BooleanOptionalAction, default=None, help="(vggt/recon) Include camera meshes in GLB.")
     parser.add_argument("--mask_sky", action=argparse.BooleanOptionalAction, default=None, help="(vggt/recon) Filter sky from GLB using skyseg.onnx.")
-    parser.add_argument("--skyseg_model_path", default=None, help="(vggt/recon) Local skyseg.onnx path; required when --mask_sky is set.")
+    parser.add_argument("--skyseg_model_path", default=None, help="(vggt/recon startup) Local skyseg.onnx path; load once to enable --mask_sky.")
     parser.add_argument("--strict_output_path", type=str, default=None, help="(worldmirror/recon) If set, write outputs directly here instead of under save_result_path/<subdir>/<timestamp>/.")
     parser.add_argument("--prior_cam_path", type=str, default=None, help="(worldmirror/recon) Optional camera prior JSON (extrinsics + intrinsics).")
     parser.add_argument("--prior_depth_path", type=str, default=None, help="(worldmirror/recon) Optional depth prior directory (one .npy/.png per image).")
