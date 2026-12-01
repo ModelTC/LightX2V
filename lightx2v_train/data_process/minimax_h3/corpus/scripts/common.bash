@@ -46,11 +46,12 @@ run_stage() {
     if [[ $stage != download && -n ${VLLM_PYTHON:-} ]]; then
         options+=(--vllm-python "$VLLM_PYTHON")
     fi
-    if [[ $stage == download || $stage == preprocess || $stage == score ]]; then
+    if [[ $stage == download || $stage == preprocess || $stage == caption || $stage == score ]]; then
         if [[ -n ${OMNI_MODEL:-} ]]; then options+=(--omni-model "$OMNI_MODEL"); fi
     fi
-    if [[ $stage == preprocess || $stage == score ]]; then
+    if [[ $stage == preprocess || $stage == caption || $stage == score ]]; then
         if [[ -n ${OMNI_BASE_URL:-} ]]; then options+=(--omni-base-url "$OMNI_BASE_URL"); fi
+        if [[ -n ${OMNI_MOE_BACKEND:-} ]]; then options+=(--omni-moe-backend "$OMNI_MOE_BACKEND"); fi
         if [[ -n ${OMNI_CONCURRENCY:-} ]]; then options+=(--omni-concurrency "$OMNI_CONCURRENCY"); fi
     fi
     if [[ $stage == preprocess && -n ${MEDIA_WORKERS_PER_GPU:-} ]]; then
@@ -59,8 +60,9 @@ run_stage() {
     if [[ $stage == download || $stage == rewrite ]]; then
         if [[ -n ${REWRITER_MODELS:-} ]]; then options+=(--rewriter-model-dir "$REWRITER_MODELS"); fi
     fi
-    if [[ $stage == rewrite && -n ${REWRITER_CONCURRENCY:-} ]]; then
-        options+=(--rewriter-concurrency "$REWRITER_CONCURRENCY")
+    if [[ $stage == rewrite ]]; then
+        if [[ -n ${REWRITER_QUANT:-} ]]; then options+=(--rewriter-quant "$REWRITER_QUANT"); fi
+        if [[ -n ${REWRITER_CONCURRENCY:-} ]]; then options+=(--rewriter-concurrency "$REWRITER_CONCURRENCY"); fi
     fi
     mkdir -p -- "$log_dir"
     local log="$log_dir/$log_name.log"

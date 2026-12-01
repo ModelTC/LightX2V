@@ -60,9 +60,28 @@ Both nodes process different videos. Stage 2 distributes every prepared window a
 
 Stage logs are in `logs/stages/node-0/` and `logs/stages/node-1/`. Engine logs are in `logs/vllm/node-0/` and `logs/vllm/node-1/`. Rank 0 processes its own shard and publishes the combined `dataset.json`. To resume only stage 4, use `CORPUS_NUM_NODES=2 CORPUS_NODE_RANK=0 bash "$STAGES/04_score.sh"` on the first GPU machine and the same command with rank 1 on the second.
 
+Once stage 2 has published `.pipeline/prepared.jsonl`, pass `--caption-only` as the first argument to `02_caption.sh` to resume directly from those windows. Each rank uses its existing clip captions and runs Omni for the missing ones. The exit code reports caption errors for this run. Earlier media failures remain in `logs/media_errors.jsonl`. Run the command on both nodes with their original ranks:
+
+```bash
+bash "$STAGES/02_caption.sh" --caption-only
+```
+
+To resume captioning and continue through prompt rewriting and scoring automatically, use the same shared corpus root and start one command per node:
+
+```bash
+# First node
+bash "$STAGES/run_gpu_stages.sh" 0 --from-caption
+# Second node
+bash "$STAGES/run_gpu_stages.sh" 1 --from-caption
+```
+
+Each stage advances after both nodes finish successfully. The report includes earlier media failures for auditing. For the Qwen3-Omni vLLM build that fails to merge multimodal embeddings in mixed batches, set `OMNI_CONCURRENCY=1` on both nodes to issue one request per replica at a time.
+
 ### Run on eight H100 GPUs
 
-Use CUDA PyTorch, `requests`, `huggingface_hub`, NumPy, Pillow, PyAV, OpenCV, FFmpeg and FFprobe. Install the media dependencies in the preprocessing environment with `python -m pip install transnetv2-pytorch==1.0.5 av opencv-python-headless`. The TransNetV2 wheel includes its weights. An existing OpenCV installation providing `cv2` also works. The vLLM environment must support the Qwen Omni Thinker, Qwen3.5 multimodal rewriting and online `fp8_per_block`. The H200 trial used vLLM `0.21.1rc1.dev170+g905b97adf.d20260521`.
+Use CUDA PyTorch, `requests`, `huggingface_hub`, NumPy, Pillow, PyAV, OpenCV, FFmpeg and FFprobe. Install the media dependencies in the preprocessing environment with `python -m pip install transnetv2-pytorch==1.0.5 av opencv-python-headless`. The TransNetV2 wheel includes its weights. An existing OpenCV installation providing `cv2` also works. The serving environment needs the Qwen Omni Thinker for stages 2 and 4, and Qwen3.5 multimodal support for stage 3. The default FP8 rewriter also requires online `fp8_per_block` quantization. The H200 trial used vLLM `0.21.1rc1.dev170+g905b97adf.d20260521`.
+
+To run the prompt rewriters in BF16, set `REWRITER_QUANT=bf16` in both GPU shells. To let vLLM select the Omni MoE kernel, set `OMNI_MOE_BACKEND=auto`; the caption and score launchers then omit `--moe-backend` and keep `TORCH_SDPA` for the multimodal encoder. The default is `triton`. Set `VLLM_PYTHON` separately in each stage shell invocation if the models require different serving environments.
 
 For a shared virtual environment, install TransNetV2 once with `"$VIRTUAL_ENV/bin/python" -m pip install transnetv2-pytorch==1.0.5` and run `export PYTHON="$VIRTUAL_ENV/bin/python"` in both stage shells. To retry an interrupted media stage, launch the same ranks with the same `CORPUS_ROOT`. The workers retry failed sources and reuse completed media caches. Sources logged with `skip_reason: missing_audio_stream` are excluded from this audiovisual corpus.
 

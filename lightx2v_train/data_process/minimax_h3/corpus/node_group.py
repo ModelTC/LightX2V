@@ -23,9 +23,11 @@ def read_if_present(path):
 
 def run_gpu_stage(args):
     """Only compare settings that affect this stage's shared output across hosts."""
-    if args.stage == "preprocess":
+    if args.stage in ("preprocess", "caption"):
         from .distributed_preprocess import distributed_preprocess as run
-        keys = ["local_manifest", "max_pixels", "omni_model"]
+        keys = ["omni_model"]
+        if args.stage == "preprocess":
+            keys.extend(("local_manifest", "max_pixels"))
     else:
         from .distributed_tasks import distributed_tasks as run
         if args.stage == "score":
@@ -49,7 +51,9 @@ class NodeGroup:
         self.rank = args.node_rank
         self.size = args.num_nodes
         self.stage = args.stage
-        self.base = args.root / ".pipeline" / "distributed" / self.stage
+        # Both entry points publish the same caption manifest.
+        group = "preprocess" if self.stage == "caption" else self.stage
+        self.base = args.root / ".pipeline" / "distributed" / group
         self.base.mkdir(parents=True, exist_ok=True)
         self.token = uuid4().hex
         self.timeout = args.node_start_timeout

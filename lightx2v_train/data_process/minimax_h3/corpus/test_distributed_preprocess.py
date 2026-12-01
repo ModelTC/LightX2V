@@ -25,9 +25,9 @@ class DistributedPreprocessTests(unittest.TestCase):
         return sorted(({"asset_id": f"{s['source_id']}/{i}", "key": f"{s['source_id']}/{i}", "dataset": s["dataset"]}
                        for s in sources for i in range(s["windows"])), key=lambda s: s["key"])
 
-    def run_two_nodes(self, fail=False):
+    def run_two_nodes(self, fail=False, stage="preprocess"):
         media_work, caption_work = {}, {}
-        args = SimpleNamespace(root=self.root, local_manifest=None, num_nodes=2)
+        args = SimpleNamespace(root=self.root, local_manifest=None, num_nodes=2, stage=stage)
         barrier = Barrier(2, timeout=10)
         sync = SimpleNamespace(directory=self.root / ".pipeline" / "distributed-run", barrier=lambda label: barrier.wait())
         def run_media(sources, args, *, result_root):
@@ -124,6 +124,26 @@ class DistributedPreprocessTests(unittest.TestCase):
         for rank, node in enumerate(nodes):
             keys = [row["key"] for row in pipeline.iter_jsonl(node / "caption_inputs.jsonl")]
             self.assertEqual(keys, list(range(rank, total, 2)))
+
+    def test_caption_only_shards_prepared_windows_and_preserves_media_report(self):
+        windows = self.prepare_sources(self.sources)
+        media_errors = [{"stage": "media", "source_id": "damaged", "error": "decode"}]
+        pipeline.publish_media(self.root, windows, media_errors, [])
+        (self.root / "raw" / "sources.jsonl").unlink()
+        statuses, media, captions = self.run_two_nodes(stage="caption")
+        keys = [s["key"] for s in windows]
+        self.assertEqual(media, {})
+        self.assertEqual(captions, {rank: keys[rank::2] for rank in (0, 1)})
+        self.assertEqual(statuses, [0, 0])
+        captioned = pipeline.read_records(self.root / ".pipeline" / "captioned.jsonl")
+        self.assertEqual([s["key"] for s in captioned], keys)
+        self.assertEqual(pipeline.read_records(self.root / "logs" / "media_errors.jsonl"), media_errors)
+
+    def test_caption_only_requires_current_segmentation_version(self):
+        pipeline.publish_media(self.root, [], [], [])
+        (self.root / ".pipeline" / "media_version.json").write_text("-1")
+        with self.assertRaisesRegex(ValueError, "current segmentation format"):
+            self.run_two_nodes(stage="caption")
 
     def test_both_nodes_report_media_and_caption_errors(self):
         statuses, _, _ = self.run_two_nodes(fail=True)

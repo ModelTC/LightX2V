@@ -1,11 +1,16 @@
 import base64
 import json
+from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 import unittest
 
+import requests
+
+from . import omni_caption, omni_server
 from .omni_caption import call, corroborated_speech, shot_inputs
 from .pipeline import source_split
 from .prompts import build_rewrite_payload, finalize_rewrite
@@ -119,6 +124,71 @@ class WindowCaptionTests(unittest.TestCase):
             source_split({"source_id": "video1", "dataset": "filmbench", "provenance": {"prompt_uid": "u"}}),
             source_split({"source_id": "video2", "dataset": "filmbench", "provenance": {"prompt_uid": "u"}}),
         )
+
+
+class CaptionRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.samples = [
+            dict(key=str(i), directory=str(root / str(i)), asset_id=str(i), dataset="miradata") for i in range(8)
+        ]
+        self.args = SimpleNamespace(omni_model="omni-model", omni_concurrency=1)
+        self.errors = []
+
+    def run_caption(self, endpoints, observe):
+        with (
+            patch.object(omni_server, "serve_omni", return_value=nullcontext(endpoints)),
+            patch.object(omni_caption, "observe", side_effect=observe),
+            patch.object(omni_caption, "endpoint_frames", return_value=[]),
+            patch.object(omni_caption, "_endpoint_available", return_value=False),
+        ):
+            return omni_caption.caption_samples([s.copy() for s in self.samples], self.args, self.errors)
+
+    def test_refused_replica_reassigns_window_and_is_retired(self):
+        attempts = []
+
+        def observe(sample, endpoint):
+            attempts.append((sample["key"], endpoint))
+            if endpoint == "down":
+                raise requests.ConnectionError("[Errno 111] Connection refused")
+            return {"caption": sample["key"]}
+
+        rows = self.run_caption(["down", "healthy"], observe)
+        self.assertEqual([r["window_caption"]["caption"] for r in rows], [s["key"] for s in self.samples])
+        self.assertEqual(sum(endpoint == "down" for _, endpoint in attempts), 1)
+        self.assertCountEqual((key for key, endpoint in attempts if endpoint == "healthy"), (s["key"] for s in rows))
+        self.assertEqual(self.errors, [])
+
+    def test_last_replica_failure_aborts_and_resume_reuses_completed_windows(self):
+        def observe(sample, _endpoint):
+            if sample["key"] != "0":
+                raise requests.ConnectionError("[Errno 111] Connection refused")
+            return {"caption": sample["key"]}
+
+        first = Mock(side_effect=observe)
+        with self.assertRaises(RuntimeError):
+            self.run_caption(["only"], first)
+        self.assertEqual(first.call_count, 2)
+        self.assertTrue((Path(self.samples[0]["directory"]) / "window_caption.json").is_file())
+        self.assertFalse((Path(self.samples[1]["directory"]) / "window_caption.json").exists())
+        self.errors.clear()
+        resumed = Mock(side_effect=lambda sample, _: {"caption": sample["key"]})
+        rows = self.run_caption(["restarted"], resumed)
+        self.assertCountEqual((c.args[0]["key"] for c in resumed.call_args_list), (s["key"] for s in self.samples[1:]))
+        self.assertEqual(len(rows), len(self.samples))
+        self.assertEqual(self.errors, [])
+
+    def test_invalid_clip_does_not_retire_its_replica(self):
+        def observe(sample, _endpoint):
+            if sample["key"] == "1":
+                raise ValueError("Missing final frame")
+            return {"caption": sample["key"]}
+
+        rows = self.run_caption(["healthy"], observe)
+        self.assertEqual([e["key"] for e in self.errors], ["1"])
+        self.assertEqual([r["key"] for r in rows], ["0", "2", "3", "4", "5", "6", "7"])
 
 
 if __name__ == "__main__":

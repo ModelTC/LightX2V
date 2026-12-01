@@ -29,7 +29,9 @@ def serve_omni(args, stage="omni"):
     options = [
         "--max-model-len", "16384", "--gpu-memory-utilization", "0.90",
         "--limit-mm-per-prompt", json.dumps({"image": 1, "video": 1, "audio": 1}),
-        "--mm-encoder-attn-backend", "TORCH_SDPA", "--moe-backend", "triton", "--enforce-eager",
+        "--mm-encoder-attn-backend", "TORCH_SDPA", "--enforce-eager",
     ]
+    if args.omni_moe_backend != "auto":
+        options.extend(["--moe-backend", args.omni_moe_backend])
     with serve_replicas(args, stage, checkpoint, MODEL_NAME, args.omni_concurrency, options) as servers:
         yield [url + "/v1" for _, url, _, _ in servers]

@@ -411,12 +411,16 @@ def parse_parts(value):
     return [int(p) for p in value.split(",")]
 
 
-def read_prepared(root):
+def prepared_path(root):
     work = root / ".pipeline"
     stamp = work / "media_version.json"
     if not stamp.is_file() or read_records(stamp) != PIPELINE_VERSION:
         raise ValueError("Run --stage preprocess to prepare clips with the current segmentation format.")
-    return read_records(work / "prepared.jsonl")
+    return work / "prepared.jsonl"
+
+
+def read_prepared(root):
+    return read_records(prepared_path(root))
 
 
 def run_captions(samples, total_prepared, args, errors):
@@ -634,6 +638,8 @@ def parser():
     result.add_argument("--manual-prompts", type=Path)
     result.add_argument("--omni-model", default="Qwen/Qwen3-Omni-30B-A3B-Instruct")
     result.add_argument("--omni-base-url", help="Existing vLLM thinker endpoint ending in /v1")
+    result.add_argument("--omni-moe-backend", choices=("triton", "auto"), default="triton",
+                        help="Use Triton or let the local vLLM server select its MoE backend")
     result.add_argument("--omni-concurrency", type=int, default=4, help="Concurrent audiovisual jobs per Omni replica")
     result.add_argument("--rewriter-model-dir", type=Path)
     result.add_argument("--rewriter-gpus", help="Comma-separated CUDA indices within CUDA_VISIBLE_DEVICES")
@@ -662,8 +668,8 @@ def main(argv=None):
     if args.num_nodes < 1 or not 0 <= args.node_rank < args.num_nodes or args.node_start_timeout <= 0:
         cli.error("Expected --num-nodes >= 1, 0 <= --node-rank < --num-nodes and a positive join timeout.")
     if args.num_nodes > 1:
-        if args.stage not in ("preprocess", "rewrite", "score"):
-            cli.error("Run download once, then use preprocess, rewrite and score across the GPU nodes.")
+        if args.stage not in ("preprocess", "caption", "rewrite", "score"):
+            cli.error("Run download once, then use preprocess, caption, rewrite or score across the GPU nodes.")
         from .node_group import run_gpu_stage
 
         return run_gpu_stage(args)
@@ -701,13 +707,13 @@ def main(argv=None):
         del sources
         if args.stage == "media":
             return int(bool(errors))
+    elif args.stage == "caption":
+        samples = read_prepared(args.root)
     else:
         error_path = args.root / "logs" / "media_errors.jsonl"
         skipped_path = args.root / "logs" / "media_skipped.jsonl"
         errors = read_records(error_path) if error_path.is_file() else []
         skipped = read_records(skipped_path) if skipped_path.is_file() else []
-        if args.stage == "caption":
-            samples = read_prepared(args.root)
     if args.stage == "rewrite":
         samples, total_prepared = load_rewrite_inputs(args)
         caption_errors = args.root / "logs" / "caption_errors.jsonl"
@@ -719,7 +725,9 @@ def main(argv=None):
         if args.stage in ("preprocess", "caption"):
             return int(bool(errors))
 
-    records = rewrite_batch(samples, args, errors)
+    rewrite_errors = []
+    records = rewrite_batch(samples, args, rewrite_errors)
+    errors.extend(rewrite_errors)
     # Publish the exact rewrite cohort before allocating the GPUs to the scorer.
     # An interrupted scoring wave can resume from these manifests on its own.
     records.sort(key=lambda row: row["sample_id"])
@@ -742,4 +750,4 @@ def main(argv=None):
         write_records(args.root / "logs" / "errors.jsonl", errors)
         atomic_json(args.root / "report.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return int(bool(errors))
+    return int(bool(rewrite_errors if args.stage == "rewrite" else errors))

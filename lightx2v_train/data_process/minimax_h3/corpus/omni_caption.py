@@ -1,16 +1,15 @@
 """Observe one cropped audiovisual clip before enhancing any of its task prompts."""
 
 import base64
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import json
 import math
 import unicodedata
 from io import BytesIO
-from itertools import islice
 import subprocess
 from pathlib import Path
-from queue import Queue
 
 import requests
 
@@ -290,12 +289,8 @@ def endpoint_frames(sample):
     return frames
 
 
-def save_caption(sample, path, slots, identity, model):
-    endpoint = slots.get()
-    try:
-        caption = observe(sample, endpoint)
-    finally:
-        slots.put(endpoint)
+def save_caption(sample, path, endpoint, identity, model):
+    caption = observe(sample, endpoint)
     sample["caption_frames"] = endpoint_frames(sample)
     atomic_json(
         path,
@@ -312,10 +307,55 @@ def save_caption(sample, path, slots, identity, model):
     sample["window_caption"] = caption
 
 
+def _endpoint_available(endpoint):
+    with requests.Session() as session:
+        session.trust_env = False
+        try:
+            return session.get(endpoint + "/models", timeout=(2, 5)).ok
+        except requests.RequestException:
+            return False
+
+
+def _caption_pending(pending, endpoints, args, identity, errors):
+    available = deque(endpoints * args.omni_concurrency)
+    active = set(endpoints)
+    tasks = {}
+    with ThreadPoolExecutor(max_workers=len(available)) as pool:
+        while pending or tasks:
+            while pending and available:
+                endpoint = available.popleft()
+                if endpoint in active:
+                    sample, path = pending.popleft()
+                    future = pool.submit(save_caption, sample, path, endpoint, identity, args.omni_model)
+                    tasks[future] = sample, path, endpoint
+            if not tasks:
+                raise RuntimeError(f"All Omni caption endpoints are unavailable: {', '.join(endpoints)}. "
+                                   f"{len(pending)} windows remain on this node; rerun caption after restoring vLLM.")
+            completed, _ = wait(tasks, return_when=FIRST_COMPLETED)
+            for future in completed:
+                sample, path, endpoint = tasks.pop(future)
+                try:
+                    future.result()
+                except Exception as exc:
+                    if isinstance(exc, requests.ConnectionError) and (endpoint not in active or not _endpoint_available(endpoint)):
+                        if endpoint in active:
+                            active.remove(endpoint)
+                            print(f"Omni caption endpoint unavailable at {endpoint}; requeuing affected windows: {exc}", flush=True)
+                        pending.appendleft((sample, path))
+                        continue
+                    row = {"stage": "caption", "key": sample["key"], "error": str(exc)}
+                    errors.append(row)
+                else:
+                    row = {"stage": "caption", "key": sample["key"], "status": "complete"}
+                print(json.dumps(row, ensure_ascii=False), flush=True)
+                if endpoint in active:
+                    available.append(endpoint)
+
+
 def caption_samples(samples, args, errors):
     from .omni_server import serve_omni
 
-    pending = []
+    pending = deque()
     identity = hashlib.sha256(
         json.dumps(
             [
@@ -347,32 +387,5 @@ def caption_samples(samples, args, errors):
         pending.append((sample, path))
     if pending:
         with serve_omni(args) as endpoints:
-            slots = Queue()
-            for _ in range(args.omni_concurrency):
-                for endpoint in endpoints:
-                    slots.put(endpoint)
-            workers = slots.qsize()
-            todo = iter(pending)
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                tasks = {
-                    pool.submit(save_caption, sample, path, slots, identity, args.omni_model): sample
-                    for sample, path in islice(todo, workers)
-                }
-                while tasks:
-                    completed, _ = wait(tasks, return_when=FIRST_COMPLETED)
-                    for task in completed:
-                        sample = tasks.pop(task)
-                        try:
-                            task.result()
-                            print(
-                                json.dumps({"stage": "caption", "key": sample["key"], "status": "complete"}), flush=True
-                            )
-                        except Exception as exc:
-                            error = {"stage": "caption", "key": sample["key"], "error": str(exc)}
-                            errors.append(error)
-                            print(json.dumps(error, ensure_ascii=False), flush=True)
-                        following = next(todo, None)
-                        if following:
-                            sample, path = following
-                            tasks[pool.submit(save_caption, sample, path, slots, identity, args.omni_model)] = sample
+            _caption_pending(pending, endpoints, args, identity, errors)
     return [s for s in samples if s["dataset"] == "cinedance" or "window_caption" in s]

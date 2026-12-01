@@ -144,6 +144,7 @@ def _previous_errors(root, *names):
 def _publish(args, directory, started):
     nodes = [_node_dir(directory, rank) for rank in range(args.num_nodes)]
     errors = [e for node in nodes for e in pipeline.iter_jsonl(node / "errors.jsonl")]
+    status = int(bool(errors))
     plan = pipeline.read_records(directory / "plan.json")
     root = args.root
     summary_path = root / "report.json"
@@ -161,7 +162,6 @@ def _publish(args, directory, started):
         summary.update(manifest_records=stats["task_prompts"], scoring=stats)
         pipeline.write_records(root / "logs" / "score_errors.jsonl", errors)
         print(f"Stage 4: {stats['scored']}/{stats['task_prompts']} prompts scored in {root / 'dataset.json'}", flush=True)
-        status = int(bool(errors))
         errors = previous + errors
     else:
         splits, tasks = Counter(), Counter()
@@ -179,7 +179,6 @@ def _publish(args, directory, started):
         }
         errors = _previous_errors(root, "media_errors.jsonl", "caption_errors.jsonl") + errors
         print(f"Stage 3: {summary['manifest_records']} rewritten task prompts in {root / 'dataset.json'}", flush=True)
-        status = int(bool(errors))
     summary["errors"] = len(errors)
     pipeline.write_records(root / "logs" / "errors.jsonl", errors)
     atomic_json(summary_path, summary)

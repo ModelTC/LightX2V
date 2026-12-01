@@ -49,6 +49,8 @@ class DistributedTaskTests(unittest.TestCase):
         pipeline.write_records(self.root / ".pipeline" / "captioned.jsonl", samples)
         pipeline.atomic_json(self.root / ".pipeline" / "caption_report.json",
                              {"media_version": pipeline.PIPELINE_VERSION, "prepared": 5})
+        media_error = {"stage": "media", "source_id": "old", "error": "unreadable source"}
+        pipeline.write_records(self.root / "logs/media_errors.jsonl", [media_error])
         seen = {}
 
         def run(shard, args, errors):
@@ -68,7 +70,22 @@ class DistributedTaskTests(unittest.TestCase):
         rows = pipeline.read_records(self.root / "dataset.json")
         self.assertEqual(len(rows), 5)
         self.assertEqual([r["sample_id"] for r in rows], sorted(r["sample_id"] for r in rows))
-        self.assertEqual(pipeline.read_records(self.root / "report.json")["prepared_video_assets"], 5)
+        report = pipeline.read_records(self.root / "report.json")
+        self.assertEqual(report["prepared_video_assets"], 5)
+        self.assertEqual(report["errors"], 1)
+        self.assertEqual(pipeline.read_records(self.root / "logs/errors.jsonl"), [media_error])
+
+        rewrite_error = {"stage": "prompt", "key": "0", "error": "model failed"}
+
+        def partial(shard, args, errors):
+            if args.node_rank == 0:
+                errors.append(rewrite_error)
+                shard = shard[1:]
+            return run(shard, args, errors)
+
+        with patch.object(pipeline, "rewrite_batch", side_effect=partial):
+            self.assertEqual(self.run_nodes("rewrite", mode="manual"), [1, 1])
+        self.assertEqual(pipeline.read_records(self.root / "logs/errors.jsonl"), [media_error, rewrite_error])
 
     def test_scores_return_in_original_order_even_for_separated_siblings_and_failed_rows(self):
         rows = [dict(sample_id=a + "_" + t, asset_id=a, task=t, training_prompt="prompt", quality={"score": 0},

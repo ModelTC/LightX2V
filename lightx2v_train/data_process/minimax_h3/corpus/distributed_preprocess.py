@@ -7,7 +7,7 @@ import json
 from operator import itemgetter
 
 from .omni_caption import caption_samples
-from .pipeline import iter_jsonl, publish_captions, publish_media, read_records, run_media, write_records
+from .pipeline import iter_jsonl, prepared_path, publish_captions, publish_media, read_records, run_media, write_records
 from .prompts import atomic_json
 
 
@@ -41,14 +41,10 @@ def distribute_captions(root, nodes):
                       joined_rows(nodes, "logs/media_skipped.jsonl"))
 
 
-def distributed_preprocess(args, sync):
-    """All participating nodes must share the source, output and rendezvous directories."""
-    workspace = sync.directory
-    nodes = [workspace / f"rank-{i:04d}" for i in range(args.num_nodes)]
+def prepare_caption_inputs(args, sync, nodes):
     node = nodes[args.node_rank]
     sources = source_shard(args.local_manifest or args.root / "raw" / "sources.jsonl", args.node_rank, args.num_nodes)
     samples, media_errors, skipped = run_media(sources, args, result_root=node)
-    prepared_count = len(samples)
     media_error_count = len(media_errors)
     del samples, sources, media_errors, skipped
     sync.barrier("media-ready")
@@ -56,14 +52,26 @@ def distributed_preprocess(args, sync):
     if args.node_rank == 0:
         distribute_captions(args.root, nodes)
     sync.barrier("caption-inputs-ready")
+    return read_records(node / "caption_inputs.jsonl"), media_error_count
+
+
+def distributed_preprocess(args, sync):
+    """Caption disjoint window shards and publish their combined results on rank zero."""
+    workspace = sync.directory
+    nodes = [workspace / f"rank-{i:04d}" for i in range(args.num_nodes)]
+    node = nodes[args.node_rank]
+    if args.stage == "caption":
+        windows = source_shard(prepared_path(args.root), args.node_rank, args.num_nodes)
+        media_error_count = 0
+    else:
+        windows, media_error_count = prepare_caption_inputs(args, sync, nodes)
 
     errors = []
-    windows = read_records(node / "caption_inputs.jsonl")
     print(f"Stage 2: node {args.node_rank} captioning {len(windows)} windows", flush=True)
     captioned = caption_samples(windows, args, errors)
     write_records(node / "captioned.jsonl", captioned)
     write_records(node / "caption_errors.jsonl", errors)
-    atomic_json(node / "result.json", {"prepared": prepared_count, "captioned": len(captioned),
+    atomic_json(node / "result.json", {"prepared": len(windows), "captioned": len(captioned),
                                        "errors": media_error_count + len(errors)})
     del windows, captioned
     sync.barrier("captions-ready")

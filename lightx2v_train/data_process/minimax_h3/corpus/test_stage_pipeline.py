@@ -75,6 +75,8 @@ class CorpusStagesTests(unittest.TestCase):
 
         manual = self.root / "manual.json"
         pipeline.atomic_json(manual, {"some": "manual text"})
+        media_error = {"stage": "media", "source_id": "old", "error": "unreadable source"}
+        pipeline.write_records(self.root / "logs/media_errors.jsonl", [media_error])
         with patch(f"{pipeline.__package__}.omni_caption.caption_samples", side_effect=AssertionError("Omni")), \
                 patch.object(pipeline, "run_media", side_effect=AssertionError("cuts")), \
                 patch.object(pipeline, "rewrite_local", side_effect=rewritten), \
@@ -89,6 +91,18 @@ class CorpusStagesTests(unittest.TestCase):
         self.assertEqual([r["asset_id"] for r in master], ["clip", "clip2"])
         self.assertEqual(master, pipeline.read_records(self.root / "fl2av_dataset" / "review.json"))
         self.assertIsNone(master[0]["quality"])
+        self.assertEqual(pipeline.read_records(self.root / "logs/errors.jsonl"), [media_error])
+        self.assertEqual(pipeline.read_records(self.root / "report.json")["errors"], 1)
+
+        rewrite_error = {"stage": "prompt", "key": self.sample["key"], "error": "model failed"}
+
+        def partial(samples, args, errors):
+            errors.append(rewrite_error)
+            return [master[1]]
+
+        with patch.object(pipeline, "rewrite_batch", side_effect=partial):
+            self.assertEqual(self.run_stage("rewrite"), 1)
+        self.assertEqual(pipeline.read_records(self.root / "logs/errors.jsonl"), [media_error, rewrite_error])
 
     def test_legacy_rewrite_uses_caption_sidecars_without_live_model(self):
         samples = self.prepare_media([self.source], None)[0][:1]
