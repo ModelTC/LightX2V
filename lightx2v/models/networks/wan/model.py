@@ -143,6 +143,17 @@ class WanModel(BaseTransformerModel):
         )
         ffn.ffn_gelu = make_gelu_linear(ffn.ffn_2, enabled=fuse_gelu, offload_buffers=offload_buffers)
 
+    def _load_ckpt(self, unified_dtype, sensitive_layer):
+        if not (store := self.config.get("cpu_weight_store")):
+            return super()._load_ckpt(unified_dtype, sensitive_layer)
+        from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+        from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
+
+        path = self.config.get("dit_original_ckpt") or self.config.get("transformer_model_path") or self.model_path
+        checkpoint = attach_checkpoint(store, path, GET_DTYPE(), register_cuda=True)
+        self._record_checkpoint_metadata(checkpoint.tensors)
+        return PinnedWeightViewMap(shared=checkpoint.tensors, owner=checkpoint)
+
     def _load_shared_cpu_weights(self, unified_dtype, sensitive_layer):
         """Load rank-private non-block tensors plus NUMA-shared DiT blocks."""
         local_error = None

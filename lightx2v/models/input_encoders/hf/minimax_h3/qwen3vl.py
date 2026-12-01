@@ -30,6 +30,7 @@ from loguru import logger
 from safetensors import safe_open
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
+from lightx2v.common.offload.cpu_weight_store import open_cpu_shard
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
 from lightx2v.common.ops.attn.template import AttnWeightTemplate
 
@@ -839,7 +840,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
         return shapes
 
     @staticmethod
-    def _checkpoint_weight_map(text_encoder_path, required_names):
+    def _checkpoint_weight_map(text_encoder_path, required_names, store=None):
         root = Path(text_encoder_path)
         index_path = root / "model.safetensors.index.json"
         if index_path.is_file():
@@ -856,19 +857,14 @@ class MiniMaxH3Qwen3VLTextEncoder:
         required_names = set(required_names)
         weight_map = {}
         for checkpoint_path in safetensor_paths:
-            with safe_open(checkpoint_path, framework="pt", device="cpu") as checkpoint:
+            with open_cpu_shard(checkpoint_path, store) as checkpoint:
                 for name in required_names.intersection(checkpoint.keys()):
                     weight_map[name] = checkpoint_path.name
         return weight_map
 
     @staticmethod
-    def _adopt_pageable_weights(module, tensors):
-        """Keep checkpoint-backed CPU tensors without making pinned copies.
-
-        Retaining safetensors-backed storage keeps those pages reclaimable by
-        the OS; the generic loader instead copies tensors into unswappable
-        pinned memory.
-        """
+    def _adopt_cpu_weights(module, tensors):
+        """Adopt pageable checkpoint views or registered store views in native layout."""
         storage = unwrap_tp_linear(module)
         for name, attr_name, transpose in storage.base_attrs:
             tensor = tensors.pop(name)
@@ -889,7 +885,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
             raise RuntimeError(f"Native Qwen3-VL weight declaration disagrees with its shape schema: missing={missing_native}, unexpected={unexpected_native}")
 
         root = Path(text_encoder_path)
-        weight_map = cls._checkpoint_weight_map(root, modules)
+        weight_map = cls._checkpoint_weight_map(root, modules, backbone.config.get("cpu_weight_store"))
         missing = sorted(modules.keys() - weight_map.keys())
         if missing:
             preview = ", ".join(missing[:8])
@@ -906,7 +902,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
             shard_path = root / shard_name
             if not shard_path.is_file():
                 raise FileNotFoundError(f"Safetensors shard from checkpoint index was not found: {shard_path}")
-            with safe_open(shard_path, framework="pt", device="cpu") as checkpoint:
+            with open_cpu_shard(shard_path, backbone.config.get("cpu_weight_store")) as checkpoint:
                 shard_keys = set(checkpoint.keys())
                 for name in by_shard[shard_name]:
                     if name not in shard_keys:
@@ -923,6 +919,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
 
     @classmethod
     def _load_native_weights(cls, backbone, text_encoder_path, text_config):
+        store = backbone.config.get("cpu_weight_store")
         text_encoder_host_pinned = _host_pinned(backbone.config)
         modules = dict(backbone.named_weight_modules())
         root = Path(text_encoder_path)
@@ -946,23 +943,18 @@ class MiniMaxH3Qwen3VLTextEncoder:
                 len(by_shard),
                 shard_path.name,
             )
-            with safe_open(shard_path, framework="pt", device="cpu") as checkpoint:
+            with open_cpu_shard(shard_path, store, register_cuda=text_encoder_host_pinned) as checkpoint:
                 for name in by_shard[shard_name]:
                     one_tensor = {name: backbone.select_tp_shard(name, checkpoint.get_tensor(name))}
                     module = modules[name]
                     if module is backbone.embed_tokens:
-                        # The released embedding table is about 1.55 GiB.
-                        # EmbeddingWeight's generic CPU path requires one
-                        # monolithic pinned allocation, which some CUDA
-                        # runtimes reject with cudaErrorInvalidValue. Keep the
-                        # immutable host copy pageable; to_cuda()/F.embedding
-                        # remain the same common-op path, only the transfer is
-                        # synchronous when pinning is unavailable.
+                        # Adopt the 1.55 GiB table directly. The store can
+                        # register its mapping when host pinning is requested.
                         module.pin_weight = one_tensor.pop(name)
-                    elif text_encoder_host_pinned:
+                    elif text_encoder_host_pinned and not store:
                         module.load(one_tensor)
                     else:
-                        cls._adopt_pageable_weights(module, one_tensor)
+                        cls._adopt_cpu_weights(module, one_tensor)
                     if one_tensor:
                         raise RuntimeError(f"LightX2V weight loader did not consume tensor {name}")
 
@@ -1002,7 +994,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
                 elif text_encoder_host_pinned:
                     module.load(tensors)
                 else:
-                    cls._adopt_pageable_weights(module, tensors)
+                    cls._adopt_cpu_weights(module, tensors)
                 if tensors:
                     raise RuntimeError(f"LightX2V weight loader did not consume tensors for {primary_name}: {sorted(tensors)}")
 
@@ -1075,9 +1067,9 @@ class MiniMaxH3Qwen3VLTextEncoder:
             text_encoder.init_block_offload()
         elif not self.cpu_offload:
             text_encoder.to_cuda()
-            # Resident on the accelerator: the host copies are never read again.
-            released = text_encoder.release_host_weights()
-            logger.info("Released {:.1f} GiB of host text-encoder weights now resident on the device", released / 1024**3)
+            if not self.config.get("cpu_weight_store"):
+                released = text_encoder.release_host_weights()
+                logger.info("Released {:.1f} GiB of host text-encoder weights now resident on the device", released / 1024**3)
         self.text_encoder = text_encoder
         return self.text_encoder
 
@@ -1091,7 +1083,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
             "Building native MiniMax-H3 Qwen3-VL vision tower from {} for image input task.",
             text_encoder_path,
         )
-        vision_encoder = MiniMaxH3Qwen3VLVisionTower.from_pretrained(text_encoder_path, vision_config)
+        vision_encoder = MiniMaxH3Qwen3VLVisionTower.from_pretrained(text_encoder_path, vision_config, cpu_weight_store=self.config.get("cpu_weight_store"))
         if not self.vision_cpu_offload:
             vision_encoder.to(AI_DEVICE)
         self.vision_encoder = vision_encoder
@@ -1274,7 +1266,10 @@ class MiniMaxH3Qwen3VLTextEncoder:
             return vision_mask.cpu(), combined.cpu(), deepstack
         finally:
             if self.vision_cpu_offload:
-                vision_encoder.to("cpu")
+                if (sources := getattr(vision_encoder, "_cpu_weight_sources", None)) is not None:
+                    sources.restore()
+                else:
+                    vision_encoder.to("cpu")
                 _empty_device_cache()
                 gc.collect()
 

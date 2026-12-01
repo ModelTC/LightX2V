@@ -429,6 +429,17 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
         return {key: self._select_tensor_parallel_shard(key, tensor) for key, tensor in weight_dict.items()}
 
     def _load_ckpt(self, unified_dtype, sensitive_layer):
+        if store := self.config.get("cpu_weight_store"):
+            from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+            from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
+            from lightx2v.models.networks.minimax_h3.shared_block_weights import dit_store_layout
+
+            layout = dit_store_layout(self.config.get("use_fused_qkv", False))
+            checkpoint = attach_checkpoint(store, self.model_path, None, register_cuda=True, layout=layout.name)
+            self._record_checkpoint_metadata(checkpoint.tensors)
+            weights = {name: tensor for name, tensor in checkpoint.tensors.items() if not any(part in name for part in self.remove_keys)}
+            return PinnedWeightViewMap(shared=weights, owner=checkpoint)
+
         # BaseTransformerModel forces rank-0 TP loading through CPU. H3 shards
         # locally instead, so retain the runner-selected CPU/GPU target.
         if not self.use_tp:
