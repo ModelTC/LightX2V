@@ -1,77 +1,112 @@
-# VGGT reconstruction
+# VGGT-1B reconstruction
 
-Prepare the LightX2V environment for your platform before running these commands.
-Run all commands below from the root of the complete LightX2V repository.
+[English](README.md) | [简体中文](README_zh.md)
 
-## Prepare weights
+VGGT-1B predicts camera parameters, depth, and 3D point maps from images of the same scene. This integration uses LightX2V's runner and registered operators to provide a common inference entry for NVIDIA, MLU, MetaX, and Ascend, with device-specific implementations selected by the platform layer.
 
-The launcher loads local weights. It does not download a missing model or resolve
-`MODEL_PATH` as a Hugging Face repository ID.
+Run the commands below from the LightX2V repository root.
 
-Download [Meta's VGGT-1B checkpoint](https://huggingface.co/facebook/VGGT-1B)
-with the Hugging Face CLI (`hf`, provided by `huggingface_hub`):
+## Environment and weights
+
+Complete the [LightX2V environment setup](../../docs/EN/source/getting_started/quickstart.md). VGGT runs BF16 inference with PyTorch SDPA. Prepare a BF16-capable device and a matching PyTorch/torchvision environment:
+
+| Platform | Runtime prerequisites |
+| --- | --- |
+| NVIDIA | CUDA-compatible PyTorch and torchvision |
+| MLU | Neuware, matching PyTorch/torchvision, and `torch_mlu` |
+| MetaX | MACA and its matching PyTorch/torchvision distribution |
+| Ascend | CANN, matching PyTorch/torchvision, and `torch_npu` |
+
+Use the vendor-provided PyTorch stack for non-NVIDIA platforms, and install the shared LightX2V dependencies according to the environment guide.
+
+Download the official [VGGT-1B checkpoint](https://huggingface.co/facebook/VGGT-1B):
 
 ```bash
-hf download facebook/VGGT-1B \
-  --revision 860abec7937da0a4c03c41d3c269c366e82abdf9 \
-  --local-dir weights/vggt \
-  --include model.pt config.json README.md
+hf download facebook/VGGT-1B --include model.pt --local-dir weights/vggt
 ```
 
-This revision matches the checkpoint used by the MLU functional run. The required
-checkpoint is `model.pt` (about 5 GB); the current loader does not use the separate
-`model.safetensors` file. The command also keeps the upstream configuration and
-model card alongside the checkpoint:
+The loader requires `model.pt`. `MODEL_PATH` points to its containing directory, which defaults to `weights/vggt`:
 
 ```text
 weights/vggt/
-├── model.pt
-├── config.json
-└── README.md
+└── model.pt
 ```
 
-Download once, then reuse this directory. To use an existing download elsewhere,
-set `MODEL_PATH` to the directory containing `model.pt`.
+## Inference
 
-If the Hub requests authentication, complete `hf auth login` and any access steps
-on the model page before downloading. Configure your download proxy through the
-standard `HTTP_PROXY` / `HTTPS_PROXY` environment variables when needed. Inference
-can run offline once the local checkpoint is present.
+`INPUT_PATH` accepts a single image or an image directory. For multi-view reconstruction, use overlapping views of the same scene. Directory inputs are sorted by filename; supported directory extensions are JPG, JPEG, PNG, and WEBP. Images are padded to square and resized to 518 × 518. No camera parameters or ground-truth files are required.
 
-## Run
+Set the model, input, and output paths:
 
-Provide input images using `INPUT_PATH`. No labels or camera files are needed
-for inference.
+```bash
+export MODEL_PATH="$PWD/weights/vggt"
+export INPUT_PATH="/path/to/images"
+export SAVE_RESULT_PATH="$PWD/save_results/vggt/reconstruction.npz"
+```
 
-| Platform | Configuration | Launcher |
+Run the command for your platform:
+
+```bash
+# NVIDIA
+CUDA_VISIBLE_DEVICES=0 bash scripts/vggt/run_vggt.sh
+
+# MLU
+MLU_VISIBLE_DEVICES=0 bash scripts/platforms/mlu/run_vggt.sh
+
+# MetaX
+CUDA_VISIBLE_DEVICES=0 MACA_VISIBLE_DEVICES=0 bash scripts/platforms/metax/run_vggt.sh
+
+# Ascend
+ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_vggt.sh
+```
+
+Each launcher selects its platform and configuration:
+
+| Platform | Default configuration |
+| --- | --- |
+| NVIDIA | `configs/vggt/vggt_recon_bf16.json` |
+| MLU | `configs/platforms/mlu/vggt_recon_bf16.json` |
+| MetaX | `configs/platforms/metax/vggt_recon_bf16.json` |
+| Ascend | `configs/platforms/ascend_npu/vggt_recon_bf16.json` |
+
+The launchers accept these environment variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `MODEL_PATH` | Directory containing `model.pt` |
+| `INPUT_PATH` | Input image or image directory; required |
+| `SAVE_RESULT_PATH` | Output NPZ file |
+| `CONFIG_JSON` | Override the default configuration path |
+| `SEED` | Request seed; defaults to 42 |
+
+The JSON field `preprocess_workers` controls image-loading threads. The input, output, and seed are request parameters passed by the launcher.
+
+When `SAVE_RESULT_PATH` is unset, NVIDIA, MLU, and MetaX write `save_results/vggt/reconstruction.npz`; Ascend writes `../outputs/vggt/reconstruction.npz`. These paths are relative to the repository root.
+
+## Outputs
+
+The NPZ file contains the following arrays. `S` is the number of input images; `H = W = 518`.
+
+| Field | Shape | Meaning |
 | --- | --- | --- |
-| NVIDIA GPU | `configs/vggt/vggt_recon_bf16.json` (`torch_sdpa`) | `scripts/vggt/run_vggt.sh` |
-| MLU | `configs/platforms/mlu/vggt_recon_bf16.json` (`torch_sdpa`) | `scripts/platforms/mlu/run_vggt.sh` |
+| `pose_enc` | `[1, S, 9]` | Translation, quaternion, and field of view |
+| `extrinsics` | `[1, S, 3, 4]` | World-to-camera matrices |
+| `intrinsics` | `[1, S, 3, 3]` | Camera intrinsics for the resized images |
+| `depth` | `[1, S, H, W, 1]` | Depth maps |
+| `world_points` | `[1, S, H, W, 3]` | 3D point maps in world coordinates |
+| `depth_conf`, `world_points_conf` | `[1, S, H, W]` | Prediction confidence |
+| `original_coords` | `[S, 6]` | Content box in the resized image, followed by original width and height |
 
-With the default weight directory and prepared platform environment:
+Read the results with NumPy:
 
-```bash
-# NVIDIA GPU; uses PyTorch SDPA.
-INPUT_PATH=/path/to/my_views bash scripts/vggt/run_vggt.sh
+```python
+import numpy as np
 
-# MLU; requires a compatible vendor Torch / torch_mlu environment.
-INPUT_PATH=/path/to/my_views bash scripts/platforms/mlu/run_vggt.sh
+with np.load("save_results/vggt/reconstruction.npz") as result:
+    depth = result["depth"][0]
+    points = result["world_points"][0]
+    cameras = result["extrinsics"][0]
+    print(depth.shape, points.shape, cameras.shape)
 ```
 
-To use your own checkpoint directory, images and output path:
-
-```bash
-MODEL_PATH=/path/to/VGGT-1B \
-INPUT_PATH=/path/to/my_views \
-SAVE_RESULT_PATH=/path/to/reconstruction.npz \
-bash scripts/platforms/mlu/run_vggt.sh
-```
-
-`INPUT_PATH` accepts an image directory or a single image. Directory inputs are
-sorted by filename; use overlapping views of the same scene for reconstruction.
-The default output is `save_results/vggt/reconstruction.npz`, containing poses,
-intrinsics/extrinsics, depth, point maps, confidence and original image coordinates.
-`CONFIG_JSON` and `SEED` can override the default configuration and seed.
-
-If loading reports a missing `model.pt`, check `MODEL_PATH` or rerun the download
-command. The launcher does not fall back to a network download.
+Upstream: [facebookresearch/vggt](https://github.com/facebookresearch/vggt). See the [VGGT license](../../lightx2v/models/networks/vggt/LICENSE.txt).
