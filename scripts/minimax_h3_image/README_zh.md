@@ -91,6 +91,8 @@ bash scripts/minimax_h3_image/run_minimax_h3_image_i2i_tp_sp.sh
 
 六个脚本当前均输出 `4096 × 4096` PNG，保存到仓库的 `save_results/` 目录；文件名与任务及并行方式对应。I2I 默认参考图为 `$model_path/examples/reference1.png`。
 
+保存 JPEG 或 WebP 时可以同时指定文件名和编码质量，例如 `--save_result_path result.webp --quality 80`。T2I 和 I2I 都接受 0 到 100 的整数。请求和部署都省略质量时，OpenCV 对 JPEG 使用质量 95，对 WebP 使用无损编码。显式指定 WebP 质量时使用有损编码，0 按 1 处理。选择 Pillow 保存文件时，省略质量会使用 Pillow 自身的默认值。PNG 忽略这个参数。Python 和 HTTP 请求使用同名字段 `quality`，部署 JSON 可通过 `request_defaults.quality` 设置默认值。
+
 ### 并行配置
 
 以下为 [configs/minimax_h3_image](../../configs/minimax_h3_image) 中 CUDA 配置的默认行为，T2I、I2I 和服务均可使用：

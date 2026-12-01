@@ -1,15 +1,17 @@
 import asyncio
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict
 
 import torch
 from loguru import logger
 
+from lightx2v.utils.image_io import sync_image_format
 from lightx2v.utils.parallel import init_parallel
 from lightx2v.utils.set_config import build_startup_config
 
-from .pipeline_image_encode import encode_pipeline_return_to_png_bytes
+from .pipeline_image_encode import encode_pipeline_image
 
 
 class TorchrunInferenceWorker:
@@ -102,7 +104,10 @@ class TorchrunInferenceWorker:
                 output_path = output_dir / output_path
             if not output_path.suffix:
                 output_path = output_path.with_suffix(self.runner.get_output_extension(input_info))
-            output_path.parent.mkdir(parents=True, exist_ok=True)
+            if memory_result:
+                image_format = sync_image_format(input_info.save_result_path)
+            else:
+                output_path.parent.mkdir(parents=True, exist_ok=True)
             input_info.save_result_path = str(output_path)
             if self.lora_dir:
                 self.switch_lora(lora_name, lora_strength)
@@ -124,17 +129,20 @@ class TorchrunInferenceWorker:
         if self.rank == 0 and not has_error:
             try:
                 outputs = self.runner.get_outputs(input_info, pipeline_return)
-                if memory_result and any(output.type == "image" for output in outputs):
-                    png = encode_pipeline_return_to_png_bytes(pipeline_return)
-                    if png is None:
-                        raise RuntimeError("Image inference did not return an encodable image.")
-                    image = next(output for output in outputs if output.type == "image")
-                    image.content = png
-                    usage = self.runner.compute_usage(
-                        prompt=getattr(input_info, "prompt", ""),
-                        size=getattr(input_info, "size", []),
-                        has_input_image=bool(getattr(input_info, "image_path", None)),
-                    )
+                if memory_result:
+                    for output in outputs:
+                        if output.type != "image":
+                            continue
+                        started = time.perf_counter()
+                        output.content = encode_pipeline_image(pipeline_return, image_format, getattr(input_info, "quality", None))
+                        output.image_format = image_format
+                        logger.info(f"Task {task_id} encoded {len(output.content)} bytes as {image_format} in {(time.perf_counter() - started) * 1000:.2f} ms")
+                        usage = self.runner.compute_usage(
+                            prompt=getattr(input_info, "prompt", ""),
+                            size=getattr(input_info, "size", []),
+                            has_input_image=bool(getattr(input_info, "image_path", None)),
+                        )
+                        break
             except Exception as e:
                 has_error = True
                 error_msg = str(e)

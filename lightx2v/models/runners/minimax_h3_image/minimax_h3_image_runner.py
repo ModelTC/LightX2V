@@ -47,6 +47,12 @@ class MiniMaxH3ImageRunner(DefaultRunner):
             raise ValueError("MiniMax-H3-Image uses one positive branch without negative prompts or guidance")
         super().__init__(config)
 
+    def create_input_info(self, request_data):
+        info = super().create_input_info(request_data)
+        if info.quality is not None and (type(info.quality) is not int or not 0 <= info.quality <= 100):
+            raise ValueError("quality must be an integer from 0 to 100")
+        return info
+
     @ProfilingContext4DebugL1("Warmup")
     def run_warmup(self):
         if type(self) is not MiniMaxH3ImageRunner or self.config.get("model_cls") != "minimax_h3_image":
@@ -376,7 +382,7 @@ class MiniMaxH3ImageRunner(DefaultRunner):
             method = self.config.get("save_image_method", "opencv")
             with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {output_path}", time_unit="ms"):
                 image = self._prepare_output_image(value, method)
-                save_image(image, output_path, method)
+                save_image(image, output_path, method, quality=self.input_info.quality)
             logger.info(f"✅ Image saved successfully to: {output_path} ✅")
         return {"images": None}
 
