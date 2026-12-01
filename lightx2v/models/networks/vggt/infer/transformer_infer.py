@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
+from lightx2v_platform.ops.utils.image import get_image_ops
 
 
 def activate_pose(pred_pose_enc, trans_act="linear", quat_act="linear", fl_act="linear"):
@@ -81,50 +82,6 @@ def inverse_log_transform(y):
     return torch.sign(y) * torch.expm1(torch.abs(y))
 
 
-def position_grid_to_embed(pos_grid: torch.Tensor, embed_dim: int, omega_0: float = 100) -> torch.Tensor:
-    """Convert 2D position grid (HxWx2) to sinusoidal embeddings (HxWxC)"""
-    (H, W, grid_dim) = pos_grid.shape
-    assert grid_dim == 2
-    pos_flat = pos_grid.reshape(-1, grid_dim)
-    emb_x = make_sincos_pos_embed(embed_dim // 2, pos_flat[:, 0], omega_0=omega_0)
-    emb_y = make_sincos_pos_embed(embed_dim // 2, pos_flat[:, 1], omega_0=omega_0)
-    emb = torch.cat([emb_x, emb_y], dim=-1)
-    return emb.view(H, W, embed_dim)
-
-
-def make_sincos_pos_embed(embed_dim: int, pos: torch.Tensor, omega_0: float = 100) -> torch.Tensor:
-    """This function generates a 1D positional embedding from a given grid using sine and cosine functions."""
-    assert embed_dim % 2 == 0
-    device = pos.device
-    omega = torch.arange(embed_dim // 2, dtype=torch.float32 if device.type == "mps" else torch.double, device=device)
-    omega /= embed_dim / 2.0
-    omega = 1.0 / omega_0**omega
-    pos = pos.reshape(-1)
-    out = torch.einsum("m,d->md", pos, omega)
-    emb_sin = torch.sin(out)
-    emb_cos = torch.cos(out)
-    emb = torch.cat([emb_sin, emb_cos], dim=1)
-    return emb.float()
-
-
-def create_uv_grid(width: int, height: int, aspect_ratio: float = None, dtype: torch.dtype = None, device: torch.device = None) -> torch.Tensor:
-    """Create a normalized UV grid of shape (width, height, 2)."""
-    if aspect_ratio is None:
-        aspect_ratio = float(width) / float(height)
-    diag_factor = (aspect_ratio**2 + 1.0) ** 0.5
-    span_x = aspect_ratio / diag_factor
-    span_y = 1.0 / diag_factor
-    left_x = -span_x * (width - 1) / width
-    right_x = span_x * (width - 1) / width
-    top_y = -span_y * (height - 1) / height
-    bottom_y = span_y * (height - 1) / height
-    x_coords = torch.linspace(left_x, right_x, steps=width, dtype=dtype, device=device)
-    y_coords = torch.linspace(top_y, bottom_y, steps=height, dtype=dtype, device=device)
-    (uu, vv) = torch.meshgrid(x_coords, y_coords, indexing="xy")
-    uv_grid = torch.stack((uu, vv), dim=-1)
-    return uv_grid
-
-
 class PositionGetter:
     """Generates and caches 2D spatial positions for patches in a grid.
 
@@ -162,55 +119,13 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch
     return x * (1 + scale) + shift
 
 
-def custom_interpolate(x: torch.Tensor, size: Tuple[int, int] = None, scale_factor: float = None, mode: str = "bilinear", align_corners: bool = True) -> torch.Tensor:
-    """Custom interpolate to avoid INT_MAX issues in nn.functional.interpolate."""
-    if size is None:
-        size = (int(x.shape[-2] * scale_factor), int(x.shape[-1] * scale_factor))
-    INT_MAX = 1610612736
-    input_elements = size[0] * size[1] * x.shape[0] * x.shape[1]
-    if input_elements > INT_MAX:
-        chunks = torch.chunk(x, chunks=input_elements // INT_MAX + 1, dim=0)
-        interpolated_chunks = [nn.functional.interpolate(chunk, size=size, mode=mode, align_corners=align_corners) for chunk in chunks]
-        x = torch.cat(interpolated_chunks, dim=0)
-        return x.contiguous()
-    if x.device.type == "npu" and mode == "bilinear":
-        # The PyTorch bilinear decomposition uses advanced indexing for its
-        # four corner gathers. On Ascend that path falls back to AiCPU; use
-        # index_select (NPU-native) for the same align-corners interpolation.
-        in_h, in_w = x.shape[-2:]
-        out_h, out_w = size
-
-        def axis_indices(input_size, output_size):
-            if align_corners:
-                scale = (input_size - 1) / max(output_size - 1, 1)
-                coord = torch.arange(output_size, device=x.device, dtype=torch.float32) * scale
-            else:
-                scale = input_size / output_size
-                coord = (torch.arange(output_size, device=x.device, dtype=torch.float32) + 0.5) * scale - 0.5
-                coord = coord.clamp_min(0)
-            lower = coord.floor().to(torch.long)
-            upper = (lower + 1).clamp_max(input_size - 1)
-            weight = (coord - lower.to(coord.dtype)).to(x.dtype)
-            return lower, upper, weight
-
-        y0, y1, wy = axis_indices(in_h, out_h)
-        x0, x1, wx = axis_indices(in_w, out_w)
-        top = torch.index_select(x, -2, y0)
-        bottom = torch.index_select(x, -2, y1)
-        rows = top + (bottom - top) * wy.view(1, 1, out_h, 1)
-        left = torch.index_select(rows, -1, x0)
-        right = torch.index_select(rows, -1, x1)
-        return left + (right - left) * wx.view(1, 1, 1, out_w)
-    else:
-        return nn.functional.interpolate(x, size=size, mode=mode, align_corners=align_corners)
-
-
 class VGGTTransformerInfer(BaseTransformerInfer):
     """VGGT computation with explicit checkpoint-weight arguments."""
 
     def __init__(self):
         super().__init__()
         self.position_getter = PositionGetter()
+        self.image_ops = get_image_ops()
 
     def _infer_blocks(self, weights, x):
         for block in weights:
@@ -443,7 +358,7 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             out.append(x)
             dpt_idx += 1
         out = self._dpt_scratch_forward(weights, out)
-        out = custom_interpolate(out, (int(patch_h * weights.patch_size / weights.down_ratio), int(patch_w * weights.patch_size / weights.down_ratio)), mode="bilinear", align_corners=True)
+        out = self.image_ops.interpolate(out, (int(patch_h * weights.patch_size / weights.down_ratio), int(patch_w * weights.patch_size / weights.down_ratio)), mode="bilinear", align_corners=True)
         if weights.pos_embed:
             out = self._dpt_apply_pos_embed(weights, out, W, H)
         if weights.feature_only:
@@ -457,29 +372,9 @@ class VGGTTransformerInfer(BaseTransformerInfer):
         return (preds, conf)
 
     def _dpt_apply_pos_embed(self, weights, x: torch.Tensor, W: int, H: int, ratio: float = 0.1) -> torch.Tensor:
-        """Apply positional embedding to tensor x."""
-        patch_w = x.shape[-1]
-        patch_h = x.shape[-2]
-        if x.device.type == "npu":
-            cache = getattr(self, "_npu_dpt_position_cache", None)
-            if cache is None:
-                cache = self._npu_dpt_position_cache = {}
-            cache_key = (patch_w, patch_h, x.shape[1], W / H, x.dtype, x.device, ratio)
-            pos_embed = cache.get(cache_key)
-            if pos_embed is None:
-                # These small fixed grids are reused across DPT stages. Generate
-                # their sinusoidal embedding on CPU to avoid repeated AiCPU trig.
-                grid = create_uv_grid(patch_w, patch_h, aspect_ratio=W / H, dtype=x.dtype, device=torch.device("cpu"))
-                pos_embed = position_grid_to_embed(grid, x.shape[1])
-                pos_embed = (pos_embed * ratio).permute(2, 0, 1).to(x.device)
-                cache[cache_key] = pos_embed
-            pos_embed = pos_embed[None].expand(x.shape[0], -1, -1, -1)
-            return x + pos_embed
-        pos_embed = create_uv_grid(patch_w, patch_h, aspect_ratio=W / H, dtype=x.dtype, device=x.device)
-        pos_embed = position_grid_to_embed(pos_embed, x.shape[1])
-        pos_embed = pos_embed * ratio
-        pos_embed = pos_embed.permute(2, 0, 1)[None].expand(x.shape[0], -1, -1, -1)
-        return x + pos_embed
+        """Add the scaled spatial embedding selected by the platform backend."""
+        embedding = self.image_ops.position_embedding(x.shape[-1], x.shape[-2], x.shape[1], W / H, x.dtype, x.device, ratio)
+        return x + embedding[None].expand(x.shape[0], -1, -1, -1)
 
     def _dpt_scratch_forward(self, weights, features: List[torch.Tensor]) -> torch.Tensor:
         """Forward pass through the fusion blocks."""
@@ -520,6 +415,6 @@ class VGGTTransformerInfer(BaseTransformerInfer):
             modifier = {"size": weights.size}
         else:
             modifier = {"size": size}
-        output = custom_interpolate(output, **modifier, mode="bilinear", align_corners=weights.align_corners)
+        output = self.image_ops.interpolate(output, **modifier, mode="bilinear", align_corners=weights.align_corners)
         output = weights.out_conv.apply(output)
         return output
