@@ -148,43 +148,40 @@ def _cover_geometry(source: dict, width: int, height: int) -> dict:
             "width": width, "height": height, "scale": scale}
 
 
-def _read_frame(stream, size: int) -> bytes:
-    chunks, remaining = [], size
-    while remaining:
-        chunk = stream.read(remaining)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    if remaining and chunks:
-        raise RuntimeError("ffmpeg returned an incomplete raw video frame")
-    return b"".join(chunks)
+def _frame_batches(stream, frame_bytes, batch_size):
+    """Read packed RGB frames into a reusable buffer, allowing a short final batch."""
+    buffer = memoryview(bytearray(frame_bytes * batch_size))
+    while True:
+        filled = 0
+        while filled < len(buffer):
+            count = stream.readinto(buffer[filled:])
+            if not count:
+                break
+            filled += count
+        if filled % frame_bytes:
+            raise RuntimeError("ffmpeg returned an incomplete raw video frame")
+        if filled:
+            yield buffer[:filled]
+        if filled < len(buffer):
+            return
 
 
-def _cuda_resizer(device, source: dict, crop: dict):
-    import numpy as np
+def _resize_batch(frames, device, source, crop):
     import torch
     import torch.nn.functional as functional
 
-    target = torch.device(device)
-    if target.type != "cuda" or not torch.cuda.is_available():
-        raise RuntimeError(f"Requested device {device} is unavailable; select device='cpu' explicitly to use CPU")
-    # Allocate now, before starting subprocesses, to fail clearly on invalid IDs.
-    torch.empty(1, device=target)
-
-    def resize(frame: bytes) -> bytes:
-        pixels = np.frombuffer(frame, dtype=np.uint8).reshape(source["decoded_height"], source["decoded_width"], 3)
-        with torch.inference_mode():
-            tensor = torch.from_numpy(pixels.copy()).to(target).permute(2, 0, 1).unsqueeze(0).float()
-            tensor = functional.interpolate(tensor, size=(crop["scaled_height"], crop["scaled_width"]),
-                                            mode="bilinear", align_corners=False, antialias=True)
-            tensor = tensor[:, :, crop["top"]:crop["top"] + crop["height"], crop["left"]:crop["left"] + crop["width"]]
-            return tensor[0].permute(1, 2, 0).round().clamp_(0, 255).to(torch.uint8).cpu().contiguous().numpy().tobytes()
-    return resize
+    with torch.inference_mode():
+        tensor = torch.frombuffer(frames, dtype=torch.uint8).reshape(-1, source["decoded_height"], source["decoded_width"], 3)
+        tensor = tensor.to(device).permute(0, 3, 1, 2).float()
+        tensor = functional.interpolate(tensor, size=(crop["scaled_height"], crop["scaled_width"]),
+                                        mode="bilinear", align_corners=False, antialias=True)
+        tensor = tensor[:, :, crop["top"]:crop["top"] + crop["height"], crop["left"]:crop["left"] + crop["width"]]
+        rgb = tensor.permute(0, 2, 3, 1).round().clamp_(0, 255).to(torch.uint8).contiguous().cpu()
+        return memoryview(rgb.numpy()).cast("B")
 
 
 def transcode_segment(source, destination, *, start, end, width, height, num_frames,
-                      fps=FPS, device=None, encoder="cpu") -> dict:
+                      fps=FPS, device=None, encoder="cpu", source_metadata=None) -> dict:
     """Cut synchronized streams, resample frames, cover-resize, and encode MP4.
 
     start/end share the input's timeline. Audio is sample-rate-converted to
@@ -211,7 +208,7 @@ def transcode_segment(source, destination, *, start, end, width, height, num_fra
     content_duration, target_duration = end - start, num_frames / fps
     if not math.isclose(content_duration, target_duration, abs_tol=1e-6):
         raise IncompleteClipError(f"Window duration {content_duration} does not contain exactly {num_frames} frames at {fps} fps")
-    metadata = probe_video(source)
+    metadata = source_metadata if source_metadata is not None else probe_video(source)
     if not metadata["has_audio"]:
         raise IncompleteClipError("Source has no audio stream")
     for stream_type in ("video", "audio"):
@@ -221,7 +218,20 @@ def transcode_segment(source, destination, *, start, end, width, height, num_fra
             raise IncompleteClipError(f"Source {stream_type} covers [{stream_start}, {stream_end}], requested [{start}, {end}]")
     crop = _cover_geometry(metadata, width, height)
     gpu_resize = device.startswith("cuda")
-    resize = _cuda_resizer(device, metadata, crop) if gpu_resize else (lambda frame: frame)
+    resize_frames = False
+    resize_backend = "ffmpeg_cpu"
+    batch_size = 1
+    if gpu_resize:
+        import torch
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"Requested device {device} is unavailable; select device='cpu' explicitly to use CPU")
+        torch.empty(1, device=device)
+        decoded = (metadata["decoded_width"], metadata["decoded_height"])
+        scaled = (crop["scaled_width"], crop["scaled_height"])
+        resize_frames = decoded != scaled or scaled != (width, height)
+        resize_backend = "torch_cuda" if resize_frames else "identity"
+        # Limit input and output RGB batches to 24 MiB each (one frame at very large resolutions).
+        batch_size = max(1, min(8, (24 << 20) // (3 * max(math.prod(decoded), math.prod(scaled)))))
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary_dir = tempfile.TemporaryDirectory(prefix=f".{destination.stem}.", dir=destination.parent)
     temporary = Path(temporary_dir.name) / "video.mp4"
@@ -274,12 +284,9 @@ def transcode_segment(source, destination, *, start, end, width, height, num_fra
             writer = subprocess.Popen(encoder_command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=encoder_log)
             frame_bytes = ((metadata["decoded_width"] * metadata["decoded_height"]) if gpu_resize else width * height) * 3
             try:
-                while True:
-                    frame = _read_frame(decoder.stdout, frame_bytes)
-                    if not frame:
-                        break
-                    decoded_frames += 1
-                    writer.stdin.write(resize(frame))
+                for frames in _frame_batches(decoder.stdout, frame_bytes, batch_size):
+                    decoded_frames += len(frames) // frame_bytes
+                    writer.stdin.write(_resize_batch(frames, device, metadata, crop) if resize_frames else frames)
                 writer.stdin.close()
                 writer.stdin = None
                 decoder.stdout.close()
@@ -326,7 +333,7 @@ def transcode_segment(source, destination, *, start, end, width, height, num_fra
         "content_duration": content_duration, "target_duration": target_duration,
         "content_frames": decoded_frames, "padded_frames": 0,
         "padding": {"video_frames": 0, "video_seconds": 0.0, "audio_start_seconds": 0.0, "audio_end_seconds": 0.0},
-        "crop": crop, "backend": {"decode": "ffmpeg_cpu", "resize": "torch_cuda" if gpu_resize else "ffmpeg_cpu",
+        "crop": crop, "backend": {"decode": "ffmpeg_cpu", "resize": resize_backend,
                                      "encoder": "libx264" if encoder == "cpu" else "h264_nvenc", "device": device},
         "frame_grid": "17*n+5", "audio_time_stretch": False,
     })

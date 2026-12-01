@@ -53,6 +53,9 @@ run_stage() {
         if [[ -n ${OMNI_BASE_URL:-} ]]; then options+=(--omni-base-url "$OMNI_BASE_URL"); fi
         if [[ -n ${OMNI_CONCURRENCY:-} ]]; then options+=(--omni-concurrency "$OMNI_CONCURRENCY"); fi
     fi
+    if [[ $stage == preprocess && -n ${MEDIA_WORKERS_PER_GPU:-} ]]; then
+        options+=(--media-workers-per-gpu "$MEDIA_WORKERS_PER_GPU")
+    fi
     if [[ $stage == download || $stage == rewrite ]]; then
         if [[ -n ${REWRITER_MODELS:-} ]]; then options+=(--rewriter-model-dir "$REWRITER_MODELS"); fi
     fi

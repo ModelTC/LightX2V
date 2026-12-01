@@ -123,6 +123,25 @@ class CorpusStagesTests(unittest.TestCase):
             self.assertEqual(pool.call_args.kwargs["max_workers"], 1)
             count.assert_called_once_with()
 
+    def test_multiple_media_workers_share_each_gpu_and_replacements_can_initialize(self):
+        import torch
+
+        args = pipeline.parser().parse_args(["--root", str(self.root), "--devices", "cuda:0,cuda:1",
+                                             "--media-workers-per-gpu", "2"])
+        with patch.object(pipeline, "ProcessPoolExecutor") as pool:
+            pipeline.run_media([], args)
+            launch = pool.call_args.kwargs
+            self.assertEqual(launch["max_workers"], 4)
+            with patch.object(torch.cuda, "set_device") as bind, patch.object(torch, "set_num_threads"), \
+                    patch.object(pipeline, "DEVICE"):
+                for _ in range(5):
+                    launch["initializer"](*launch["initargs"])
+                self.assertEqual([call.args[0] for call in bind.call_args_list],
+                                 ["cuda:0", "cuda:1", "cuda:0", "cuda:1", "cuda:0"])
+            args.devices = "cpu"
+            pipeline.run_media([], args)
+            self.assertEqual(pool.call_args.kwargs["max_workers"], 1)
+
     def test_score_preserves_edited_master_order_fields_and_split(self):
         rows = [{"sample_id": "z", "task": "ref2av", "split": "review", "training_prompt": "Manually edited.",
                  "custom": {"approved": False}, "quality": {"score": 7}},

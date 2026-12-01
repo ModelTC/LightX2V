@@ -2,11 +2,13 @@
 
 import array
 import importlib.util
+import io
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("corpus_media", Path(__file__).with_name("media.py"))
 media = importlib.util.module_from_spec(SPEC)
@@ -23,6 +25,40 @@ class GeometryTests(unittest.TestCase):
             self.assertEqual((w % 32, h % 32), (0, 0))
             self.assertLessEqual(w * h, media.MAX_PIXELS)
             self.assertLess(abs((w / h) / (source[0] / source[1]) - 1), .06)
+
+    def test_final_batch_keeps_whole_frames_in_order(self):
+        frames = bytes(range(126))
+        batches = [bytes(batch) for batch in media._frame_batches(io.BytesIO(frames), 18, 4)]
+        self.assertEqual([len(batch) // 18 for batch in batches], [4, 3])
+        self.assertEqual(b"".join(batches), frames)
+        with self.assertRaisesRegex(RuntimeError, "incomplete raw video frame"):
+            list(media._frame_batches(io.BytesIO(frames[:-1]), 18, 4))
+
+    def test_batched_resize_matches_per_frame_rgb(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+        import torch.nn.functional as functional
+
+        generator = torch.Generator().manual_seed(13)
+        pixels = torch.randint(256, (5, 65, 83, 3), dtype=torch.uint8, generator=generator)
+        frames = memoryview(pixels.numpy()).cast("B")
+        source = {"decoded_width": 83, "decoded_height": 65, "width": 83, "height": 65}
+        devices = ["cpu", "cuda:0"] if torch.cuda.is_available() else ["cpu"]
+        for device in devices:
+            for width, height in [(72, 48), (90, 76)]:
+                crop = media._cover_geometry(source, width, height)
+                with self.subTest(device=device, size=(width, height)):
+                    expected = []
+                    for frame in pixels:
+                        image = frame.to(device).permute(2, 0, 1).unsqueeze(0).float()
+                        image = functional.interpolate(image, size=(crop["scaled_height"], crop["scaled_width"]),
+                                                       mode="bilinear", align_corners=False, antialias=True)
+                        image = image[0, :, crop["top"]:crop["top"] + height, crop["left"]:crop["left"] + width]
+                        expected.append(image.permute(1, 2, 0).round().clamp_(0, 255).to(torch.uint8).cpu().numpy().tobytes())
+                    actual = media._resize_batch(frames, device, source, crop)
+                    self.assertEqual(bytes(actual), b"".join(expected))
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg tools required")
@@ -68,6 +104,14 @@ class MediaRoundTripTests(unittest.TestCase):
 
     def test_cpu_keeps_original_audio_position(self):
         self.round_trip("cpu")
+
+    def test_source_metadata_reuse_still_probes_the_output(self):
+        metadata = media.probe_video(self.source)
+        with patch.object(media, "probe_video", wraps=media.probe_video) as probe:
+            media.transcode_segment(self.source, self.root / "metadata.mp4", start=1.375, end=1.375 + media.CLIP_DURATION,
+                                    width=160, height=96, num_frames=124, device="cpu", source_metadata=metadata)
+        self.assertEqual(probe.call_count, 1)
+        self.assertNotEqual(probe.call_args.args[0], self.source)
 
     def test_cuda_keeps_original_audio_position(self):
         try:

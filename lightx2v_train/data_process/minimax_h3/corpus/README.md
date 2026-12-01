@@ -52,6 +52,8 @@ bash "$STAGES/run_gpu_stages.sh" 0
 
 On the second machine use the same GPU settings and run `bash "$STAGES/run_gpu_stages.sh" 1`. Start the two commands within 30 minutes of each other. Each node runs stages 2, 3 and 4 in order. Coordination uses the corpus mount. The vLLM endpoints listen on each node's loopback interface.
 
+Stage 2 processes one source per visible GPU by default. To overlap FFmpeg decoding and x264 encoding for two sources per GPU, set `export MEDIA_WORKERS_PER_GPU=2` in both shells before launch. An eight-GPU node then reports `with 16 media workers`. Pick the concurrency by measuring completed clips per minute with the CPU quota and storage available to the job. `OMNI_CONCURRENCY` controls caption inference separately.
+
 At startup, look for `Node 0/2 joined preprocess` and `Node 1/2 joined preprocess` in the two stage logs. Each worker refreshes its own lease every five seconds with the default settings. After an abrupt exit, allow up to two minutes for a replacement worker to detect a stale lease. Run one job per corpus root. When upgrading the coordinator, stop the previous job before restarting both nodes with the same corpus root.
 
 Both nodes process different videos. Stage 2 distributes every prepared window across the nodes for captioning. Stage 3 uses the available GPUs for FL2VA, then for Ref2VA. Stage 4 keeps all task variants of a video on one node, so they share the visual evidence. Each model uses one vLLM replica per local GPU, with 4 concurrent Omni jobs or 16 concurrent H3 rewrite jobs per replica by default. Set `OMNI_CONCURRENCY` and `REWRITER_CONCURRENCY` in the two GPU shells to tune these limits. Throughput also depends on CPU decoding, shared storage and the number of pending samples.
@@ -61,6 +63,8 @@ Stage logs are in `logs/stages/node-0/` and `logs/stages/node-1/`. Engine logs a
 ### Run on eight H100 GPUs
 
 Use CUDA PyTorch, `requests`, `huggingface_hub`, NumPy, Pillow, PyAV, OpenCV, FFmpeg and FFprobe. Install the media dependencies in the preprocessing environment with `python -m pip install transnetv2-pytorch==1.0.5 av opencv-python-headless`. The TransNetV2 wheel includes its weights. An existing OpenCV installation providing `cv2` also works. The vLLM environment must support the Qwen Omni Thinker, Qwen3.5 multimodal rewriting and online `fp8_per_block`. The H200 trial used vLLM `0.21.1rc1.dev170+g905b97adf.d20260521`.
+
+For a shared virtual environment, install TransNetV2 once with `"$VIRTUAL_ENV/bin/python" -m pip install transnetv2-pytorch==1.0.5` and run `export PYTHON="$VIRTUAL_ENV/bin/python"` in both stage shells. To retry an interrupted media stage, launch the same ranks with the same `CORPUS_ROOT`. The workers retry failed sources and reuse completed media caches. Sources logged with `skip_reason: missing_audio_stream` are excluded from this audiovisual corpus.
 
 Set the following in the shell on the preprocessing machine. For gated CineDance downloads, use an approved Hugging Face account through `hf auth login` or `HF_TOKEN`.
 

@@ -1,4 +1,5 @@
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -70,6 +71,32 @@ class DistributedPreprocessTests(unittest.TestCase):
             submit.assert_called_once_with(pipeline.prepare_record, source, str(self.root), 1024)
         self.assertEqual(pipeline.read_records(shard / ".pipeline" / "prepared.jsonl"), [{"key": "example"}])
         self.assertFalse((self.root / ".pipeline" / "prepared.jsonl").exists())
+
+    def test_media_stops_scheduling_sources_on_worker_or_dependency_failure(self):
+        args = SimpleNamespace(root=self.root, devices="cpu", max_pixels=1024)
+        for error in (ModuleNotFoundError("No module named 'transnetv2_pytorch'"), BrokenProcessPool("worker exited")):
+            with self.subTest(error=error), patch.object(pipeline, "ProcessPoolExecutor") as pool:
+                failed = Future()
+                failed.set_exception(error)
+                submit = pool.return_value.__enter__.return_value.submit
+                submit.return_value = failed
+                with self.assertRaises(type(error)) as failure:
+                    pipeline.run_media(self.sources, args)
+                self.assertIs(failure.exception, error)
+                self.assertEqual(submit.call_count, 1)
+                self.assertFalse((self.root / ".pipeline" / "prepared.jsonl").exists())
+
+    def test_media_continues_after_damaged_video(self):
+        args = SimpleNamespace(root=self.root, devices="cpu", max_pixels=1024)
+        bad, good = Future(), Future()
+        bad.set_exception(ValueError("decode failed"))
+        good.set_result(([{"key": "valid"}], None))
+        with patch.object(pipeline, "ProcessPoolExecutor") as pool:
+            pool.return_value.__enter__.return_value.submit.side_effect = [bad, good]
+            samples, errors, skips = pipeline.run_media(self.sources[:2], args)
+        self.assertEqual(samples, [{"key": "valid"}])
+        self.assertEqual([error["source_id"] for error in errors], [self.sources[0]["source_id"]])
+        self.assertEqual(skips, [])
 
     def test_every_clip_is_captioned_once_across_nodes_after_media(self):
         statuses, media, captions = self.run_two_nodes()

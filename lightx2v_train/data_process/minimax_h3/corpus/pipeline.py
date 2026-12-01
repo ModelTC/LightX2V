@@ -1,9 +1,11 @@
 """Prepare audiovisual clips, rewrite task prompts and score the final pairs."""
 
 import argparse
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack
 import hashlib
+from itertools import islice
 import json
 import multiprocessing
 import os
@@ -116,9 +118,11 @@ def download_sources(args):
     return sources
 
 
-def initialize_worker(devices):
+def initialize_worker(devices, next_worker):
     global DEVICE
-    DEVICE = devices.get()
+    with next_worker.get_lock():
+        DEVICE = devices[next_worker.value % len(devices)]
+        next_worker.value += 1
     if DEVICE.startswith("cuda"):
         import torch
         torch.set_num_threads(1)
@@ -201,7 +205,8 @@ def prepare_record(source, root, max_pixels):
         output = directory / "video.mp4"
         try:
             measured = transcode_segment(video, output, start=segment["start"], end=segment["end"],
-                                         width=width, height=height, num_frames=frames, device=DEVICE, encoder="cpu")
+                                         width=width, height=height, num_frames=frames, device=DEVICE, encoder="cpu",
+                                         source_metadata=metadata)
         except IncompleteClipError:
             continue
         if dataset == "miradata":
@@ -340,23 +345,35 @@ def rewrite_record(sample, mode, manual, rewriter):
     return records
 
 
+def media_results(pool, sources, root, max_pixels, workers):
+    sources = iter(sources)
+    pending = {}
+    while True:
+        for source in islice(sources, workers - len(pending)):
+            future = pool.submit(prepare_record, source, root, max_pixels)
+            pending[future] = source
+        if not pending:
+            return
+        ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in ready:
+            yield pending.pop(future), future
+
+
 def run_media(sources, args, *, result_root=None):
     if args.devices:
         selected = [device.strip() for device in args.devices.split(",")]
     else:
         import torch
         selected = [f"cuda:{i}" for i in range(torch.cuda.device_count())] or ["cpu"]
+    gpu_devices = [device for device in selected if device.startswith("cuda")]
+    devices = selected + gpu_devices * (getattr(args, "media_workers_per_gpu", 1) - 1)
     context = multiprocessing.get_context("spawn")
-    devices = context.Queue()
-    for device in selected:
-        devices.put(device)
+    next_worker = context.Value("L", 0)
     samples, errors, skipped = [], [], []
-    print(f"Preparing {len(sources)} sources on {', '.join(selected)}", flush=True)
-    with ProcessPoolExecutor(max_workers=len(selected), mp_context=context,
-                             initializer=initialize_worker, initargs=(devices,)) as pool:
-        futures = {pool.submit(prepare_record, source, str(args.root), args.max_pixels): source for source in sources}
-        for future in as_completed(futures):
-            source = futures[future]
+    print(f"Preparing {len(sources)} sources on {', '.join(selected)} with {len(devices)} media workers", flush=True)
+    with ProcessPoolExecutor(max_workers=len(devices), mp_context=context,
+                             initializer=initialize_worker, initargs=(devices, next_worker)) as pool:
+        for source, future in media_results(pool, sources, str(args.root), args.max_pixels, len(devices)):
             try:
                 batch, reason = future.result()
                 if reason:
@@ -366,6 +383,8 @@ def run_media(sources, args, *, result_root=None):
                     continue
                 samples.extend(batch)
                 print(json.dumps({"stage": "media", "source_id": source["source_id"], "segments": len(batch)}, ensure_ascii=False), flush=True)
+            except (ImportError, BrokenProcessPool):
+                raise
             except Exception as error:
                 errors.append({"stage": "media", "source_id": source["source_id"], "error": str(error)})
                 print(json.dumps(errors[-1], ensure_ascii=False), flush=True)
@@ -608,6 +627,8 @@ def parser():
     result.add_argument("--prefetch-models", action="store_true",
                         help="Also download the Omni and both H3 rewriter checkpoints on the download host")
     result.add_argument("--devices", help="Media devices, e.g. cuda:0,cuda:1 or cpu. Defaults to all visible GPUs.")
+    result.add_argument("--media-workers-per-gpu", type=int, default=1,
+                        help="Source videos to process concurrently on each GPU in the media stage (default: %(default)s)")
     result.add_argument("--max-pixels", type=int, default=MAX_PIXELS)
     result.add_argument("--prompt-mode", choices=("local", "api", "manual"), default="local")
     result.add_argument("--manual-prompts", type=Path)
@@ -631,6 +652,8 @@ def parser():
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
+    if args.media_workers_per_gpu < 1:
+        cli.error("--media-workers-per-gpu must be at least 1")
     if min(args.omni_concurrency, args.rewriter_concurrency, args.rewriter_max_tokens,
            args.api_workers, args.rewriter_start_timeout) <= 0:
         cli.error("Token, concurrency and timeout limits must be positive")
