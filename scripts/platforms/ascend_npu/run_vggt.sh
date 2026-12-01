@@ -4,11 +4,11 @@ set -euo pipefail
 lightx2v_path="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 model_path="${MODEL_PATH:-${lightx2v_path}/weights/vggt}"
 input_path="${INPUT_PATH:-}"
-config_json="${CONFIG_JSON:-${lightx2v_path}/configs/platform/metax/vggt_recon_bf16.json}"
-save_result_path="${SAVE_RESULT_PATH:-${lightx2v_path}/save_results/vggt/reconstruction.npz}"
+config_json="${CONFIG_JSON:-${lightx2v_path}/configs/platforms/ascend_npu/vggt_recon_bf16.json}"
+save_result_path="${SAVE_RESULT_PATH:-${lightx2v_path}/../outputs/vggt/reconstruction.npz}"
 
 if [[ "${1:-}" == "--help" ]]; then
-  echo "Usage: MODEL_PATH=/path/to/weights INPUT_PATH=/path/to/input bash scripts/platform/metax/run_vggt.sh [lightx2v.infer arguments]"
+  echo "Usage: MODEL_PATH=/path/to/weights INPUT_PATH=/path/to/input bash scripts/platforms/ascend_npu/run_vggt.sh [lightx2v.infer arguments]"
   echo "Prepare local weights first: ${lightx2v_path}/scripts/vggt/README.md"
   exit 0
 fi
@@ -18,12 +18,9 @@ if [[ -z "${input_path}" ]]; then
   exit 2
 fi
 
-export PLATFORM=metax_cuda
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
-export MACA_VISIBLE_DEVICES="${MACA_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES}}"
-export MACA_PATH="${MACA_PATH:-/opt/maca}"
-export LD_LIBRARY_PATH="/opt/mxdriver/lib:${MACA_PATH}/lib:${MACA_PATH}/mxgpu_llvm/lib:${MACA_PATH}/ompi/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export PLATFORM=ascend_npu
+export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
+export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
 export PYTHONPATH="${PYTHONPATH:-}"
 source "${lightx2v_path}/scripts/base/base.sh"
 export DTYPE=BF16

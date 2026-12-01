@@ -80,7 +80,7 @@ docker run --rm --shm-size 8g \
   -v "$PWD/save_results/vggt:/outputs" \
   -e MODEL_PATH=/models/vggt \
   -e SAVE_RESULT_PATH=/outputs/reconstruction.npz \
-  lightx2v-vggt-mlu bash scripts/platform/mlu/run_vggt.sh
+  lightx2v-vggt-mlu bash scripts/platforms/mlu/run_vggt.sh
 ```
 
 This image covers the provided BF16 MLU configuration (`torch_sdpa`). The NVIDIA
@@ -97,7 +97,7 @@ for inference.
 | Platform | Configuration | Launcher |
 | --- | --- | --- |
 | NVIDIA GPU | `configs/vggt/vggt_recon_bf16.json` (`torch_sdpa`) | `scripts/vggt/run_vggt.sh` |
-| MLU | `configs/platform/mlu/vggt_recon_bf16.json` (`torch_sdpa`) | `scripts/platform/mlu/run_vggt.sh` |
+| MLU | `configs/platforms/mlu/vggt_recon_bf16.json` (`torch_sdpa`) | `scripts/platforms/mlu/run_vggt.sh` |
 
 With the default weight directory and prepared platform environment:
 
@@ -106,7 +106,7 @@ With the default weight directory and prepared platform environment:
 INPUT_PATH=/path/to/my_views bash scripts/vggt/run_vggt.sh
 
 # MLU; requires a compatible vendor Torch / torch_mlu environment.
-INPUT_PATH=/path/to/my_views bash scripts/platform/mlu/run_vggt.sh
+INPUT_PATH=/path/to/my_views bash scripts/platforms/mlu/run_vggt.sh
 ```
 
 To use your own checkpoint directory, images and output path:
@@ -115,7 +115,7 @@ To use your own checkpoint directory, images and output path:
 MODEL_PATH=/path/to/VGGT-1B \
 INPUT_PATH=/path/to/my_views \
 SAVE_RESULT_PATH=/path/to/reconstruction.npz \
-bash scripts/platform/mlu/run_vggt.sh
+bash scripts/platforms/mlu/run_vggt.sh
 ```
 
 `INPUT_PATH` accepts an image directory or a single image. Directory inputs are
