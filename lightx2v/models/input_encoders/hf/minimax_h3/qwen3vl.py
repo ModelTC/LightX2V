@@ -122,7 +122,7 @@ class _Qwen3VLVocabParallelEmbedding(_EmbeddingWeight):
         outside = (input_indices < self.vocab_start) | (input_indices >= self.vocab_end)
         local_indices = (input_indices - self.vocab_start).masked_fill(outside, 0)
         output = super().apply(local_indices)
-        output = output.masked_fill(outside.unsqueeze(-1), 0)
+        output = output.masked_fill(outside.unsqueeze(-1), 0).to(AI_DEVICE, non_blocking=True)
         dist.all_reduce(output, op=dist.ReduceOp.SUM, group=self.tp_group)
         return output
 
@@ -556,15 +556,11 @@ class _Qwen3VLTextBackboneWeights(WeightModule):
             caller_stream.wait_event(self._offload_completion_event)
         manager.reset_slots()
 
-        # Start layer 0 while the large embedding table is copied and applied
-        # on the caller's stream. Only the embedding is temporarily resident.
+        # Look up the current tokens on the host while layer 0 is prefetched.
+        # Only their embeddings cross to the device, not the vocabulary table.
         try:
             manager.prefetch_to_slot(0, 0, self.layers)
-            self.embed_tokens.to_cuda(non_blocking=True)
-            try:
-                hidden_states = self.embed_tokens.apply(input_ids)
-            finally:
-                self.embed_tokens.weight = self.embed_tokens.pin_weight
+            hidden_states = self.embed_tokens.apply(input_ids).to(AI_DEVICE, non_blocking=True)
             hidden_states = self._inject_vision_embeds(hidden_states, vision_mask, vision_embeds)
             position_embeddings = self._position_embeddings(hidden_states, position_ids)
 
@@ -626,6 +622,51 @@ class _Qwen3VLTextBackboneWeights(WeightModule):
         super().to_cuda(non_blocking=non_blocking)
         return self
 
+    def release_host_weights(self):
+        """Drop the host copies of weights that now live on the accelerator.
+
+        A resident text encoder (no CPU offload) never reads its host copies
+        again, but they still hold the whole backbone in host memory. Pinned
+        (the default) they are unswappable; pageable
+        (text_encoder_host_pinned=false) they are a private mapping of the
+        checkpoint that the host-to-device copy dirties page by page, so they
+        end up as unreclaimable anonymous memory all the same (measured on
+        MUSA: ~47 GiB Private_Dirty per process). Releasing them is the only
+        way the host memory comes back. Returns the bytes released.
+
+        to_cpu() still works afterwards: a module without a host copy is
+        copied back from the accelerator. Pinned memory would not be returned
+        to the OS here (the host caching allocator keeps it), which is why a
+        resident text encoder is loaded pageable in the first place (see
+        _host_pinned).
+        """
+        released = 0
+        for _, module in self.named_weight_modules():
+            storage = unwrap_tp_linear(module)
+            for attr in list(vars(storage)):
+                tensor = getattr(storage, attr)
+                if attr.startswith("pin_") and isinstance(tensor, torch.Tensor):
+                    if tensor.device.type == "cpu":
+                        released += tensor.numel() * tensor.element_size()
+                    # Delete rather than set None: weight templates test hasattr(self, "pin_weight")
+                    # to decide whether a host copy exists (e.g. EmbeddingWeightTemplate.to_cpu).
+                    delattr(storage, attr)
+        gc.collect()
+        return released
+
+
+def _host_pinned(config):
+    """Whether the text encoder's host weights are pinned.
+
+    Pinning only pays off when the host copy is streamed to the device on every
+    request (text_encoder_cpu_offload). A resident text encoder copies its
+    weights once and then releases the host copy (release_host_weights); pinned,
+    that memory would stay in the host caching allocator instead of returning to
+    the OS, so a resident encoder always loads pageable.
+    """
+    offloaded = bool(config.get("text_encoder_cpu_offload", config.get("cpu_offload", False)))
+    return offloaded and bool(config.get("text_encoder_host_pinned", True))
+
 
 class MiniMaxH3Qwen3VLTextEncoder:
     """Encode with the native first 50 Qwen3-VL layers.
@@ -661,6 +702,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
         if "qwen3vl_cpu_offload" in config and bool(config["qwen3vl_cpu_offload"]) != text_encoder_cpu_offload:
             raise ValueError("qwen3vl_cpu_offload cannot override text_encoder_cpu_offload for MiniMax-H3; the runner schedules the native conditioner through text_encoder_cpu_offload")
         self.cpu_offload = text_encoder_cpu_offload
+        self.vision_cpu_offload = config.get("qwen3vl_vision_cpu_offload", self.cpu_offload)
         self.offload_granularity = config.get("text_encoder_offload_granularity", "model")
         if self.offload_granularity not in {"model", "block"}:
             raise ValueError(f"Unsupported text_encoder_offload_granularity={self.offload_granularity!r}; expected 'model' or 'block'")
@@ -881,7 +923,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
 
     @classmethod
     def _load_native_weights(cls, backbone, text_encoder_path, text_config):
-        text_encoder_host_pinned = backbone.config.get("text_encoder_host_pinned", True)
+        text_encoder_host_pinned = _host_pinned(backbone.config)
         modules = dict(backbone.named_weight_modules())
         root = Path(text_encoder_path)
         weight_map, checkpoint_dtype = cls._preflight_native_checkpoint(backbone, root, text_config)
@@ -929,9 +971,9 @@ class MiniMaxH3Qwen3VLTextEncoder:
         backbone.to_cpu()
         return checkpoint_dtype
 
-    @staticmethod
-    def _load_quantized_weights(backbone, checkpoint_path):
-        text_encoder_host_pinned = backbone.config.get("text_encoder_host_pinned", True)
+    @classmethod
+    def _load_quantized_weights(cls, backbone, checkpoint_path):
+        text_encoder_host_pinned = _host_pinned(backbone.config)
         modules = dict(backbone.named_weight_modules())
         tensor_names = {}
         for primary_name, module in modules.items():
@@ -1033,6 +1075,9 @@ class MiniMaxH3Qwen3VLTextEncoder:
             text_encoder.init_block_offload()
         elif not self.cpu_offload:
             text_encoder.to_cuda()
+            # Resident on the accelerator: the host copies are never read again.
+            released = text_encoder.release_host_weights()
+            logger.info("Released {:.1f} GiB of host text-encoder weights now resident on the device", released / 1024**3)
         self.text_encoder = text_encoder
         return self.text_encoder
 
@@ -1047,7 +1092,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
             text_encoder_path,
         )
         vision_encoder = MiniMaxH3Qwen3VLVisionTower.from_pretrained(text_encoder_path, vision_config)
-        if not self.cpu_offload:
+        if not self.vision_cpu_offload:
             vision_encoder.to(AI_DEVICE)
         self.vision_encoder = vision_encoder
         return self.vision_encoder
@@ -1228,7 +1273,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
                 deepstack.append(one.cpu())
             return vision_mask.cpu(), combined.cpu(), deepstack
         finally:
-            if self.cpu_offload:
+            if self.vision_cpu_offload:
                 vision_encoder.to("cpu")
                 _empty_device_cache()
                 gc.collect()
@@ -1272,7 +1317,8 @@ class MiniMaxH3Qwen3VLTextEncoder:
                 # configured to release them after text encoding.
                 self.text_encoder.init_block_offload()
             device = self.text_encoder.device
-            input_ids = input_ids.to(device)
+            if not self.block_offload:
+                input_ids = input_ids.to(device)
             prompt_embeds = self.text_encoder.forward(
                 input_ids,
                 None if position_ids is None else position_ids.to(device),

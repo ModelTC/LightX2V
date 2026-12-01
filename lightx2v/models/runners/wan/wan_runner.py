@@ -19,22 +19,23 @@ from lightx2v.disagg.disagg_mixin import DisaggMixin
 from lightx2v.models.input_encoders.hf.wan.t5.model import T5EncoderModel
 from lightx2v.models.input_encoders.hf.wan.xlm_roberta.model import CLIPModel
 from lightx2v.models.networks.lora_adapter import LoraAdapter
+from lightx2v.models.networks.wan.conditioning import has_image_context
 from lightx2v.models.networks.wan.distill_model import WanDistillModel
 from lightx2v.models.networks.wan.infer.offload.transformer_infer import WanOffloadTransformerInfer
 from lightx2v.models.networks.wan.infer.utils import image_latent_size
 from lightx2v.models.networks.wan.lingbot_model import WanLingbotModel
 from lightx2v.models.networks.wan.model import WanModel
 from lightx2v.models.runners.default_runner import DefaultRunner
-from lightx2v.models.runners.request_fields import VIDEO_REQUEST_FIELDS
 from lightx2v.models.schedulers.wan.scheduler_factory import create_wan_scheduler, get_wan_distill_method
 from lightx2v.models.video_encoders.hf.wan.vae import WanVAE
 from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE
 from lightx2v.models.video_encoders.hf.wan.vae_tiny import Wan2_2_VAE_tiny, WanVAE_tiny
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
-from lightx2v.utils.input_info import ActionI2VInputInfo, T2VInputInfo, align_num_frames
+from lightx2v.utils.input_info import align_num_frames
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
+from lightx2v.utils.request_defaults import FIXED_FRAME_ATTENTION_TYPES
 from lightx2v.utils.utils import *
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -45,7 +46,7 @@ def build_wan_model_with_lora(wan_module, config, model_kwargs, lora_configs, mo
     if not lora_configs:
         return wan_module(**model_kwargs)
 
-    if config.get("lora_dynamic_apply", False):
+    if config.get("lora_mode", "merge") == "separate":
         model_kwargs["lora_path"] = lora_configs[0]["path"]
         model_kwargs["lora_strength"] = lora_configs[0]["strength"]
         model = wan_module(**model_kwargs)
@@ -66,19 +67,14 @@ def get_wan_model_class(distill_method):
 
 @RUNNER_REGISTER("wan2.1")
 class WanRunner(DisaggMixin, DefaultRunner):
-    supported_request_fields_by_task = {
-        "t2v": VIDEO_REQUEST_FIELDS,
-        "i2v": VIDEO_REQUEST_FIELDS | {"image_path"},
-        "flf2v": VIDEO_REQUEST_FIELDS | {"image_path", "last_frame_path"},
-    }
-    FIXED_FRAME_ATTENTION_TYPES = {
-        "svg_attn",
-        "radial_attn",
-        "nbhd_attn",
-        "nbhd_attn_flashinfer",
-        "general_sparse_attn",
-    }
-    _WARMUP_RESOLUTIONS = ((480, 480), (720, 1280))
+    supported_lora_modes = ("merge", "separate")
+
+    FIXED_FRAME_ATTENTION_TYPES = FIXED_FRAME_ATTENTION_TYPES
+    _WARMUP_SHAPES = ((480, 480), (720, 1280))
+    _WARMUP_PROMPTS = (
+        "A boat crosses a lake.",
+        "A small wooden boat crosses a calm lake in the early morning as the camera tracks it from the shore. Ripples spread behind the hull, mist drifts near the far bank, and the pale sky gradually brightens above the trees.",
+    )
     _WARMUP_TASKS = ("t2v", "i2v", "flf2v")
     _SUPPORTS_GENERIC_WARMUP = True
 
@@ -90,16 +86,17 @@ class WanRunner(DisaggMixin, DefaultRunner):
         self.vae_name = config.get("vae_name", "Wan2.1_VAE.pth")
         self.tiny_vae_name = "taew2_1.pth"
 
-    def get_supported_request_fields(self, task):
-        supported_request_fields = super().get_supported_request_fields(task)
-        if self.config.get("self_attn_1_type") in self.FIXED_FRAME_ATTENTION_TYPES:
-            supported_request_fields -= {"num_frames"}
-        return supported_request_fields
+    def check_num_frames_override(self, request_data):
+        attention_type = self.config.get("self_attn_1_type")
+        if attention_type in self.FIXED_FRAME_ATTENTION_TYPES and request_data.get("num_frames") is not None:
+            raise ValueError(f"Wan num_frames cannot be overridden with self_attn_1_type={attention_type!r}; set num_frames in the startup config or choose another attention backend.")
 
     def prepare_request(self, request_data):
         input_info = super().prepare_request(request_data)
+        self.check_num_frames_override(request_data)
+        fixed_frames = self.config.get("self_attn_1_type") in self.FIXED_FRAME_ATTENTION_TYPES
         num_frames = getattr(input_info, "num_frames", None)
-        if "num_frames" in self.get_supported_request_fields(input_info.task) and num_frames is not None:
+        if not fixed_frames and "num_frames" in self.get_supported_request_fields(input_info.task) and num_frames is not None:
             if num_frames < 1:
                 raise ValueError(f"num_frames must be positive, got {num_frames}")
             temporal_stride = int(self.config["vae_stride"][0])
@@ -112,7 +109,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
         if self.config.get("disagg_mode") in ("transformer", "decode"):
             return input_info
 
-        task = self.config["task"]
+        task = input_info.task
         if task == "i2v":
             if not input_info.image_path:
                 raise ValueError("Wan i2v requires image_path")
@@ -135,15 +132,15 @@ class WanRunner(DisaggMixin, DefaultRunner):
             "infinitetalk",
         ):
             raise NotImplementedError("Wan reuse currently supports Wan2.1, Wan2.2, and InfiniteTalk only")
-        if model_cls != "infinitetalk" and self.config["task"] not in ("t2v", "i2v"):
-            raise NotImplementedError(f"Wan reuse does not support task: {self.config['task']}")
+        if model_cls != "infinitetalk" and any(task not in ("t2v", "i2v") for task in self.supported_tasks):
+            raise NotImplementedError(f"Wan reuse does not support tasks: {self.supported_tasks}")
 
     @ProfilingContext4DebugL1("Warmup")
     def run_warmup(self):
         if not self.supports_generic_warmup():
             raise NotImplementedError(f"Wan warmup is not supported for {type(self).__name__}")
-        if self.config.get("task") not in self._WARMUP_TASKS:
-            raise NotImplementedError(f"Wan warmup does not support task: {self.config.get('task')}")
+        if any(task not in self._WARMUP_TASKS for task in self.supported_tasks):
+            raise NotImplementedError(f"Wan warmup does not support tasks: {self.supported_tasks}")
 
         if self.config.get("lazy_load", False):
             try:
@@ -157,21 +154,21 @@ class WanRunner(DisaggMixin, DefaultRunner):
 
         self._maybe_freeze_gc()
 
-    def _run_warmup(self):
-        input_info = T2VInputInfo(prompt="warmup")
-        inputs = {"text_encoder_output": self.run_text_encoder(input_info)}
+    def _run_warmup(self, task=None):
+        task = self.config["task"] if task is None else task
+        text_encoder_cache = {}
         scheduler = self.model.scheduler
         original_guide_scale = scheduler.sample_guide_scale
 
         try:
-            for height, width in self._WARMUP_RESOLUTIONS:
+            for warmup_index, (height, width) in enumerate(self._WARMUP_SHAPES):
                 latent_shape = self.get_warmup_latent_shape(height, width)
                 logger.info(f"Warmup: {height}x{width}")
                 try:
-                    inputs["image_encoder_output"] = self.get_warmup_image_encoder_output(latent_shape)
+                    input_info, inputs = self._prepare_warmup_inputs(warmup_index, task, latent_shape, text_encoder_cache)
                     scheduler.generator = None
                     scheduler.prepare(seed=input_info.seed, latent_shape=latent_shape, image_encoder_output=inputs["image_encoder_output"])
-                    if self.config.get("model_cls") == "wan2.2" and self.config["task"] == "i2v":
+                    if self.config.get("model_cls") == "wan2.2" and task == "i2v":
                         inputs["image_encoder_output"]["vae_encoder_out"] = None
                     try:
                         previous_step_index = None
@@ -191,11 +188,25 @@ class WanRunner(DisaggMixin, DefaultRunner):
                     torch_device_module.synchronize()
                 finally:
                     self.clear_warmup_state()
-                    inputs.pop("image_encoder_output", None)
+                    inputs = None
         finally:
             scheduler.sample_guide_scale = original_guide_scale
 
         logger.info("[Warmup] Warmup completed")
+
+    def _prepare_warmup_inputs(self, warmup_index, task, latent_shape, text_encoder_cache):
+        prompt = self._WARMUP_PROMPTS[warmup_index]
+        input_info = self.get_input_info_type(task)(task=task, prompt=prompt)
+        self.input_info = input_info
+        self.model.scheduler.input_info = input_info
+        if prompt not in text_encoder_cache:
+            text_encoder_cache[prompt] = self.run_text_encoder(input_info)
+        inputs = {
+            "task": input_info.task,
+            "text_encoder_output": text_encoder_cache[prompt],
+            "image_encoder_output": self.get_warmup_image_encoder_output(latent_shape),
+        }
+        return input_info, inputs
 
     def supports_generic_warmup(self):
         # Specialized runners must opt in themselves; inherited support is not enough.
@@ -283,7 +294,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
 
     def load_image_encoder(self):
         image_encoder = None
-        if self.config["task"] in ["i2v", "flf2v", "animate", "s2v", "rs2v"] and self.config.get("use_image_encoder", True):
+        if has_image_context(self.config):
             # offload config
             clip_offload = self.config.get("clip_cpu_offload", self.config.get("cpu_offload", False))
             if clip_offload:
@@ -322,9 +333,15 @@ class WanRunner(DisaggMixin, DefaultRunner):
 
         return image_encoder
 
+    def _t5_rank0_only(self):
+        return self.config.get("t5_rank0_only", False) and dist.is_initialized() and dist.get_world_size() > 1
+
     def load_text_encoder(self):
+        if self._t5_rank0_only() and dist.get_rank() != 0:
+            # Only global rank 0 holds T5; contexts are broadcast in run_text_encoder_batch.
+            return [None]
         # offload config
-        t5_offload = self.config.get("t5_cpu_offload", self.config.get("cpu_offload"))
+        t5_offload = self.config.get("t5_cpu_offload", self.config.get("cpu_offload", False))
         if t5_offload:
             t5_device = torch.device("cpu")
         else:
@@ -366,8 +383,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
         return text_encoders
 
     def get_vae_parallel(self):
-        if self.config.get("tensor_parallel", False):
-            return False
+        # VAE spatial collectives use WORLD independently of DiT TP/SP groups.
+        # Every inference rank enters encoding, including TP replicas.
         if isinstance(self.config.get("parallel", False), bool):
             return self.config.get("parallel", False)
         if isinstance(self.config.get("parallel", False), dict):
@@ -387,7 +404,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
 
     def load_vae_encoder(self):
         # offload config
-        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload"))
+        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))
         if vae_offload:
             vae_device = torch.device("cpu")
         else:
@@ -407,14 +424,15 @@ class WanRunner(DisaggMixin, DefaultRunner):
         if self.config.get("vae_weight_dtype") is not None:
             vae_config["weight_dtype"] = self._resolve_vae_dtype(self.config["vae_weight_dtype"])
 
-        if self.config["task"] not in ["i2v", "flf2v", "animate", "vace", "s2v", "rs2v"]:
+        eden_video = self.config["task"] == "v2v" and "edenlive" in self.config.get("model_cls", "")
+        if not eden_video and self.config["task"] not in ["i2v", "flf2v", "animate", "vace", "s2v", "rs2v"]:
             return None
         else:
             return self.vae_cls(**vae_config)
 
     def load_vae_decoder(self):
         # offload config
-        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload"))
+        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))
         if vae_offload:
             vae_device = torch.device("cpu")
         else:
@@ -437,14 +455,47 @@ class WanRunner(DisaggMixin, DefaultRunner):
             vae_decoder = self.load_tiny_vae_decoder()
         else:
             vae_decoder = self.vae_cls(**vae_config)
-        return vae_decoder
+        return self._configure_vae_compile(vae_decoder, components=("decoder",))
 
-    def load_tiny_vae_decoder(self):
+    def _configure_vae_compile(self, codec, *, components=("encoder", "decoder")):
+        """Compile selected codec components only when vae_use_compile is enabled."""
+        if codec is None or not self.config.get("vae_use_compile", False):
+            return codec
+        compiled = set(getattr(codec, "_lightx2v_compiled_components", ()))
+        requested = set(components) - compiled
+        if not requested:
+            return codec
+        methods = {name: getattr(codec, f"compile_{name}", None) for name in requested}
+        if not all(callable(method) for method in methods.values()):
+            raise NotImplementedError(f"{type(codec).__name__} does not support vae_use_compile=true for {sorted(requested)}")
+        for name in sorted(requested):
+            methods[name]()
+        compiled.update(requested)
+        codec._lightx2v_compiled_components = compiled
+        codec._lightx2v_vae_encoder_compiled = "encoder" in compiled
+        codec._lightx2v_vae_decoder_compiled = "decoder" in compiled
+        return codec
+
+    def load_tiny_vae_decoder(self, *, codec_cls=None):
+        """Load Wan-family TAE weights and optional compatible output decoder."""
         tae_path = find_torch_model_path(self.config, "tae_path", self.tiny_vae_name)
-        decoder = self.tiny_vae_cls(vae_path=tae_path, device=self.init_device, need_scaled=self.config.get("need_scaled", False)).to(AI_DEVICE)
-        if self.config.get("vae_use_compile", self.config.get("use_compile", False)):
-            decoder.taehv.compile_decoder()
-        return decoder
+        decoder = (codec_cls or self.tiny_vae_cls)(
+            vae_path=tae_path,
+            dtype=self._resolve_vae_dtype(self.config.get("tae_dtype"), torch.bfloat16),
+            device=self.init_device,
+            need_scaled=self.config.get("need_scaled", False),
+        ).to(AI_DEVICE)
+        decoder_path = self.config.get("tae_decoder_path")
+        if decoder_path:
+            if str(decoder_path).endswith(".safetensors"):
+                from safetensors.torch import load_file
+
+                state = load_file(str(decoder_path), device="cpu")
+            else:
+                state = torch.load(decoder_path, map_location="cpu", weights_only=True)
+            state = {key.removeprefix("decoder."): value for key, value in state.items() if key.startswith("decoder.")}
+            decoder.taehv.decoder.load_state_dict(state, strict=True)
+        return self._configure_vae_compile(decoder, components=("decoder",))
 
     def load_vae(self):
         vae_encoder = self.load_vae_encoder()
@@ -452,6 +503,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
             vae_decoder = self.load_vae_decoder()
         else:
             vae_decoder = vae_encoder
+        self._configure_vae_compile(vae_encoder, components=("encoder",))
+        self._configure_vae_compile(vae_decoder, components=("decoder",))
         return vae_encoder, vae_decoder
 
     def init_scheduler(self):
@@ -537,14 +590,15 @@ class WanRunner(DisaggMixin, DefaultRunner):
 
     def reuse_key(self):
         reuse_key = {
+            "task": self.input_info.task,
             "prompt": self.input_info.prompt,
             "negative_prompt": self.input_info.negative_prompt,
             "num_frames": self.get_num_frames(),
         }
-        if "size" in self.get_supported_request_fields(self.config["task"]):
+        if "size" in self.get_supported_request_fields(self.input_info.task):
             reuse_key["size"] = list(self.get_target_size())
-        if self.config["task"] == "i2v":
-            reuse_key["image_path"] = self.input_info.image_path.split(",")
+        if self.input_info.task == "i2v":
+            reuse_key["image_path"] = self.input_info.image_path
         return reuse_key
 
     def reuse_input_info(self):
@@ -578,6 +632,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
 
     def _run_pipeline_disagg_transformer(self, request_config):
         self.inputs = self.receive_encoder_outputs(request_config)
+        self.inputs["task"] = self.input_info.task
         latent_shape = self.inputs.get("latent_shape")
         if latent_shape:
             self.input_info.latent_shape = latent_shape
@@ -624,36 +679,58 @@ class WanRunner(DisaggMixin, DefaultRunner):
         metrics_labels=["WanRunner"],
     )
     def run_text_encoder(self, input_info):
+        return self.run_text_encoder_batch([input_info.prompt], [input_info.negative_prompt])
+
+    def _encode_text_contexts(self, prompts):
+        embeddings = self.text_encoders[0].infer(prompts)
+        return torch.stack([torch.cat([value, value.new_zeros(self.config["text_len"] - value.size(0), value.size(1))]) for value in embeddings])
+
+    def _encode_text_contexts_on_rank0(self, prompts, negative_prompts):
+        enable_cfg = self.config.get("enable_cfg", False)
+        names = ["context", "context_null"] if enable_cfg else ["context"]
+        if dist.get_rank() == 0:
+            tensors = [self._encode_text_contexts(prompts)]
+            if enable_cfg:
+                tensors.append(self._encode_text_contexts(negative_prompts))
+            meta = [[(t.shape, t.dtype) for t in tensors]]
+        else:
+            tensors, meta = None, [None]
+        dist.broadcast_object_list(meta, src=0)
+        if tensors is None:
+            tensors = [torch.empty(shape, dtype=dtype, device=AI_DEVICE) for shape, dtype in meta[0]]
+        for tensor in tensors:
+            dist.broadcast(tensor, src=0)
+        output = dict(zip(names, tensors))
+        if not enable_cfg:
+            output["context_null"] = None
+        elif self.config.get("cfg_parallel", False):
+            # Keep the same per-rank keys as the regular CFG-parallel path.
+            cfg_p_rank = dist.get_rank(self.config["device_mesh"].get_group(mesh_dim="cfg_p"))
+            output.pop("context_null" if cfg_p_rank == 0 else "context")
+        return output
+
+    def run_text_encoder_batch(self, prompts, negative_prompts=None):
+        """Encode a caller-selected prompt batch with the usual Wan padding."""
         if self.config.get("lazy_load", False) or self.config.get("unload_modules", False):
             self.text_encoders = self.load_text_encoder()
 
-        prompt = input_info.prompt
         if GET_RECORDER_MODE():
-            monitor_cli.lightx2v_input_prompt_len.observe(len(prompt))
-        neg_prompt = input_info.negative_prompt
+            for prompt in prompts:
+                monitor_cli.lightx2v_input_prompt_len.observe(len(prompt))
 
-        if self.config.get("enable_cfg", False) and self.config["cfg_parallel"]:
+        if self._t5_rank0_only():
+            text_encoder_output = self._encode_text_contexts_on_rank0(prompts, negative_prompts)
+        elif self.config.get("enable_cfg", False) and self.config.get("cfg_parallel", False):
             cfg_p_group = self.config["device_mesh"].get_group(mesh_dim="cfg_p")
             cfg_p_rank = dist.get_rank(cfg_p_group)
             if cfg_p_rank == 0:
-                context = self.text_encoders[0].infer([prompt])
-                context = torch.stack([torch.cat([u, u.new_zeros(self.config["text_len"] - u.size(0), u.size(1))]) for u in context])
-                text_encoder_output = {"context": context}
+                text_encoder_output = {"context": self._encode_text_contexts(prompts)}
             else:
-                context_null = self.text_encoders[0].infer([neg_prompt])
-                context_null = torch.stack([torch.cat([u, u.new_zeros(self.config["text_len"] - u.size(0), u.size(1))]) for u in context_null])
-                text_encoder_output = {"context_null": context_null}
+                text_encoder_output = {"context_null": self._encode_text_contexts(negative_prompts)}
         else:
-            context = self.text_encoders[0].infer([prompt])
-            context = torch.stack([torch.cat([u, u.new_zeros(self.config["text_len"] - u.size(0), u.size(1))]) for u in context])
-            if self.config.get("enable_cfg", False):
-                context_null = self.text_encoders[0].infer([neg_prompt])
-                context_null = torch.stack([torch.cat([u, u.new_zeros(self.config["text_len"] - u.size(0), u.size(1))]) for u in context_null])
-            else:
-                context_null = None
             text_encoder_output = {
-                "context": context,
-                "context_null": context_null,
+                "context": self._encode_text_contexts(prompts),
+                "context_null": self._encode_text_contexts(negative_prompts) if self.config.get("enable_cfg", False) else None,
             }
 
         if self.config.get("lazy_load", False) or self.config.get("unload_modules", False):
@@ -854,8 +931,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
         # Calculate initial latent dimensions
         ori_latent_h, ori_latent_w = image_latent_size((h, w), (target_height, target_width), self.config["vae_stride"], self.config["patch_size"])
 
-        # Adjust latent dimensions for optimal 2D grid splitting when using distributed processing
-        if dist.is_initialized() and dist.get_world_size() > 1:
+        # Only the parallel VAE needs spatial dimensions divisible by its grid.
+        if self.get_vae_parallel() and dist.is_initialized() and dist.get_world_size() > 1:
             latent_h, latent_w, world_size_h, world_size_w = self._adjust_latent_for_grid_splitting(ori_latent_h, ori_latent_w, dist.get_world_size())
             logger.info(f"ori latent: {ori_latent_h}x{ori_latent_w}, adjust_latent: {latent_h}x{latent_w}, grid: {world_size_h}x{world_size_w}")
         else:
@@ -890,7 +967,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
 
     def get_vae_encoder_output(self, first_frame, lat_h, lat_w, last_frame=None):
         if self.config.get("lazy_load", False) or self.config.get("unload_modules", False):
-            self.vae_encoder = self.load_vae_encoder()
+            self.vae_encoder = self._configure_vae_compile(self.load_vae_encoder(), components=("encoder",))
 
         h = lat_h * self.config["vae_stride"][1]
         w = lat_w * self.config["vae_stride"][2]
@@ -981,6 +1058,21 @@ class MultiModelStruct:
             self.boundary_timestep = self.boundary * num_train_timesteps
             logger.info(f"boundary: {self.boundary}, boundary_timestep: {self.boundary_timestep}")
 
+    def close_numa_cpu_weights(self):
+        error = None
+        for model in self.model:
+            if model is None:
+                continue
+            try:
+                model.close_numa_cpu_weights()
+            except BaseException as cleanup_error:
+                if error is None:
+                    error = cleanup_error
+                else:
+                    error.add_note(f"Another NUMA model cleanup also failed: {cleanup_error!r}")
+        if error is not None:
+            raise error
+
     def uses_high_noise_model(self):
         if self.distill_method == "dmd2":
             return self.scheduler.step_index < self.boundary_step_index
@@ -1022,7 +1114,7 @@ class MultiModelStruct:
                     if not lora_configs:
                         high_noise_model = get_wan_model_class(self.distill_method)(**high_model_kwargs)
                     else:
-                        assert self.config.get("lora_dynamic_apply", False)
+                        assert self.config.get("lora_mode", "merge") == "separate"
                         high_noise_model = build_wan_model_with_lora(WanModel, self.config, high_model_kwargs, lora_configs, model_type="high_noise_model")
                     high_noise_model.set_scheduler(self.scheduler)
                     self.model[0] = high_noise_model
@@ -1038,7 +1130,7 @@ class MultiModelStruct:
                     if not lora_configs:
                         low_noise_model = get_wan_model_class(self.distill_method)(**low_model_kwargs)
                     else:
-                        assert self.config.get("lora_dynamic_apply", False)
+                        assert self.config.get("lora_mode", "merge") == "separate"
                         low_noise_model = build_wan_model_with_lora(WanModel, self.config, low_model_kwargs, lora_configs, model_type="low_noise_model")
                     low_noise_model.set_scheduler(self.scheduler)
                     self.model[1] = low_noise_model
@@ -1048,7 +1140,7 @@ class MultiModelStruct:
     def get_current_model_index(self):
         if self.uses_high_noise_model():
             logger.info(f"using - HIGH - noise model at step_index {self.scheduler.step_index + 1}")
-            if self.config["enable_cfg"]:
+            if self.config.get("enable_cfg", False):
                 self.scheduler.sample_guide_scale = self.config["sample_guide_scale"][0]
             if self.config.get("cpu_offload", False) and self.config.get("offload_granularity", "block") == "model":
                 if self.cur_model_index == -1:
@@ -1059,7 +1151,7 @@ class MultiModelStruct:
             self.cur_model_index = 0
         else:
             logger.info(f"using - LOW - noise model at step_index {self.scheduler.step_index + 1}")
-            if self.config["enable_cfg"]:
+            if self.config.get("enable_cfg", False):
                 self.scheduler.sample_guide_scale = self.config["sample_guide_scale"][1]
             if self.config.get("cpu_offload", False) and self.config.get("offload_granularity", "block") == "model":
                 if self.cur_model_index == -1:
@@ -1124,15 +1216,23 @@ class Wan22MoeRunner(WanRunner):
                 "device": self.init_device,
                 "model_type": "wan2.2_moe_low_noise",
             }
-            if not lora_configs:
-                model_class = get_wan_model_class(self.distill_method)
-                high_noise_model = model_class(**high_model_kwargs)
-                low_noise_model = model_class(**low_model_kwargs)
-            else:
-                high_noise_model = build_wan_model_with_lora(WanModel, self.config, high_model_kwargs, lora_configs, model_type="high_noise_model")
-                low_noise_model = build_wan_model_with_lora(WanModel, self.config, low_model_kwargs, lora_configs, model_type="low_noise_model")
-
-            return MultiModelStruct([high_noise_model, low_noise_model], self.config)
+            model_struct = MultiModelStruct([None, None], self.config)
+            try:
+                if not lora_configs:
+                    model_class = get_wan_model_class(self.distill_method)
+                    model_struct.model[0] = model_class(**high_model_kwargs)
+                    model_struct.model[1] = model_class(**low_model_kwargs)
+                else:
+                    model_struct.model[0] = build_wan_model_with_lora(WanModel, self.config, high_model_kwargs, lora_configs, model_type="high_noise_model")
+                    model_struct.model[1] = build_wan_model_with_lora(WanModel, self.config, low_model_kwargs, lora_configs, model_type="low_noise_model")
+            except BaseException as error:
+                if self.config.get("cpu_offload_numa", False):
+                    try:
+                        model_struct.close_numa_cpu_weights()
+                    except BaseException as cleanup_error:
+                        error.add_note(f"NUMA model construction cleanup also failed: {cleanup_error!r}")
+                raise
+            return model_struct
         else:
             model_struct = MultiModelStruct([None, None], self.config)
             model_struct.low_noise_model_path = self.low_noise_model_path
@@ -1146,8 +1246,6 @@ class Wan22MoeRunner(WanRunner):
         This method handles both high_noise_model and low_noise_model separately.
 
         Args:
-            lora_path: Path to the LoRA safetensors file (for backward compatibility)
-            strength: LoRA strength (default: 1.0) (for backward compatibility)
             high_lora_path: Path to the high_noise_model LoRA safetensors file
             high_lora_strength: High noise model LoRA strength (default: 1.0)
             low_lora_path: Path to the low_noise_model LoRA safetensors file
@@ -1156,6 +1254,8 @@ class Wan22MoeRunner(WanRunner):
         Returns:
             bool: True if LoRA was successfully switched, False otherwise
         """
+        if self.config.get("lora_mode", "merge") != "separate":
+            raise ValueError("switch_lora requires lora_mode='separate'")
         if not hasattr(self, "model") or self.model is None:
             logger.error("Model not loaded. Please load model first.")
             return False
@@ -1176,7 +1276,6 @@ class Wan22MoeRunner(WanRunner):
 
 @RUNNER_REGISTER("wan2.2")
 class Wan22DenseRunner(WanRunner):
-    supported_request_fields_by_task = {task: WanRunner.supported_request_fields_by_task[task] for task in ("t2v", "i2v")}
     _SUPPORTS_GENERIC_WARMUP = True
 
     def __init__(self, config):
@@ -1187,12 +1286,24 @@ class Wan22DenseRunner(WanRunner):
         self.vae_name = "Wan2.2_VAE.pth"
         self.tiny_vae_name = "taew2_2.pth"
 
+    def run_input_encoder(self):
+        if self.input_info.task == "i2v":
+            inputs = self._run_input_encoder_local_i2v()
+        else:
+            inputs = self._run_input_encoder_local_t2v()
+        inputs["task"] = self.input_info.task
+        return inputs
+
+    def _run_warmup(self):
+        for task in self.supported_tasks:
+            super()._run_warmup(task)
+
     def _resolve_wan22_vae_paths(self):
-        requested_vae_type = str(self.config.get("vae_type", "wan")).lower()
-        if requested_vae_type not in {"wan", "wan2.2", "mg_lightvae", "mg_lightvae_v2"}:
+        requested_vae_type = str(self.config.get("vae_type", "wan2.2")).lower()
+        if requested_vae_type not in {"wan2.2", "mg_lightvae", "mg_lightvae_v2"}:
             raise ValueError(f"Unsupported wan2.2 vae_type: {requested_vae_type}")
 
-        if requested_vae_type in {"wan", "wan2.2"}:
+        if requested_vae_type == "wan2.2":
             decoder_filename = "Wan2.2_VAE.pth"
             resolved_vae_type = "wan2.2"
             default_pruning_rate = None
@@ -1206,11 +1317,7 @@ class Wan22DenseRunner(WanRunner):
             default_pruning_rate = 0.75
 
         decoder_path = self.config.get("vae_path") or find_torch_model_path(self.config, filename=decoder_filename)
-        teacher_encoder_path = (
-            decoder_path
-            if resolved_vae_type == "wan2.2"
-            else self.config.get("lightvae_encoder_vae_pth") or self.config.get("lightvae_encoder_path") or find_torch_model_path(self.config, filename="Wan2.2_VAE.pth")
-        )
+        teacher_encoder_path = decoder_path if resolved_vae_type == "wan2.2" else self.config.get("lightvae_encoder_vae_pth") or find_torch_model_path(self.config, filename="Wan2.2_VAE.pth")
 
         return {
             "vae_path": decoder_path,
@@ -1237,19 +1344,18 @@ class Wan22DenseRunner(WanRunner):
         }
 
     def load_vae_encoder(self):
-        if self.config["task"] not in ["i2v", "flf2v", "animate", "vace", "s2v", "rs2v", "i2va"]:
-            return None
-        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload"))
+        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))
         return self.vae_cls(**self._build_wan22_vae_config(vae_offload))
 
     def load_vae_decoder(self):
-        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload"))
+        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))
         if self.config.get("use_tae", False):
             return self.load_tiny_vae_decoder()
-        return self.vae_cls(**self._build_wan22_vae_config(vae_offload))
+        decoder = self.vae_cls(**self._build_wan22_vae_config(vae_offload))
+        return self._configure_vae_compile(decoder, components=("decoder",))
 
     def get_warmup_image_encoder_output(self, latent_shape):
-        if self.config["task"] == "t2v":
+        if self.input_info.task == "t2v":
             return None
 
         _, stride_h, stride_w = self.config["vae_stride"]
@@ -1297,7 +1403,7 @@ class Wan22DenseRunner(WanRunner):
     def get_vae_encoder_output(self, img):
         transient = self.config.get("lazy_load", False) or self.config.get("unload_modules", False)
         if transient:
-            self.vae_encoder = self.load_vae_encoder()
+            self.vae_encoder = self._configure_vae_compile(self.load_vae_encoder(), components=("encoder",))
         try:
             return self.vae_encoder.encode(img.unsqueeze(0).to(device=AI_DEVICE, dtype=GET_DTYPE()))
         finally:
@@ -1308,11 +1414,6 @@ class Wan22DenseRunner(WanRunner):
 
 @RUNNER_REGISTER("lingbot_world")
 class LingbotRunner(Wan22MoeRunner):
-    input_info_cls_by_task = {"i2v": ActionI2VInputInfo}
-    supported_request_fields_by_task = {
-        "i2v": WanRunner.supported_request_fields_by_task["i2v"] | {"action_path", "pose"},
-    }
-
     def __init__(self, config):
         super().__init__(config)
         self.control_type = config.get("control_type", "cam")
@@ -1343,25 +1444,34 @@ class LingbotRunner(Wan22MoeRunner):
             "model_type": "wan2.2_moe_low_noise",
         }
         lora_configs = self.config.get("lora_configs")
-        if not lora_configs:
-            high_noise_model = WanLingbotModel(**high_model_kwargs)
-            low_noise_model = WanLingbotModel(**low_model_kwargs)
-        else:
-            high_noise_model = build_wan_model_with_lora(
-                WanLingbotModel,
-                self.config,
-                high_model_kwargs,
-                lora_configs,
-                model_type="high_noise_model",
-            )
-            low_noise_model = build_wan_model_with_lora(
-                WanLingbotModel,
-                self.config,
-                low_model_kwargs,
-                lora_configs,
-                model_type="low_noise_model",
-            )
-        return MultiModelStruct([high_noise_model, low_noise_model], self.config)
+        model_struct = MultiModelStruct([None, None], self.config)
+        try:
+            if not lora_configs:
+                model_struct.model[0] = WanLingbotModel(**high_model_kwargs)
+                model_struct.model[1] = WanLingbotModel(**low_model_kwargs)
+            else:
+                model_struct.model[0] = build_wan_model_with_lora(
+                    WanLingbotModel,
+                    self.config,
+                    high_model_kwargs,
+                    lora_configs,
+                    model_type="high_noise_model",
+                )
+                model_struct.model[1] = build_wan_model_with_lora(
+                    WanLingbotModel,
+                    self.config,
+                    low_model_kwargs,
+                    lora_configs,
+                    model_type="low_noise_model",
+                )
+        except BaseException as error:
+            if self.config.get("cpu_offload_numa", False):
+                try:
+                    model_struct.close_numa_cpu_weights()
+                except BaseException as cleanup_error:
+                    error.add_note(f"NUMA model construction cleanup also failed: {cleanup_error!r}")
+            raise
+        return model_struct
 
     @staticmethod
     def _se3_inverse(T: torch.Tensor) -> torch.Tensor:

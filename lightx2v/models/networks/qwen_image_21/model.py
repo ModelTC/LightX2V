@@ -14,7 +14,7 @@ from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from .infer.offload import QwenImage21OffloadTransformerInfer
 from .infer.offload.transformer_infer import validate_qwen_image_21_residency_config
 from .infer.post_infer import QwenImage21PostInfer
-from .infer.pre_infer import QwenImage21PreInfer
+from .infer.pre_infer import QwenImage21PreInfer, _slice_rotary
 from .infer.transformer_infer import QwenImage21TransformerInfer
 from .lora import prepare_lora_weights
 from .weights.post_weights import QwenImage21PostWeights
@@ -43,7 +43,7 @@ class QwenImage21TransformerModel(BaseTransformerModel):
         self._init_infer()
 
     def _apply_weights(self, weight_dict=None):
-        if self.config.get("lora_dynamic_apply", False):
+        if self.config.get("lora_mode", "merge") == "separate":
             source = weight_dict if weight_dict is not None else self.original_weight_dict
             self._lora_weight_shapes = {key: tuple(tensor.shape) for key, tensor in source.items() if tensor.ndim == 2}
         return super()._apply_weights(weight_dict)
@@ -55,8 +55,8 @@ class QwenImage21TransformerModel(BaseTransformerModel):
         self._update_lora(lora_path, strength)
 
     def _update_lora(self, lora_path, strength):
-        if not self.config.get("lora_dynamic_apply", False) or isinstance(lora_path, dict):
-            raise ValueError("Qwen-Image-2.1 dynamic LoRA requires lora_dynamic_apply=true and one checkpoint path")
+        if self.config.get("lora_mode", "merge") != "separate" or isinstance(lora_path, dict):
+            raise ValueError("Qwen-Image-2.1 dynamic LoRA requires lora_mode='separate' and one checkpoint path")
         strength = float(strength)
         if not math.isfinite(strength):
             raise ValueError("Qwen-Image-2.1 LoRA strength must be finite")
@@ -191,8 +191,9 @@ class QwenImage21TransformerModel(BaseTransformerModel):
             preview = ", ".join(misplaced[:4])
             raise RuntimeError(f"Qwen-Image-2.1 checkpoint tensors were not loaded on {load_device}: {preview}")
 
-    @staticmethod
-    def _checkpoint_dtype(key, tensor, unified_dtype, sensitive_layer, quantized):
+    def _checkpoint_dtype(self, key, tensor, unified_dtype, sensitive_layer, quantized):
+        if quantized and self._keep_fp32_weight_scale(key):
+            return torch.float32
         if not tensor.is_floating_point():
             return None
         if quantized and tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):
@@ -240,6 +241,9 @@ class QwenImage21TransformerModel(BaseTransformerModel):
             }
 
     def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
+        if self.config.get("dit_quant_scheme") == "mxfp8-npu" and not self.config.get("dit_quantized_ckpt"):
+            # Online MXFP8 consumes BF16/FP16 weights, so honor original-checkpoint overrides.
+            return self._load_ckpt(unified_dtype, sensitive_layer)
         if not self.use_tp:
             return super()._load_quant_ckpt(unified_dtype, sensitive_layer)
         checkpoint_path = self.config["dit_quantized_ckpt"]
@@ -284,7 +288,7 @@ class QwenImage21TransformerModel(BaseTransformerModel):
         end = begin + local_length
         state.hidden_states = state.hidden_states[begin:end].contiguous()
         if state.rotary_positions is None:
-            state.rotary = state.rotary[begin:end].contiguous()
+            state.rotary = _slice_rotary(state.rotary, begin, end, contiguous=True)
         else:
             # FlashInfer keeps the full lookup table and indexes the rank-local
             # target positions from it.
@@ -334,10 +338,10 @@ class QwenImage21TransformerModel(BaseTransformerModel):
         branch = inputs[name]
         cache = self.kv_cache_manager.get_self_attn_kv_cache(name)
         state = self.pre_infer.infer_target(self.pre_weight, self.scheduler.latents[0], branch["layout"])
-        if self.config["seq_parallel"]:
+        if self.config.get("seq_parallel", False):
             state = self._seq_parallel_pre_process(state)
         hidden = self.transformer_infer.infer(self.transformer_weights, state, cache)
-        if self.config["seq_parallel"]:
+        if self.config.get("seq_parallel", False):
             hidden = self._seq_parallel_post_process(hidden, state)
         noise = self.post_infer.infer(self.post_weight, hidden, state)
         return noise.unsqueeze(0)
@@ -346,7 +350,7 @@ class QwenImage21TransformerModel(BaseTransformerModel):
     def infer(self, inputs):
         if self.kv_cache_manager is None:
             raise RuntimeError("Condition KV must be prefilled before denoising")
-        if self.config["enable_cfg"]:
+        if self.config.get("enable_cfg", False):
             positive = self._infer_cond_uncond(inputs, True)
             negative = self._infer_cond_uncond(inputs, False)
             self.scheduler.noise_pred = negative + self.scheduler.sample_guide_scale * (positive - negative)

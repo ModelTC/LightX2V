@@ -22,7 +22,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     response = requests.post(
-        f"{args.url.rstrip('/')}/v1/tasks/reconstruction/",
+        f"{args.url.rstrip('/')}/v1/tasks/",
         json={key: value for key, value in vars(args).items() if key != "url" and value is not None},
         timeout=30,
     )

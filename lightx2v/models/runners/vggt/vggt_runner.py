@@ -2,7 +2,6 @@
 # See lightx2v/models/networks/vggt/LICENSE.txt.
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -13,9 +12,7 @@ from torchvision.transforms.functional import to_tensor
 
 from lightx2v.models.networks.vggt.model import VGGTModel
 from lightx2v.models.runners.base_runner import BaseRunner
-from lightx2v.models.runners.request_fields import COMMON_REQUEST_FIELDS
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.input_info import InputInfo
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.reconstruction import predictions_to_glb, segment_sky, unproject_depth_map_to_point_map
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
@@ -169,27 +166,10 @@ def pose_encoding_to_extri_intri(pose_encoding, image_size_hw=None, pose_encodin
     return (extrinsics, intrinsics)
 
 
-@dataclass
-class VGGTInputInfo(InputInfo):
-    input_path: str | list[str] = ""
-    prediction_mode: str = "Depthmap and Camera Branch"
-    preprocess_mode: str = "crop"
-    query_points: list | torch.Tensor | None = None
-    conf_thres: float = 50.0
-    filter_by_frames: str = "all"
-    mask_black_bg: bool = False
-    mask_white_bg: bool = False
-    show_cam: bool = True
-    mask_sky: bool = False
-
-
 @RUNNER_REGISTER("vggt")
 class VGGTRunner(BaseRunner):
-    input_info_cls_by_task = {"recon": VGGTInputInfo}
-    supported_request_fields_by_task = {
-        "recon": COMMON_REQUEST_FIELDS
-        | {"input_path", "preprocess_mode", "query_points", "prediction_mode", "conf_thres", "filter_by_frames", "mask_black_bg", "mask_white_bg", "show_cam", "mask_sky"}
-    }
+    def get_output_extension(self, input_info):
+        return ".npz"
 
     def init_modules(self):
         if GET_DTYPE() != torch.bfloat16:
@@ -237,6 +217,11 @@ class VGGTRunner(BaseRunner):
         predictions["world_points_from_depth"] = unproject_depth_map_to_point_map(predictions["depth"], predictions["extrinsic"], predictions["intrinsic"])
         if input_info.save_result_path:
             output = Path(input_info.save_result_path)
+            if not output.suffix:
+                output = output.with_suffix(".npz")
+            if output.suffix not in {".npz", ".glb"}:
+                raise ValueError("VGGT output must be an NPZ file or GLB scene")
+            input_info.save_result_path = str(output)
             output.parent.mkdir(parents=True, exist_ok=True)
             if output.suffix == ".glb":
                 scene = predictions_to_glb(
@@ -252,4 +237,5 @@ class VGGTRunner(BaseRunner):
                 scene.export(output)
             else:
                 np.savez(output, **predictions)
+            self.record_output("file", output)
         return predictions

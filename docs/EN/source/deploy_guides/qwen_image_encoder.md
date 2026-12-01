@@ -1,5 +1,7 @@
 # Text Encoder Separation/Optimization Guide (Advanced Guide)
 
+Configuration examples are fragments: merge them into the complete config for the selected Qwen model instead of replacing the entire JSON file.
+
 For large-scale model inference, the Text Encoder often consumes significant memory and its computation is relatively independent. LightX2V offers two advanced Text Encoder optimization schemes: **Service Mode** and **Kernel Mode**.
 
 These schemes have been deeply optimized for the **Qwen-Image** series Text Encoder, significantly reducing memory usage and improving inference throughput.
@@ -102,8 +104,7 @@ On the LightX2V side, simply modify the `config_json` to enable Service Mode.
         "service_timeout": 30,
         "service_retry": 3,
         "use_shm": true
-    },
-    // ... other parameters (infer_steps, prompt_template, etc.) ...
+    }
 }
 ```
 
@@ -125,7 +126,7 @@ python -m lightx2v.infer \
     --model_path /path/to/Qwen-Image-Edit-2511 \
     --config_json configs/qwen_image/qwen_image_i2i_2511_service.json \
     --prompt "Make the girl from Image 1 wear the black dress from Image 2..." \
-    --image_path "1.png,2.png,3.png" \
+    --image_path "1.png" "2.png" "3.png" \
     --save_result_path output.png
 ```
 
@@ -152,8 +153,7 @@ Simply modify `config_json` to enable Kernel Mode.
     "lightllm_config": {
         "use_flash_attention_kernel": true,
         "use_rmsnorm_kernel": true
-    },
-    // ... other parameters ...
+    }
 }
 ```
 

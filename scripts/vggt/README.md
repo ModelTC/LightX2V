@@ -143,7 +143,7 @@ The launcher accepts `MODEL_PATH`, `PLATFORM`, `HOST`, and `PORT`. It defaults t
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| POST | `/v1/tasks/reconstruction/` | Submit a request and receive a task ID |
+| POST | `/v1/tasks/` | Submit a request and receive a task ID |
 | GET | `/v1/tasks/{task_id}/status` | Query task status and errors |
 | GET | `/v1/tasks/{task_id}/result` | Download the completed NPZ file or GLB scene |
 
@@ -155,7 +155,11 @@ curl "http://localhost:8000/v1/tasks/${TASK_ID}/status"
 curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
 ```
 
-Relative output paths are resolved under the server's managed output directory, which defaults to `save_results/server_cache/outputs`. Use a different output path for each request to retain previous results. Specify `.npz` or `.glb`; omitting the suffix adds `.npz`. As with other task APIs, omitting `save_result_path` or setting it to `null` runs inference without saving a downloadable file. The NPZ fields match the official `demo_gradio.run_model` result and are the same as in command-line inference. For a GLB result, use `--save_result_path vggt/scene.glb`. The client and JSON API accept the scene export options above with the same names and server-side defaults. To enable sky filtering, start the server with `bash scripts/vggt/server/start_server.sh --skyseg_model_path weights/skyseg/skyseg.onnx`, then submit requests with `--mask_sky`. The model path is fixed at startup and is not accepted in requests.
+Relative output paths are resolved under the server's managed output directory, which defaults to `save_results/server_cache/outputs`. Use a different output path for each request to retain previous results. Specify `.npz` or `.glb`; omitting the suffix adds `.npz`. If `save_result_path` is omitted or `null`, the shared HTTP worker saves an NPZ in a unique request directory and makes it downloadable. The NPZ fields match the official `demo_gradio.run_model` result and are the same as in command-line inference.
+
+VGGT uses the shared `POST /v1/tasks/` endpoint and file-output handling. CLI and HTTP fields are generated from the same model request definition. For a GLB result, use `--save_result_path vggt/scene.glb`; the client and JSON API accept the scene export options above with the same names and defaults.
+
+To enable sky filtering, start the server with `bash scripts/vggt/server/start_server.sh --skyseg_model_path weights/skyseg/skyseg.onnx`, then submit requests with `--mask_sky`. The model path is fixed at startup and is not accepted in requests.
 
 ## Outputs
 

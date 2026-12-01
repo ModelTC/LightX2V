@@ -2,12 +2,14 @@ import os
 import threading
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, Optional
 
 from loguru import logger
+
+from lightx2v.utils.outputs import Output
 
 from .metrics import monitor_cli
 from .schema import Usage
@@ -46,18 +48,25 @@ class TaskInfo:
     error: Optional[str] = None
     error_type: Optional[str] = None
     save_result_path: Optional[str] = None
-    result_png: Optional[bytes] = None
+    results: list[Output] = field(default_factory=list)
     usage: Usage | dict | None = None
     stop_event: threading.Event = field(default_factory=threading.Event)
     thread: Optional[threading.Thread] = None
 
+    @property
+    def result_image(self) -> Output | None:
+        for output in self.results:
+            if output.type == "image" and output.content is not None:
+                return output
+        return None
+
 
 class TaskManager:
-    def __init__(self, max_queue_size: int = 100, result_png_keep_count: Optional[int] = None):
+    def __init__(self, max_queue_size: int = 100, result_image_keep_count: Optional[int] = None):
         self.max_queue_size = max_queue_size
-        if result_png_keep_count is None:
-            result_png_keep_count = _env_positive_int("LIGHTX2V_RESULT_PNG_KEEP_COUNT", 50)
-        self.result_png_keep_count = result_png_keep_count
+        if result_image_keep_count is None:
+            result_image_keep_count = _env_positive_int("LIGHTX2V_RESULT_PNG_KEEP_COUNT", 50)
+        self.result_image_keep_count = result_image_keep_count
 
         self._tasks: OrderedDict[str, TaskInfo] = OrderedDict()
         self._lock = threading.RLock()
@@ -71,7 +80,7 @@ class TaskManager:
         self.failed_tasks = 0
         self._emit_queue_metrics_unlocked()
 
-    def create_task(self, message: Any) -> str:
+    def create_task(self, message: Any) -> TaskInfo:
         with self._task_available:
             if hasattr(message, "task_id") and message.task_id in self._tasks:
                 raise RuntimeError(f"Task ID {message.task_id} already exists")
@@ -90,7 +99,7 @@ class TaskManager:
             self._emit_queue_metrics_unlocked()
             self._task_available.notify()
 
-            return task_id
+            return task_info
 
     def start_task(self, task_id: str) -> TaskInfo:
         with self._lock:
@@ -110,7 +119,7 @@ class TaskManager:
         self,
         task_id: str,
         save_result_path: Optional[str] = None,
-        result_png: Optional[bytes] = None,
+        results: list[Output] | None = None,
         usage: Usage | dict | None = None,
     ):
         with self._lock:
@@ -119,14 +128,16 @@ class TaskManager:
                 return
 
             task = self._tasks[task_id]
-            task.status = TaskStatus.COMPLETED
+            if task.status == TaskStatus.CANCELLED:
+                return
             task.end_time = datetime.now()
             task.save_result_path = save_result_path
-            task.result_png = result_png
+            task.results = results or []
             task.usage = usage
+            task.status = TaskStatus.COMPLETED
 
-            if result_png is not None:
-                self._evict_old_result_png_unlocked()
+            if task.result_image is not None:
+                self._evict_old_result_image_unlocked()
 
             self.completed_tasks += 1
             self._emit_queue_metrics_unlocked()
@@ -138,10 +149,12 @@ class TaskManager:
                 return
 
             task = self._tasks[task_id]
-            task.status = TaskStatus.FAILED
+            if task.status == TaskStatus.CANCELLED:
+                return
             task.end_time = datetime.now()
             task.error = error
             task.error_type = error_type
+            task.status = TaskStatus.FAILED
 
             self.failed_tasks += 1
             self._emit_queue_metrics_unlocked()
@@ -176,20 +189,6 @@ class TaskManager:
     def get_task(self, task_id: str) -> Optional[TaskInfo]:
         with self._lock:
             return self._tasks.get(task_id)
-
-    def get_task_result_png(self, task_id: str) -> Optional[bytes]:
-        with self._lock:
-            task = self._tasks.get(task_id)
-            if not task:
-                return None
-            return task.result_png
-
-    def get_task_result_usage(self, task_id: str) -> Usage | dict | None:
-        with self._lock:
-            task = self._tasks.get(task_id)
-            if not task:
-                return None
-            return task.usage
 
     def get_task_status(self, task_id: str) -> Optional[Dict[str, Any]]:
         task = self.get_task(task_id)
@@ -295,25 +294,16 @@ class TaskManager:
             del self._tasks[task_id]
             logger.debug(f"Cleaned up old task: {task_id}")
 
-    def _evict_old_result_png_unlocked(self):
-        """Free the oldest result_png blob once the cap is exceeded.
-
-        Caller must hold ``self._lock``. Only the heavy bytes are dropped (set to None); the
-        task record and its metadata stay in ``_tasks`` so ``get_task_status`` still works.
-
-        Runs after every blob-adding completion, so the cache is at most one blob over the
-        cap and evicting a single oldest entry restores it -- no full sort needed. ``_tasks``
-        is in start order (start_task's move_to_end), not completion order, so the oldest is
-        selected explicitly by ``end_time``.
-        """
-        keep = self.result_png_keep_count
-        blob_tasks = [(task_id, task) for task_id, task in self._tasks.items() if task.result_png is not None]
+    def _evict_old_result_image_unlocked(self):
+        keep = self.result_image_keep_count
+        blob_tasks = [task for task in self._tasks.values() if task.result_image is not None]
         if len(blob_tasks) <= keep:
             return
 
-        oldest_id, oldest = min(blob_tasks, key=lambda x: x[1].end_time or x[1].start_time)
-        oldest.result_png = None
-        logger.debug(f"Evicted oldest result_png blob (task {oldest_id}), keeping {keep} most recent")
+        oldest = min(blob_tasks, key=lambda task: task.end_time)
+        # A waiting HTTP request still owns the original task and its image.
+        self._tasks[oldest.task_id] = replace(oldest, results=[replace(output, content=None) for output in oldest.results])
+        logger.debug(f"Evicted image content for task {oldest.task_id}, keeping {keep} most recent")
 
     def _emit_queue_metrics_unlocked(self):
         pending_tasks = sum(1 for t in self._tasks.values() if t.status == TaskStatus.PENDING)

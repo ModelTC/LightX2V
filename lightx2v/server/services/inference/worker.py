@@ -7,15 +7,18 @@ from typing import Any, Dict
 import torch
 from loguru import logger
 
-from lightx2v.models.runners.runner_factory import build_runner
-from lightx2v.utils.set_config import build_startup_config, init_parallel
+from lightx2v.models.runners.registry import RUNNER_MODULES
+from lightx2v.utils.image_io import sync_image_format
+from lightx2v.utils.parallel import init_parallel
+from lightx2v.utils.set_config import build_startup_config
 
-from ..distributed_utils import DistributedManager
-from .pipeline_image_encode import encode_pipeline_return_to_png_bytes
+from .pipeline_image_encode import encode_pipeline_image
 
 
 class TorchrunInferenceWorker:
     def __init__(self):
+        from ..distributed_utils import DistributedManager
+
         self.rank = int(os.environ.get("LOCAL_RANK", 0))
         self.world_size = int(os.environ.get("WORLD_SIZE", 1))
         self.runner = None
@@ -26,6 +29,8 @@ class TorchrunInferenceWorker:
         self.current_lora_strength = None
 
     def init(self, args) -> bool:
+        from lightx2v.models.runners.runner_factory import build_runner
+
         try:
             if self.world_size > 1:
                 if not self.dist_manager.init_process_group():
@@ -52,11 +57,12 @@ class TorchrunInferenceWorker:
                 "model_path": args.model_path,
                 "task": args.task,
             }
-            if getattr(args, "skyseg_model_path", None) is not None:
-                startup_options["skyseg_model_path"] = args.skyseg_model_path
+            for name in RUNNER_MODULES[args.model_cls].startup_arguments:
+                if getattr(args, name, None) is not None:
+                    startup_options[name] = getattr(args, name)
             config = build_startup_config(startup_options)
 
-            if config["parallel"]:
+            if config.get("parallel", False):
                 init_parallel(config)
 
             if self.rank == 0:
@@ -76,6 +82,8 @@ class TorchrunInferenceWorker:
         error_msg = ""
         error_type = ""
         pipeline_return = None
+        outputs = []
+        usage = None
         task_id = task_data.get("task_id", "unknown")
 
         try:
@@ -89,8 +97,21 @@ class TorchrunInferenceWorker:
             lora_strength = task_data.pop("lora_strength", 1.0)
             reuse = task_data.pop("reuse", False)
             reuse_prefix_segments = task_data.pop("reuse_prefix_segments", 0)
+            output_dir = Path(task_data.pop("_output_dir"))
+            memory_result = task_data.pop("_prefer_memory_result", False)
 
             input_info = self.runner.prepare_request(task_data)
+            input_info.return_result_tensor = memory_result
+            output_path = Path(input_info.save_result_path or output_dir / "result")
+            if not output_path.is_absolute():
+                output_path = output_dir / output_path
+            if not output_path.suffix:
+                output_path = output_path.with_suffix(self.runner.get_output_extension(input_info))
+            if memory_result:
+                image_format = sync_image_format(input_info.save_result_path)
+            else:
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+            input_info.save_result_path = str(output_path)
             if self.lora_dir:
                 self.switch_lora(lora_name, lora_strength)
 
@@ -108,6 +129,29 @@ class TorchrunInferenceWorker:
         if self.world_size > 1:
             self.dist_manager.barrier()
 
+        if self.rank == 0 and not has_error:
+            try:
+                outputs = self.runner.get_outputs(input_info, pipeline_return)
+                if memory_result:
+                    for output in outputs:
+                        if output.type != "image":
+                            continue
+                        started = time.perf_counter()
+                        output.content = encode_pipeline_image(pipeline_return, image_format, getattr(input_info, "quality", None))
+                        output.image_format = image_format
+                        logger.info(f"Task {task_id} encoded {len(output.content)} bytes as {image_format} in {(time.perf_counter() - started) * 1000:.2f} ms")
+                        usage = self.runner.compute_usage(
+                            prompt=getattr(input_info, "prompt", ""),
+                            size=getattr(input_info, "size", []),
+                            has_input_image=bool(getattr(input_info, "image_path", None)),
+                        )
+                        break
+            except Exception as e:
+                has_error = True
+                error_msg = str(e)
+                error_type = type(e).__name__
+                logger.exception(f"Collecting inference results failed: {error_msg}")
+
         if self.rank == 0:
             if has_error:
                 return {
@@ -121,28 +165,17 @@ class TorchrunInferenceWorker:
                 out: Dict[str, Any] = {
                     "task_id": task_id,
                     "status": "success",
-                    "save_result_path": task_data.get("save_result_path"),
+                    "outputs": outputs,
+                    "usage": usage,
                     "message": "Inference completed",
                 }
-                if task_data.get("return_result_tensor"):
-                    encode_start = time.perf_counter()
-                    png = encode_pipeline_return_to_png_bytes(pipeline_return)
-                    encode_elapsed_ms = (time.perf_counter() - encode_start) * 1000
-                    logger.info(f"Task {task_id} encode result_png cost {encode_elapsed_ms:.2f} ms")
-                    if png:
-                        out["result_png"] = png
-                    usage = self.runner.compute_usage(
-                        prompt=task_data.get("prompt", ""),
-                        size=task_data.get("size", []),
-                        has_input_image=bool(task_data.get("image_path")),
-                    )
-                    if usage:
-                        out["usage"] = usage
                 return out
         else:
             return None
 
     def switch_lora(self, lora_name: str, lora_strength: float):
+        if (lora_name is not None or self.current_lora_name is not None) and self.runner.config.get("lora_mode", "merge") not in ("separate", "consumer"):
+            raise ValueError("Request-time LoRA switching requires lora_mode='separate' or 'consumer'")
         try:
             if lora_name is None:
                 if self.current_lora_name is not None:
@@ -209,4 +242,8 @@ class TorchrunInferenceWorker:
                 continue
 
     def cleanup(self):
-        self.dist_manager.cleanup()
+        try:
+            if self.runner is not None:
+                self.runner.close()
+        finally:
+            self.dist_manager.cleanup()

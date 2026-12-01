@@ -143,7 +143,7 @@ python scripts/vggt/server/post_reconstruction.py \
 
 | 方法 | 接口 | 用途 |
 | --- | --- | --- |
-| POST | `/v1/tasks/reconstruction/` | 提交请求，返回任务 ID |
+| POST | `/v1/tasks/` | 提交请求，返回任务 ID |
 | GET | `/v1/tasks/{task_id}/status` | 查询任务状态和错误信息 |
 | GET | `/v1/tasks/{task_id}/result` | 下载已完成任务的 NPZ 文件或 GLB 场景 |
 
@@ -155,7 +155,9 @@ curl "http://localhost:8000/v1/tasks/${TASK_ID}/status"
 curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
 ```
 
-相对输出路径保存在服务管理的输出目录下，默认为 `save_results/server_cache/outputs`。每次请求使用不同的输出路径，可以保留之前的结果。输出文件名支持 `.npz` 或 `.glb`；没有后缀时自动补齐 `.npz`。与其他任务接口一致，省略 `save_result_path` 或设为 `null` 时只运行推理，不保存可下载文件。NPZ 字段与官方 `demo_gradio.run_model` 返回一致，命令行推理使用相同格式。导出 GLB 时使用 `--save_result_path vggt/scene.glb`；客户端和 JSON 接口也支持上表中的场景导出参数，字段名相同，默认值由服务器端决定。
+相对输出路径保存在服务管理的输出目录下，默认为 `save_results/server_cache/outputs`。每次请求使用不同的输出路径，可以保留之前的结果。输出文件名支持 `.npz` 或 `.glb`；没有后缀时自动补齐 `.npz`。省略 `save_result_path` 或设为 `null` 时，公共 HTTP Worker 会在本次请求的独立目录中保存可下载的 NPZ。NPZ 字段与官方 `demo_gradio.run_model` 返回一致，命令行推理使用相同格式。
+
+VGGT 复用统一的 `POST /v1/tasks/` 接口和文件输出机制。CLI 与 HTTP 参数从同一份模型请求定义生成。导出 GLB 时使用 `--save_result_path vggt/scene.glb`；客户端和 JSON 接口支持上表中的场景导出参数，字段名与默认值相同。
 
 如需在 HTTP 服务中启用天空过滤，使用 `bash scripts/vggt/server/start_server.sh --skyseg_model_path weights/skyseg/skyseg.onnx` 启动服务，再通过 `--mask_sky` 提交请求。天空模型路径在启动时固定，请求中不能传入该路径。
 

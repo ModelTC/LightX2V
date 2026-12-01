@@ -35,6 +35,7 @@ elif PLATFORM == "metax_cuda":
     # their one-time snapshot. Keep attention last to preserve that boundary.
     # isort: off
     from .moe.metax_cuda import *
+    from .mm.metax_cuda import *
     from .norm.metax_cuda import *
     from .rope.metax_cuda import *
     from .attn.metax_cuda import *
@@ -44,8 +45,8 @@ elif PLATFORM == "enflame_gcu":
     from .norm.enflame_gcu import *
     from .rope.enflame_gcu import *
 elif PLATFORM == "intel_xpu":
-    # Register platform implementations before the attention modules import
-    # the framework registry and snapshot all PLATFORM_* registries.
+    # Register platform implementations before the framework registry
+    # snapshots all PLATFORM_* registries.
     from .norm.intel_xpu import *  # noqa: I001
     from .rope.intel_xpu import *
     from .attn.intel_xpu import *

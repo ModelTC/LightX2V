@@ -85,7 +85,7 @@ class BaseTransformerModel(ABC):
         self.config = config
         self.cpu_offload = self.config.get("cpu_offload", False)
         self.offload_granularity = self.config.get("offload_granularity", "block")
-        if self.config["seq_parallel"]:
+        if self.config.get("seq_parallel", False):
             self.seq_p_group = self.config.get("device_mesh").get_group(mesh_dim="seq_p")
         else:
             self.seq_p_group = None
@@ -99,6 +99,11 @@ class BaseTransformerModel(ABC):
         from lightx2v_platform.ops.offload import get_block_offload_backend
 
         validate_contiguous_config(self.config, lora_path)
+        from lightx2v.common.offload.numa_weights import validate_numa_config
+
+        validate_numa_config(self.config, lora_path)
+        if self.config.get("cpu_offload_numa", False) is True and AI_DEVICE != "cuda":
+            raise ValueError("cpu_offload_numa requires CUDA")
         self._checkpoint_metadata = None
         if self.cpu_offload and self.offload_granularity == "block":
             backend = get_block_offload_backend(required=False)
@@ -141,6 +146,7 @@ class BaseTransformerModel(ABC):
             "int8-convrot",
             "fp8-b128-deepgemm",
             "fp8-f16-accum",
+            "fp8-f32-accum",
             "fp8-sgl",
             "int8-sgl",
             "int8-torchao",
@@ -149,6 +155,7 @@ class BaseTransformerModel(ABC):
             "mxfp4",
             "mxfp6-mxfp8",
             "mxfp8",
+            "mxfp8-npu",
             "int8-tmo",
             "gguf-Q8_0",
             "gguf-Q6_K",
@@ -163,6 +170,7 @@ class BaseTransformerModel(ABC):
             "gguf-Q3_K_S",
             "gguf-Q3_K_M",
             "int8-npu",
+            "int8-metax",
             "fp8-intel-xpu",
             "int8-intel-xpu",
             "int8-iluvatar",
@@ -253,7 +261,14 @@ class BaseTransformerModel(ABC):
 
     def _init_weights(self, weight_dict=None):
         if not self.config.get("shared_cpu_weights", False):
-            self._init_weights_impl(weight_dict)
+            try:
+                self._init_weights_impl(weight_dict)
+            except BaseException as error:
+                try:
+                    self.close_numa_cpu_weights()
+                except BaseException as cleanup_error:
+                    error.add_note(f"NUMA weight cleanup also failed: {cleanup_error!r}")
+                raise
             return
 
         try:
@@ -344,6 +359,13 @@ class BaseTransformerModel(ABC):
         owner.close()
         del self._shared_cpu_weight_owner
 
+    def close_numa_cpu_weights(self):
+        """Release rank-local pinned weights after all transfers have stopped."""
+        owner = self.__dict__.get("_numa_cpu_weight_owner")
+        if owner is not None:
+            owner.close()
+            del self._numa_cpu_weight_owner
+
     @abstractmethod
     def _init_infer(self):
         """Initialize inference modules.
@@ -365,7 +387,7 @@ class BaseTransformerModel(ABC):
         Returns:
             bool: True if model should be initialized empty
         """
-        if self.config.get("lora_configs") and self.config["lora_configs"] and not self.config.get("lora_dynamic_apply", False):
+        if self.config.get("lora_configs") and self.config["lora_configs"] and self.config.get("lora_mode", "merge") not in ("separate", "consumer"):
             return True
         return False
 
@@ -391,6 +413,9 @@ class BaseTransformerModel(ABC):
         Args:
             weight_dict: Optional weight dictionary to apply
         """
+        resident = getattr(getattr(self, "transformer_infer", None), "resident_blocks", None)
+        if resident is not None and resident.active:
+            raise RuntimeError("Release resident blocks before replacing their CPU weight masters.")
         if weight_dict is not None:
             self.original_weight_dict = weight_dict
             if self._checkpoint_metadata is not None:
@@ -408,14 +433,34 @@ class BaseTransformerModel(ABC):
             elif group is not None and not self.lazy_load and not self.config.get("dummy_model"):
                 validate_group_checkpoints(group, self._checkpoint_metadata)
 
+        numa_map = None
+        numa_mode = self.config.get("cpu_offload_numa", False)
+        if numa_mode and AI_DEVICE == "cuda":
+            from lightx2v.common.offload.numa_weights import materialize_numa_weights
+
+            if self.__dict__.get("_numa_cpu_weight_owner") is not None:
+                raise RuntimeError("NUMA offload weights are already initialized")
+            roots = [self.pre_weight, self.transformer_weights]
+            if hasattr(self, "post_weight"):
+                roots.append(self.post_weight)
+            numa_map = materialize_numa_weights(self.original_weight_dict, roots, required=numa_mode is True)
+            if numa_map is not None:
+                self._numa_cpu_weight_owner = numa_map.owner
+                self.original_weight_dict = numa_map
+
         # Load weights into containers
         self.pre_weight.load(self.original_weight_dict)
         self.transformer_weights.load(self.original_weight_dict)
         if hasattr(self, "post_weight"):
             self.post_weight.load(self.original_weight_dict)
 
+        if numa_map is not None:
+            from lightx2v.common.offload.numa_weights import validate_numa_operator_views
+
+            validate_numa_operator_views(numa_map, roots)
+
         # Handle LoRA if needed
-        if self.config.get("lora_dynamic_apply", False) and self.lora_path is not None:
+        if self.config.get("lora_mode", "merge") in ("separate", "consumer") and self.lora_path is not None:
             assert self.config.get("lora_configs", False)
             if hasattr(self, "_register_lora"):
                 self._register_lora(self.lora_path, self.lora_strength)
@@ -425,11 +470,11 @@ class BaseTransformerModel(ABC):
             self._checkpoint_metadata.clear()
         device_module = getattr(torch, AI_DEVICE, None)
         if device_module is not None and hasattr(device_module, "empty_cache"):
-            device_module.empty_cache()
+            torch_device_module.empty_cache()
         gc.collect()
 
     def _load_lora_file(self, file_path, dtype=None):
-        dtype = GET_DTYPE() if dtype is None else dtype
+        dtype = GET_LORA_DTYPE() if dtype is None else dtype
         if self.device.type != "cpu" and dist.is_initialized():
             device = f"{AI_DEVICE}:{dist.get_rank()}"
         else:
@@ -464,6 +509,10 @@ class BaseTransformerModel(ABC):
         self.transformer_weights.register_diff(lora_weight)
 
     def _update_lora(self, lora_path, strength):
+        if self.__dict__.get("_numa_cpu_weight_owner") is not None and self.config.get("lora_configs"):
+            raise ValueError("Cannot switch LoRA after merging it into NUMA-local weights at startup")
+        if getattr(getattr(self, "transformer_infer", None), "resident_blocks", None) is not None:
+            raise ValueError("Static block residency does not support runtime LoRA switching.")
         if isinstance(lora_path, dict):
             lora_weight = lora_path
         else:
@@ -474,6 +523,10 @@ class BaseTransformerModel(ABC):
             self.post_weight.update_lora(lora_weight, strength)
 
     def _remove_lora(self):
+        if self.__dict__.get("_numa_cpu_weight_owner") is not None and self.config.get("lora_configs"):
+            raise ValueError("Cannot remove LoRA after merging it into NUMA-local weights at startup")
+        if getattr(getattr(self, "transformer_infer", None), "resident_blocks", None) is not None:
+            raise ValueError("Static block residency does not support runtime LoRA removal.")
         self.pre_weight.remove_lora()
         self.transformer_weights.remove_lora()
         if hasattr(self, "post_weight"):
@@ -586,6 +639,9 @@ class BaseTransformerModel(ABC):
             self.device = _saved_device
         return weight_dict
 
+    def _keep_fp32_weight_scale(self, key):
+        return key.endswith("weight_scale") and self.config.get("dit_quant_scheme") in ("int8-metal", "int8-triton", "int8-rocm", "fp8-musa")
+
     def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
         """Load quantized checkpoint weights.
 
@@ -642,13 +698,16 @@ class BaseTransformerModel(ABC):
 
         weight_dict = {}
         for safetensor_path in safetensors_files:
+            adapter_model_path = self.config.get("adapter_model_path")
+            if adapter_model_path and os.path.realpath(safetensor_path) == os.path.realpath(adapter_model_path):
+                continue
             with safe_open(safetensor_path, framework="pt") as f:
                 self._record_checkpoint_metadata(f)
                 logger.info(f"Loading weights from {safetensor_path}")
                 for k in f.keys():
                     if any(remove_key in k for remove_key in remove_keys):
                         continue
-                    if self.config.get("dit_quant_scheme") == "int8-metal" and k.endswith(".weight_scale"):
+                    if self._keep_fp32_weight_scale(k):
                         weight_dict[k] = f.get_tensor(k).to(device=self.device, dtype=torch.float32)
                     elif f.get_tensor(k).dtype in [torch.float16, torch.bfloat16, torch.float]:
                         if unified_dtype or all(s not in k for s in sensitive_layer):
@@ -698,7 +757,7 @@ class BaseTransformerModel(ABC):
         """
         logger.info("Loading distributed weights")
         global_src_rank = 0
-        target_device = "cpu" if self.cpu_offload else "cuda"
+        target_device = "cpu" if self.cpu_offload else AI_DEVICE
 
         if is_weight_loader:
             meta_dict = {}
@@ -719,6 +778,8 @@ class BaseTransformerModel(ABC):
 
         if target_device == "cuda":
             dist.barrier(device_ids=[torch.cuda.current_device()])
+        elif target_device != "cpu":
+            dist.barrier()
 
         for key in sorted(synced_meta_dict.keys()):
             if is_weight_loader:
@@ -726,25 +787,25 @@ class BaseTransformerModel(ABC):
 
             if target_device == "cpu":
                 if is_weight_loader:
-                    gpu_tensor = distributed_weight_dict[key].cuda()
+                    gpu_tensor = distributed_weight_dict[key].to(AI_DEVICE)
                     dist.broadcast(gpu_tensor, src=global_src_rank)
                     distributed_weight_dict[key].copy_(gpu_tensor.cpu(), non_blocking=True)
                     del gpu_tensor
-                    torch.cuda.empty_cache()
+                    torch_device_module.empty_cache()
                 else:
-                    gpu_tensor = torch.empty_like(distributed_weight_dict[key], device="cuda")
+                    gpu_tensor = torch.empty_like(distributed_weight_dict[key], device=AI_DEVICE)
                     dist.broadcast(gpu_tensor, src=global_src_rank)
                     distributed_weight_dict[key].copy_(gpu_tensor.cpu(), non_blocking=True)
                     del gpu_tensor
-                    torch.cuda.empty_cache()
+                    torch_device_module.empty_cache()
 
                 if distributed_weight_dict[key].is_pinned():
                     distributed_weight_dict[key].copy_(distributed_weight_dict[key], non_blocking=True)
             else:
                 dist.broadcast(distributed_weight_dict[key], src=global_src_rank)
 
-        if target_device == "cuda":
-            torch.cuda.synchronize()
+        if target_device != "cpu":
+            torch_device_module.synchronize()
         else:
             for tensor in distributed_weight_dict.values():
                 if tensor.is_pinned():

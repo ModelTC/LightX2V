@@ -14,7 +14,7 @@ class WanScheduler(BaseScheduler):
         super().__init__(config)
         self.infer_steps = self.config["infer_steps"]
         self.sample_shift = self.config["sample_shift"]
-        if self.config["seq_parallel"]:
+        if self.config.get("seq_parallel", False):
             self.seq_p_group = self.config.get("device_mesh").get_group(mesh_dim="seq_p")
         else:
             self.seq_p_group = None
@@ -69,20 +69,13 @@ class WanScheduler(BaseScheduler):
             self.changing_resolution_index = 0
 
     def _uses_conditioned_latent_prefix(self):
-        """Whether this Wan variant keeps a fixed latent prefix during diffusion.
-
-        Vanilla Wan2.2 i2v/s2v already does this for the first encoded frames. MG3
-        reuses the same mechanism, but the carried prefix can be longer on later
-        segments because previous latent tails are stitched back in as conditioning.
-        """
-        task = self.config.get("task")
-        model_cls = str(self.config.get("model_cls", ""))
-        if task not in ["i2v", "s2v", "rs2v"]:
-            return False
-        return model_cls in {"wan2.2", "wan2.2_matrix_game3"}
+        """Whether this Wan variant keeps a fixed latent prefix during diffusion."""
+        return self.config.get("model_cls") == "wan2.2" and self.input_info.task in ("i2v", "s2v", "rs2v")
 
     def prepare(self, seed, latent_shape, image_encoder_output=None):
         self.rope_request_id += 1
+        self.vae_encoder_out = None
+        self.mask = None
         if self._uses_conditioned_latent_prefix():
             self.vae_encoder_out = image_encoder_output["vae_encoder_out"] if image_encoder_output is not None else None
 

@@ -4,6 +4,7 @@ Offline generation lives in ``tools/cache_minimax_h3_adaln/builder.py`` so the
 inference path does not carry checkpoint-building concerns.
 """
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -11,12 +12,20 @@ import torch
 from loguru import logger
 from safetensors import SafetensorError, safe_open
 
-from lightx2v.models.networks.minimax_h3.adaln_cache_guide import ADALN_CACHE_GUIDE
-from lightx2v.models.networks.minimax_h3.packing import (
-    CONDITION_AUDIO_TIMESTEP,
-    KEYFRAME_NOISE_AUG,
-)
-from lightx2v.models.schedulers.minimax_h3.scheduler import _make_schedule
+from lightx2v.models.networks.minimax_h3.adaln_cache_guide import get_adaln_cache_guide
+from lightx2v.models.networks.minimax_h3.adaln_profiles import cache_plan
+from lightx2v.models.networks.minimax_h3.lora import cached_modulation_shapes, read_lora_pairs
+from lightx2v.utils.envs import GET_LORA_DTYPE
+from lightx2v_platform.base.global_var import AI_DEVICE
+
+
+def checkpoint_files(checkpoint) -> list[Path]:
+    """Resolve a cache source checkpoint and validate its tensor files."""
+    checkpoint = Path(checkpoint).expanduser().resolve()
+    files = sorted(checkpoint.glob("*.safetensors")) if checkpoint.is_dir() else [checkpoint]
+    if not files or any(not path.is_file() for path in files):
+        raise FileNotFoundError(f"H3 AdaLN checkpoint not found: {checkpoint}")
+    return files
 
 
 def validate_adaln_cache_config(config) -> None:
@@ -25,7 +34,7 @@ def validate_adaln_cache_config(config) -> None:
         return
     cache_dir = config.get("adaln_cache_dir")
     if cache_dir is None or not str(cache_dir).strip():
-        message = f"\nMINIMAX-H3 ADALN CACHE CONFIGURATION ERROR\n\nuse_adaln_cache=true, but adaln_cache_dir is missing or empty.\n\n{ADALN_CACHE_GUIDE}"
+        message = f"\nMINIMAX-H3 ADALN CACHE CONFIGURATION ERROR\n\nuse_adaln_cache=true, but adaln_cache_dir is missing or empty.\n\n{get_adaln_cache_guide(config['model_cls'])}"
         logger.error(message)
         raise ValueError(message)
     if config.get("dummy_model", False):
@@ -34,25 +43,6 @@ def validate_adaln_cache_config(config) -> None:
 
 def _cache_root(config) -> Path:
     return Path(config["adaln_cache_dir"]).expanduser().resolve()
-
-
-def _selected_profiles(config) -> list[str]:
-    if config["model_cls"] == "minimax_h3_causal":
-        return ["refa2v_condition", "refa2v_media"]
-    model_variant = config["model_variant"]
-    if model_variant == "ref2av":
-        # Ref2AV always has visual reference rows and may additionally have
-        # frozen audio rows. It uses transformer_ref, so its cache must remain
-        # separate from every base-transformer task.
-        return ["ref2av_video", "ref2av_video_audio"]
-    if model_variant == "fl2av":
-        # Visual-only references share the conditioned profile. Reference audio
-        # adds a clean-audio timestep; disk-streaming text encoders serve T2AV only.
-        profiles = ["t2av", "conditioned"]
-        if not config.get("text_encoder_disk_streaming", False):
-            profiles.append("ref2av_video_audio")
-        return profiles
-    raise ValueError(f"No persistent AdaLN cache profile is available for model_variant: {model_variant!r}")
 
 
 def _float32_bits(values) -> list[int]:
@@ -64,74 +54,84 @@ def _timesteps_from_bits(bits: list[int], device="cpu") -> torch.Tensor:
     return torch.tensor(bits, dtype=torch.int32).view(torch.float32).to(device)
 
 
-def _cache_entries(config, profiles: list[str]) -> list[dict]:
-    infer_steps = int(config["infer_steps"])
-    _, video_timesteps = _make_schedule(
-        infer_steps,
-        float(config.get("video_flow_shift", 12.0)),
-        "cpu",
-    )
-    _, audio_timesteps = _make_schedule(
-        infer_steps,
-        float(config.get("audio_flow_shift", 3.0)),
-        "cpu",
-    )
-
-    entries = []
-    for profile in profiles:
-        for step, (video_timestep, audio_timestep) in enumerate(zip(video_timesteps.tolist(), audio_timesteps.tolist())):
-            values = [video_timestep, audio_timestep]
-            if profile == "refa2v_condition":
-                # Prefill has timestep-dependent text and fixed noisy references.
-                values = [video_timestep, 0.999]
-            elif profile == "refa2v_media":
-                # Each media chunk contains noisy video and clean audio.
-                values = [video_timestep, 1.0]
-            if profile in {"conditioned", "ref2av_video", "ref2av_video_audio"}:
-                values.append(max(video_timestep, KEYFRAME_NOISE_AUG))
-            if profile == "ref2av_video_audio":
-                values.append(CONDITION_AUDIO_TIMESTEP)
-            unique = torch.unique(torch.tensor(values, dtype=torch.float32), sorted=True)
-            entries.append(
-                {
-                    "name": f"{profile}_step_{step:03d}",
-                    "timestep_bits": _float32_bits(unique.tolist()),
-                }
-            )
-    return entries
+def _image_cache_spec(config, plan) -> dict:
+    """Image modulation depends on PDD timesteps, without AV flow shifts."""
+    return {
+        "infer_steps": int(config["infer_steps"]),
+        "sigmas": list(plan.sigmas),
+        "num_layers": int(config.get("num_layers", 50)),
+        "hidden_size": int(config.get("hidden_size", 5376)),
+        "freq_dim": int(config.get("freq_dim", 256)),
+        "entries": [{"name": name, "timestep_bits": _float32_bits(values.tolist())} for name, values in plan.timesteps.items()],
+    }
 
 
-def _build_spec(config) -> dict:
-    if not config.get("use_adaln_cache", False):
-        raise ValueError("Building or loading an AdaLN cache requires use_adaln_cache=true")
-    validate_adaln_cache_config(config)
-    profiles = _selected_profiles(config)
-    spec = {
+def _video_cache_spec(config, plan) -> dict:
+    """Video modulation follows the separate video and audio flow schedules."""
+    return {
         "infer_steps": int(config["infer_steps"]),
         "video_flow_shift": float(config.get("video_flow_shift", 12.0)),
         "audio_flow_shift": float(config.get("audio_flow_shift", 3.0)),
         "num_layers": int(config.get("num_layers", 50)),
         "hidden_size": int(config.get("hidden_size", 5376)),
         "freq_dim": int(config.get("freq_dim", 256)),
-        "entries": _cache_entries(config, profiles),
+        "entries": [{"name": name, "timestep_bits": _float32_bits(values.tolist())} for name, values in plan.timesteps.items()],
     }
-    if config["model_cls"] == "minimax_h3_causal":
-        # Track the time-MLP precision so caches from the old all-BF16 policy
-        # cannot be reused. Checkpoint replacement also invalidates the cache.
-        checkpoint = Path(config["dit_original_ckpt"]).expanduser().resolve()
-        files = sorted(checkpoint.glob("*.safetensors")) if checkpoint.is_dir() else [checkpoint]
-        spec["projection_dtype"] = "fp32"
-        spec["checkpoint"] = [{"path": str(path), "size": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns} for path in files]
-    return spec
 
 
-def _cache_path(config) -> Path:
-    model = config["model_cls"]
-    cache_name = "refa2v" if model == "minimax_h3_causal" else config["model_variant"]
-    infer_steps = int(config["infer_steps"])
-    video_flow_shift = float(config.get("video_flow_shift", 12.0))
-    audio_flow_shift = float(config.get("audio_flow_shift", 3.0))
-    return _cache_root(config) / model / f"{cache_name}_{infer_steps:02d}steps_shift_{video_flow_shift}_{audio_flow_shift}"
+def _file_identity(path) -> dict:
+    path = Path(path).expanduser().resolve()
+    stat = path.stat()
+    return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _modulation_loras(config) -> list[dict]:
+    shapes = cached_modulation_shapes(config)
+    adapters = []
+    for adapter in config.get("lora_configs") or []:
+        identity = _file_identity(adapter["path"])
+        with safe_open(identity["path"], framework="pt", device="cpu") as source:
+            pairs = read_lora_pairs(source, adapter.get("alpha"))
+            alphas = {}
+            for prefix, (down, up, alpha) in pairs.items():
+                if prefix + ".weight" not in shapes:
+                    continue
+                shape = (source.get_slice(up).get_shape()[0], source.get_slice(down).get_shape()[1])
+                if shape != shapes[prefix + ".weight"]:
+                    raise ValueError(f"Cached LoRA shape mismatch for {prefix}: {shape}")
+                alphas[prefix] = alpha
+        if alphas:
+            adapters.append({**identity, "strength": float(adapter.get("strength", 1.0)), "alphas": alphas})
+    return adapters
+
+
+def resolve_adaln_cache(config) -> tuple[Path, dict]:
+    """Resolve the cache directory and expected manifest from one model plan."""
+    if not config.get("use_adaln_cache", False):
+        raise ValueError("Building or loading an AdaLN cache requires use_adaln_cache=true")
+    validate_adaln_cache_config(config)
+    plan = cache_plan(config)
+    if config["model_cls"] == "minimax_h3_image":
+        spec = _image_cache_spec(config, plan)
+    else:
+        spec = _video_cache_spec(config, plan)
+    name = plan.cache_name
+    if config["model_cls"] == "minimax_h3":
+        spec["checkpoint"] = [_file_identity(path) for path in checkpoint_files(config["dit_original_ckpt"])]
+        spec["lora_configs"] = _modulation_loras(config)
+        if spec["lora_configs"]:
+            # Consumer and separate use identical arithmetic for modulation.
+            mode = config.get("lora_mode", "merge")
+            if mode not in ("merge", "separate", "consumer"):
+                raise ValueError(f"Unknown H3 lora_mode: {mode}")
+            spec["lora_mode"] = "merge" if mode == "merge" else "separate"
+            spec["lora_dtype"] = str(GET_LORA_DTYPE())
+            if mode == "merge":
+                spec["lora_merge_device"] = config.get("lora_merge_device", AI_DEVICE)
+        fingerprint = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
+        name += f"_{fingerprint}"
+    cache_path = _cache_root(config) / config["model_cls"] / name
+    return cache_path, spec
 
 
 def _expected_table_shape(spec: dict, entry: dict) -> tuple[int, int]:
@@ -173,7 +173,7 @@ def _validate_cache(cache_path: Path, spec: dict) -> bool:
                     tensor = source.get_slice(_block_key(block_index, entry))
                     if tuple(tensor.get_shape()) != _expected_table_shape(spec, entry) or str(tensor.get_dtype()) != "BF16":
                         return False
-    except (KeyError, OSError, RuntimeError, SafetensorError, TypeError, ValueError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, SafetensorError):
         return False
     return True
 
@@ -186,21 +186,20 @@ def load_persistent_adaln_cache(
     dict[tuple[float, ...], torch.Tensor],
 ]:
     """Load cached block AdaLN and final-norm modulation onto the device."""
-    spec = _build_spec(config)
-    cache_path = _cache_path(config)
+    cache_path, spec = resolve_adaln_cache(config)
     if not _validate_cache(cache_path, spec):
+        config_summary = "".join(f"  {key}: {value}\n" for key, value in spec.items() if key not in {"entries", "checkpoint", "lora_configs"})
+        config_summary += "".join(f"  LoRA: {adapter['path']} (strength={adapter['strength']})\n" for adapter in spec.get("lora_configs", []))
         message = (
             "\nMINIMAX-H3 ADALN CACHE LOAD ERROR\n\n"
-            "AdaLN cache not found.\n\n"
+            "AdaLN cache is missing or does not match the current model, computation, or format.\n\n"
             "Inference config:\n"
             f"  Cache root (adaln_cache_dir): {_cache_root(config)}\n"
-            f"  infer_steps: {spec['infer_steps']}\n"
-            f"  video_flow_shift: {spec['video_flow_shift']}\n"
-            f"  audio_flow_shift: {spec['audio_flow_shift']}\n\n"
-            "Cache files not found:\n"
+            f"{config_summary}\n"
+            "Expected cache files:\n"
             f"  {cache_path / 'manifest.json'}\n"
             f"  {cache_path / 'adaln_cache.safetensors'}\n\n"
-            f"{ADALN_CACHE_GUIDE}"
+            f"{get_adaln_cache_guide(config['model_cls'])}"
         )
         logger.error(message)
         raise FileNotFoundError(message)
