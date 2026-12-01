@@ -6,6 +6,8 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
+from lightx2v.common.ops.indexed_modulation import indexed_affine
+
 
 class ProjectionParts(NamedTuple):
     base: torch.Tensor
@@ -38,9 +40,12 @@ def swiglu_consumer(parts):
     return swiglu(parts.base, parts.delta)
 
 
-def gated_residual_consumer(parts, residual, gate, indices):
-    if parts.delta is None:
-        return residual + gate.index_select(0, indices) * parts.base
-    from .lora_consumer_kernels import gated_residual
+def gated_residual_consumer(projection, residual, gate, indices):
+    if isinstance(projection, ProjectionParts):
+        if projection.delta is not None:
+            from .lora_consumer_kernels import gated_residual
 
-    return gated_residual(parts.base, parts.delta, residual, gate, indices)
+            return gated_residual(projection.base, projection.delta, residual, gate, indices)
+        projection = projection.base
+
+    return indexed_affine(projection, gate, residual, indices, modulate=False)

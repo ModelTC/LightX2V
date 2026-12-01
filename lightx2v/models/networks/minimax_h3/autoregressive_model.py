@@ -92,11 +92,15 @@ class H3AutoregressiveModel:
         size, rank = dist.get_world_size(self.seq_p_group), dist.get_rank(self.seq_p_group)
         padding = (-pre.hidden_states.shape[0]) % size
         hidden = F.pad(pre.hidden_states, (0, 0, 0, padding))
-        pre.sequence_parallel_state = MiniMaxH3SequenceParallelState(0, hidden.shape[0] // size, pre.timestep_indices, pre.adaln_indices, pre.rotary_emb)
+        pre.sequence_parallel_state = MiniMaxH3SequenceParallelState(
+            aux_length=0,
+            main_shard_length=hidden.shape[0] // size,
+            timestep_indices=pre.timestep_indices,
+            adaln_indices=pre.adaln_indices,
+            rotary_emb=pre.rotary_emb,
+            valid_seq_len=pre.valid_sequence_length,
+        )
         pre.hidden_states = hidden.chunk(size)[rank].contiguous()
         pre.timestep_indices = F.pad(pre.timestep_indices, (0, padding)).chunk(size)[rank].contiguous()
         pre.adaln_indices = F.pad(pre.adaln_indices, (0, padding)).chunk(size)[rank].contiguous()
         return pre
-
-    def _seq_parallel_post_process(self, output, pre):
-        return super()._seq_parallel_post_process(output, pre)[: pre.valid_sequence_length]
