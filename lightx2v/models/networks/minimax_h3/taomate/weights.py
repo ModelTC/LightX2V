@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
-from lightx2v.models.networks.minimax_h3.lora_layout import map_fused_projections
+from lightx2v.models.networks.minimax_h3.utils import map_fused_projections
 
 _BLOCK_COUNT = 50
 _REFINER_COUNT = 2

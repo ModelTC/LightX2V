@@ -21,10 +21,14 @@ REQUEST = COMMON | VIDEO_OUTPUT | REGENERATION
 
 MAX_GUIDE_FRAMES = 345
 
-_EDIT_REQUEST = COMMON | VIDEO_OUTPUT | {
-    "prompt": Argument(input_info_default="", help="Additional instructions for the edit."),
-    "video_path": Argument(help="Source video."),
-}
+_EDIT_REQUEST = (
+    COMMON
+    | VIDEO_OUTPUT
+    | {
+        "prompt": Argument(input_info_default="", help="Additional instructions for the edit."),
+        "video_path": Argument(help="Source video."),
+    }
+)
 
 _REMAKE_REQUEST = VIDEO | {
     "image_path": Argument(help="Edited first frame."),

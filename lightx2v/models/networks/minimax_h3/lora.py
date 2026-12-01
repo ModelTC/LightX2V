@@ -10,7 +10,7 @@ from loguru import logger
 from safetensors import safe_open
 
 from lightx2v.models.networks.lora_adapter import LoraAdapter
-from lightx2v.models.networks.minimax_h3.lora_layout import map_fused_projections
+from lightx2v.models.networks.minimax_h3.utils import map_fused_projections
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

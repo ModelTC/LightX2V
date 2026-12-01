@@ -16,10 +16,7 @@ def load_config(deployment_config):
         if deployment_config.get("model_variant") != variant:
             raise ValueError(f"edit_mode={edit_mode!r} requires model_variant={variant!r}")
         deployment_config = dict(deployment_config)
-        deployment_config["lora_configs"] = [
-            adapter | {"path": os.path.join(deployment_config["model_path"], adapter["path"])}
-            for adapter in deployment_config.get("lora_configs", ())
-        ]
+        deployment_config["lora_configs"] = [adapter | {"path": os.path.join(deployment_config["model_path"], adapter["path"])} for adapter in deployment_config.get("lora_configs", ())]
 
     causal = model_cls == "minimax_h3_causal"
     if causal:
