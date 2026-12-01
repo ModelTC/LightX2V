@@ -10,16 +10,16 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_accum_gemm, fp8_f16_accum_mm_unavailable_reason
-from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.minimax_h3.adaln_cache import load_persistent_adaln_cache, validate_adaln_cache_config
 from lightx2v.models.networks.minimax_h3.adaln_cache_guide import get_adaln_cache_guide
+from lightx2v.models.networks.minimax_h3.base_model import MiniMaxH3BaseModel
 from lightx2v.models.networks.minimax_h3.infer.offload import MiniMaxH3MpsOffloadTransformerInfer, MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import validate_minimax_h3_residency_config
 from lightx2v.models.networks.minimax_h3.infer.post_infer import MiniMaxH3PostInfer
 from lightx2v.models.networks.minimax_h3.infer.pre_infer import MiniMaxH3PreInfer
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
 from lightx2v.models.networks.minimax_h3.lora import cached_modulation_shapes, read_lora_pairs
-from lightx2v.models.networks.minimax_h3.parallel import gather_packed_sequence, shard_packed_sequence, split_tensor_parallel_weight, tensor_parallel_split_type
+from lightx2v.models.networks.minimax_h3.parallel import shard_packed_sequence, split_tensor_parallel_weight, tensor_parallel_split_type
 from lightx2v.models.networks.minimax_h3.weights import (
     MiniMaxH3PostWeights,
     MiniMaxH3PreWeights,
@@ -52,7 +52,7 @@ H3_CHANNEL_QUANT_SCHEMES = {
 }
 
 
-class MiniMaxH3Model(BaseTransformerModel):
+class MiniMaxH3Model(MiniMaxH3BaseModel):
     """LightX2V-native MiniMax-H3 joint audio/video transformer."""
 
     pre_weight_class = MiniMaxH3PreWeights
@@ -552,17 +552,6 @@ class MiniMaxH3Model(BaseTransformerModel):
             self._init_offload_manager()
 
     @torch.no_grad()
-    def _infer_cond_uncond(self, inputs, infer_condition=True):
-        if not infer_condition:
-            raise ValueError("MiniMax-H3 does not execute an unconditional pass")
-        prompt_embeds = inputs["text_encoder_output"]["prompt_embeds"]
-        pre = self.pre_infer.infer(self.pre_weight, prompt_embeds)
-        if self.seq_p_group is not None:
-            pre = self._seq_parallel_pre_process(pre)
-        hidden_states = self.transformer_infer.infer(self.transformer_weights, pre)
-        return self.post_infer.infer(self.post_weight, hidden_states, pre, self._seq_parallel_post_process)
-
-    @torch.no_grad()
     def infer(self, inputs):
         prepost_offload = self.block_offload and not self.prepost_resident
         if prepost_offload and self.scheduler.step_index == getattr(self.scheduler, "start_step_index", 0):
@@ -578,10 +567,6 @@ class MiniMaxH3Model(BaseTransformerModel):
     @torch.no_grad()
     def _seq_parallel_pre_process(self, pre_infer_out):
         return shard_packed_sequence(pre_infer_out, self.seq_p_group)
-
-    @torch.no_grad()
-    def _seq_parallel_post_process(self, output, pre_infer_out):
-        return gather_packed_sequence(output, pre_infer_out, self.seq_p_group)
 
     def to_cpu(self):
         if self.config.get("dit_disk_streaming", False):

@@ -702,6 +702,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
         if "qwen3vl_cpu_offload" in config and bool(config["qwen3vl_cpu_offload"]) != text_encoder_cpu_offload:
             raise ValueError("qwen3vl_cpu_offload cannot override text_encoder_cpu_offload for MiniMax-H3; the runner schedules the native conditioner through text_encoder_cpu_offload")
         self.cpu_offload = text_encoder_cpu_offload
+        self.vision_cpu_offload = config.get("qwen3vl_vision_cpu_offload", self.cpu_offload)
         self.offload_granularity = config.get("text_encoder_offload_granularity", "model")
         if self.offload_granularity not in {"model", "block"}:
             raise ValueError(f"Unsupported text_encoder_offload_granularity={self.offload_granularity!r}; expected 'model' or 'block'")
@@ -1091,7 +1092,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
             text_encoder_path,
         )
         vision_encoder = MiniMaxH3Qwen3VLVisionTower.from_pretrained(text_encoder_path, vision_config)
-        if not self.cpu_offload:
+        if not self.vision_cpu_offload:
             vision_encoder.to(AI_DEVICE)
         self.vision_encoder = vision_encoder
         return self.vision_encoder
@@ -1272,7 +1273,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
                 deepstack.append(one.cpu())
             return vision_mask.cpu(), combined.cpu(), deepstack
         finally:
-            if self.cpu_offload:
+            if self.vision_cpu_offload:
                 vision_encoder.to("cpu")
                 _empty_device_cache()
                 gc.collect()

@@ -18,8 +18,12 @@ class MiniMaxH3ImagePreInfer(MiniMaxH3PreInfer):
 
 
 class MiniMaxH3ImagePostInfer(MiniMaxH3PostInfer):
-    def infer(self, weights, hidden_states, pre_infer_out):
-        # Each PDD step uses its own FP32 output projection.
+    def infer(self, weights, hidden_states, pre_infer_out, gather_sequence):
         hidden_states = self.norm_out(weights, hidden_states, pre_infer_out)
         head = weights.pdd_heads[self.scheduler.step_index].proj
-        return head.apply(hidden_states.float()).index_select(0, pre_infer_out.video_indices)
+        prediction = head.apply(hidden_states)
+        if pre_infer_out.sequence_parallel_state is not None:
+            # Norm and the FP32 head act on each row independently. Gather the
+            # 96-channel predictions before selecting image rows in global order.
+            prediction = gather_sequence(prediction, pre_infer_out)
+        return prediction.index_select(0, pre_infer_out.video_indices)
