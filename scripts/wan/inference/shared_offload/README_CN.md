@@ -22,7 +22,7 @@ bash scripts/wan/preload_wan21_t2v.sh
 
 自定义部署时，修改脚本顶部的 `model_path` 和 `config_json`。store 名取自推理配置的 `cpu_weight_store`。
 
-等到日志显示 `ready`，保持终端 A 运行。在终端 B 用相同的模型和配置运行推理，可重复执行。结束后在终端 A 按 Ctrl-C。
+保持终端 A 运行。在终端 B 用相同的模型和配置启动推理，可重复执行。推理可以早于 preload 启动或完成，worker 每秒重试连接同名服务，最多等待 20 分钟。到期仍未连上会报超时错误。结束后在终端 A 按 Ctrl-C。
 
 ```bash
 MODEL=/data/phd/hf_models/Wan2.1-T2V-1.3B
@@ -77,7 +77,7 @@ wan14b() {
 bash scripts/wan22/preload_wan22_i2v.sh
 ```
 
-等到 `ready` 后，在另一终端执行推理。保持 preload 存活，重复推理命令即可验证重启。
+在另一终端执行推理。若 preload 仍在加载，worker 会等待服务就绪。保持 preload 存活，重复推理命令即可验证重启。
 
 ```bash
 MODEL=/data/phd/hf_models/Wan2.2-I2V-A14B

@@ -124,7 +124,7 @@ bash scripts/minimax_h3/preload_h3.sh
 
 [preload_h3.sh](../../preload_h3.sh) 默认从 `/data/phd/hf_models/MiniMax-H3` 加载权重，按变体选择 `transformer` 或 `transformer_ref`，并从同一份配置解析匹配的 AdaLN 路径。DiT、Qwen 文本和视觉编码器、视频及音频 VAE、AdaLN 表的 CPU 权重都直接引用共享张量。从 GPU 卸载时，worker 重新绑定原来的 CPU 视图。preload 会按推理精度和卷积布局准备视频 VAE。开启 `use_fused_qkv` 时，即使 Q、K、V 分散在不同的 DiT 权重文件中，也会在共享段内连续排列。更换权重、融合选项或 VAE 布局后重新 preload。单个变体的源权重约 134 GiB，另需 AdaLN、预加载临时内存和 worker 内存。
 
-自定义路径时，修改脚本顶部的 `model_path` 和 `config_json`。日志显示 `ready` 后，在终端 B 用相同的模型路径、变体和 JSON 启动推理。下面以 `fl2av` 变体的文本生成音视频为例。
+自定义路径时，修改脚本顶部的 `model_path` 和 `config_json`。在终端 B 用相同的模型路径、变体和 JSON 启动推理。若 preload 尚未启动或仍在加载，worker 会每秒重试连接同名服务，最多等待 20 分钟。到期仍未连上会报超时错误。下面以 `fl2av` 变体的文本生成音视频为例。
 
 ```bash
 python -m lightx2v.infer --model_cls minimax_h3 --model-variant fl2av --task t2av \

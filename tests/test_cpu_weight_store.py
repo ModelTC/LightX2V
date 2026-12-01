@@ -3,19 +3,34 @@ import json
 import multiprocessing
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
-from lightx2v.common.offload.cpu_weight_store import attach_checkpoint, open_cpu_shard, validate_cpu_weight_store
+from lightx2v.common.offload import cpu_weight_store
+from lightx2v.common.offload.cpu_weight_store import _address, attach_checkpoint, open_cpu_shard, validate_cpu_weight_store
 from lightx2v.common.offload.shared_pinned_arena import SysVSegment, SysVSharedMemoryError
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux abstract sockets and SysV IPC")
+
+
+def _wait_for_store(name, alive, timeout):
+    deadline = time.monotonic() + timeout
+    while alive() and time.monotonic() < deadline:
+        with socket.socket(socket.AF_UNIX) as client:
+            try:
+                client.connect(_address(name))
+                return
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+    pytest.fail(f"Test store {name} did not start")
 
 
 @pytest.fixture
@@ -30,16 +45,7 @@ def store(tmp_path, request):
     torch.save({"embed.weight": torch.tensor([1.25])}, text)
     process = subprocess.Popen([sys.executable, "-m", "lightx2v.common.offload.cpu_weight_store", "--name", name, "--dtype", dtype, dit, text])
     try:
-        deadline = time.monotonic() + 30
-        while True:
-            assert process.poll() is None
-            try:
-                attach_checkpoint(name, dit, None if dtype == "original" else torch.bfloat16, register_cuda=False)
-                break
-            except RuntimeError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.05)
+        _wait_for_store(name, lambda: process.poll() is None, 30)
         yield name, dit, text, process
     finally:
         process.kill()
@@ -77,8 +83,58 @@ def test_store_survives_worker_exit(store):
     keeper.wait(timeout=10)
     with pytest.raises(SysVSharedMemoryError):
         SysVSegment.attach(first[1])
-    with pytest.raises(RuntimeError, match="not ready"):
-        attach_checkpoint(name, dit, torch.bfloat16, register_cuda=False)
+
+
+def _attach_before_preload(name, path, result):
+    from loguru import logger
+
+    logger.add(lambda message: result.send("waiting"), filter=lambda record: "Waiting for CPU weight store" in record["message"])
+    checkpoint = attach_checkpoint(name, path, torch.bfloat16, register_cuda=False)
+    result.send(checkpoint.tensors["weight"].tolist())
+
+
+def test_worker_started_before_preload_resumes(tmp_path):
+    path = tmp_path / "weights.safetensors"
+    save_file({"weight": torch.tensor([7.0])}, path)
+    name = uuid.uuid4().hex
+    context = multiprocessing.get_context("spawn")
+    receive, send = context.Pipe(duplex=False)
+    with receive, send:
+        worker = context.Process(target=_attach_before_preload, args=(name, path, send))
+        worker.start()
+        try:
+            assert receive.poll(30) and receive.recv() == "waiting"
+            # serve() binds before filling the arenas and calls listen() only when ready.
+            with socket.socket(socket.AF_UNIX) as preloading:
+                preloading.bind(_address(name))
+                assert not receive.poll(2.1) and worker.is_alive()
+            keeper = subprocess.Popen([sys.executable, "-m", "lightx2v.common.offload.cpu_weight_store", "--name", name, path])
+            try:
+                assert receive.poll(30) and receive.recv() == [7.0]
+                worker.join(10)
+                assert worker.exitcode == 0
+            finally:
+                keeper.kill()
+                keeper.wait(timeout=10)
+        finally:
+            if worker.is_alive():
+                worker.kill()
+            worker.join(10)
+
+
+def test_missing_store_times_out_after_twenty_minutes(monkeypatch):
+    name = uuid.uuid4().hex
+    elapsed = 0
+
+    def advance(seconds):
+        nonlocal elapsed
+        assert 0 < seconds <= 1 and elapsed < 1200
+        elapsed += seconds
+
+    monkeypatch.setattr(cpu_weight_store, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=advance))
+    with pytest.raises(TimeoutError, match=f"1200 seconds.*{name}"):
+        cpu_weight_store._read_catalog(name)
+    assert elapsed == 1200
 
 
 def test_attachment_never_opens_weight_files(store):
@@ -231,16 +287,7 @@ def h3_store(tmp_path_factory, request):
     process = multiprocessing.get_context("spawn").Process(target=_serve_h3_fixture, args=(config, adaln))
     process.start()
     try:
-        deadline = time.monotonic() + 60
-        while True:
-            assert process.is_alive()
-            try:
-                attach_checkpoint(name, adaln, None, register_cuda=False)
-                break
-            except RuntimeError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.05)
+        _wait_for_store(name, process.is_alive, 60)
         yield name, root, text, vision
     finally:
         process.kill()

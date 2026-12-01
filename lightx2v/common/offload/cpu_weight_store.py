@@ -22,6 +22,7 @@ from lightx2v.common.offload.shared_pinned_arena import SharedPinnedArena, Share
 
 _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 _MAX_CATALOG_BYTES = 32 * 1024**2
+_STORE_CONNECT_TIMEOUT_SECONDS = 20 * 60
 
 
 @dataclass(frozen=True)
@@ -222,21 +223,37 @@ def serve(name, files, dtype, numa_node=None, *, layouts=None):
                         pass
 
 
+def _read_catalog(name):
+    address = _address(name)
+    deadline = time.monotonic() + _STORE_CONNECT_TIMEOUT_SECONDS
+    waiting = False
+    while (remaining := deadline - time.monotonic()) > 0:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(remaining)
+            try:
+                client.connect(address)
+            except (ConnectionRefusedError, BlockingIOError, TimeoutError):
+                # An absent store and a bound socket still preloading both
+                # refuse connections until serve() calls listen().
+                if not waiting:
+                    logger.info("Waiting for CPU weight store '{}' to listen; retrying once per second for up to {} seconds", name, _STORE_CONNECT_TIMEOUT_SECONDS)
+                    waiting = True
+            else:
+                if not _same_user(client):
+                    raise PermissionError("CPU weight store belongs to a different user")
+                client.settimeout(10)
+                with client.makefile("rb") as stream:
+                    return stream.read(_MAX_CATALOG_BYTES + 1)
+        time.sleep(max(0, min(1, deadline - time.monotonic())))
+    raise TimeoutError(f"Timed out after {_STORE_CONNECT_TIMEOUT_SECONDS} seconds waiting to connect to CPU weight store {name!r}")
+
+
 def attach_checkpoint(name, checkpoint, dtype, *, register_cuda, layout="native"):
     """Attach RAM views, consulting only file identities (never checkpoint bytes).
 
     A derived tensor keeps its arena mapping/registration alive via its storage.
     """
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(10)
-        try:
-            client.connect(_address(name))
-        except OSError as error:
-            raise RuntimeError(f"CPU weight store {name!r} is not ready; start the preloader first") from error
-        if not _same_user(client):
-            raise PermissionError("CPU weight store belongs to a different user")
-        with client.makefile("rb") as stream:
-            payload = stream.read(_MAX_CATALOG_BYTES + 1)
+    payload = _read_catalog(name)
     if len(payload) > _MAX_CATALOG_BYTES:
         raise ValueError("CPU weight store catalog is too large")
     catalog = json.loads(payload)

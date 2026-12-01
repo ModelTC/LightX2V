@@ -22,7 +22,7 @@ bash scripts/wan/preload_wan21_t2v.sh
 
 For a custom deployment, edit `model_path` and `config_json` at the top of the script. The store name comes from `cpu_weight_store` in the inference config.
 
-Wait for `ready` and leave terminal A running. Run inference in terminal B with the same model and config. Repeat to restart the worker. Press Ctrl-C in terminal A when finished.
+Leave terminal A running. Inference can start in terminal B before preload starts or finishes. Use the same model and store name. The worker retries the connection every second for up to 20 minutes, then raises a timeout error if the store is still unavailable. Repeat to restart the worker. Press Ctrl-C in terminal A when finished.
 
 ```bash
 MODEL=/data/phd/hf_models/Wan2.1-T2V-1.3B
@@ -77,7 +77,7 @@ Preload both noise experts, T5 and the VAE. Input frame encoding and video decod
 bash scripts/wan22/preload_wan22_i2v.sh
 ```
 
-After the store logs `ready`, run inference in another terminal. Keep the store alive and repeat the command for a fresh worker.
+Run inference in another terminal. If preload is still running, the worker waits for the store to become ready. Keep the store alive and repeat the command for a fresh worker.
 
 ```bash
 MODEL=/data/phd/hf_models/Wan2.2-I2V-A14B

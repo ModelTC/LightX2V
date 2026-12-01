@@ -124,7 +124,7 @@ bash scripts/minimax_h3/preload_h3.sh
 
 [preload_h3.sh](../../preload_h3.sh) defaults to `/data/phd/hf_models/MiniMax-H3`. It selects `transformer` or `transformer_ref` for the variant, resolves the matching AdaLN path from the deployment config, and preloads Qwen text/vision and both VAEs. Workers bind directly to shared CPU tensors for the DiT, Qwen text and vision encoders, video and audio VAEs, and AdaLN tables. GPU offload reuses the same CPU sources. Preload converts the video VAE to its inference dtypes and convolution layout once. With `use_fused_qkv=true`, it places Q, K and V consecutively even across DiT shard files. Restart preload after changing the weights or these settings. The source checkpoints for one variant total about 134 GiB. Budget additional memory for AdaLN, preload temporaries and the worker.
 
-For custom paths, edit `model_path` and `config_json` at the top of the script. Once the store logs `ready`, start inference in terminal B with the same model path, variant and JSON. For example, run text-to-audio-video inference with the `fl2av` variant.
+For custom paths, edit `model_path` and `config_json` at the top of the script. Start inference in terminal B with the same model path, variant and JSON. If preload has yet to start or finish, the worker retries the connection every second for up to 20 minutes, then raises a timeout error if the named store is still unavailable. For example, run text-to-audio-video inference with the `fl2av` variant.
 
 ```bash
 python -m lightx2v.infer --model_cls minimax_h3 --model-variant fl2av --task t2av \
