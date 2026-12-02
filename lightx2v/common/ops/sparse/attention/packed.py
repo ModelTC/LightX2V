@@ -1,6 +1,6 @@
 from torch import nn
 
-from lightx2v.common.ops.inference_module import InferenceAttention
+from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 
 from ..basic import VarLenTensor
 
@@ -10,14 +10,15 @@ class PackedAttention(nn.Module):
 
     def __init__(self, backend="torch_sdpa"):
         super().__init__()
-        self.attention = InferenceAttention(backend)
+        self.backend = backend
+        self.op = ATTN_WEIGHT_REGISTER[backend]()
 
     def forward(self, q, k=None, v=None):
         # Match TRELLIS.2's variable-length FlashAttention entry points, even
         # for a single sample: the dense entry point can produce other values.
-        if isinstance(q, VarLenTensor) and self.attention.op.__class__.__name__ == "FlashAttn2Weight":
-            import torch
+        if isinstance(q, VarLenTensor) and self.backend == "flash_attn2":
             import flash_attn
+            import torch
 
             lengths = [part.stop - part.start for part in q.layout]
             cu_q = torch.cat([torch.tensor([0]), torch.cumsum(torch.tensor(lengths), dim=0)]).int().to(q.device)
@@ -53,4 +54,22 @@ class PackedAttention(nn.Module):
         return self._dense(q, k, v)
 
     def _dense(self, q, k, v):
-        return self.attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
+        import torch
+
+        q, k, v = (value.to(v.dtype).contiguous() for value in (q, k, v))
+        if self.backend == "flash_attn2":
+            from lightx2v.common.ops.attn.flash_attn import flash_attn_func_v2
+
+            # Preserve TRELLIS's original dense kernel independently of the
+            # long-KV dispatch used by other model families.
+            return flash_attn_func_v2(q, k, v)
+        batch, tokens, heads, dim = q.shape
+        kwargs = {}
+        if batch > 1:
+            kwargs = dict(
+                cu_seqlens_q=torch.arange(batch + 1, device=q.device, dtype=torch.int32) * tokens,
+                cu_seqlens_kv=torch.arange(batch + 1, device=k.device, dtype=torch.int32) * k.shape[1],
+                max_seqlen_q=tokens,
+                max_seqlen_kv=k.shape[1],
+            )
+        return self.op.apply(q, k, v, **kwargs).reshape(batch, tokens, heads, dim)

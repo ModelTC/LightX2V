@@ -119,8 +119,7 @@ def fill_mesh_holes(vertices, faces, max_hole_perimeter=3e-2, *, return_debug=Fa
     keep = is_loop[ordered_components.long()] != 0
     loop_edges = boundaries[order][keep].contiguous()
     loop_components = ordered_components[keep].contiguous()
-    debug.update(vert_is_boundary=vertex_boundary, vert_is_manifold=manifold,
-                 manifold_bound_adj=pairs, bound_conn_comp_ids=components, is_loop=is_loop)
+    debug.update(vert_is_boundary=vertex_boundary, vert_is_manifold=manifold, manifold_bound_adj=pairs, bound_conn_comp_ids=components, is_loop=is_loop)
     if not len(loop_edges):
         return finish()
     _, counts = torch.unique_consecutive(loop_components, return_counts=True)
@@ -131,8 +130,7 @@ def fill_mesh_holes(vertices, faces, max_hole_perimeter=3e-2, *, return_debug=Fa
     _run(24, lengths, offsets, perimeters, n=len(counts), arg=1)
     mask = torch.empty(len(counts), device=faces.device, dtype=torch.uint8)
     _run(20, perimeters, mask, n=len(counts), threshold=max_hole_perimeter)
-    debug.update(loop_boundaries=loop_edges, loop_boundaries_offset=offsets,
-                 loop_boundary_lengths=lengths, loop_perimeters=perimeters, loop_mask=mask)
+    debug.update(loop_boundaries=loop_edges, loop_boundaries_offset=offsets, loop_boundary_lengths=lengths, loop_perimeters=perimeters, loop_mask=mask)
     if not mask.any().item():
         return finish()
     loop_ids = boundaries.new_zeros(len(loop_edges))
@@ -154,7 +152,5 @@ def fill_mesh_holes(vertices, faces, max_hole_perimeter=3e-2, *, return_debug=Fa
     _run(23, centers, new_vertices, n=len(centers))
     new_faces = faces.new_empty((len(selected_edges), 3))
     _run(13, edges, selected_edges, selected_ids, new_faces, n=len(selected_edges), arg=len(vertices))
-    debug.update(selected_edges=selected_edges, selected_offsets=selected_offsets,
-                 selected_loop_ids=selected_ids, midpoints=midpoints, centers=centers,
-                 new_vertices=new_vertices, new_faces=new_faces)
+    debug.update(selected_edges=selected_edges, selected_offsets=selected_offsets, selected_loop_ids=selected_ids, midpoints=midpoints, centers=centers, new_vertices=new_vertices, new_faces=new_faces)
     return finish(torch.cat((vertices, new_vertices)), torch.cat((faces, new_faces)))

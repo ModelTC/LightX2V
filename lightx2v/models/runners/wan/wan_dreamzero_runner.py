@@ -15,14 +15,16 @@ from safetensors import safe_open
 from lightx2v.models.input_encoders.hf.wan.t5.model import T5EncoderModel
 from lightx2v.models.input_encoders.hf.wan.xlm_roberta.model import CLIPModel
 from lightx2v.models.networks.wan.dreamzero_model import DreamZeroModel
-from lightx2v.models.runners.request_fields import COMMON_REQUEST_FIELDS, PROMPT_FIELDS
+from lightx2v.models.runners.wan.input_info import WanPolicyState
+from lightx2v.models.runners.wan.streaming_vae import WanStreamingVAERunnerMixin
 from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.dreamzero.scheduler import DreamZeroFlowUniPCScheduler
 from lightx2v.models.video_encoders.hf.wan.vae import WanVAE
 from lightx2v.models.video_encoders.hf.wan.vae_tiny import WanVAE_tiny
 from lightx2v.server.metrics import monitor_cli
+from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
-from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.utils import find_torch_model_path, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -31,13 +33,11 @@ torch_device_module = getattr(torch, AI_DEVICE)
 
 
 @RUNNER_REGISTER("dreamzero")
-class WanDreamZeroRunner(WanRunner):
-    supported_request_fields_by_task = {
-        "i2va": COMMON_REQUEST_FIELDS | PROMPT_FIELDS | {"image_path", "save_action_path", "state_path"},
-    }
+class WanDreamZeroRunner(WanStreamingVAERunnerMixin, WanRunner):
+    input_info_state = WanPolicyState
+    supported_lora_modes = ("merge",)
 
     def __init__(self, config):
-        config["enable_cfg"] = config.get("enable_cfg", config.get("sample_guide_scale", 1.0) > 1)
         super().__init__(config)
         self.vae_cls = WanVAE
         self.tiny_vae_cls = WanVAE_tiny
@@ -140,7 +140,7 @@ class WanDreamZeroRunner(WanRunner):
         return image_encoder
 
     def load_text_encoder(self):
-        t5_offload = self.config.get("t5_cpu_offload", self.config.get("cpu_offload"))
+        t5_offload = self.config.get("t5_cpu_offload", self.config.get("cpu_offload", False))
         t5_device = torch.device("cpu") if t5_offload else torch.device(AI_DEVICE)
         t5_model_name = "models_t5_umt5-xxl-enc-bf16.pth"
         t5_original_ckpt = self._resolve_wan_ckpt_file(t5_model_name)
@@ -167,7 +167,7 @@ class WanDreamZeroRunner(WanRunner):
     def load_vae_encoder(self):
         if self.config["task"] not in ["i2va"]:
             return super().load_vae_encoder()
-        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload"))
+        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))
         vae_device = torch.device("cpu") if vae_offload else torch.device(AI_DEVICE)
         vae_config = {
             "vae_path": self._resolve_wan_ckpt_file(self.vae_name),
@@ -185,10 +185,16 @@ class WanDreamZeroRunner(WanRunner):
             self._overlay_dreamzero_component(vae_encoder.model, "action_head.vae.model.", "vae", strict=True)
         return vae_encoder
 
+    def load_vae(self):
+        self.vae_encoder = self.load_vae_encoder()
+        return self.vae_encoder, self.load_vae_decoder()
+
     def load_vae_decoder(self):
+        if self.config.get("lightvae_path"):
+            return WanStreamingVAERunnerMixin.load_vae_decoder(self)
         if self.config["task"] not in ["i2va"]:
             return super().load_vae_decoder()
-        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload"))
+        vae_offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))
         vae_device = torch.device("cpu") if vae_offload else torch.device(AI_DEVICE)
         if self.config.get("use_tae", False):
             tae_path = find_torch_model_path(self.config, "tae_path", self.tiny_vae_name)
@@ -317,10 +323,11 @@ class WanDreamZeroRunner(WanRunner):
         return np.stack(frames, axis=0)
 
     def _resolve_camera_files(self, image_path):
-        image_path = os.path.expanduser(str(image_path))
+        image_path = [os.path.expanduser(path) for path in image_path]
         cam_keys = self.config["obs_cam_keys"]
         aliases = self.config.get("obs_cam_aliases", {})
-        if os.path.isdir(image_path):
+        if len(image_path) == 1 and os.path.isdir(image_path[0]):
+            image_path = image_path[0]
             files = []
             for key in cam_keys:
                 stems = [key, key.replace("video.", ""), aliases.get(key, "")]
@@ -339,7 +346,7 @@ class WanDreamZeroRunner(WanRunner):
                     raise FileNotFoundError(f"Could not find camera input for {key} under {image_path}")
                 files.append(found)
             return files
-        files = [item.strip() for item in image_path.split(",") if item.strip()]
+        files = image_path
         if len(files) != len(cam_keys):
             raise ValueError(f"Expected {len(cam_keys)} camera files, got {len(files)} from image_path={image_path}")
         return files
@@ -347,7 +354,7 @@ class WanDreamZeroRunner(WanRunner):
     def _load_camera_sequences(self):
         image_path = getattr(self.input_info, "image_path", "")
         if not image_path:
-            raise ValueError("DreamZero i2va requires image_path as a directory or comma-separated camera files.")
+            raise ValueError("DreamZero i2va requires image_path as camera file paths or one directory.")
         sequences = []
         for file_path in self._resolve_camera_files(image_path):
             ext = os.path.splitext(file_path)[1].lower()
@@ -501,9 +508,6 @@ class WanDreamZeroRunner(WanRunner):
         return action_np.astype(np.float32)
 
     def init_run(self):
-        self.pred_latent_lst = []
-        self.pred_latent_segments = []
-        self._current_latent_segment = []
         self.pred_action_lst = []
         self.gen_video = None
         self.gen_video_final = None
@@ -642,48 +646,34 @@ class WanDreamZeroRunner(WanRunner):
         self.current_start_frame += self.num_frame_per_block
         return self._postprocess_action(self.action_scheduler.latents), latents
 
-    def run_vae_decoder(self, pred_latent):
-        decoded = self.vae_decoder.decode(pred_latent.squeeze(0).to(GET_DTYPE()))
-        return decoded[0].permute(1, 2, 3, 0).add(1.0).mul(0.5).clamp(0, 1)
-
-    def run_vae_decoder_segments(self, latent_segments):
-        decoded_segments = []
-        for segment in latent_segments:
-            if not segment:
-                continue
-            pred_latent = torch.cat(segment, dim=2)
-            decoded_segments.append(self.run_vae_decoder(pred_latent))
-        if not decoded_segments:
-            raise RuntimeError("DreamZero produced no latent segments to decode.")
-        return torch.cat(decoded_segments, dim=0)
+    def decode_policy_chunk(self, latents, first, last):
+        return self.vae_decoder.cached_decode_withflag(latents[0].to(GET_DTYPE()), first, last)[0].permute(1, 2, 3, 0).add(1).mul(0.5).clamp(0, 1)
 
     @ProfilingContext4DebugL2("Run DiT")
     def run_main(self):
         self.init_run()
         schedule = self._frame_schedule()
-        for chunk_id, frame_indices in enumerate(schedule):
-            logger.info(f"DreamZero chunk {chunk_id + 1}/{len(schedule)} frames={frame_indices}")
-            with ProfilingContext4DebugL1(f"DreamZero chunk {chunk_id + 1}/{len(schedule)}"):
-                self.check_stop()
-                actions, latents = self.run_chunk(frame_indices)
-                self.pred_action_lst.append(torch.from_numpy(actions))
-                self.pred_latent_lst.append(latents)
-                if self.last_chunk_started_new_segment and self._current_latent_segment:
-                    self.pred_latent_segments.append(self._current_latent_segment)
-                    self._current_latent_segment = []
-                self._current_latent_segment.append(latents)
-
-        if self._current_latent_segment:
-            self.pred_latent_segments.append(self._current_latent_segment)
-            self._current_latent_segment = []
+        decoder = AsyncVAEChunkDecoder.from_config(self.config, device=AI_DEVICE, vae_decoder=self.vae_decoder, dispatch_in_worker=True)
+        try:
+            with no_sync_profiling(enabled=decoder.is_async):
+                for chunk_id, frame_indices in enumerate(schedule):
+                    logger.info(f"DreamZero chunk {chunk_id + 1}/{len(schedule)} frames={frame_indices}")
+                    with ProfilingContext4DebugL1(f"DreamZero chunk {chunk_id + 1}/{len(schedule)}"):
+                        self.check_stop()
+                        actions, latents = self.run_chunk(frame_indices)
+                        self.pred_action_lst.append(torch.from_numpy(actions))
+                    first = chunk_id == 0 or (self.config.get("decode_segments", False) and self.last_chunk_started_new_segment)
+                    decoder.submit(self.decode_policy_chunk, latents, first, chunk_id == len(schedule) - 1)
+                self.gen_video = torch.cat(decoder.finish(), dim=0)
+        finally:
+            try:
+                decoder.finish()
+            finally:
+                self.vae_decoder.reset_decode_state()
         self.pred_action = torch.cat(self.pred_action_lst, dim=0)
-        if self.config.get("decode_segments", False):
-            self.gen_video = self.run_vae_decoder_segments(self.pred_latent_segments)
-        else:
-            self.gen_video = self.run_vae_decoder(torch.cat(self.pred_latent_lst, dim=2))
-        gen_video_final = self.process_images_after_vae_decoder()
+        result = self.process_images_after_vae_decoder()
         self.end_run()
-        return gen_video_final
+        return result
 
     def process_images_after_vae_decoder(self):
         self.gen_video_final = self.gen_video
@@ -699,6 +689,8 @@ class WanDreamZeroRunner(WanRunner):
         save_to_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10), method=self.config.get("save_video_method", "imageio"))
         os.makedirs(os.path.dirname(action_path) or ".", exist_ok=True)
         np.save(action_path, self.pred_action.numpy())
+        self.record_output("video", video_path)
+        self.record_output("action", action_path if action_path.endswith(".npy") else action_path + ".npy")
         logger.info("Saved DreamZero video to {}", video_path)
         logger.info("Saved DreamZero actions to {}", action_path)
         if self.input_info.return_result_tensor:

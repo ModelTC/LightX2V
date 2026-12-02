@@ -1,8 +1,10 @@
 import os
 import random
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
+import cv2
 import imageio
 import imageio_ffmpeg as ffmpeg
 import numpy as np
@@ -17,6 +19,9 @@ from loguru import logger
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms.functional import resize
 
+from lightx2v.utils.image_io import save_image
+from lightx2v.utils.model_paths import find_torch_model_path  # noqa: F401
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -347,16 +352,17 @@ def save_to_video(
         raise ValueError(f"Unknown save method: {method}")
 
 
-def save_to_image(images: torch.Tensor, output_path: str) -> None:
+def save_to_image(images: torch.Tensor, output_path: str, method: str = "opencv") -> None:
     """Save the first frame of ComfyUI tensor ``[N, H, W, C]`` (values in ``[0, 1]``) as a static image.
 
     Used for ``task=sr`` when conditioning comes from ``image_path`` only (no ``video_path``).
     """
     assert images.dim() == 4 and images.shape[-1] == 3, "Input must be [N, H, W, C] with C=3"
-    frame = images[0].clamp(0, 1).to(device="cpu", dtype=torch.float32).numpy()
-    frame_u8 = (frame * 255.0).round().astype(np.uint8)
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    Image.fromarray(frame_u8).save(output_path)
+    with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {output_path}", time_unit="ms"):
+        frame = images[0].clamp(0, 1).to(device="cpu", dtype=torch.float32).numpy()
+        pixels = (frame * 255.0).round().astype(np.uint8)
+        image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
+        save_image(image, output_path, method)
 
 
 def mux_audio_from_video(
@@ -441,25 +447,6 @@ def remove_substrings_from_keys(original_dict, substr):
     for key, value in original_dict.items():
         new_dict[key.replace(substr, "")] = value
     return new_dict
-
-
-def find_torch_model_path(config, ckpt_config_key=None, filename=None, subdir=["original", "fp8", "int8", "distill_models", "distill_fp8", "distill_int8"]):
-    if ckpt_config_key and config.get(ckpt_config_key, None) is not None:
-        return config.get(ckpt_config_key)
-
-    paths_to_check = [
-        os.path.join(config["model_path"], filename),
-    ]
-    if isinstance(subdir, list):
-        for sub in subdir:
-            paths_to_check.insert(0, os.path.join(config["model_path"], sub, filename))
-    else:
-        paths_to_check.insert(0, os.path.join(config["model_path"], subdir, filename))
-
-    for path in paths_to_check:
-        if os.path.exists(path):
-            return path
-    raise FileNotFoundError(f"PyTorch model file '{filename}' not found.\nPlease download the model from https://huggingface.co/lightx2v/ or specify the model path in the configuration file.")
 
 
 def load_safetensors(in_path, remove_key=None, include_keys=None):
@@ -692,6 +679,55 @@ def fixed_shape_resize(img, target_height, target_width):
 
     h, w = resized_img.shape[-2:]
     return resized_img, h, w
+
+
+def resize_resampling_frames(frames, height, width, *, workers=4, parallel=True, device="cpu"):
+    """Lanczos-resize RGB frames, optionally sharing the work across ranks.
+
+    Each rank decodes the same source, but resizes only its contiguous frame
+    slice. Gather uint8 pixels before the existing CPU float conversion so
+    interpolation, frame order and normalization match serial execution.
+    All ranks in the default process group must participate when parallel.
+    """
+    if frames.ndim != 4 or frames.shape[-1] != 3 or frames.dtype != np.uint8 or not len(frames):
+        raise ValueError("Regeneration frames must be nonempty uint8 [F,H,W,3] RGB")
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError("resample_resize_workers must be a positive integer")
+    if height < 1 or width < 1:
+        raise ValueError("Regeneration target height and width must be positive")
+    if frames.shape[1:3] == (height, width):
+        return frames
+
+    distributed = parallel and dist.is_initialized() and dist.get_world_size() > 1
+    world_size = dist.get_world_size() if distributed else 1
+    rank = dist.get_rank() if distributed else 0
+    chunk_size = (len(frames) + world_size - 1) // world_size
+    start = rank * chunk_size
+    count = max(0, min(chunk_size, len(frames) - start))
+    resized = np.empty((chunk_size, height, width, 3), dtype=np.uint8)
+    resized[count:] = 0
+
+    def resize_one(index):
+        resized[index] = np.asarray(Image.fromarray(frames[start + index]).resize((width, height), Image.Resampling.LANCZOS))
+
+    if workers == 1 or count < 2:
+        for index in range(count):
+            resize_one(index)
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, count)) as pool:
+            # Iterating also propagates worker exceptions before returning.
+            for _ in pool.map(resize_one, range(count)):
+                pass
+
+    if not distributed:
+        return resized
+    # NCCL needs CUDA tensors; Gloo can gather directly on CPU (also useful
+    # for CPU tests). Only uint8 crosses the collective, never float pixels.
+    gather_device = "cpu" if dist.get_backend() == "gloo" else device
+    local = torch.from_numpy(resized).to(gather_device)
+    gathered = torch.empty((chunk_size * world_size, height, width, 3), dtype=torch.uint8, device=gather_device)
+    dist.all_gather_into_tensor(gathered, local)
+    return gathered[: len(frames)].cpu().numpy()
 
 
 def check_path_exists(path: str) -> None:

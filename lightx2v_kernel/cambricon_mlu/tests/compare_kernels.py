@@ -5,11 +5,9 @@ import json
 from pathlib import Path
 
 import numpy as np
-
 from source_reference import ROOT, build_reference, check_arrays, run_cpu, verify_cuda_exports
 
-OUTPUTS = [[1], [1], [1, 3], [3], [2], [2, 4], [3], [3], [1, 2], [0],
-           [5], [3], [3], [3], [0], [0], [2], [2], [1], [1], [1], [0], [1], [1], [2]]
+OUTPUTS = [[1], [1], [1, 3], [3], [2], [2, 4], [3], [3], [1, 2], [0], [5], [3], [3], [3], [0], [0], [2], [2], [1], [1], [1], [0], [1], [1], [2]]
 
 
 def reference_fill(vertices, faces, threshold):
@@ -45,8 +43,7 @@ def reference_fill(vertices, faces, threshold):
     centers, triangles = [], []
     for component in np.unique(labels):
         ids = np.flatnonzero(labels == component)
-        closed = all(any(j != i and labels[j] == component for j in vbound[v])
-                     for i in ids for v in endpoints[boundaries[i]])
+        closed = all(any(j != i and labels[j] == component for j in vbound[v]) for i in ids for v in endpoints[boundaries[i]])
         if not closed:
             continue
         selected = endpoints[boundaries[ids]]
@@ -54,55 +51,53 @@ def reference_fill(vertices, faces, threshold):
         lengths = np.sqrt(np.sum(difference * difference, axis=1))
         if np.sum(lengths, dtype=np.float32) >= np.float32(threshold):
             continue
-        center = ((vertices[selected[:, 0]] + vertices[selected[:, 1]]) * np.float32(.5)).mean(axis=0)
+        center = ((vertices[selected[:, 0]] + vertices[selected[:, 1]]) * np.float32(0.5)).mean(axis=0)
         new_id = len(vertices) + len(centers)
         centers.append(center)
         triangles.extend((int(b), int(a), new_id) for a, b in selected)
     if not centers:
         return vertices.copy(), faces.copy(), labels.astype(np.int32)
-    return (np.concatenate((vertices, np.asarray(centers, dtype=np.float32))),
-            np.concatenate((faces, np.asarray(triangles, dtype=np.int32))), labels.astype(np.int32))
+    return (np.concatenate((vertices, np.asarray(centers, dtype=np.float32))), np.concatenate((faces, np.asarray(triangles, dtype=np.int32))), labels.astype(np.int32))
 
 
 def fixtures():
-    triangle = np.array([[0, 0, 0], [.001, 0, 0], [0, .001, 0]], dtype=np.float32)
+    triangle = np.array([[0, 0, 0], [0.001, 0, 0], [0, 0.001, 0]], dtype=np.float32)
     face = np.array([[0, 1, 2]], dtype=np.int32)
-    yield "small_triangle", triangle, face, .03
+    yield "small_triangle", triangle, face, 0.03
     # Real TRELLIS meshes exceed 65535 vertices. Preserve the entire uint64
     # edge key rather than accidentally passing only small-index fixtures.
     high_vertices = np.zeros((70003, 3), dtype=np.float32)
     high_vertices[-3:] = triangle
-    yield "vertex_indices_above_65535", high_vertices, face + 70000, .03
-    yield "large_triangle", triangle * 100, face, .03
-    yield "empty", triangle[:0], face[:0], .03
-    tetra = np.concatenate((triangle, np.array([[0, 0, .001]], dtype=np.float32)))
+    yield "vertex_indices_above_65535", high_vertices, face + 70000, 0.03
+    yield "large_triangle", triangle * 100, face, 0.03
+    yield "empty", triangle[:0], face[:0], 0.03
+    tetra = np.concatenate((triangle, np.array([[0, 0, 0.001]], dtype=np.float32)))
     tetra_faces = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], dtype=np.int32)
-    yield "closed_tetrahedron", tetra, tetra_faces, .03
-    yield "tetrahedron_missing_face", tetra, tetra_faces[:-1], .03
-    yield "two_sizes", np.concatenate((triangle, triangle * 100 + .2)), np.concatenate((face, face + 3)), .03
-    nonmanifold = np.array([[0, 0, 0], [.001, 0, 0], [0, .001, 0], [0, 0, .001], [0, -.001, 0]], dtype=np.float32)
-    yield "nonmanifold_edge", nonmanifold, np.array([[0, 1, 2], [1, 0, 3], [0, 1, 4]], dtype=np.int32), .03
-    square = np.array([[0, 0, 0], [.0075, 0, 0], [.0075, .0075, 0], [0, .0075, 0]], dtype=np.float32)
+    yield "closed_tetrahedron", tetra, tetra_faces, 0.03
+    yield "tetrahedron_missing_face", tetra, tetra_faces[:-1], 0.03
+    yield "two_sizes", np.concatenate((triangle, triangle * 100 + 0.2)), np.concatenate((face, face + 3)), 0.03
+    nonmanifold = np.array([[0, 0, 0], [0.001, 0, 0], [0, 0.001, 0], [0, 0, 0.001], [0, -0.001, 0]], dtype=np.float32)
+    yield "nonmanifold_edge", nonmanifold, np.array([[0, 1, 2], [1, 0, 3], [0, 1, 4]], dtype=np.int32), 0.03
+    square = np.array([[0, 0, 0], [0.0075, 0, 0], [0.0075, 0.0075, 0], [0, 0.0075, 0]], dtype=np.float32)
     sf = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
-    for threshold in [np.nextafter(np.float32(.03), np.float32(0)), np.float32(.03), np.nextafter(np.float32(.03), np.float32(1))]:
+    for threshold in [np.nextafter(np.float32(0.03), np.float32(0)), np.float32(0.03), np.nextafter(np.float32(0.03), np.float32(1))]:
         yield f"strict_threshold_{float(threshold)}", square, sf, float(threshold)
     # Shared endpoints stress atomics; many loops exercise > taskDim work items.
     for count in [33, 257]:
-        vertices = np.concatenate([triangle + np.array([i * .01, 0, 0], dtype=np.float32) for i in range(count)])
+        vertices = np.concatenate([triangle + np.array([i * 0.01, 0, 0], dtype=np.float32) for i in range(count)])
         faces = np.concatenate([face + i * 3 for i in range(count)])
-        yield f"many_loops_{count}", vertices, faces, .03
+        yield f"many_loops_{count}", vertices, faces, 0.03
     n = 20
     x, y = np.meshgrid(np.arange(n), np.arange(n))
-    grid = np.stack((x.ravel(), y.ravel(), np.zeros(n*n)), axis=1).astype(np.float32) * .0001
-    gf = np.array([[a, a+1, a+n] for a in range(n*n) if a % n < n-1 and a // n < n-1] +
-                  [[a+1, a+n+1, a+n] for a in range(n*n) if a % n < n-1 and a // n < n-1], dtype=np.int32)
-    yield "shared_edge_grid", grid, gf, .03
+    grid = np.stack((x.ravel(), y.ravel(), np.zeros(n * n)), axis=1).astype(np.float32) * 0.0001
+    gf = np.array([[a, a + 1, a + n] for a in range(n * n) if a % n < n - 1 and a // n < n - 1] + [[a + 1, a + n + 1, a + n] for a in range(n * n) if a % n < n - 1 and a // n < n - 1], dtype=np.int32)
+    yield "shared_edge_grid", grid, gf, 0.03
 
 
 def validate(args):
+    import lightx2v_kernel_mlu.mesh as mesh
     import torch
     import torch_mlu
-    import lightx2v_kernel_mlu.mesh as mesh
 
     assert torch.mlu.is_available() and torch.mlu.device_count() == 1
     reference = build_reference(args.cumesh_source, args.output / "reference-build")
@@ -119,7 +114,7 @@ def validate(args):
         expected = [x.copy() for x in before]
         if op == 24:
             for i in range(n):
-                start, end = expected[1][i:i+2]
+                start, end = expected[1][i : i + 2]
                 expected[2][i] = expected[0][start:end].sum(axis=0, dtype=np.float32)
         else:
             run_cpu(reference, op, expected, n, arg, threshold)
@@ -132,10 +127,8 @@ def validate(args):
         # Export one identical-input case for each kernel and each nontrivial n.
         if n and ((op, n) not in tested or force_export):
             file = f"{len(cases):04d}-{names[op]}.npz"
-            np.savez(export / file, **{f"before_{i}": x for i, x in enumerate(before)},
-                     **{f"after_{i}": x for i, x in enumerate(actual)})
-            cases.append(dict(op=op, kernel=names[op], n=n, arg=arg, threshold=threshold,
-                              buffer_count=len(buffers), output_indices=OUTPUTS[op], file=file))
+            np.savez(export / file, **{f"before_{i}": x for i, x in enumerate(before)}, **{f"after_{i}": x for i, x in enumerate(actual)})
+            cases.append(dict(op=op, kernel=names[op], n=n, arg=arg, threshold=threshold, buffer_count=len(buffers), output_indices=OUTPUTS[op], file=file))
             tested.add((op, n))
 
     mesh._run = checked
@@ -158,8 +151,7 @@ def validate(args):
         checked(18, values, torch.empty_like(values[:3]), n=3)
         checked(22, values, torch.empty_like(values), n=4)
         invalid_cases = [
-            (torch.tensor([[float('nan'), 0, 0], [1, 0, 0], [0, 1, 0]], device="mlu"),
-             torch.tensor([[0, 1, 2]], device="mlu", dtype=torch.int32)),
+            (torch.tensor([[float("nan"), 0, 0], [1, 0, 0], [0, 1, 0]], device="mlu"), torch.tensor([[0, 1, 2]], device="mlu", dtype=torch.int32)),
             (torch.zeros((3, 3), device="mlu"), torch.tensor([[0, 0, 2]], device="mlu", dtype=torch.int32)),
             (torch.zeros((3, 3), device="mlu"), torch.tensor([[2**32, 1, 2]], device="mlu", dtype=torch.int64)),
         ]
@@ -190,12 +182,20 @@ def validate(args):
         (export / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
     covered = {op for op, _ in tested}
     assert covered == set(range(25)), f"Untested kernels: {set(range(25)) - covered}"
-    report = {"reference": "upstream_cuda_source_serial_cpu_semantics", "actual_cuda_comparison": "not_run",
-              "upstream_commit": mapping["upstream_commit"], "device": torch.mlu.get_device_name(),
-              "kernel_count": 24, "added_cub_replacements": 1, "exported_cases": len(cases),
-              "float_max_absolute_errors": {names[k]: v for k, v in errors.items()},
-              "integer_rule": "exact except CSR row permutations, adjacency pair order and transient hook parent trees",
-              "final_component_labels": "exact", "final_faces": "exact", "fixtures": results}
+    report = {
+        "reference": "upstream_cuda_source_serial_cpu_semantics",
+        "actual_cuda_comparison": "not_run",
+        "upstream_commit": mapping["upstream_commit"],
+        "device": torch.mlu.get_device_name(),
+        "kernel_count": 24,
+        "added_cub_replacements": 1,
+        "exported_cases": len(cases),
+        "float_max_absolute_errors": {names[k]: v for k, v in errors.items()},
+        "integer_rule": "exact except CSR row permutations, adjacency pair order and transient hook parent trees",
+        "final_component_labels": "exact",
+        "final_faces": "exact",
+        "fixtures": results,
+    }
     (args.output / "comparison.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2), flush=True)
 

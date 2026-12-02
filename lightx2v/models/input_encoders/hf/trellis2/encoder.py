@@ -72,8 +72,9 @@ class TrellisImageEncoder:
         rgba = np.asarray(image).astype(np.float32) / 255
         return Image.fromarray((rgba[:, :, :3] * rgba[:, :, 3:4] * 255).astype(np.uint8))
 
-    def __call__(self, image):
-        image = self.preprocess(image).resize((512, 512), Image.Resampling.LANCZOS)
+    def __call__(self, image, resolution=512, preprocess=True):
+        image = self.preprocess(image) if preprocess else image
+        image = image.convert("RGB").resize((resolution, resolution), Image.Resampling.LANCZOS)
         image = torch.from_numpy(np.asarray(image).astype(np.float32) / 255).permute(2, 0, 1).unsqueeze(0)
         image = self.normalize(image).to(device=self.device, dtype=torch.float32)
         hidden = self.dino.embeddings(image, bool_masked_pos=None)

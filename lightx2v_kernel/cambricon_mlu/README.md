@@ -33,9 +33,9 @@ than the threshold. Its new vertex is the mean of edge midpoints; one triangle
 following the upstream center-fan algorithm. Invalid indices, nonfinite vertices
 and faces with repeated vertex IDs are rejected.
 
-The platform wrapper is `lightx2v_platform/ops/mesh/cambricon_mlu`; TRELLIS moves
-its CPU decoder mesh to the selected MLU for this operation and returns the mesh
-to its original device. Normal inference and developer evaluation use this same
+The registered MLU device selects `lightx2v_platform/ops/mesh/cambricon_mlu`.
+That platform wrapper moves CPU decoder meshes to MLU and returns results to
+the original device. Normal inference and developer evaluation use this same
 model code. Importing another platform does not require this extension.
 
 ## CUDA kernel correspondence

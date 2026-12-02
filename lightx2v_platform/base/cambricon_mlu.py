@@ -8,6 +8,7 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 @PLATFORM_DEVICE_REGISTER("cambricon_mlu")
 class MluDevice:
+    mesh_hole_fill = "lightx2v_platform.ops.mesh.cambricon_mlu.fill_mesh_holes"
     name = "mlu"
     block_offload_backend = "lightx2v_platform.ops.offload.template.TorchBlockOffload"
 

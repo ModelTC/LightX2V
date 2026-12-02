@@ -3,12 +3,15 @@ import gc
 import math
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from loguru import logger
+from torch.distributed.nn.functional import all_gather
 
 current_dir = Path(__file__).resolve().parent
 project_root = current_dir.parent.parent.parent.parent.parent.parent
@@ -18,7 +21,10 @@ if str(project_root) not in sys.path:
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList  # noqa E402
 from lightx2v.common.offload.manager import WeightAsyncStreamManager  # noqa E402
 from lightx2v.common.ops import *  # noqa E402
+from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason  # noqa E402
 from lightx2v.models.input_encoders.hf.q_linear import (  # noqa E402
+    F16AccumQuantLinearFp8,  # noqa E402
+    MusaQuantLinearFp8,  # noqa E402
     Q8FQuantLinearFp8,  # noqa E402
     Q8FQuantLinearInt8,  # noqa E402
     SglQuantLinearFp8,  # noqa E402
@@ -29,9 +35,11 @@ from lightx2v.models.input_encoders.hf.q_linear import (  # noqa E402
     TritonQuantLinearInt8,  # noqa E402,
     TritonQuantLinearFp8,  # noqa E402
 )
+from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, T5_QUANTIZATION_PROFILE, validate_checkpoint  # noqa E402
 from lightx2v_platform.ops.mm.cambricon_mlu.q_linear import MluQuantLinearInt8  # noqa E402
 from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearInt8  # noqa E402
 
+from lightx2v.models.input_encoders.hf.wan.t5.checkpoint import remap_hf_umt5_weights  # noqa: E402
 from lightx2v.models.input_encoders.hf.wan.t5.tokenizer import HuggingfaceTokenizer  # noqa E402
 from lightx2v.utils.envs import *  # noqa E402
 from lightx2v.utils.registry_factory import (  # noqa E402
@@ -192,6 +200,56 @@ class T5LayerNorm(nn.Module):
         return self.weight * x
 
 
+class T5ParallelOutput(nn.Linear):
+    """Shard output rows so each BF16 dot product keeps its full reduction dimension."""
+
+    def __init__(self, local_in, dim, dtype, tp_group):
+        size = tp_group.size()
+        super().__init__(local_in * size, dim // size, bias=False, dtype=dtype)
+        self.tp_group = tp_group
+
+    def forward(self, x):
+        x = torch.cat(all_gather(x, group=self.tp_group), dim=-1)
+        local_output = super().forward(x)
+        return torch.cat(all_gather(local_output, group=self.tp_group), dim=-1)
+
+
+def t5_linear_layers(quantized, quant_scheme, dtype, tp_group):
+    if not quantized:
+        linear_cls = nn.Linear
+    elif quant_scheme == "int8-npu":
+        from lightx2v_platform.ops.mm.ascend_npu.npu_q_linear import NpuQuantLinearInt8 as linear_cls
+    elif quant_scheme == "int8-metax":
+        from lightx2v_platform.ops.mm.metax_cuda.q_linear import MetaxQuantLinearInt8 as linear_cls
+    elif quant_scheme == "fp8-intel-xpu":
+        from lightx2v_platform.ops.mm.intel_xpu.q_linear import IntelXpuQuantLinearFp8 as linear_cls
+    else:
+        quant_layers = {
+            "int8": VllmQuantLinearInt8,
+            "int8-vllm": VllmQuantLinearInt8,
+            "fp8": SglQuantLinearFp8,
+            "fp8-sgl": SglQuantLinearFp8,
+            "fp8-f16-accum": F16AccumQuantLinearFp8,
+            "fp8-musa": MusaQuantLinearFp8,
+            "fp8-vllm": VllmQuantLinearFp8,
+            "int8-torchao": TorchaoQuantLinearInt8,
+            "fp8-torchao": TorchaoQuantLinearFp8,
+            "int8-q8f": Q8FQuantLinearInt8,
+            "fp8-q8f": Q8FQuantLinearFp8,
+            "int8-triton": TritonQuantLinearInt8,
+            "fp8-triton": TritonQuantLinearFp8,
+            "int8-tmo": MluQuantLinearInt8,
+            "int8-iluvatar": IluvatarQuantLinearInt8,
+        }
+        if quant_scheme not in quant_layers:
+            raise NotImplementedError(f"Unsupported T5 quant scheme: {quant_scheme}")
+        linear_cls = quant_layers[quant_scheme]
+
+    linear = partial(linear_cls, bias=False, dtype=dtype)
+    output_linear = linear if tp_group is None else partial(T5ParallelOutput, dtype=dtype, tp_group=tp_group)
+    return linear, output_linear
+
+
 class T5Attention(nn.Module):
     def __init__(
         self,
@@ -202,6 +260,7 @@ class T5Attention(nn.Module):
         quantized=False,
         quant_scheme=None,
         dtype=torch.bfloat16,
+        tp_group=None,
     ):
         assert dim_attn % num_heads == 0
         super(T5Attention, self).__init__()
@@ -210,43 +269,11 @@ class T5Attention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = dim_attn // num_heads
 
-        if quantized:
-            if quant_scheme in ["int8", "int8-vllm"]:
-                linear_cls = VllmQuantLinearInt8
-            elif quant_scheme in ["fp8", "fp8-sgl"]:
-                linear_cls = SglQuantLinearFp8
-            elif quant_scheme == "fp8-vllm":
-                linear_cls = VllmQuantLinearFp8
-            elif quant_scheme == "int8-torchao":
-                linear_cls = TorchaoQuantLinearInt8
-            elif quant_scheme == "fp8-torchao":
-                linear_cls = TorchaoQuantLinearFp8
-            elif quant_scheme == "int8-q8f":
-                linear_cls = Q8FQuantLinearInt8
-            elif quant_scheme == "fp8-q8f":
-                linear_cls = Q8FQuantLinearFp8
-            elif quant_scheme == "int8-triton":
-                linear_cls = TritonQuantLinearInt8
-            elif quant_scheme == "fp8-triton":
-                linear_cls = TritonQuantLinearFp8
-            elif quant_scheme == "int8-tmo":
-                linear_cls = MluQuantLinearInt8
-            elif quant_scheme == "int8-npu":
-                from lightx2v_platform.ops.mm.ascend_npu.npu_q_linear import NpuQuantLinearInt8
-
-                linear_cls = NpuQuantLinearInt8
-            elif quant_scheme == "int8-iluvatar":
-                linear_cls = IluvatarQuantLinearInt8
-            else:
-                raise NotImplementedError(f"Unsupported T5 quant scheme: {quant_scheme}")
-        else:
-            linear_cls = nn.Linear
-
-        # layers
-        self.q = linear_cls(dim, dim_attn, bias=False, dtype=dtype)
-        self.k = linear_cls(dim, dim_attn, bias=False, dtype=dtype)
-        self.v = linear_cls(dim, dim_attn, bias=False, dtype=dtype)
-        self.o = linear_cls(dim_attn, dim, bias=False, dtype=dtype)
+        linear, output_linear = t5_linear_layers(quantized, quant_scheme, dtype, tp_group)
+        self.q = linear(dim, dim_attn)
+        self.k = linear(dim, dim_attn)
+        self.v = linear(dim, dim_attn)
+        self.o = output_linear(dim_attn, dim)
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x, context=None, mask=None, pos_bias=None):
@@ -292,47 +319,16 @@ class T5FeedForward(nn.Module):
         quantized=False,
         quant_scheme=None,
         dtype=torch.bfloat16,
+        tp_group=None,
     ):
         super(T5FeedForward, self).__init__()
         self.dim = dim
         self.dim_ffn = dim_ffn
 
-        if quantized:
-            if quant_scheme in ["int8", "int8-vllm"]:
-                linear_cls = VllmQuantLinearInt8
-            elif quant_scheme in ["fp8", "fp8-sgl"]:
-                linear_cls = SglQuantLinearFp8
-            elif quant_scheme == "fp8-vllm":
-                linear_cls = VllmQuantLinearFp8
-            elif quant_scheme == "int8-torchao":
-                linear_cls = TorchaoQuantLinearInt8
-            elif quant_scheme == "fp8-torchao":
-                linear_cls = TorchaoQuantLinearFp8
-            elif quant_scheme == "int8-q8f":
-                linear_cls = Q8FQuantLinearInt8
-            elif quant_scheme == "fp8-q8f":
-                linear_cls = Q8FQuantLinearFp8
-            elif quant_scheme == "int8-triton":
-                linear_cls = TritonQuantLinearInt8
-            elif quant_scheme == "fp8-triton":
-                linear_cls = TritonQuantLinearFp8
-            elif quant_scheme == "int8-tmo":
-                linear_cls = MluQuantLinearInt8
-            elif quant_scheme == "int8-npu":
-                from lightx2v_platform.ops.mm.ascend_npu.npu_q_linear import NpuQuantLinearInt8
-
-                linear_cls = NpuQuantLinearInt8
-            elif quant_scheme == "int8-iluvatar":
-                linear_cls = IluvatarQuantLinearInt8
-            else:
-                raise NotImplementedError(f"Unsupported T5 quant scheme: {quant_scheme}")
-        else:
-            linear_cls = nn.Linear
-        # layers
-        self.gate = nn.Sequential(linear_cls(dim, dim_ffn, bias=False, dtype=dtype), GELU())
-
-        self.fc1 = linear_cls(dim, dim_ffn, bias=False, dtype=dtype)
-        self.fc2 = linear_cls(dim_ffn, dim, bias=False, dtype=dtype)
+        linear, output_linear = t5_linear_layers(quantized, quant_scheme, dtype, tp_group)
+        self.gate = nn.Sequential(linear(dim, dim_ffn), GELU())
+        self.fc1 = linear(dim, dim_ffn)
+        self.fc2 = output_linear(dim_ffn, dim)
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
@@ -356,6 +352,7 @@ class T5SelfAttention(nn.Module):
         quantized=False,
         quant_scheme=None,
         dtype=torch.bfloat16,
+        tp_group=None,
     ):
         super(T5SelfAttention, self).__init__()
         self.dim = dim
@@ -364,20 +361,17 @@ class T5SelfAttention(nn.Module):
         self.num_heads = num_heads
         self.num_buckets = num_buckets
         self.shared_pos = shared_pos
-
         # layers
         self.norm1 = T5LayerNorm(dim, dtype=dtype)
-        self.attn = T5Attention(dim, dim_attn, num_heads, dropout, quantized, quant_scheme, dtype)
+        self.attn = T5Attention(dim, dim_attn, num_heads, dropout, quantized, quant_scheme, dtype, tp_group)
         self.norm2 = T5LayerNorm(dim, dtype=dtype)
-        self.ffn = T5FeedForward(dim, dim_ffn, dropout, quantized, quant_scheme, dtype=dtype)
+        self.ffn = T5FeedForward(dim, dim_ffn, dropout, quantized, quant_scheme, dtype=dtype, tp_group=tp_group)
         self.pos_embedding = None if shared_pos else T5RelativeEmbedding(num_buckets, num_heads, bidirectional=True, dtype=dtype)
 
     def forward(self, x, mask=None, pos_bias=None):
         e = pos_bias if self.shared_pos else self.pos_embedding(x.size(1), x.size(1))
         x = fp16_clamp(x + self.attn(self.norm1(x), mask=mask, pos_bias=e))
-        x = fp16_clamp(x + self.ffn(self.norm2(x)))
-
-        return x
+        return fp16_clamp(x + self.ffn(self.norm2(x)))
 
 
 class T5CrossAttention(nn.Module):
@@ -477,8 +471,21 @@ class T5Encoder(nn.Module):
         lazy_load=False,
         lazy_load_path=None,
         rms_norm_type="sgl-kernel",
+        tp_group=None,
     ):
         super(T5Encoder, self).__init__()
+        self.tp_group = tp_group
+        if tp_group is not None:
+            size = tp_group.size()
+            if cpu_offload or quantized or isinstance(vocab, nn.Embedding):
+                raise ValueError("UMT5 tensor parallelism requires a resident dense encoder with its own vocabulary")
+            if any(width % size for width in (vocab, num_heads, dim_ffn, dim)):
+                raise ValueError(f"UMT5 vocabulary, attention heads, FFN and hidden widths must be divisible by TP size {size}")
+            vocab //= size
+            dim_attn //= size
+            dim_ffn //= size
+            num_heads //= size
+            self.vocab_start = tp_group.rank() * vocab
         self.cpu_offload = cpu_offload
         self.dim = dim
         self.dim_attn = dim_attn
@@ -488,6 +495,12 @@ class T5Encoder(nn.Module):
         self.num_buckets = num_buckets
         self.shared_pos = shared_pos
         self.quant_scheme = quant_scheme
+        if quant_scheme == "fp8-f16-accum":
+            if not quantized:
+                raise ValueError("T5 fp8-f16-accum requires t5_quantized=true")
+            reason = fp8_f16_accum_mm_unavailable_reason()
+            if reason is not None:
+                raise RuntimeError(f"T5 fp8-f16-accum is unavailable: {reason}")
 
         # layers
         self.token_embedding = vocab.to(dtype) if isinstance(vocab, nn.Embedding) else nn.Embedding(vocab, dim, dtype=dtype)
@@ -496,10 +509,19 @@ class T5Encoder(nn.Module):
 
         if cpu_offload:
             self.offload_manager = WeightAsyncStreamManager(offload_granularity="block")
-            self.blocks_weights = T5OffloadBlocksWeights(num_layers, quant_scheme, lazy_load, lazy_load_path, rms_norm_type=rms_norm_type)
+            mm_type = {"fp8": "fp8-sgl", "int8": "int8-vllm"}.get(quant_scheme, quant_scheme)
+            self.blocks_weights = T5OffloadBlocksWeights(num_layers, mm_type, lazy_load, lazy_load_path, rms_norm_type=rms_norm_type)
             self.offload_manager.init_cuda_buffer(self.blocks_weights.offload_block_buffers, None)
             if lazy_load:
                 self.offload_manager.init_cpu_buffer(self.blocks_weights.offload_block_cpu_buffers)
+            # Offloaded T5 activations use the encoder dtype until the final output cast.
+            slots = self.offload_manager.cuda_buffers + (self.offload_manager.cpu_buffers if lazy_load else [])
+            for slot in slots:
+                for _, weight in slot.named_weight_leaves():
+                    if hasattr(weight, "infer_dtype"):
+                        weight.infer_dtype = dtype
+                if os.getenv("SENSITIVE_LAYER_DTYPE", "None") == "None":
+                    slot.norm1.sensitive_layer_dtype = slot.norm2.sensitive_layer_dtype = dtype
             self.blocks = self.blocks_weights.blocks
         else:
             self.blocks = nn.ModuleList(
@@ -515,15 +537,41 @@ class T5Encoder(nn.Module):
                         quantized,
                         quant_scheme,
                         dtype,
+                        tp_group,
                     )
                     for _ in range(num_layers)
                 ]
             )
 
         self.norm = T5LayerNorm(dim, dtype=dtype)
+        if quant_scheme == "fp8-f16-accum":
+            if cpu_offload:
+                for _, linear in self.blocks_weights.named_weight_leaves():
+                    if hasattr(linear, "enable_fp8_f16_accum"):
+                        linear.enable_fp8_f16_accum(ACTIVATION_QMAX)
+            else:
+                for linear in self.modules():
+                    if isinstance(linear, F16AccumQuantLinearFp8):
+                        linear.enable_fp8_f16_accum(ACTIVATION_QMAX)
+
+    def init_dummy_offload_blocks(self):
+        with torch.device("cpu"):
+            for index, block in enumerate(self.blocks):
+                dummy_block = T5SelfAttention(self.dim, self.dim_attn, self.dim_ffn, self.num_heads, self.num_buckets, self.shared_pos, dtype=self.token_embedding.weight.dtype)
+                weights = dummy_block.state_dict(prefix=f"blocks.{index}.")
+                del dummy_block
+                if index == 0:
+                    self.offload_manager.cuda_buffers[0].load(weights)
+                block.load(weights)
 
     def forward_without_offload(self, ids, mask=None):
-        x = self.token_embedding(ids)
+        if self.tp_group is None:
+            x = self.token_embedding(ids)
+        else:
+            local_ids = ids - self.vocab_start
+            outside = (local_ids < 0) | (local_ids >= self.token_embedding.num_embeddings)
+            x = self.token_embedding(local_ids.masked_fill(outside, 0)).masked_fill_(outside.unsqueeze(-1), 0)
+            dist.all_reduce(x, group=self.tp_group)
         x = self.dropout(x)
         e = self.pos_embedding(x.size(1), x.size(1)) if self.shared_pos else None
 
@@ -537,9 +585,10 @@ class T5Encoder(nn.Module):
         context = x if context is None else context
         b, n, c = x.size(0), self.num_heads, self.dim_attn // self.num_heads
         # compute query, key, value
-        q = attn_phase.attn_q.apply(x.squeeze(0)).view(b, -1, n, c)
-        k = attn_phase.attn_k.apply(context.squeeze(0)).view(b, -1, n, c)
-        v = attn_phase.attn_v.apply(context.squeeze(0)).view(b, -1, n, c)
+        context = context.flatten(0, 1)
+        q = attn_phase.attn_q.apply(x.flatten(0, 1)).view(b, -1, n, c)
+        k = attn_phase.attn_k.apply(context).view(b, -1, n, c)
+        v = attn_phase.attn_v.apply(context).view(b, -1, n, c)
         # attention bias
         attn_bias = x.new_zeros(b, n, q.size(1), k.size(1))
         if pos_bias is not None:
@@ -553,15 +602,15 @@ class T5Encoder(nn.Module):
         attn = torch.einsum("binc,bjnc->bnij", q, k) + attn_bias
         attn = F.softmax(attn.float(), dim=-1).type_as(attn)
         x = torch.einsum("bnij,bjnc->binc", attn, v)
-        x = x.reshape(b, -1, n * c)
-        x = attn_phase.attn_o.apply(x.squeeze(0)).unsqueeze(0)
-        return x
+        x = x.reshape(-1, n * c)
+        return attn_phase.attn_o.apply(x).unflatten(0, (b, q.size(1)))
 
     def forward_ffn_with_offload(self, x, ffn_phase):
-        x = x.squeeze(0)
+        batch, seq_len = x.shape[:2]
+        x = x.flatten(0, 1)
         x = ffn_phase.ffn_fc1.apply(x) * ffn_phase.gelu(ffn_phase.ffn_gate_0.apply(x))
         x = ffn_phase.ffn_fc2.apply(x)
-        return x.unsqueeze(0)
+        return x.unflatten(0, (batch, seq_len))
 
     def forward_block_with_offload(self, block, x, mask=None, pos_bias=None):
         if self.shared_pos:
@@ -585,10 +634,11 @@ class T5Encoder(nn.Module):
         return x
 
     def forward_with_offload(self, ids, mask=None):
-        self.token_embedding = self.token_embedding.to(AI_DEVICE)
+        # Keep the vocabulary on CPU and transfer only the selected tokens.
+        # Moving the entire read-only table would retain about 2 GiB on GPU.
+        self.token_embedding = self.token_embedding.to("cpu")
+        x = self.token_embedding(ids.to("cpu")).to(AI_DEVICE)
         self.pos_embedding = self.pos_embedding.to(AI_DEVICE) if self.pos_embedding is not None else None
-
-        x = self.token_embedding(ids)
         x = self.dropout(x)
         e = self.pos_embedding(x.size(1), x.size(1)) if self.shared_pos else None
         self.norm = self.norm.to(AI_DEVICE)
@@ -810,6 +860,7 @@ class T5EncoderModel:
         load_from_rank0=False,
         dummy_model=False,
         rms_norm_type="sgl-kernel",
+        tp_group=None,
     ):
         self.text_len = text_len
         self.dtype = dtype
@@ -819,6 +870,10 @@ class T5EncoderModel:
         else:
             self.checkpoint_path = checkpoint_path
         self.tokenizer_path = tokenizer_path
+        if dummy_model and cpu_offload and (t5_quantized or lazy_load):
+            raise ValueError("T5 dummy_model with CPU offload requires t5_quantized=false and t5_lazy_load=false")
+        if t5_quantized and quant_scheme == "fp8-f16-accum" and not dummy_model:
+            validate_checkpoint(self.checkpoint_path, profile=T5_QUANTIZATION_PROFILE)
 
         # sync cpu offload
         self.cpu_offload = cpu_offload
@@ -835,6 +890,7 @@ class T5EncoderModel:
                 lazy_load=lazy_load,
                 lazy_load_path=self.checkpoint_path,
                 rms_norm_type=rms_norm_type,
+                tp_group=tp_group,
             )
             .eval()
             .requires_grad_(False)
@@ -846,12 +902,24 @@ class T5EncoderModel:
                 cpu_offload=cpu_offload,
                 load_from_rank0=load_from_rank0,
             )
+            if "shared.weight" in weights_dict:
+                weights_dict = remap_hf_umt5_weights(weights_dict, model.num_layers)
+            if tp_group is not None:
+                # Slice checkpoint rows before GPU loading. Relative position biases store heads in columns.
+                size, rank = tp_group.size(), tp_group.rank()
+                for name, weight in weights_dict.items():
+                    if weight.ndim == 2:
+                        axis = 1 if name.endswith("pos_embedding.embedding.weight") else 0
+                        weights_dict[name] = weight.chunk(size, dim=axis)[rank]
 
             if cpu_offload:
                 block_weights_dict = split_block_weights(weights_dict)
                 if lazy_load:
                     model.blocks_weights.load({})
                 else:
+                    if not t5_quantized:
+                        for key in block_weights_dict:
+                            block_weights_dict[key] = block_weights_dict[key].to(dtype)
                     model.blocks_weights.load(block_weights_dict)
                 del block_weights_dict
                 gc.collect()
@@ -861,6 +929,8 @@ class T5EncoderModel:
             gc.collect()
         else:
             logger.info("[DummyModel] Skipping T5 weight loading, using random init")
+            if cpu_offload:
+                model.init_dummy_offload_blocks()
 
         self.model = model
         if shard_fn is not None:
@@ -872,7 +942,7 @@ class T5EncoderModel:
 
     def infer(self, texts):
         ids, mask = self.tokenizer(texts, return_mask=True, add_special_tokens=True)
-        ids = ids.to(AI_DEVICE)
+        ids = ids.to("cpu" if self.cpu_offload else AI_DEVICE)
         mask = mask.to(AI_DEVICE)
         seq_lens = mask.gt(0).sum(dim=1).long()
 

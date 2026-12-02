@@ -1,202 +1,119 @@
 # TRELLIS.2 image-to-3D
 
-Prepare the LightX2V environment for your platform before running these commands.
-Run all commands below from the root of the complete LightX2V repository.
-This integration supports the single-image 512 pipeline.
+[English](README.md) | [简体中文](README_zh.md)
 
-## Prepare weights
+Generate a mesh and PBR attribute voxels from one RGB/RGBA image. The flow models use LightX2V weight containers and registered operators; image encoders and decoders retain their upstream precision policy. Sparse kernels and mesh operations are selected by the platform layer. The CLI and HTTP service share the same Runner and request definitions.
 
-The launcher reads local weights and does not download missing components.
-DINOv3 and BiRefNet are also loaded with `local_files_only=True`.
+Supported modes are `512`, `1024`, `1024_cascade` and `1536_cascade`. Run the following commands from the LightX2V repository root.
 
-Prepare all four components, using the Hugging Face CLI (`hf`, provided by
-`huggingface_hub`). The commands below create the layout expected by the runner;
-no model-path configuration changes or symbolic links are needed.
+## Environment and weights
 
-| Component | Source | Fixed revision |
+Install the [LightX2V environment](../../docs/EN/source/getting_started/quickstart.md) for your device, then install this repository with `pip install -e .`. Use the matching PyTorch/torchvision and vendor runtime: CUDA for NVIDIA, Neuware/torch_mlu for MLU, MACA for MetaX, or CANN/torch_npu for Ascend.
+
+NVIDIA requires FlashAttention 2, FlexGEMM and CuMesh. Textured GLB export additionally requires O-Voxel and nvdiffrast. Install these upstream extensions in the same Python environment, using the CUDA compiler matching PyTorch:
+
+```bash
+pip install ninja
+git clone --recursive https://github.com/microsoft/TRELLIS.2.git /path/to/trellis2-extensions
+cd /path/to/trellis2-extensions
+bash setup.sh --flash-attn --flexgemm --cumesh --o-voxel --nvdiffrast
+cd /path/to/LightX2V
+```
+
+Other devices use their platform operators instead of the NVIDIA extensions for inference. MLU mesh hole filling requires the package in [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md). Textured GLB baking currently uses the NVIDIA upstream exporter; all platforms can save complete geometry/PBR voxels as NPZ and geometry as PLY.
+
+Download the released model components once. Inference reads local files and does not download weights:
+
+```bash
+hf download microsoft/TRELLIS.2-4B --local-dir weights/trellis2 \
+  --include pipeline.json 'ckpts/ss_flow_img_dit_1_3B_64_bf16.*' \
+    'ckpts/slat_flow_img2shape_dit_1_3B_*_bf16.*' \
+    'ckpts/slat_flow_imgshape2tex_dit_1_3B_*_bf16.*' \
+    'ckpts/shape_dec_next_dc_f16c32_fp16.*' 'ckpts/tex_dec_next_dc_f16c32_fp16.*'
+hf download microsoft/TRELLIS-image-large --local-dir weights/trellis2/base \
+  --include 'ckpts/ss_dec_conv3d_16l8_fp16.*'
+hf download camenduru/dinov3-vitl16-pretrain-lvd1689m --local-dir weights/trellis2/dinov3
+hf download ZhengPeng7/BiRefNet --local-dir weights/trellis2/rembg
+```
+
+The DINOv3 download above is a community copy. Observe each component's model license and retain BiRefNet's Python files alongside its weights. The Transformers loader uses that model code.
+
+The weight root contains `pipeline.json`, `ckpts/`, `base/ckpts/`, `dinov3/` and `rembg/`. Each checkpoint prefix in `ckpts/` needs both its JSON and safetensors file. Both 512 and 1024 flow pairs are loaded so requests can select any supported mode. Architecture, sampling defaults and latent normalization are read from the checkpoint metadata. There is no separate LightX2V configuration JSON.
+
+For separately stored components, pass `--base_model_path`, `--dino_model_path` or `--rembg_model_path` at CLI/server startup. These resource paths are not request fields.
+
+## Run inference
+
+```bash
+export MODEL_PATH="$PWD/weights/trellis2"
+export INPUT_PATH="/path/to/object.png"
+export SAVE_RESULT_PATH="$PWD/save_results/trellis2/result.glb"
+CUDA_VISIBLE_DEVICES=0 bash scripts/trellis2/run_trellis2.sh --pipeline_type 512
+```
+
+Select `1024`, `1024_cascade` or `1536_cascade` with the same argument. If omitted, the mode follows `pipeline.json`, normally `1024_cascade`. Cascades sample a 512 shape, predict subdivision coordinates, then sample the high-resolution shape and texture. The 1536 cascade can reduce its final resolution in 128-pixel increments, down to 1024, to respect the upstream token-budget rule. The actual resolution is included in NPZ output.
+
+| Platform | Launcher | Visibility variable |
 | --- | --- | --- |
-| Flow networks and shape/texture decoders | [Microsoft TRELLIS.2-4B](https://huggingface.co/microsoft/TRELLIS.2-4B) | `af44b45f2e35a493886929c6d786e563ec68364d` |
-| Sparse structure decoder | [Microsoft TRELLIS-image-large](https://huggingface.co/microsoft/TRELLIS-image-large) | `459ee480d7545f873a0768364bc5f5443eb1ff5e` |
-| DINOv3 ViT-L/16 image encoder | [camenduru community copy](https://huggingface.co/camenduru/dinov3-vitl16-pretrain-lvd1689m) | `3c276edd87d6f6e569ff0c4400e086807d0f3881` |
-| Background removal | [Author's BiRefNet repository](https://huggingface.co/ZhengPeng7/BiRefNet) | `e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4` |
+| NVIDIA | `scripts/trellis2/run_trellis2.sh` | `CUDA_VISIBLE_DEVICES` |
+| MLU | `scripts/platforms/mlu/run_trellis2.sh` | `MLU_VISIBLE_DEVICES` |
+| MetaX | `scripts/platforms/metax/run_trellis2.sh` | `MACA_VISIBLE_DEVICES` |
+| Ascend | `scripts/platforms/ascend_npu/run_trellis2.sh` | `ASCEND_RT_VISIBLE_DEVICES` |
 
-The DINOv3 source above is a community copy, not Meta's official distribution.
-These revisions identify the assets used in the MLU functional run; the BiRefNet
-revision was matched to the tested weight digest and accompanying Python files.
+Platform launchers select the backend and reuse the common launcher. They default to NPZ; the NVIDIA launcher defaults to textured GLB. Use `SEED` to change the request seed (default 42). A visible BF16-capable device is required; decoder precision follows the released checkpoint.
 
-Download the main pipeline configuration and the five checkpoints used at 512:
+Additional request controls:
 
-```bash
-hf download microsoft/TRELLIS.2-4B \
-  --revision af44b45f2e35a493886929c6d786e563ec68364d \
-  --local-dir weights/trellis2 \
-  --include pipeline.json README.md \
-    'ckpts/ss_flow_img_dit_1_3B_64_bf16.*' \
-    'ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.*' \
-    'ckpts/shape_dec_next_dc_f16c32_fp16.*' \
-    'ckpts/slat_flow_imgshape2tex_dit_1_3B_512_bf16.*' \
-    'ckpts/tex_dec_next_dc_f16c32_fp16.*'
-```
-
-Download the structure decoder and the two image-processing models:
-
-```bash
-hf download microsoft/TRELLIS-image-large \
-  --revision 459ee480d7545f873a0768364bc5f5443eb1ff5e \
-  --local-dir weights/trellis2/base \
-  --include 'ckpts/ss_dec_conv3d_16l8_fp16.*' README.md
-
-hf download camenduru/dinov3-vitl16-pretrain-lvd1689m \
-  --revision 3c276edd87d6f6e569ff0c4400e086807d0f3881 \
-  --local-dir weights/trellis2/dinov3 \
-  --include config.json model.safetensors preprocessor_config.json README.md LICENSE.md
-
-hf download ZhengPeng7/BiRefNet \
-  --revision e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4 \
-  --local-dir weights/trellis2/rembg
-```
-
-Each checkpoint prefix needs both its `.json` and `.safetensors` files. The required
-layout is:
-
-```text
-weights/trellis2/
-├── pipeline.json
-├── ckpts/
-│   ├── ss_flow_img_dit_1_3B_64_bf16.json
-│   ├── ss_flow_img_dit_1_3B_64_bf16.safetensors
-│   ├── slat_flow_img2shape_dit_1_3B_512_bf16.json
-│   ├── slat_flow_img2shape_dit_1_3B_512_bf16.safetensors
-│   ├── shape_dec_next_dc_f16c32_fp16.json
-│   ├── shape_dec_next_dc_f16c32_fp16.safetensors
-│   ├── slat_flow_imgshape2tex_dit_1_3B_512_bf16.json
-│   ├── slat_flow_imgshape2tex_dit_1_3B_512_bf16.safetensors
-│   ├── tex_dec_next_dc_f16c32_fp16.json
-│   └── tex_dec_next_dc_f16c32_fp16.safetensors
-├── base/
-│   └── ckpts/
-│       ├── ss_dec_conv3d_16l8_fp16.json
-│       └── ss_dec_conv3d_16l8_fp16.safetensors
-├── dinov3/
-│   ├── config.json
-│   ├── model.safetensors
-│   └── preprocessor_config.json
-└── rembg/
-    ├── config.json
-    ├── BiRefNet_config.py
-    ├── birefnet.py
-    └── model.safetensors
-```
-
-Keep the BiRefNet Python files with its weights: the Transformers loader uses the
-model code supplied by that repository. Its downloaded `requirements.txt` is not
-an extra installation step; use the dependencies declared by LightX2V.
-
-Download once, then reuse the local directories. If you already have all components
-elsewhere, either arrange them under the layout above or set `base_model_path`,
-`dino_model_path` and `rembg_model_path` in your model JSON, then select it through
-`CONFIG_JSON`. `MODEL_PATH` always points to the root containing `pipeline.json`.
-
-If the Hub requests authentication, complete `hf auth login` and any access steps
-on the model page before downloading. Configure `HTTP_PROXY` / `HTTPS_PROXY` for
-the download command when needed. Inference can run offline after preparation.
-Missing components produce a local-file loading error, not an automatic download.
-
-When using Docker, mount the prepared weight directory into the container and
-set `MODEL_PATH` to its container path. For TRELLIS.2, keep the four component
-directories together under that root.
-
-## Build the MLU environment
-
-The MLU Dockerfile requires an explicitly selected, accessible vendor runtime
-image. The base must provide Neuware under `/usr/local/neuware`, Python 3.11 or
-3.12, and compatible `torch`, `torchvision`, `torchaudio`, `torch_mlu` and
-`torch_mlu_ops` binary distributions in the selected interpreter. Obtain that
-runtime from your hardware provider or administrator; this Dockerfile does not
-fetch a proprietary driver/SDK or assume a private registry address.
-
-```bash
-MLU_BASE_IMAGE=your-registry/vendor-runtime:tag
-docker build --build-arg BASE_IMAGE="$MLU_BASE_IMAGE" \
-  -f dockerfiles/platforms/Dockerfile_cambricon_mlu590 \
-  -t lightx2v-trellis2-mlu .
-```
-
-If the base has several Python environments, pass
-`--build-arg VENDOR_PYTHON=/path/to/vendor/python`. The application is installed into
-`/opt/lightx2v` with system site-packages disabled. Only the five named vendor
-binary distributions are copied from the base; the Dockerfile installs pinned
-application dependencies and their dependencies from PyPI. It preserves the
-vendor package versions, runs `pip check`, verifies package isolation and saves
-`/opt/lightx2v/resolved-requirements.txt`. Use `--build-arg PYPI_INDEX_URL=...` to
-select another package index, or standard Docker proxy build arguments for your
-network. Do not mount a host Python environment into this image.
-
-The host still needs a compatible MLU driver. After downloading weights into the
-layout above, run the bundled example without installing packages in the container:
-
-```bash
-mkdir -p save_results/trellis2
-docker run --rm --shm-size 8g \
-  --device /dev/cambricon_ctl \
-  --device /dev/cambricon_dev0 \
-  --device /dev/cambricon_ipcm0 \
-  --mount "type=bind,source=$PWD/weights/trellis2,target=/models/trellis2,readonly" \
-  -v "$PWD/save_results/trellis2:/outputs" \
-  -e MODEL_PATH=/models/trellis2 \
-  -e SAVE_RESULT_PATH=/outputs/mesh.glb \
-  lightx2v-trellis2-mlu bash scripts/platform/mlu/run_trellis2.sh
-```
-
-This image covers the provided BF16 MLU configuration (`torch_sdpa`). NVIDIA
-launchers require a CUDA environment with FlashAttention v2. The environment was
-validated with Python 3.12, Torch 2.9.1 and torch_mlu 1.31.1; a different vendor
-stack must be validated separately. A successful image build does not by itself
-prove that a host driver or another vendor image is compatible.
-
-## Run
-
-The precision-aligned runner uses the original image encoder and the same
-per-component dtypes as the upstream checkpoint configuration. NVIDIA uses
-the original variable-length FlashAttention 2 entry points and `flex_gemm`
-sparse convolution; both packages must be installed in the runtime environment
-(see the upstream TRELLIS.2 `setup.sh --flash-attn --flexgemm`). The tested
-environment uses PyTorch 2.5.1+cu124 and FlashAttention 2.7.4.post1. The MLU
-configuration retains its Torch sparse convolution fallback and has not been
-revalidated for equivalence after this change.
-
-Mesh hole filling follows the upstream CuMesh CUDA procedure and additionally
-requires `cumesh` (see upstream `setup.sh --cumesh`). The hole-filling step has
-not been validated on MLU.
-
-Provide an input image using `INPUT_PATH`. No labels, camera files or
-evaluation manifest are needed.
-
-| Platform | Configuration | Launcher |
+| Argument | Default | Meaning |
 | --- | --- | --- |
-| NVIDIA GPU | `configs/trellis2/trellis2_i23d_bf16.json` (`flash_attn2`) | `scripts/trellis2/run_trellis2.sh` |
-| MLU | `configs/platform/mlu/trellis2_i23d_bf16.json` (`torch_sdpa`) | `scripts/platform/mlu/run_trellis2.sh` |
+| `--max_num_tokens` | `49152` | Cascade token budget |
+| `--preprocess_image` / `--no-preprocess_image` | Enabled | Background removal and foreground crop |
+| `--sparse_structure_sampler_params` | `{}` | Sparse-structure sampler overrides |
+| `--shape_slat_sampler_params` | `{}` | Shape sampler overrides, applied to both cascade passes |
+| `--tex_slat_sampler_params` | `{}` | Texture sampler overrides |
+| `--decimation_target` | `1000000` | GLB target triangle count |
+| `--texture_size` | `2048` | GLB texture-atlas resolution |
+| `--remesh` / `--no-remesh` | Disabled | Upstream remeshing before texture baking |
 
-With the default weight directory and prepared platform environment:
+Sampler overrides use JSON, for example `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'`. Omitted values follow `pipeline.json`. With preprocessing disabled, prepare an appropriately cropped input; alpha is ignored by the image feature encoder, as upstream.
+
+## Outputs
+
+- `.glb`: upstream O-Voxel cleaning, decimation, UV unwrapping and PBR texture baking. Requires the NVIDIA export extensions.
+- `.npz`: full, unfiltered geometry and PBR attribute voxels, with their coordinate metadata.
+- `.ply`: mesh geometry without texture baking.
+
+GLB simplification and UV/texture export follow the upstream tools and are not guaranteed to be byte-for-byte repeatable, even with a fixed generation seed. Use NPZ when you need the exact, unsimplified generation outputs.
+
+NPZ fields and in-memory CPU tensors:
+
+| Field | Shape | Meaning |
+| --- | --- | --- |
+| `vertices` | `[V,3]` | Mesh vertices after upstream-style hole filling |
+| `faces` | `[F,3]` | Triangle indices |
+| `texture_coords` | `[N,4]` | Sparse voxel coordinates, including the leading batch index |
+| `texture_attrs` | `[N,6]` | Base RGB, metallic, roughness and alpha, in that order |
+| `resolution` | scalar | Actual generated resolution |
+| `voxel_size` | scalar | Voxel edge length in world coordinates |
+| `origin` | `[3]` | Voxel origin, `[-0.5,-0.5,-0.5]` |
+| `voxel_shape` | `[5]` | Batch, attribute channels and three spatial extents |
+| `pbr_layout` | `[4,2]` | Half-open channel ranges for RGB, metallic, roughness and alpha |
+
+## HTTP service
+
+Start the shared LightX2V task service:
 
 ```bash
-# NVIDIA GPU; requires the FlashAttention v2 backend.
-INPUT_PATH=/path/to/my_object.png bash scripts/trellis2/run_trellis2.sh
-
-# MLU; requires a compatible vendor Torch / torch_mlu environment.
-INPUT_PATH=/path/to/my_object.png bash scripts/platform/mlu/run_trellis2.sh
+MODEL_PATH="$PWD/weights/trellis2" CUDA_VISIBLE_DEVICES=0 \
+  bash scripts/trellis2/server/start_server.sh
 ```
 
-To use your own weights, image and output path:
+Submit a server-local image from another terminal:
 
 ```bash
-MODEL_PATH=/path/to/TRELLIS.2 \
-INPUT_PATH=/path/to/my_object.png \
-SAVE_RESULT_PATH=/path/to/mesh.glb \
-bash scripts/platform/mlu/run_trellis2.sh
+python scripts/trellis2/server/post_reconstruction.py \
+  --url http://localhost:8000 --image_path /path/on/server/object.png \
+  --pipeline_type 1024_cascade --save_result_path trellis2/result.glb --seed 42
 ```
 
-The default output is `save_results/trellis2/mesh.glb`, containing geometry.
-The runner also computes texture voxels, but this integration does not bake
-textures into the exported GLB. It does not accept text prompts.
-`CONFIG_JSON` and `SEED` can override the default configuration and seed.
+The client derives its arguments from the same request specification as inference. Use `POST /v1/tasks/` to submit, `GET /v1/tasks/{task_id}/status` to poll, and `GET /v1/tasks/{task_id}/result` to download the NPZ, PLY or GLB file. Relative output paths are managed by the server. Set `HOST`/`PORT` for the startup script; set `PLATFORM` and the visibility variable for another device.

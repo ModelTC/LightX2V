@@ -13,13 +13,15 @@ try:
 except ImportError:
     magi_register_custom_op = None
 
+from lightx2v.common.ops.compute_stats import gemm_flops
 from lightx2v.common.ops.mm.fp8_f16_accum import (
+    fp8_accum_gemm,
     fp8_f16_accum_linear,
-    fp8_f16_accum_mm_available,
     validate_fp8_f16_accum_qmax,
 )
-from lightx2v.common.ops.mm.sgl_kernel import sgl_fp8_per_token_quant, sgl_fp8_scaled_mm, sgl_fp8_scaled_mm_meta
+from lightx2v.common.ops.mm.sgl_kernel import sgl_fp8_per_token_quant, sgl_fp8_scaled_mm, sgl_scaled_mm_meta
 from lightx2v.common.ops.utils import *
+from lightx2v.utils.core_op_stats import CoreOpStatistics
 from lightx2v.utils.envs import *
 from lightx2v.utils.ggml_tensor import GGMLTensor
 from lightx2v.utils.ggml_tensor import dequantize_tensor as gguf_dequantize_tensor
@@ -115,7 +117,7 @@ if magi_register_custom_op is not None and sgl_kernel is not None:
 
     @magi_register_custom_op(
         "lightx2v::fp8_scaled_mm",
-        infer_output_meta_fn=sgl_fp8_scaled_mm_meta,
+        infer_output_meta_fn=sgl_scaled_mm_meta,
         is_subgraph_boundary=True,
     )
     def _fp8_scaled_mm(
@@ -173,7 +175,22 @@ except ImportError:
     marlin_cuda_quant = None
 
 
-class MMWeightTemplate(metaclass=ABCMeta):
+class MMWeightTemplate(CoreOpStatistics, metaclass=ABCMeta):
+    supports_nd_input = False
+    compute_family = "gemm"
+
+    def compute_stats(self, arguments, output):
+        x = arguments["input_tensor"]
+        if x.ndim != 2 or not isinstance(output, torch.Tensor) or output.ndim != 2 or output.shape[0] != x.shape[0]:
+            return {"unsupported_reason": "linear input/output must be concrete [M,K]/[M,N] tensors"}
+        m, k = x.shape
+        n = output.shape[1]
+        return {
+            "shape": {"m": m, "n": n, "k": k},
+            "auxiliary_gemm_present": bool(getattr(self, "has_lora_branch", False)),
+            "work": {"logical_flops": gemm_flops(m, n, k), "definition": "Primary linear 2*M*N*K; excludes LoRA, quantization, bias and epilogue"},
+        }
+
     def __init__(
         self,
         weight_name,
@@ -221,24 +238,29 @@ class MMWeightTemplate(metaclass=ABCMeta):
     def _get_actual_weight(self):
         if not hasattr(self, "weight_diff"):
             return self.weight
-        return self.weight + self.weight_diff
+        return (self.weight + self.weight_diff).to(self.weight.dtype)
 
     def _get_actual_bias(self, bias=None):
         if bias is not None:
             if not hasattr(self, "bias_diff"):
                 return bias
-            return bias + self.bias_diff
+            return (bias + self.bias_diff).to(bias.dtype)
         else:
             if not hasattr(self, "bias") or self.bias is None:
                 return None
             if not hasattr(self, "bias_diff"):
                 return self.bias
-            return self.bias + self.bias_diff
+            return (self.bias + self.bias_diff).to(self.bias.dtype)
 
     def apply_lora(self, input_tensor):
-        h = torch.mm(input_tensor, self.lora_down.t())
-        out = torch.mm(h, self.lora_up.t())
-        return self.lora_strength * self.lora_scale * out
+        with torch.autocast(device_type=input_tensor.device.type, enabled=False):
+            h = torch.mm(input_tensor.to(self.lora_down.dtype), self.lora_down.t())
+            out = torch.mm(h, self.lora_up.t())
+            return self.lora_strength * self.lora_scale * out
+
+    def add_lora(self, output, input_tensor):
+        # Keep the base GEMM output contract, including for quantized kernels.
+        return (output + self.apply_lora(input_tensor)).to(output.dtype)
 
     def _get_lora_target_device(self):
         if hasattr(self, "weight") and self.weight is not None:
@@ -341,6 +363,8 @@ class MMWeightTemplate(metaclass=ABCMeta):
 
 @MM_WEIGHT_REGISTER("Default")
 class MMWeight(FloatingWeightStorage, MMWeightTemplate):
+    infer_dtype = None
+
     def __init__(
         self,
         weight_name,
@@ -367,7 +391,8 @@ class MMWeight(FloatingWeightStorage, MMWeightTemplate):
 
     def describe_storage(self, metadata):
         self.validate_checkpoint(metadata)
-        return StorageDescription(tuple(WeightStorage(name, attr, metadata[name].shape, GET_DTYPE(), transpose) for name, attr, transpose in self.base_attrs))
+        dtype = self.infer_dtype or GET_DTYPE()
+        return StorageDescription(tuple(WeightStorage(name, attr, metadata[name].shape, dtype, transpose) for name, attr, transpose in self.base_attrs))
 
     def load(self, weight_dict):
         if not self.create_cuda_buffer and not self.create_cpu_buffer and not self.lazy_load:
@@ -377,11 +402,11 @@ class MMWeight(FloatingWeightStorage, MMWeightTemplate):
             self.pin_weight = pin_tensors.get("weight")
             self.pin_bias = pin_tensors.get("bias")
         elif self.create_cuda_buffer:
-            result = create_cuda_buffers(self.base_attrs, weight_dict, self.lazy_load, self.lazy_load_file)
+            result = create_cuda_buffers(self.base_attrs, weight_dict, self.lazy_load, self.lazy_load_file, dtype=self.infer_dtype)
             self.weight_cuda_buffer = result.get("weight")
             self.bias_cuda_buffer = result.get("bias")
         elif self.create_cpu_buffer:
-            result = create_cpu_buffers(self.base_attrs, self.lazy_load_file)
+            result = create_cpu_buffers(self.base_attrs, self.lazy_load_file, dtype=self.infer_dtype)
             self.pin_weight = result.get("weight")
             self.pin_bias = result.get("bias")
             self.weight = None
@@ -399,8 +424,8 @@ class MMWeight(FloatingWeightStorage, MMWeightTemplate):
             return torch.mm(input_tensor, self._get_actual_weight(), out=output_tensor)
         else:
             if hasattr(self, "bias") and self.bias is not None:
-                return torch.addmm(self._get_actual_bias(), input_tensor, self._get_actual_weight(), out=output_tensor) + self.apply_lora(input_tensor)
-            return torch.mm(input_tensor, self._get_actual_weight(), out=output_tensor) + self.apply_lora(input_tensor)
+                return self.add_lora(torch.addmm(self._get_actual_bias(), input_tensor, self._get_actual_weight(), out=output_tensor), input_tensor)
+            return self.add_lora(torch.mm(input_tensor, self._get_actual_weight(), out=output_tensor), input_tensor)
 
     def load_state_dict_from_disk(self, block_index, adapter_block_index=None):
         if self.has_lora_branch or self.has_diff:
@@ -419,6 +444,16 @@ class MMWeight(FloatingWeightStorage, MMWeightTemplate):
                 bias_tensor = lazy_load_file.get_tensor(self.bias_name)
                 self.pin_bias.copy_(bias_tensor)
                 del bias_tensor
+
+
+@MM_WEIGHT_REGISTER("torch-linear-autocast")
+class MMWeightLinearAutocast(MMWeight):
+    """Use nn.Linear's autocast policy with the shared checkpoint storage."""
+
+    supports_nd_input = True
+
+    def apply(self, input_tensor):
+        return torch.nn.functional.linear(input_tensor, self._get_actual_weight().t(), self._get_actual_bias())
 
 
 @MM_WEIGHT_REGISTER("Default-ForceFp32")
@@ -508,6 +543,14 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         self.load_quantized(weight_dict)
         self.post_process()
 
+    def cpu_storage_dtype(self, attr, loaded_dtype):
+        """Final host storage dtype, shared with the NUMA allocation planner."""
+        if attr == "bias":
+            return torch.float32 if self.bias_force_fp32 else self.infer_dtype
+        if attr == "weight_scale" and self.scale_force_fp32:
+            return torch.float32
+        return loaded_dtype
+
     def post_process(self):
         if self.weight_need_transpose:
             if hasattr(self, "weight") and self.weight is not None:
@@ -517,22 +560,16 @@ class MMWeightQuantTemplate(MMWeightTemplate):
             if hasattr(self, "weight_cuda_buffer") and self.weight_cuda_buffer is not None:
                 self.weight_cuda_buffer = self.weight_cuda_buffer.t()
         if hasattr(self, "bias") and self.bias is not None:
-            if self.bias_force_fp32:
-                self.bias = self.bias.to(torch.float32)
-            else:
-                self.bias = self.bias.to(self.infer_dtype)
+            self.bias = self.bias.to(self.cpu_storage_dtype("bias", self.bias.dtype))
         if hasattr(self, "pin_bias") and self.pin_bias is not None:
-            if self.bias_force_fp32:
-                self.pin_bias = self.pin_bias.to(torch.float32)
-            else:
-                self.pin_bias = self.pin_bias.to(self.infer_dtype)
+            self.pin_bias = self.pin_bias.to(self.cpu_storage_dtype("bias", self.pin_bias.dtype))
         if self.bias_force_fp32 and hasattr(self, "bias_diff"):
             self.bias_diff = self.bias_diff.to(torch.float32)
         if self.scale_force_fp32:
             if hasattr(self, "weight_scale") and self.weight_scale is not None:
-                self.weight_scale = self.weight_scale.to(torch.float32)
+                self.weight_scale = self.weight_scale.to(self.cpu_storage_dtype("weight_scale", self.weight_scale.dtype))
             if hasattr(self, "pin_weight_scale") and self.pin_weight_scale is not None:
-                self.pin_weight_scale = self.pin_weight_scale.to(torch.float32)
+                self.pin_weight_scale = self.pin_weight_scale.to(self.cpu_storage_dtype("weight_scale", self.pin_weight_scale.dtype))
 
     def load_quantized(self, weight_dict):
         if not self.create_cuda_buffer and not self.create_cpu_buffer and not self.lazy_load:
@@ -795,7 +832,7 @@ class MMWeightWfp8channelAfp8channeldynamicVllm(MMWeightQuantTemplate):
             bias,
         )
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -854,7 +891,7 @@ class MMWeightWint8channelAint8channeldynamicVllm(MMWeightQuantTemplate):
             self._get_actual_bias(),
         )
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -872,7 +909,20 @@ class MMWeightInt8Metal(MMWeightQuantTemplate):
         self.scale_force_fp32 = True
 
     def validate_checkpoint(self, metadata):
-        require_dtype(self.weight_name, metadata[self.weight_name].dtype, (torch.int8,))
+        weight = metadata[self.weight_name]
+        require_dtype(self.weight_name, weight.dtype, (torch.int8,))
+        if len(weight.shape) != 2 or any(size <= 0 or size % 128 for size in weight.shape):
+            raise ValueError(f"{self.weight_name}: INT8 Metal weight dimensions must be positive multiples of 128")
+        output_channels = weight.shape[0]
+        scale = metadata[self.weight_scale_name]
+        require_dtype(self.weight_scale_name, scale.dtype, (torch.float16, torch.bfloat16, torch.float32))
+        if tuple(scale.shape) not in ((output_channels,), (output_channels, 1)):
+            raise ValueError(f"{self.weight_scale_name}: INT8 Metal requires one scale per output channel")
+        if self.bias_name is not None:
+            bias = metadata[self.bias_name]
+            require_dtype(self.bias_name, bias.dtype, (torch.float16, torch.bfloat16, torch.float32))
+            if tuple(bias.shape) != (output_channels,):
+                raise ValueError(f"{self.bias_name}: INT8 Metal requires one bias per output channel")
 
     def describe_storage(self, metadata):
         self.validate_checkpoint(metadata)
@@ -891,12 +941,12 @@ class MMWeightInt8Metal(MMWeightQuantTemplate):
 
     def load(self, weight_dict):
         if not self.lazy_load and not isinstance(weight_dict, BlockLoadContext):
-            require_dtype(self.weight_name, weight_dict[self.weight_name].dtype, (torch.int8,))
+            self.validate_checkpoint(weight_dict)
         super().load(weight_dict)
 
     def apply(self, input_tensor):
         output = self._gemm(input_tensor, self.weight, self.weight_scale, self._get_actual_bias())
-        return output + self.apply_lora(input_tensor) if self.has_lora_branch else output
+        return self.add_lora(output, input_tensor) if self.has_lora_branch else output
 
 
 @MM_WEIGHT_REGISTER("mxfp4")
@@ -952,7 +1002,7 @@ class MMWeightWmxfp4Amxfp4dynamic(MMWeightQuantTemplate):
             bias=self._get_actual_bias(),
         )
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -1009,7 +1059,7 @@ class MMWeightWmxfp6Amxfp8dynamic(MMWeightQuantTemplate):
             bias=self._get_actual_bias(),
         )
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -1066,7 +1116,7 @@ class MMWeightWmxfp8Amxfp8dynamic(MMWeightQuantTemplate):
             bias=self._get_actual_bias(),
         )
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -1352,7 +1402,7 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
             alpha=self.alpha,
             bias=self.bias,
         )
-        return output_tensor
+        return self.add_lora(output_tensor, input_tensor) if self.has_lora_branch else output_tensor
 
     def to_cuda(self, non_blocking=False):
         self.weight = self.pin_weight.to(AI_DEVICE, non_blocking=non_blocking)
@@ -1482,7 +1532,8 @@ class MMWeightWnvfp4Anvfp4dynamicSplitNWorkaround(MMWeightWnvfp4Anvfp4dynamic):
                     bias=bias,
                 )
             )
-        return torch.cat(outputs, dim=-1)
+        output = torch.cat(outputs, dim=-1)
+        return self.add_lora(output, input_tensor) if self.has_lora_branch else output
 
 
 @MM_WEIGHT_REGISTER("CalibMax")
@@ -1671,7 +1722,7 @@ class MMWeightWfp8channelAfp8channeldynamicQ8F(MMWeightQuantTemplate):
             out_dtype=self.infer_dtype,
         )
         if self.has_lora_branch:
-            return output_tensor.squeeze(0) + self.apply_lora(input_tensor) if len(output_tensor.shape) == 3 else output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor.squeeze(0), input_tensor) if len(output_tensor.shape) == 3 else self.add_lora(output_tensor, input_tensor)
         return output_tensor.squeeze(0) if len(output_tensor.shape) == 3 else output_tensor
 
 
@@ -1732,7 +1783,7 @@ class MMWeightWint8channelAint8channeldynamicQ8F(MMWeightQuantTemplate):
             out_dtype=self.infer_dtype,
         )
         if self.has_lora_branch:
-            return output_tensor.squeeze(0) + self.apply_lora(input_tensor) if len(output_tensor.shape) == 3 else output_tensor + +self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor.squeeze(0), input_tensor) if len(output_tensor.shape) == 3 else self.add_lora(output_tensor, input_tensor)
         return output_tensor.squeeze(0) if len(output_tensor.shape) == 3 else output_tensor
 
 
@@ -1781,11 +1832,12 @@ class MMWeightWfp8channelAfp8channeldynamicTriton(MMWeightQuantTemplate):
 
     def apply(self, input_tensor):
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
-        if self.bias is not None:
+        bias = self._get_actual_bias()
+        if bias is not None:
             output_tensor = self._gemm_bias(
                 input_tensor_quant,
                 self.weight,
-                self._get_actual_bias(),
+                bias,
                 input_tensor_scale,
                 self.weight_scale,
                 output_dtype=self.infer_dtype,
@@ -1799,7 +1851,7 @@ class MMWeightWfp8channelAfp8channeldynamicTriton(MMWeightQuantTemplate):
                 output_dtype=self.infer_dtype,
             )
         if self.has_lora_branch:
-            return output_tensor.squeeze(0) + self.apply_lora(input_tensor) if len(output_tensor.shape) == 3 else output_tensor + +self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor.squeeze(0), input_tensor) if len(output_tensor.shape) == 3 else self.add_lora(output_tensor, input_tensor)
         return output_tensor.squeeze(0) if len(output_tensor.shape) == 3 else output_tensor
 
 
@@ -1845,14 +1897,25 @@ class MMWeightWint8channelAint8channeldynamicTriton(MMWeightQuantTemplate):
         self._gemm_bias = int8_gemm_bias_triton
         self.weight_need_transpose = False
         self.bias_force_fp32 = True
+        self.scale_force_fp32 = True
+
+    def load(self, weight_dict):
+        if not self.lazy_load and not self.create_cpu_buffer and not isinstance(weight_dict, BlockLoadContext):
+            weight = weight_dict[self.weight_name]
+            scale = weight_dict[self.weight_scale_name]
+            require_dtype(self.weight_name, weight.dtype, (torch.int8,))
+            if scale.shape not in ((weight.shape[0],), (weight.shape[0], 1)):
+                raise ValueError(f"{self.weight_scale_name}: expected one scale per output channel")
+        super().load(weight_dict)
 
     def apply(self, input_tensor):
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
-        if self.bias is not None:
+        bias = self._get_actual_bias()
+        if bias is not None:
             output_tensor = self._gemm_bias(
                 input_tensor_quant,
                 self.weight,
-                self._get_actual_bias(),
+                bias,
                 input_tensor_scale,
                 self.weight_scale,
                 output_dtype=self.infer_dtype,
@@ -1866,7 +1929,7 @@ class MMWeightWint8channelAint8channeldynamicTriton(MMWeightQuantTemplate):
                 output_dtype=self.infer_dtype,
             )
         if self.has_lora_branch:
-            return output_tensor.squeeze(0) + self.apply_lora(input_tensor) if len(output_tensor.shape) == 3 else output_tensor + +self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor.squeeze(0), input_tensor) if len(output_tensor.shape) == 3 else self.add_lora(output_tensor, input_tensor)
 
         return output_tensor.squeeze(0) if len(output_tensor.shape) == 3 else output_tensor
 
@@ -1970,7 +2033,7 @@ class MMWeightWint8ConvRot(MMWeightQuantTemplate):
             self._convrot_groupsize,
         )
         if self.has_lora_branch:
-            output_tensor = output_tensor + self.apply_lora(input_tensor)
+            output_tensor = self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -2027,7 +2090,7 @@ class MMWeightWfp8block128Afp8channelgroup128dynamicDeepgemmActSgl(MMWeightQuant
         if hasattr(self, "bias") and self.bias is not None:
             output_tensor.add_(self._get_actual_bias())
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -2091,19 +2154,22 @@ class MMWeightWfp8channelAfp8channeldynamicSgl(MMWeightQuantTemplate):
                 self._get_actual_bias(),
             )
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
 @MM_WEIGHT_REGISTER("fp8-f16-accum")
 class MMWeightWfp8channelAfp8channelF16Accum(MMWeightWfp8channelAfp8channeldynamicSgl):
+    fp8_accum_dtype = torch.float16
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fp8_activation_qmax = None
 
     def enable_fp8_f16_accum(self, activation_qmax):
         activation_qmax = validate_fp8_f16_accum_qmax(activation_qmax)
-        if fp8_f16_accum_mm_available():
+        self.fp8_gemm = fp8_accum_gemm(self.fp8_accum_dtype)
+        if self.fp8_gemm is not None:
             self.fp8_activation_qmax = activation_qmax
 
     def apply(self, input_tensor):
@@ -2116,10 +2182,16 @@ class MMWeightWfp8channelAfp8channelF16Accum(MMWeightWfp8channelAfp8channeldynam
             self.weight_scale,
             self._get_actual_bias(),
             self.fp8_activation_qmax,
+            self.fp8_gemm,
         )
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
+
+
+@MM_WEIGHT_REGISTER("fp8-f32-accum")
+class MMWeightWfp8channelAfp8channelF32Accum(MMWeightWfp8channelAfp8channelF16Accum):
+    fp8_accum_dtype = torch.float32
 
 
 @MM_WEIGHT_REGISTER("int8-sgl")
@@ -2187,7 +2259,7 @@ class MMWeightWint8channelAint8channeldynamicSglActVllm(MMWeightQuantTemplate):
             self._get_actual_bias(),
         )
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -2242,7 +2314,7 @@ class MMWeightWfp8channelAfp8channeldynamicTorchao(MMWeightQuantTemplate):
             use_fast_accum=True,
         )
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -2297,7 +2369,7 @@ class MMWeightWint8channelAint8channeldynamicTorchao(MMWeightQuantTemplate):
             output_tensor.add_(self._get_actual_bias())
 
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -2424,7 +2496,7 @@ class MMWeightGGUFTemplate(MMWeightTemplate):
     def apply(self, input_tensor):
         weight, bias = self.cast_bias_weight(input_tensor)
         if self.has_lora_branch:
-            return torch.nn.functional.linear(input_tensor, weight, self._get_actual_bias(bias)) + self.apply_lora(input_tensor)
+            return self.add_lora(torch.nn.functional.linear(input_tensor, weight, self._get_actual_bias(bias)), input_tensor)
         return torch.nn.functional.linear(input_tensor, weight, self._get_actual_bias(bias))
 
 
@@ -2561,7 +2633,7 @@ class MMWeightWint4group128Marlin(MMWeightQuantTemplate):
         if hasattr(self, "bias") and self.bias is not None:
             output_tensor.add_(self._get_actual_bias())
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -2701,7 +2773,7 @@ class MMWeightWfp8tensorAfp8tensordynamic(MMWeightQuantTemplate):
         if use_bf16_accum:
             output_tensor = output_tensor.to(dtype)
         if self.has_lora_branch:
-            return output_tensor + self.apply_lora(input_tensor)
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 
@@ -2719,6 +2791,9 @@ class MMWeightTP(MMWeightTemplate):
     - Column split: weight [in_dim, out_dim] -> [in_dim, out_dim/tp_size] per rank
     - Row split: weight [in_dim, out_dim] -> [in_dim/tp_size, out_dim] per rank
     """
+
+    def compute_stats(self, arguments, output):
+        return {"unsupported_reason": "TP is a composite boundary; use its local MM child, not the full output to infer local work"}
 
     def __init__(
         self,
@@ -2878,6 +2953,35 @@ class MMWeightTP(MMWeightTemplate):
             if self._row_split_bias is not None:
                 output = output + self._row_split_bias
 
+        return output
+
+
+@MM_WEIGHT_REGISTER("TensorParallelReplicatedRow")
+class MMWeightTPReplicatedRow(MMWeightTP):
+    """Keep row weights whole and use the original dense GEMM on gathered inputs."""
+
+    def _local_lora_weights(self, weight_dict):
+        if self.split_dim == "row":
+            return weight_dict
+        return super()._local_lora_weights(weight_dict)
+
+    def apply(self, input_tensor):
+        if self.split_dim != "row" or self.tp_size == 1:
+            return super().apply(input_tensor)
+        gathered = torch.empty(
+            (self.tp_size * input_tensor.shape[0], input_tensor.shape[1]),
+            dtype=input_tensor.dtype,
+            device=input_tensor.device,
+        )
+        dist.all_gather_into_tensor(gathered, input_tensor.contiguous(), group=self.tp_group)
+        full_input = gathered.view(self.tp_size, *input_tensor.shape).transpose(0, 1).reshape(input_tensor.shape[0], -1)
+        bias = self._mm._get_actual_bias(self._row_split_bias)
+        if bias is not None:
+            output = torch.addmm(bias, full_input, self._mm._get_actual_weight())
+        else:
+            output = torch.mm(full_input, self._mm._get_actual_weight())
+        if self._mm.has_lora_branch:
+            output = self._mm.add_lora(output, full_input)
         return output
 
 

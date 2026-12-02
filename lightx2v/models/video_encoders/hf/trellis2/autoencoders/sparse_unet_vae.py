@@ -120,3 +120,18 @@ class SparseUnetVaeDecoder(nn.Module):
             return (h, subs)
         else:
             return h
+
+    def upsample(self, x: sp.SparseTensor, upsample_times: int):
+        """Decode only subdivision coordinates, as in the upstream cascade."""
+        if not self.pred_subdiv:
+            raise ValueError("Only shape decoders predict subdivision coordinates")
+        h = self.from_latent(x).type(self.dtype)
+        for i, stage in enumerate(self.blocks):
+            if i == upsample_times:
+                return h.coords
+            for j, block in enumerate(stage):
+                if i < len(self.blocks) - 1 and j == len(stage) - 1:
+                    h, _ = block(h)
+                else:
+                    h = block(h)
+        raise ValueError("Requested more upsampling stages than the decoder contains")
