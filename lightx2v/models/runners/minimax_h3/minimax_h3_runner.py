@@ -607,6 +607,7 @@ class MiniMaxH3Runner(DefaultRunner):
             condition_video_latents=self.condition_video_latents,
             condition_audio_latents=self.condition_audio_latents,
             references=self.prepared_references,
+            target_audio_latents=self.inputs.get("target_audio_latents"),
             source_video_latents=self.source_video_latents,
             source_audio_latents=self.source_audio_latents,
             resample_start_step=self._resample_option("resample_start_step", 1),
@@ -713,7 +714,6 @@ class MiniMaxH3Runner(DefaultRunner):
             channels=int(self.config.get("in_channels", 24)),
             patch_size=tuple(self.config.get("patch_size", (1, 2, 2))),
         )
-        audio_latents = unpack_audio_tokens(audio_rows, self.scheduler.num_audio_latents)
         self.set_vae_decode_tile_shape()
 
         with ProfilingContext4DebugL1("Run Video VAE Decoder"):
@@ -721,8 +721,12 @@ class MiniMaxH3Runner(DefaultRunner):
         audio = None
         if not self.video_vae.decode_parallel or dist.get_rank() == 0:
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
-                audio = self.audio_vae.decode(audio_latents)
+                audio = self.decode_output_audio(audio_rows)
         return video, audio
+
+    def decode_output_audio(self, audio_rows):
+        latents = unpack_audio_tokens(audio_rows, self.scheduler.num_audio_latents)
+        return self.audio_vae.decode(latents)
 
     @staticmethod
     def _video_to_uint8_frames(video):
@@ -770,8 +774,7 @@ class MiniMaxH3Runner(DefaultRunner):
             logger.info(f"MiniMax-H3 output saved to {output_path}")
         return {"video": None, "audio": None}
 
-    @ProfilingContext4DebugL2("Run DiT")
-    def run_main(self):
+    def run_denoising_window(self):
         should_offload_transformer = self.config.get("cpu_offload", False)
         transformer_offloaded = not should_offload_transformer
         try:
@@ -784,8 +787,7 @@ class MiniMaxH3Runner(DefaultRunner):
                     self._offload_transformer()
                     transformer_offloaded = True
 
-            self.gen_video, self.gen_audio = self.run_vae_decoder(video_rows, audio_rows)
-            return self.process_images_after_vae_decoder()
+            return self.run_vae_decoder(video_rows, audio_rows)
         finally:
             # ``init_run`` can fail after a partial device transfer. Preserve
             # the original exception while still making a best-effort return
@@ -793,6 +795,16 @@ class MiniMaxH3Runner(DefaultRunner):
             if should_offload_transformer and not transformer_offloaded:
                 with suppress(Exception):
                     self._offload_transformer()
+
+    def _generate_video_audio(self):
+        return self.run_denoising_window()
+
+    @ProfilingContext4DebugL2("Run DiT")
+    def run_main(self):
+        try:
+            self.gen_video, self.gen_audio = self._generate_video_audio()
+            return self.process_images_after_vae_decoder()
+        finally:
             try:
                 self._release_low_memory_vae()
             finally:

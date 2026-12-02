@@ -7,6 +7,9 @@ from lightx2v.utils.set_config import merge_config
 
 def load_config(deployment_config):
     model_cls = deployment_config["model_cls"]
+    if deployment_config.get("edit_mode") is not None and model_cls != "minimax_h3_edit":
+        raise ValueError("An edit_mode requires --model_cls minimax_h3_edit")
+
     causal = model_cls == "minimax_h3_causal"
     if causal:
         if deployment_config.get("task") not in {"refa2v", "refa2av"}:
@@ -33,5 +36,5 @@ def load_config(deployment_config):
     config.update(VAE_CONFIG)
     config = merge_config(config, deployment_config)
     prepare_h3_config(config)
-    config.pop("model_variant" if config["model_cls"] == "minimax_h3_causal" else "task", None)
+    config.pop("model_variant" if causal else "task", None)
     return config

@@ -13,6 +13,8 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from lightx2v.models.networks.minimax_h3.utils import map_fused_projections
+
 _BLOCK_COUNT = 50
 _REFINER_COUNT = 2
 _HIDDEN_SIZE = 5376
@@ -69,32 +71,6 @@ def inspect_taomate_adapter(adapter_path):
     return TaoMateAdapterInfo(path, rank, float(alpha), len(targets), len(expected))
 
 
-def _x2v_prefix(target):
-    if target.startswith("blocks."):
-        index, projection = target[len("blocks.") :].split(".", 1)
-        return f"transformer_blocks.{index}", projection
-    if target.startswith("token_refiner.blocks."):
-        index, projection = target[len("token_refiner.blocks.") :].split(".", 1)
-        return f"token_refiner.refiner_blocks.{index}", projection
-    raise ValueError(f"Unknown TaoMate-H3 adapter target: {target}")
-
-
-def _mapped_projections(target, down, up):
-    prefix, projection = _x2v_prefix(target)
-    if projection == "attn.qkv_proj":
-        # The checkpoint's base QKV rows are grouped per head, but the
-        # released adapter acts on the already reordered [Q, K, V] output.
-        for part, output in zip(("q", "k", "v"), up.chunk(3, dim=0)):
-            yield f"{prefix}.attn.to_{part}", down, output
-    elif projection == "attn.out_proj":
-        yield f"{prefix}.attn.to_out.0", down, up
-    elif projection == "mlp.fc1":
-        first, second = up.chunk(2, dim=0)
-        yield f"{prefix}.ff.net.0.proj", down, torch.cat((second, first), dim=0)
-    elif projection == "mlp.fc2":
-        yield f"{prefix}.ff.net.2", down, up
-
-
 def load_taomate_lora(adapter_path, *, dtype=torch.bfloat16):
     """Return tensors understood by MiniMaxH3Model's LoRA weight wrappers.
 
@@ -110,7 +86,7 @@ def load_taomate_lora(adapter_path, *, dtype=torch.bfloat16):
         for target, _ in _targets():
             down = source.get_tensor(f"{target}.lora_a").to(dtype)
             up = source.get_tensor(f"{target}.lora_b").to(dtype)
-            for prefix, mapped_down, mapped_up in _mapped_projections(target, down, up):
+            for prefix, mapped_down, mapped_up in map_fused_projections(target, down, up):
                 weights[f"{prefix}.lora_down.weight"] = mapped_down
                 weights[f"{prefix}.lora_up.weight"] = mapped_up
                 weights[f"{prefix}.alpha"] = alpha

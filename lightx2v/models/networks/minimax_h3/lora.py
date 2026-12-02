@@ -1,6 +1,7 @@
 """LoRA merging for the native MiniMax-H3 inference implementation."""
 
 import gc
+import json
 import math
 from collections import Counter
 
@@ -9,22 +10,30 @@ from loguru import logger
 from safetensors import safe_open
 
 from lightx2v.models.networks.lora_adapter import LoraAdapter
+from lightx2v.models.networks.minimax_h3.utils import map_fused_projections
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 def read_lora_pairs(source, config_alpha=None):
-    """Read the published native H3 format; alpha tensors override metadata/config."""
+    """Read native H3 and Diffusers PEFT adapters in the original DiT weight layout."""
     pairs = {}
     alpha_sources = Counter()
     keys = set(source.keys())
-    down_suffix, up_suffix = ".lora_A.default.weight", ".lora_B.default.weight"
+    adapter_suffix = ".weight" if any(key.endswith(".lora_A.weight") for key in keys) else ".default.weight"
+    down_suffix, up_suffix = ".lora_A" + adapter_suffix, ".lora_B" + adapter_suffix
     prefixes = sorted(key[: -len(down_suffix)] for key in keys if key.endswith(down_suffix))
     expected = {prefix + suffix for prefix in prefixes for suffix in (down_suffix, up_suffix)}
     expected.update(prefix + ".alpha" for prefix in prefixes if prefix + ".alpha" in keys)
     if not prefixes or keys != expected:
         raise ValueError(f"Invalid native H3 LoRA keys: missing={sorted(expected - keys)[:3]}, unexpected={sorted(keys - expected)[:3]}")
 
-    metadata_alpha = (source.metadata() or {}).get("alpha")
+    metadata = source.metadata() or {}
+    metadata_alpha = metadata.get("alpha")
+    if "lora_adapter_metadata" in metadata:
+        peft = json.loads(metadata["lora_adapter_metadata"])
+        if peft.get("use_rslora") or peft.get("alpha_pattern"):
+            raise ValueError("MiniMax-H3 PEFT loading requires standard LoRA scaling and a uniform lora_alpha")
+        metadata_alpha = peft.get("lora_alpha", metadata_alpha)
     for prefix in prefixes:
         down, up = prefix + down_suffix, prefix + up_suffix
         down_shape, up_shape = source.get_slice(down).get_shape(), source.get_slice(up).get_shape()
@@ -36,6 +45,8 @@ def read_lora_pairs(source, config_alpha=None):
             alpha, origin = float(metadata_alpha), "metadata"
         elif config_alpha is not None:
             alpha, origin = float(config_alpha), "config"
+        elif prefix.startswith("diffusion_model."):
+            alpha, origin = down_shape[0], "rank"  # Comfy uses unit scale when alpha is omitted.
         else:
             raise ValueError(f"{prefix} has no embedded alpha; set lora_configs[].alpha")
         alpha = float(alpha)
@@ -132,10 +143,13 @@ class MiniMaxH3LoraAdapter(LoraAdapter):
                     if shape != cached_shapes[model_key]:
                         raise ValueError(f"Cached LoRA shape mismatch for {model_key}: {shape}")
                     continue
-                parameter = self.model.original_weight_dict[model_key]
-                up, down = self._shard_factors(model_key, source.get_tensor(up_key), source.get_tensor(down_key))
-                merge_lora_weight(parameter, up, down, pair_alpha, strength, lora_dtype=self.lora_dtype, device=self._merge_device(parameter))
-                del up, down
+                down, up = source.get_tensor(down_key), source.get_tensor(up_key)
+                projections = map_fused_projections(prefix.removeprefix("diffusion_model."), down, up) if prefix.startswith("diffusion_model.") else [(prefix, down, up)]
+                for target, target_down, target_up in projections:
+                    model_key = target + ".weight"
+                    parameter = self.model.original_weight_dict[model_key]
+                    shard_up, shard_down = self._shard_factors(model_key, target_up, target_down)
+                    merge_lora_weight(parameter, shard_up, shard_down, pair_alpha, strength, lora_dtype=self.lora_dtype, device=self._merge_device(parameter))
                 if index % 24 == 0 or index == len(pairs):
                     logger.info("Merged MiniMax-H3 LoRA layers: {}/{}", index, len(pairs))
 

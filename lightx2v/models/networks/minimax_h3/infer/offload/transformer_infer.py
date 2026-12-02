@@ -18,7 +18,7 @@ def validate_minimax_h3_residency_config(config):
     image_model = config.get("model_cls") == "minimax_h3_image"
     validate_residency_config(config, allow_parallel=image_model)
     uniform_resident_indices(config["num_layers"], config["offload_resident_blocks"])
-    if not image_model and (config.get("model_cls") != "minimax_h3" or config.get("model_variant") != "fl2av"):
+    if not image_model and (config.get("model_cls") not in ("minimax_h3", "minimax_h3_edit") or config.get("model_variant") != "fl2av"):
         raise ValueError("Static MiniMax-H3 residency requires the fl2av variant or MiniMax-H3-Image")
     if (not image_model and not config.get("use_adaln_cache", False)) or GET_DTYPE() != torch.bfloat16:
         raise ValueError("Static MiniMax-H3 residency requires BF16 and use_adaln_cache=true")
