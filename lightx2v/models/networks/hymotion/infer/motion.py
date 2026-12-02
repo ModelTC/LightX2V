@@ -23,6 +23,22 @@ from lightx2v.models.networks.hymotion.weights.motion import (
 )
 
 
+class HYMotionTransformerInfer:
+    @staticmethod
+    def infer(weights, inputs):
+        # Matrix/attention work is BF16; integration and guidance stay FP32.
+        with torch.autocast(inputs["x"].device.type, dtype=torch.bfloat16):
+            prediction = weights(
+                x=inputs["x"].to(torch.bfloat16),
+                ctxt_input=inputs["ctxt_input"],
+                vtxt_input=inputs["vtxt_input"],
+                timesteps=inputs["timesteps"],
+                x_mask_temporal=inputs["x_mask_temporal"],
+                ctxt_mask_temporal=inputs["ctxt_mask_temporal"],
+            )
+        return prediction.float()
+
+
 def MotionGeneration_decode_motion_from_latent(self, latent: Tensor, should_apply_smooothing: bool = True) -> Dict[str, Tensor]:
     std_zero = self.std < 0.001
     std = torch.where(std_zero, torch.zeros_like(self.std), self.std)
@@ -149,7 +165,7 @@ def MotionGeneration_noise_from_seeds(latent: Tensor, seeds: Union[int, List[int
 
 @torch.no_grad()
 def MotionFlowMatching_generate(
-    self, text: Union[str, List[str]], seed_input: List[int], duration_slider: int, cfg_scale: Optional[float] = None, hidden_state_dict=None, length=None
+    self, text: Union[str, List[str]], seed_input: List[int], duration_slider: int, cfg_scale: Optional[float] = None, hidden_state_dict=None, length=None, infer_fn=None
 ) -> Dict[str, Any]:
     device = get_module_device(self)
     if length is None:
@@ -204,12 +220,8 @@ def MotionFlowMatching_generate(
 
     def fn(t: Tensor, x: Tensor) -> Tensor:
         x_input = torch.cat([x] * 2, dim=0) if do_classifier_free_guidance else x
-        # Matrix/attention work is BF16; integration and guidance stay FP32.
-        with torch.autocast(device.type, dtype=torch.bfloat16):
-            x_pred = self.motion_transformer(
-                x=x_input.to(torch.bfloat16), ctxt_input=ctxt_input, vtxt_input=vtxt_input, timesteps=t.expand(x_input.shape[0]), x_mask_temporal=x_mask_temporal, ctxt_mask_temporal=ctxt_mask_temporal
-            )
-        x_pred = x_pred.float()
+        inputs = dict(x=x_input, ctxt_input=ctxt_input, vtxt_input=vtxt_input, timesteps=t.expand(x_input.shape[0]), x_mask_temporal=x_mask_temporal, ctxt_mask_temporal=ctxt_mask_temporal)
+        x_pred = infer_fn(inputs) if infer_fn is not None else HYMotionTransformerInfer.infer(self.motion_transformer, inputs)
         if do_classifier_free_guidance:
             x_pred_basic, x_pred_text = x_pred.chunk(2, dim=0)
             x_pred = x_pred_basic + text_guidance_scale * (x_pred_text - x_pred_basic)

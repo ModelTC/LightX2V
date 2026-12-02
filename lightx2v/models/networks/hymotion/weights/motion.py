@@ -145,10 +145,10 @@ class MotionFlowMatching(MotionGeneration):
         self.text_guidance_scale = self.test_cfg.get("text_guidance_scale", 1)
 
     @torch.no_grad()
-    def generate(self, text: str | list[str], seed_input: list[int], duration_slider: int, cfg_scale: float | None = None, hidden_state_dict=None, length=None) -> dict[str, Any]:
+    def generate(self, text: str | list[str], seed_input: list[int], duration_slider: int, cfg_scale: float | None = None, hidden_state_dict=None, length=None, infer_fn=None) -> dict[str, Any]:
         from lightx2v.models.networks.hymotion.infer.motion import MotionFlowMatching_generate
 
-        return MotionFlowMatching_generate(self, text, seed_input, duration_slider, cfg_scale, hidden_state_dict, length)
+        return MotionFlowMatching_generate(self, text, seed_input, duration_slider, cfg_scale, hidden_state_dict, length, infer_fn)
 
 
 __all__ = [
