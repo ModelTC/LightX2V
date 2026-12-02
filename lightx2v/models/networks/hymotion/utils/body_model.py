@@ -161,7 +161,9 @@ class WoodenMesh(torch.nn.Module):
         torch.nn.Module.__init__(self)
 
         # Load model data from .bin files
-        model = load_model_data(model_path or Path(__file__).parent / "assets/dump_wooden")
+        if model_path is None:
+            raise ValueError("HY-Motion requires an external wooden skeleton directory; provide body_model_path through the model configuration")
+        model = load_model_data(model_path)
 
         # Register buffers like original SMPLMesh
         v_template = torch.tensor(model["v_template"], dtype=torch.float32)

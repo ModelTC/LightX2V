@@ -31,7 +31,7 @@ def length_to_mask(lengths: Tensor, max_len: int) -> Tensor:
 
 
 class MotionGeneration(torch.nn.Module):
-    def __init__(self, network_module: str, network_module_args: dict, text_encoder_module: str, text_encoder_cfg: dict, mean_std_dir: str, motion_type="auto", **kwargs):
+    def __init__(self, network_module: str, network_module_args: dict, text_encoder_module: str, text_encoder_cfg: dict, mean_std_dir: str, motion_type="auto", body_model_path: str | None = None, **kwargs):
         super().__init__()
         self._network_module_args = deepcopy(network_module_args)
         self.motion_transformer = load_object(network_module, network_module_args)
@@ -41,6 +41,7 @@ class MotionGeneration(torch.nn.Module):
         self.null_vtxt_feat = torch.nn.Parameter(torch.randn(1, 1, self._network_module_args.get("vtxt_input_dim", 768)))
         self.null_ctxt_input = torch.nn.Parameter(torch.randn(1, 1, self._network_module_args.get("ctxt_input_dim", 4096)))
         self.mean_std_dir = mean_std_dir
+        self.body_model_path = body_model_path
         self._parse_buffer(self.motion_type)
         self.output_mesh_fps = kwargs.get("output_mesh_fps", 30)
         self.train_frames = kwargs.get("train_frames", 360)
@@ -49,7 +50,7 @@ class MotionGeneration(torch.nn.Module):
         self.random_generator_on_gpu = kwargs.get("random_generator_on_gpu", True)
 
     def _parse_buffer(self, mode: str) -> None:
-        self.body_model = WoodenMesh()
+        self.body_model = WoodenMesh(self.body_model_path)
         self._find_motion_type(mode=mode)
         self._load_mean_std()
 

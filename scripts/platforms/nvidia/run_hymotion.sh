@@ -8,7 +8,9 @@ save_result_path="${SAVE_RESULT_PATH:-${lightx2v_path}/save_results/hymotion/res
 
 if [[ "${1:-}" == "--help" ]]; then
   echo "Usage: MODEL_PATH=/local/weights PYTHON_BIN=python [PROMPT=...] bash scripts/platforms/nvidia/run_hymotion.sh [lightx2v.infer arguments]"
-  echo "Preparation: scripts/hymotion/README.md; status: implemented on A100"
+  echo "Runs HY-Motion-1.0 inference on a single NVIDIA A100."
+  echo "Required inputs: MODEL_PATH/assets/{stats,dump_wooden}, or set HYMOTION_ASSETS_PATH."
+  echo "stats: Mean.npy, Std.npy; dump_wooden: v_template.bin, j_template.bin, skinWeights.bin, skinIndice.bin, kintree.bin."
   exit 0
 fi
 
