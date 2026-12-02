@@ -20,7 +20,7 @@ bash setup.sh --flash-attn --flexgemm --cumesh --o-voxel --nvdiffrast
 cd /path/to/LightX2V
 ```
 
-其他设备通过平台算子运行推理，不安装 NVIDIA 扩展。MLU 补洞需要编译 [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md)。带纹理 GLB 烘焙需要 CUDA 导出扩展；各平台均可保存包含完整几何与材质体素的 NPZ，或仅包含几何的 PLY。
+MLU 补洞需要编译 [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md)。带纹理 GLB 烘焙需要 CUDA 导出扩展；各平台均可保存包含完整几何与材质体素的 NPZ，或仅包含几何的 PLY。
 
 一次性下载发布的模型组件，运行时只读取本地文件，不自动下载：
 
@@ -38,7 +38,7 @@ hf download ZhengPeng7/BiRefNet --local-dir weights/trellis2/rembg
 
 上面的 DINOv3 来源是社区副本。请遵循各组件模型许可；BiRefNet 的 Python 文件需要与权重放在一起，Transformers 加载器会使用这些模型代码。
 
-权重根目录包含 `pipeline.json`、`ckpts/`、`base/ckpts/`、`dinov3/`、`rembg/`。每个 checkpoint 前缀都需要 JSON 和 safetensors 文件。启动时加载 512 与 1024 两组 flow，供请求选择不同流程。模型结构、默认采样参数及 latent 归一化参数从权重元数据读取，不再提供额外的 LightX2V 配置 JSON。
+权重根目录包含 `pipeline.json`、`ckpts/`、`base/ckpts/`、`dinov3/`、`rembg/`。每个 checkpoint 前缀都需要 JSON 和 safetensors 文件。`pipeline.json` 定义模型组件路径、默认采样参数及 latent 归一化参数；checkpoint JSON 文件描述各组件的模型结构。
 
 若组件分开存储，可在命令行或服务启动时传入 `--base_model_path`、`--dino_model_path`、`--rembg_model_path`。这些模型资源路径不属于请求参数。
 
@@ -60,7 +60,7 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/trellis2/run_trellis2.sh --pipeline_type 512
 | MetaX | `scripts/platforms/metax/run_trellis2.sh` | `MACA_VISIBLE_DEVICES` |
 | Ascend | `scripts/platforms/ascend_npu/run_trellis2.sh` | `ASCEND_RT_VISIBLE_DEVICES` |
 
-平台脚本选择后端并复用公共启动脚本。NVIDIA 默认保存带纹理的 GLB，其他平台默认保存 NPZ。用环境变量 `SEED` 设置随机种子，默认 42。设备需要支持 BF16；解码器按发布权重使用相应精度。
+NVIDIA 默认保存带纹理的 GLB，其他平台默认保存 NPZ。用环境变量 `SEED` 设置随机种子，默认 42。设备需要支持 BF16；解码器按发布权重使用相应精度。
 
 可用的其他请求参数：
 

@@ -20,7 +20,7 @@ bash setup.sh --flash-attn --flexgemm --cumesh --o-voxel --nvdiffrast
 cd /path/to/LightX2V
 ```
 
-Other devices use their platform operators instead of the NVIDIA extensions for inference. MLU mesh hole filling requires the package in [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md). Textured GLB baking requires the CUDA export extensions; all platforms can save complete geometry/PBR voxels as NPZ and geometry as PLY.
+MLU mesh hole filling requires the package in [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md). Textured GLB baking requires the CUDA export extensions; all platforms can save complete geometry/PBR voxels as NPZ and geometry as PLY.
 
 Download the released model components once. Inference reads local files and does not download weights:
 
@@ -38,7 +38,7 @@ hf download ZhengPeng7/BiRefNet --local-dir weights/trellis2/rembg
 
 The DINOv3 download above is a community copy. Observe each component's model license and retain BiRefNet's Python files alongside its weights. The Transformers loader uses that model code.
 
-The weight root contains `pipeline.json`, `ckpts/`, `base/ckpts/`, `dinov3/` and `rembg/`. Each checkpoint prefix in `ckpts/` needs both its JSON and safetensors file. Both 512 and 1024 flow pairs are loaded so requests can select any supported mode. Architecture, sampling defaults and latent normalization are read from the checkpoint metadata. There is no separate LightX2V configuration JSON.
+The weight root contains `pipeline.json`, `ckpts/`, `base/ckpts/`, `dinov3/` and `rembg/`. Each checkpoint prefix in `ckpts/` needs both its JSON and safetensors file. `pipeline.json` defines the model component paths, sampling defaults and latent normalization; the checkpoint JSON files describe each component's architecture.
 
 For separately stored components, pass `--base_model_path`, `--dino_model_path` or `--rembg_model_path` at CLI/server startup. These resource paths are not request fields.
 
@@ -60,7 +60,7 @@ Select `1024`, `1024_cascade` or `1536_cascade` with the same argument. If omitt
 | MetaX | `scripts/platforms/metax/run_trellis2.sh` | `MACA_VISIBLE_DEVICES` |
 | Ascend | `scripts/platforms/ascend_npu/run_trellis2.sh` | `ASCEND_RT_VISIBLE_DEVICES` |
 
-Platform launchers select the backend and reuse the common launcher. They default to NPZ; the NVIDIA launcher defaults to textured GLB. Use `SEED` to change the request seed (default 42). A visible BF16-capable device is required; decoder precision follows the released checkpoint.
+MLU, MetaX and Ascend launchers save NPZ by default; the NVIDIA launcher defaults to textured GLB. Use `SEED` to change the request seed (default 42). A visible BF16-capable device is required; decoder precision follows the released checkpoint.
 
 Additional request controls:
 
@@ -101,7 +101,7 @@ NPZ fields and in-memory CPU tensors:
 
 ## HTTP service
 
-Start the shared LightX2V task service:
+Start the HTTP service:
 
 ```bash
 MODEL_PATH="$PWD/weights/trellis2" CUDA_VISIBLE_DEVICES=0 \
