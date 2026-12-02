@@ -7,6 +7,10 @@ config_args=()
 if [[ -n "${CONFIG_JSON:-}" ]]; then
   config_args=(--config_json "${CONFIG_JSON}")
 fi
+request_args=()
+if [[ -n "${SEED:-}" ]]; then
+  request_args=(--seed "${SEED}")
+fi
 save_result_path="${SAVE_RESULT_PATH:-${lightx2v_path}/save_results/hymotion/result.npz}"
 
 if [[ "${1:-}" == "--help" ]]; then
@@ -35,5 +39,5 @@ cd -- "${lightx2v_path}"
   "${config_args[@]}" \
   --prompt "${PROMPT:-A person walks forward at a steady pace.}" \
   --save_result_path "${save_result_path}" \
-  --seed "${SEED:-42}" \
+  "${request_args[@]}" \
   "$@"
