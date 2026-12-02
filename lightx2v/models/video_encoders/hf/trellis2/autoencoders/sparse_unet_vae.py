@@ -92,11 +92,6 @@ class SparseUnetVaeDecoder(nn.Module):
             if i < len(num_blocks) - 1:
                 self.blocks[-1].append(globals()[up_block_type[i]](model_channels[i], model_channels[i + 1], pred_subdiv=pred_subdiv, **block_args[i]))
 
-    @property
-    def device(self) -> torch.device:
-        """Return the device of the model."""
-        return next(self.parameters()).device
-
     def forward(self, x: sp.SparseTensor, guide_subs: Optional[List[sp.SparseTensor]] = None, return_subs: bool = False) -> sp.SparseTensor:
         assert guide_subs is None or not self.pred_subdiv, "Only decoders with pred_subdiv=False can be used with guide_subs"
         assert not return_subs or self.pred_subdiv, "Only decoders with pred_subdiv=True can be used with return_subs"

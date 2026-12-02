@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License; see lightx2v/models/networks/trellis2/LICENSE.
 
-from typing import List, Optional, Union
+from typing import Optional, Union
 
 import numpy as np
 import torch
@@ -51,13 +51,9 @@ class Trellis2TransformerInfer:
         h = h.permute(0, 2, 1).view(h.shape[0], h.shape[2], *[weights.resolution] * 3).contiguous()
         return h
 
-    def infer_sparse_flow(
-        self, weights, x: sp.SparseTensor, t: torch.Tensor, cond: Union[torch.Tensor, List[torch.Tensor]], concat_cond: Optional[sp.SparseTensor] = None, **kwargs
-    ) -> sp.SparseTensor:
+    def infer_sparse_flow(self, weights, x: sp.SparseTensor, t: torch.Tensor, cond: torch.Tensor, concat_cond: Optional[sp.SparseTensor] = None, **kwargs) -> sp.SparseTensor:
         if concat_cond is not None:
             x = sp.sparse_cat([x, concat_cond], dim=-1)
-        if isinstance(cond, list):
-            cond = sp.VarLenTensor.from_tensor_list(cond)
         h = x.replace(weights.input_layer.apply(x.feats))
         h = h.to(dtype=weights.dtype)
         t_emb = self.infer_timestep(weights.t_embedder, t)

@@ -23,16 +23,6 @@ class VarLenTensor:
         self.layout = layout if layout is not None else [slice(0, feats.shape[0])]
         self._cache = {}
 
-    @staticmethod
-    def layout_from_seqlen(seqlen: list) -> List[slice]:
-        """Create a layout from a tensor of sequence lengths."""
-        layout = []
-        start = 0
-        for section in seqlen:
-            layout.append(slice(start, start + section))
-            start += section
-        return layout
-
     def __len__(self) -> int:
         return len(self.layout)
 
@@ -62,12 +52,6 @@ class VarLenTensor:
         return self._cache["seqlen"]
 
     @property
-    def cum_seqlen(self) -> torch.LongTensor:
-        if "cum_seqlen" not in self._cache:
-            self._cache["cum_seqlen"] = torch.cat([torch.tensor([0], dtype=torch.long, device=self.device), self.seqlen.cumsum(dim=0)], dim=0)
-        return self._cache["cum_seqlen"]
-
-    @property
     def batch_broadcast_map(self) -> torch.LongTensor:
         """Get the broadcast map for the varlen tensor."""
         if "batch_broadcast_map" not in self._cache:
@@ -93,18 +77,6 @@ class VarLenTensor:
         non_blocking = kwargs.get("non_blocking", False)
         copy = kwargs.get("copy", False)
         new_feats = self.feats.to(device=device, dtype=dtype, non_blocking=non_blocking, copy=copy)
-        return self.replace(new_feats)
-
-    def type(self, dtype):
-        new_feats = self.feats.type(dtype)
-        return self.replace(new_feats)
-
-    def float(self) -> "VarLenTensor":
-        new_feats = self.feats.float()
-        return self.replace(new_feats)
-
-    def detach(self) -> "VarLenTensor":
-        new_feats = self.feats.detach()
         return self.replace(new_feats)
 
     def reshape(self, *shape) -> "VarLenTensor":
@@ -187,28 +159,18 @@ class VarLenTensor:
         new_tensor = VarLenTensor(feats=new_feats, layout=new_layout)
         return new_tensor
 
-    def reduce(self, op: str, dim: Optional[Union[int, Tuple[int, ...]]] = None, keepdim: bool = False) -> torch.Tensor:
+    def mean(self, dim: Optional[Union[int, Tuple[int, ...]]] = None, keepdim: bool = False) -> torch.Tensor:
         if isinstance(dim, int):
             dim = (dim,)
-        if op == "mean":
-            red = self.feats.mean(dim=dim, keepdim=keepdim)
-        elif op == "sum":
-            red = self.feats.sum(dim=dim, keepdim=keepdim)
-        elif op == "prod":
-            red = self.feats.prod(dim=dim, keepdim=keepdim)
-        else:
-            raise ValueError(f"Unsupported reduce operation: {op}")
+        red = self.feats.mean(dim=dim, keepdim=keepdim)
         if dim is None or 0 in dim:
             return red
         if self.device.type == "npu" and len(self.layout) == 1:
             # A single sequence is a regular reduction; avoid segment_reduce,
             # which currently falls back to CPU on Ascend.
-            return getattr(red, op)(dim=0)
-        red = torch.segment_reduce(red, reduce=op, lengths=self.seqlen)
+            return red.mean(dim=0)
+        red = torch.segment_reduce(red, reduce="mean", lengths=self.seqlen)
         return red
-
-    def mean(self, dim: Optional[Union[int, Tuple[int, ...]]] = None, keepdim: bool = False) -> torch.Tensor:
-        return self.reduce(op="mean", dim=dim, keepdim=keepdim)
 
     def std(self, dim: Optional[Union[int, Tuple[int, ...]]] = None, keepdim: bool = False) -> torch.Tensor:
         mean = self.mean(dim=dim, keepdim=True)
@@ -311,17 +273,9 @@ class SparseTensor(VarLenTensor):
     def feats(self) -> torch.Tensor:
         return self.data["feats"]
 
-    @feats.setter
-    def feats(self, value: torch.Tensor):
-        self.data["feats"] = value
-
     @property
     def coords(self) -> torch.Tensor:
         return self.data["coords"]
-
-    @coords.setter
-    def coords(self, value: torch.Tensor):
-        self.data["coords"] = value
 
     @property
     def dtype(self):
@@ -338,14 +292,6 @@ class SparseTensor(VarLenTensor):
             seqlen = torch.tensor([section.stop - section.start for section in self.layout], dtype=torch.long, device=self.device)
             self.register_spatial_cache("seqlen", seqlen)
         return seqlen
-
-    @property
-    def cum_seqlen(self) -> torch.LongTensor:
-        cum_seqlen = self.get_spatial_cache("cum_seqlen")
-        if cum_seqlen is None:
-            cum_seqlen = torch.cat([torch.tensor([0], dtype=torch.long, device=self.device), self.seqlen.cumsum(dim=0)], dim=0)
-            self.register_spatial_cache("cum_seqlen", cum_seqlen)
-        return cum_seqlen
 
     @property
     def batch_broadcast_map(self) -> torch.LongTensor:
@@ -385,11 +331,6 @@ class SparseTensor(VarLenTensor):
     def float(self) -> "SparseTensor":
         new_feats = self.feats.float()
         return self.replace(new_feats)
-
-    def detach(self) -> "SparseTensor":
-        new_coords = self.coords.detach()
-        new_feats = self.feats.detach()
-        return self.replace(new_feats, new_coords)
 
     def reshape(self, *shape) -> "SparseTensor":
         new_feats = self.feats.reshape(self.feats.shape[0], *shape)
@@ -459,37 +400,23 @@ class SparseTensor(VarLenTensor):
             self._spatial_cache[scale_key] = {}
         self._spatial_cache[scale_key][key] = value
 
-    def get_spatial_cache(self, key=None):
+    def get_spatial_cache(self, key):
         """Get a spatial cache."""
         scale_key = str(self._scale)
         cur_scale_cache = self._spatial_cache.get(scale_key, {})
-        if key is None:
-            return cur_scale_cache
         return cur_scale_cache.get(key, None)
 
     def __repr__(self) -> str:
         return f"SparseTensor(shape={self.shape}, dtype={self.dtype}, device={self.device})"
 
 
-def sparse_cat(inputs: List[SparseTensor], dim: int = 0) -> SparseTensor:
+def sparse_cat(inputs: List[SparseTensor], dim: int) -> SparseTensor:
     """Concatenate a list of sparse tensors.
 
     Args:
         inputs (List[SparseTensor]): List of sparse tensors to concatenate."""
-    if dim == 0:
-        start = 0
-        coords = []
-        for input in inputs:
-            coords.append(input.coords.clone())
-            coords[-1][:, 0] += start
-            start += input.shape[0]
-        coords = torch.cat(coords, dim=0)
-        feats = torch.cat([input.feats for input in inputs], dim=0)
-        output = SparseTensor(coords=coords, feats=feats)
-    else:
-        feats = torch.cat([input.feats for input in inputs], dim=dim)
-        output = inputs[0].replace(feats)
-    return output
+    feats = torch.cat([input.feats for input in inputs], dim=dim)
+    return inputs[0].replace(feats)
 
 
 def sparse_unbind(input: SparseTensor, dim: int) -> List[SparseTensor]:

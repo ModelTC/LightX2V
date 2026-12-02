@@ -94,11 +94,6 @@ class SparseStructureDecoder(nn.Module):
                 self.blocks.append(UpsampleBlock3d(ch, channels[i + 1]))
         self.out_layer = nn.Sequential(norm_layer(norm_type, channels[-1]), nn.SiLU(), nn.Conv3d(channels[-1], out_channels, 3, padding=1))
 
-    @property
-    def device(self) -> torch.device:
-        """Return the device of the model."""
-        return next(self.parameters()).device
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.input_layer(x)
         h = h.type(self.dtype)
