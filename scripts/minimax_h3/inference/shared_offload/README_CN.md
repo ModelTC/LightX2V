@@ -111,3 +111,26 @@ Ref2AV 同类参考素材以空格分隔传入，音频必须搭配图片或视�
 共享配置覆盖 DiT、文本主干和视频 VAE，并开启对应的 block offload。依赖 Linux SysV 共享内存和 CUDA pinned memory；GPU 激活和工作缓冲仍各自占用显存。当前共享路径不支持 TP、量化、LoRA、compile 或 lazy loading。
 
 共享视频 VAE 使用 `vae_encoder_conv_mode="torch"`。channels-last／FP8 Conv3D 布局尚未接入共享 manifest，不能用于这条共享加载路径。
+
+## 跨推理进程重启复用权重
+
+原版非量化 H3 使用单卡 block offload 配置 `configs/minimax_h3/minimax_h3_block_store.json`，默认 store 名为 `h3`。先按上面的说明为所选变体和这份推理配置生成 AdaLN 缓存。
+
+在仓库根目录激活 LightX2V 环境。终端 A 运行以下脚本，默认使用 `fl2av`。如需 Ref2AV，将脚本顶部的 `model_variant` 改为 `ref2av`。
+
+```bash
+bash scripts/minimax_h3/preload_h3.sh
+```
+
+[preload_h3.sh](../../preload_h3.sh) 默认从 `/data/phd/hf_models/MiniMax-H3` 加载权重，按变体选择 `transformer` 或 `transformer_ref`，并从同一份配置解析匹配的 AdaLN 路径。DiT、Qwen 文本和视觉编码器、视频及音频 VAE、AdaLN 表的 CPU 权重都直接引用共享张量。从 GPU 卸载时，worker 重新绑定原来的 CPU 视图。preload 会按推理精度和卷积布局准备视频 VAE。开启 `use_fused_qkv` 时，即使 Q、K、V 分散在不同的 DiT 权重文件中，也会在共享段内连续排列。更换权重、融合选项或 VAE 布局后重新 preload。单个变体的源权重约 134 GiB，另需 AdaLN、预加载临时内存和 worker 内存。
+
+自定义路径时，修改脚本顶部的 `model_path` 和 `config_json`。在终端 B 用相同的模型路径、变体和 JSON 启动推理。若 preload 尚未启动或仍在加载，worker 会每秒重试连接同名服务，最多等待 20 分钟。到期仍未连上会报超时错误。下面以 `fl2av` 变体的文本生成音视频为例。
+
+```bash
+python -m lightx2v.infer --model_cls minimax_h3 --model-variant fl2av --task t2av \
+  --model_path /data/phd/hf_models/MiniMax-H3 \
+  --config_json configs/minimax_h3/minimax_h3_block_store.json \
+  --prompt "A fox walks through a snowy forest." --save_result_path /tmp/h3.mp4
+```
+
+重复推理命令可复用同一份权重。结束或切换变体时，在终端 A 按 Ctrl-C，再启动另一份 preload。

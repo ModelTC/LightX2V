@@ -10,6 +10,86 @@
 
 ## 准备与启动
 
+如果需要**所有推理进程退出后再启动，仍然不读大权重文件**，使用下面的独立 CPU 权重服务，而不是本页的作业内 FP8 共享配置。
+
+### 跨重启复用：Wan2.1 T2V
+
+在仓库根目录激活 LightX2V 环境。终端 A 运行 [preload_wan21_t2v.sh](../../preload_wan21_t2v.sh)，脚本默认从 `/data/phd/hf_models` 找模型，并使用仓库里的匹配配置。
+
+```bash
+bash scripts/wan/preload_wan21_t2v.sh
+```
+
+自定义部署时，修改脚本顶部的 `model_path` 和 `config_json`。store 名取自推理配置的 `cpu_weight_store`。
+
+保持终端 A 运行。在终端 B 用相同的模型和配置启动推理，可重复执行。推理可以早于 preload 启动或完成，worker 每秒重试连接同名服务，最多等待 20 分钟。到期仍未连上会报超时错误。结束后在终端 A 按 Ctrl-C。
+
+```bash
+MODEL=/data/phd/hf_models/Wan2.1-T2V-1.3B
+DTYPE=BF16 SENSITIVE_LAYER_DTYPE=None python -m lightx2v.infer \
+  --model_cls wan2.1 --task t2v --model_path "$MODEL" \
+  --config_json configs/offload/block/wan_t2v_1_3b_store.json \
+  --prompt "A cat walking in a garden" --seed 42 --save_result_path /tmp/wan21.mp4
+```
+
+- 这是 2 步、5 帧的验证配置，不是出片质量推荐。首版接入 Linux/CUDA、单卡、原始非量化 Wan2.1 T2V block offload；不与作业内 `shared_cpu_weights`、LoRA、量化、lazy load 或 TP/SP 混用。
+- 服务只占主机内存。每个文件对应一个 SysV 段。DiT、T5 和 VAE 的 CPU 权重直接引用共享张量，上卡计算结束后重新绑定原来的 CPU 视图。preload 和推理使用相同的 `USE_CHANNELS_LAST_3D` 设置，以匹配 VAE 的权重布局。配置、tokenizer、检查文件身份的 `stat` 及每次推理所需的 H2D 仍然存在。1.3B 示例的常驻权重约为 13.46 GiB，预加载时还需要源 checkpoint 的临时内存。
+- 只向同一用户、同一 IPC 和网络命名空间内的 worker 发布描述信息，不通过 socket 传张量。使用本地不可变 checkpoint；路径、inode、大小、修改时间或加载 dtype 不匹配会报错，不会回退读盘。更换 checkpoint 时先停旧服务再预加载。底层 `python -m lightx2v.common.offload.cpu_weight_store` 命令可用 `--numa-node N` 指定主机内存放置位置。
+- 每次启动的 `Attached` 日志应显示新 PID、相同的 `shmid`。可在推理命令前加 `strace -f -e trace=open,openat,openat2` 核对不再打开上述权重。停止服务后新 worker 不再能挂接；所有进程都退出后内核自动回收共享段。
+
+**对比启动时间**：在已安装 LightX2V 依赖的环境中，从仓库根目录执行。下面每条命令都启动新 Python 进程；计时不包含视频编码、写盘和进程退出。
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" OMP_NUM_THREADS=4 DTYPE=BF16 SENSITIVE_LAYER_DTYPE=None
+SCRIPT=scripts/wan/inference/shared_offload/wan_t2v_restart.py
+python "$SCRIPT" baseline --model-path "$MODEL"
+bash scripts/wan/preload_wan21_t2v.sh   # 独立终端运行，等 ready；前面已经 preload 则跳过
+python "$SCRIPT" infer --model-path "$MODEL"     # 另一个终端，同样设置环境和变量
+python "$SCRIPT" infer --model-path "$MODEL"
+```
+
+比较最后一行 JSON 的 `start_to_ready_s`（脚本开始，含 PyTorch 导入，到模型就绪）和 `start_to_first_video_s`（到首个解码结果）；`init_s` 只计 pipeline 构造到 CUDA 同步完成。`video_sha256` 用于对比固定输入的原始输出。**归零的是重启读取 checkpoint payload 的次数，不是进程启动时间**；首次部署还要算独立服务日志里的 `preload` 耗时。不要把开启 `strace` 的运行用于计时。
+
+实测参考：RTX 4090、PyTorch 2.8.0+cu128、上述 BF16 验证配置，未清 OS 页缓存。普通新进程到 ready 为 82.99 s，常驻后的两个新进程为 9.98 / 10.03 s，三次视频张量 SHA-256 一致。另一次独立的 `strace` 验证中，普通进程打开三个 checkpoint 共 4 次，强杀 worker 再重启后为 0 次，复用了同一组 shmid。
+
+**14B 重启验证**用 17 帧、480×832、4 步、CFG 6、4 个显存常驻 block，并启用 T5 和 VAE CPU offload 及 VAE 分块解码。原版 14B 的 6 个 DiT 分片、T5 和 VAE 共 64.28 GiB，BF16 权重服务的 8 个共享段共占 37.43 GiB 主机内存。在两个终端的仓库根目录分别定义以下函数。
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" OMP_NUM_THREADS=4 DTYPE=BF16 SENSITIVE_LAYER_DTYPE=None
+wan14b() {
+  python scripts/wan/inference/shared_offload/wan_t2v_restart.py "$1" \
+    --model-path /data/phd/hf_models/Wan2.1-T2V-14B \
+    --config "${2:-configs/offload/block/wan_t2v_14b_store.json}"
+}
+```
+
+先将 Wan2.1 preload 脚本顶部的 `model_path` 改为 `/data/phd/hf_models/Wan2.1-T2V-14B`，`config_json` 指向 `configs/offload/block/wan_t2v_14b_store.json`。终端 A 先运行 `wan14b baseline` 记录对照，再运行 `bash scripts/wan/preload_wan21_t2v.sh` 并保持前台运行。看到服务报告 8 个文件 ready 后，在终端 B 连续两次运行 `wan14b infer`。对照和重启使用相同的 seed 和提示词，最后一行 JSON 包含视频形状、数据类型和 SHA-256。完成后在终端 A 按 Ctrl-C 释放常驻内存。
+
+要复现异常退出，在第一次 `infer` 显示 `step_index: 2 / 4` 时，从另一终端对该 worker 的 `Attached` 日志中的 PID 执行 `kill -KILL <PID>`，再运行 `wan14b infer`。长视频配置可复用同一服务。复制 14B JSON，将 `request_defaults.num_frames`、`infer_steps`、`sample_guide_scale`、`offload_resident_blocks` 依次设为 81、6、5、8。运行 `wan14b infer /path/to/81f.json`，停止服务后再运行 `wan14b baseline /path/to/81f.json`，即可对比同一组输入的结果。
+
+在 RTX 4090、PyTorch 2.8.0+cu128 上，这两组普通启动各记录到 14 个权重文件打开事件，覆盖全部 8 个文件。强杀后启动的 17 帧和 81 帧 worker 都复用了同一组共享段，各记录到 0 个打开事件。两个视频张量的 SHA-256 均与各自的普通启动对照一致。
+
+### 跨重启复用：Wan2.2-I2V-A14B
+
+预加载两个噪声专家、T5 和 VAE。I2V 的输入帧编码和输出解码复用同一个 VAE。
+
+```bash
+bash scripts/wan22/preload_wan22_i2v.sh
+```
+
+在另一终端执行推理。若 preload 仍在加载，worker 会等待服务就绪。保持 preload 存活，重复推理命令即可验证重启。
+
+```bash
+MODEL=/data/phd/hf_models/Wan2.2-I2V-A14B
+DTYPE=BF16 SENSITIVE_LAYER_DTYPE=None python -m lightx2v.infer \
+  --model_cls wan2.2_moe --task i2v --model_path "$MODEL" \
+  --config_json configs/offload/block/wan22_i2v_a14b_store.json \
+  --image_path "$MODEL/examples/i2v_input.JPG" --prompt "A gentle breeze moves through the scene." \
+  --seed 42 --save_result_path /tmp/wan22-i2v.mp4
+```
+
+### 作业内共享：Wan2.1 I2V FP8
+
 1. 激活已安装项目依赖的 Python 环境。
 2. 修改脚本顶部的 `lightx2v_path` 和 `model_path`，填写项目和权重目录。
 3. 修改 JSON 中的 `dit_quantized_ckpt`、`t5_quantized_ckpt`、`clip_quantized_ckpt` 和 `vae_path`，使其指向实际权重。仅修改脚本的 `model_path` 不会改写这些路径。

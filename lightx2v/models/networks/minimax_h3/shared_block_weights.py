@@ -121,6 +121,21 @@ def load_h3_shared_weights(path, config, component, *, expected=None, runtime_dt
     return SharedWeightViewMap(private, allocation.tensor_views(), owner=allocation)
 
 
+def dit_store_layout(fused_qkv):
+    from lightx2v.common.offload.cpu_weight_store import WeightLayout
+
+    def manifest(tensors, signature):
+        # These media projections and the timestep MLP use Default-ForceFp32.
+        for name, tensor in tensors.items():
+            if name.rpartition(".")[0] in {"proj_in", "audio_proj_in", "time_embedder.linear_1", "time_embedder.linear_2", "proj_out", "audio_proj_out"}:
+                tensors[name] = tensor.to(torch.float32)
+        if fused_qkv:
+            return _qkv_manifest(tensors, signature)
+        return SharedWeightManifest.from_tensors(tensors, signature, alignment=4096)
+
+    return WeightLayout("h3-dit-fused-qkv-v1" if fused_qkv else "h3-dit-v1", manifest)
+
+
 def _qkv_manifest(tensors, signature):
     """Make Q/K/V groups adjacent even when scale tensors have page padding.
 
@@ -138,10 +153,11 @@ def _qkv_manifest(tensors, signature):
         tensor = tensors[name]
         match = _QKV.fullmatch(name)
         group = (match[1], match[3]) if match else None
-        alignment = tensor.element_size() if group is not None and group == previous_group else 4096
+        join_previous = group is not None and group == previous_group
+        alignment = tensor.element_size() if join_previous else 4096
         offset = (offset + alignment - 1) // alignment * alignment
         spec = SharedWeightManifest.from_tensors({name: tensor}, signature, alignment=1).tensors[0]
-        specs.append(TensorSpec(name=name, offset=offset, nbytes=spec.nbytes, dtype=spec.dtype, storage_shape=spec.storage_shape))
+        specs.append(TensorSpec(name=name, offset=offset, nbytes=spec.nbytes, dtype=spec.dtype, storage_shape=spec.storage_shape, register_with_previous=join_previous))
         offset += spec.nbytes
         previous_group = group
     return SharedWeightManifest(nbytes=(offset + 4095) // 4096 * 4096, tensors=tuple(specs), weight_signature=signature, alignment=4096)

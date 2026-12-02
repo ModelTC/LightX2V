@@ -803,6 +803,33 @@ class MiniMaxH3VideoVAE(nn.Module):
             encoder_modules[name]._enable_fp8(policy)
         logger.info(f"Enabled FP8 on {len(checkpoint_info.quantized_module_names)} MiniMax-H3 Encoder Conv3D weights for mode {policy.mode!r}")
 
+    @staticmethod
+    def store_layout_name(sensitive_dtype, encoder_conv_mode):
+        return f"h3-video-vae-v1-{sensitive_dtype}-{encoder_conv_mode}"
+
+    @classmethod
+    def store_layout(cls, vae_dir, sensitive_dtype, encoder_conv_mode):
+        from lightx2v.common.offload.cpu_weight_store import WeightLayout
+        from lightx2v.common.offload.shared_pinned_arena import SharedWeightManifest
+
+        with (Path(vae_dir) / "config.json").open(encoding="utf-8") as handle:
+            config = json.load(handle)
+        with torch.device("meta"):
+            model = cls(config, device="cpu", sensitive_layer_dtype=sensitive_dtype)
+        original = model.state_dict()
+        model._prepare_inference_weights(use_channels_last_encoder=encoder_conv_mode == "torch_channels_last")
+        runtime = model.state_dict()
+
+        def manifest(metadata, signature):
+            for key in metadata.keys() & original.keys():
+                source = metadata[key]
+                if source.shape != original[key].shape or source.dtype != original[key].dtype:
+                    raise ValueError(f"H3 video VAE checkpoint shape/dtype mismatch for {key}")
+                metadata[key] = runtime[key]
+            return SharedWeightManifest.from_tensors(metadata, signature, alignment=4096, preserve_strides=True)
+
+        return WeightLayout(cls.store_layout_name(sensitive_dtype, encoder_conv_mode), manifest)
+
     @classmethod
     def from_pretrained(
         cls,
@@ -818,6 +845,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         attn_type: str = "torch_sdpa",
         offload_granularity: str = "model",
         shared_cpu_config: dict | None = None,
+        cpu_weight_store: str | None = None,
     ) -> "MiniMaxH3VideoVAE":
         if offload_granularity not in {"model", "block"}:
             raise ValueError("video_vae_offload_granularity must be model or block")
@@ -878,7 +906,13 @@ class MiniMaxH3VideoVAE(nn.Module):
         model._reset_runtime_buffers()
         if encoder_conv_policy is not None:
             model._enable_encoder_fp8_convs(encoder_conv_checkpoint_info, encoder_conv_policy)
-        if shared_cpu_config is not None:
+        use_channels_last_encoder = encoder_conv_mode == "torch_channels_last"
+        if cpu_weight_store:
+            model._prepare_inference_weights(use_channels_last_encoder=use_channels_last_encoder)
+            model.load_report = load_safetensors_subset(
+                model, weight_path, cpu_weight_store=cpu_weight_store, layout=cls.store_layout_name(sensitive_layer_dtype, encoder_conv_mode), register_cuda=offload_granularity == "block"
+            )
+        elif shared_cpu_config is not None:
             from lightx2v.models.video_encoders.hf.minimax_h3.weights import load_shared_video_vae
 
             model.load_report = load_shared_video_vae(model, weight_path, shared_cpu_config)
@@ -889,17 +923,16 @@ class MiniMaxH3VideoVAE(nn.Module):
             model._pack_decoder_fp8_qkv()
         if quant_scheme in ("fp8-f16-accum", "fp8-f32-accum"):
             model._configure_fp8_f16_accum_linears()
-        use_channels_last_encoder = encoder_conv_mode == "torch_channels_last"
-        if shared_cpu_config is None:
+        if shared_cpu_config is None and not cpu_weight_store:
             model._prepare_inference_weights(use_channels_last_encoder=use_channels_last_encoder)
         model._use_channels_last_encoder_input = use_channels_last_encoder
         model.eval().requires_grad_(False)
-        if offload_granularity == "block" or shared_cpu_config is not None:
+        if offload_granularity == "block" or shared_cpu_config is not None or cpu_weight_store:
             from lightx2v.common.offload.module_adapter import ModuleCPUWeights
             from lightx2v.models.video_encoders.hf.minimax_h3.offload import VideoVAEDecoderOffload
 
             if offload_granularity == "block":
-                model.decoder.block_offload_runner = VideoVAEDecoderOffload(model.decoder.transformer_blocks, model.execution_device, shared=shared_cpu_config is not None)
+                model.decoder.block_offload_runner = VideoVAEDecoderOffload(model.decoder.transformer_blocks, model.execution_device, shared=shared_cpu_config is not None or bool(cpu_weight_store))
             model._cpu_weight_sources = ModuleCPUWeights(model)
         if not cpu_offload:
             model.to(model.execution_device)
@@ -1381,7 +1414,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         if self._shared_weights_closed:
             raise RuntimeError("Video VAE shared weights have been closed; reload the model before inference")
         sources = self._cpu_weight_sources
-        if sources is not None:
+        if sources is not None and self.cpu_offload:
             if operation == "encode":
                 prefixes = ("encoder", "quant_conv")
             elif self.decoder.block_offload_runner is not None:
@@ -1402,7 +1435,8 @@ class MiniMaxH3VideoVAE(nn.Module):
         if sources is None:
             self.to("cpu")
         else:
-            torch.cuda.synchronize(self.execution_device)
+            if self.execution_device.type == "cuda":
+                torch.cuda.synchronize(self.execution_device)
             block_offload = self.decoder.block_offload_runner
             if block_offload is not None:
                 block_offload.release()

@@ -114,6 +114,11 @@ class MiniMaxH3Runner(DefaultRunner):
         super().__init__(config)
         self.loaded_transformer_partition = "transformer_ref" if config.get("model_variant") == "ref2av" else "transformer"
 
+    def close(self):
+        super().close()
+        if self.config.get("cpu_weight_store"):
+            self.model = self.text_encoders = self.video_vae = self.audio_vae = None
+
     def init_modules(self):
         super().init_modules()
         self.run_input_encoder = self._run_input_encoder_local_h3
@@ -299,6 +304,7 @@ class MiniMaxH3Runner(DefaultRunner):
             use_compile=self.config.get("vae_use_compile", False),
             attn_type=self.config.get("vae_attn_type", "torch_sdpa"),
             offload_granularity=self.config.get("video_vae_offload_granularity", "model"),
+            cpu_weight_store=self.config.get("cpu_weight_store"),
             shared_cpu_config=self.config if self.config.get("video_vae_shared_cpu_weights", False) else None,
         )
         self._vae_decode_tile_shapes = self.config.get("vae_decode_tile_shape", {})
@@ -317,7 +323,7 @@ class MiniMaxH3Runner(DefaultRunner):
                 logger.info(f"MiniMax-H3 VAE spatiotemporal tile parallelism enabled over {world_size} ranks")
             else:
                 logger.info("MiniMax-H3 VAE spatiotemporal tile parallelism disabled for single-rank inference")
-        audio_vae = MiniMaxH3AudioVAE.from_pretrained(self.config["model_path"], device=AI_DEVICE, cpu_offload=cpu_offload)
+        audio_vae = MiniMaxH3AudioVAE.from_pretrained(self.config["model_path"], device=AI_DEVICE, cpu_offload=cpu_offload, cpu_weight_store=self.config.get("cpu_weight_store"))
         configured_sample_rate = int(self.config.get("audio_sampling_rate", audio_vae.sampling_rate))
         if configured_sample_rate != audio_vae.sampling_rate:
             raise ValueError(f"MiniMax-H3 audio_sampling_rate must match the Audio VAE checkpoint: config={configured_sample_rate}, checkpoint={audio_vae.sampling_rate}")
