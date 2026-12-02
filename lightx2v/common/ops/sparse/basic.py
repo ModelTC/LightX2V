@@ -198,36 +198,12 @@ def varlen_unbind(input: VarLenTensor, dim: int) -> Union[List[VarLenTensor]]:
 class SparseTensor(VarLenTensor):
     """Sparse features and integer [batch, x, y, z] coordinates. Samples occupy contiguous rows."""
 
-    def __init__(self, *args, **kwargs):
-        method_id = 0
-        if len(args) != 0:
-            method_id = 0 if isinstance(args[0], torch.Tensor) else 1
-        else:
-            method_id = 1 if "data" in kwargs else 0
-        if method_id == 0:
-            (feats, coords, shape) = args + (None,) * (3 - len(args))
-            if "feats" in kwargs:
-                feats = kwargs["feats"]
-                del kwargs["feats"]
-            if "coords" in kwargs:
-                coords = kwargs["coords"]
-                del kwargs["coords"]
-            if "shape" in kwargs:
-                shape = kwargs["shape"]
-                del kwargs["shape"]
-            self.data = {"feats": feats, "coords": coords}
-        elif method_id == 1:
-            (data, shape) = args + (None,) * (2 - len(args))
-            if "data" in kwargs:
-                data = kwargs["data"]
-                del kwargs["data"]
-            if "shape" in kwargs:
-                shape = kwargs["shape"]
-                del kwargs["shape"]
-            self.data = data
+    def __init__(self, feats: torch.Tensor, coords: torch.Tensor, shape: Optional[torch.Size] = None, *, scale=(Fraction(1, 1),) * 3, spatial_cache=None):
+        self.feats = feats
+        self.coords = coords
         self._shape = shape
-        self._scale = kwargs.get("scale", (Fraction(1, 1), Fraction(1, 1), Fraction(1, 1)))
-        self._spatial_cache = kwargs.get("spatial_cache", {})
+        self._scale = scale
+        self._spatial_cache = {} if spatial_cache is None else spatial_cache
 
     def __len__(self) -> int:
         return len(self.layout)
@@ -268,14 +244,6 @@ class SparseTensor(VarLenTensor):
             spatial_shape = self.__cal_spatial_shape(self.coords)
             self.register_spatial_cache("shape", spatial_shape)
         return spatial_shape
-
-    @property
-    def feats(self) -> torch.Tensor:
-        return self.data["feats"]
-
-    @property
-    def coords(self) -> torch.Tensor:
-        return self.data["coords"]
 
     @property
     def dtype(self):
@@ -340,9 +308,8 @@ class SparseTensor(VarLenTensor):
         return sparse_unbind(self, dim)
 
     def replace(self, feats: torch.Tensor, coords: Optional[torch.Tensor] = None) -> "SparseTensor":
-        new_data = {"feats": feats, "coords": self.data["coords"] if coords is None else coords}
-        new_tensor = SparseTensor(new_data, shape=torch.Size([self._shape[0]] + list(feats.shape[1:])) if self._shape is not None else None, scale=self._scale, spatial_cache=self._spatial_cache)
-        return new_tensor
+        shape = torch.Size([self._shape[0]] + list(feats.shape[1:])) if self._shape is not None else None
+        return SparseTensor(feats, self.coords if coords is None else coords, shape=shape, scale=self._scale, spatial_cache=self._spatial_cache)
 
     def __elemwise__(self, other: Union[torch.Tensor, VarLenTensor], op: callable) -> "SparseTensor":
         if isinstance(other, torch.Tensor):

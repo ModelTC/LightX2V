@@ -42,12 +42,11 @@ class SparseConv3d(nn.Module):
         if override is not None:
             return override(self, x, features, output)
 
-        neighbors = self.neighbor_map(x.coords.to(features.device), self.kernel_size, self.dilation)
-
         if self.backend == "torch_cached":
             cache_key = ("torch_cached_neighbor_map", self.kernel_size, self.dilation, self.neighbor_map)
             cached = x.get_spatial_cache(cache_key)
             if cached is None:
+                neighbors = self.neighbor_map(x.coords.to(features.device), self.kernel_size, self.dilation)
                 cached = []
                 for offset, indices in neighbors:
                     indices = indices.to(features.device)
@@ -61,6 +60,7 @@ class SparseConv3d(nn.Module):
                 contribution.mul_(valid.to(device=features.device, dtype=contribution.dtype).unsqueeze(1))
                 output.add_(contribution)
         else:
+            neighbors = self.neighbor_map(x.coords.to(features.device), self.kernel_size, self.dilation)
             for (kx, ky, kz), indices in neighbors:
                 valid = indices >= 0
                 if not valid.any():
