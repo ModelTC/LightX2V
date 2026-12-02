@@ -60,8 +60,6 @@ CUDA_VISIBLE_DEVICES=0 MACA_VISIBLE_DEVICES=0 bash scripts/platforms/metax/run_v
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_vggt.sh
 ```
 
-各启动脚本选择对应的设备后端。VGGT 的默认值定义在代码中，不接受配置文件。
-
 | 平台 | `PLATFORM` | 设备可见性变量 |
 | --- | --- | --- |
 | NVIDIA | `cuda` | `CUDA_VISIBLE_DEVICES` |
@@ -116,7 +114,7 @@ SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
   --mask_sky --skyseg_model_path weights/skyseg/skyseg.onnx
 ```
 
-`--skyseg_model_path` 是启动参数，在 CPU 上一次性加载天空模型；请求通过 `--mask_sky` 选择是否过滤天空，并复用同一会话。推理过程中不会自动下载权重。NPZ 输出沿用现有推理依赖，GLB 输出额外需要 `trimesh` 和 `matplotlib`。
+`--skyseg_model_path` 是启动参数，在 CPU 上一次性加载天空模型；请求通过 `--mask_sky` 选择是否过滤天空，并复用同一会话。推理过程中不会自动下载权重。GLB 输出需要 `trimesh` 和 `matplotlib`。
 
 ## HTTP 服务
 
@@ -155,7 +153,7 @@ curl "http://localhost:8000/v1/tasks/${TASK_ID}/status"
 curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
 ```
 
-相对输出路径保存在服务管理的输出目录下，默认为 `save_results/server_cache/outputs`。每次请求使用不同的输出路径，可以保留之前的结果。输出文件名支持 `.npz` 或 `.glb`；没有后缀时自动补齐 `.npz`。省略 `save_result_path` 或设为 `null` 时，公共 HTTP Worker 会在本次请求的独立目录中保存可下载的 NPZ。下载的 NPZ 包含下方“输出结果”列出的字段，与命令行推理使用相同格式。
+相对输出路径保存在服务管理的输出目录下，默认为 `save_results/server_cache/outputs`。每次请求使用不同的输出路径，可以保留之前的结果。输出文件名支持 `.npz` 或 `.glb`；没有后缀时自动补齐 `.npz`。省略 `save_result_path` 或设为 `null` 时，服务会在本次请求的独立目录中保存可下载的 NPZ。下载的 NPZ 包含下方“输出结果”列出的字段，与命令行推理使用相同格式。
 
 导出 GLB 时使用 `--save_result_path vggt/scene.glb`；客户端和 JSON 接口支持上表中的场景导出参数，字段名与默认值相同。
 

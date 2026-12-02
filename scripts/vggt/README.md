@@ -60,8 +60,6 @@ CUDA_VISIBLE_DEVICES=0 MACA_VISIBLE_DEVICES=0 bash scripts/platforms/metax/run_v
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_vggt.sh
 ```
 
-Each launcher selects its device backend. VGGT uses defaults defined in code and does not accept a configuration file.
-
 | Platform | `PLATFORM` | Device visibility |
 | --- | --- | --- |
 | NVIDIA | `cuda` | `CUDA_VISIBLE_DEVICES` |
@@ -116,7 +114,7 @@ SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
   --mask_sky --skyseg_model_path weights/skyseg/skyseg.onnx
 ```
 
-`--skyseg_model_path` is a startup parameter: it loads the optional sky model once on CPU. Requests select sky filtering with `--mask_sky` and reuse that session. No weights are downloaded during inference. NPZ output only needs the existing inference dependencies; GLB output additionally needs `trimesh` and `matplotlib`.
+`--skyseg_model_path` is a startup parameter: it loads the optional sky model once on CPU. Requests select sky filtering with `--mask_sky` and reuse that session. No weights are downloaded during inference. GLB output requires `trimesh` and `matplotlib`.
 
 ## HTTP service
 
@@ -155,7 +153,7 @@ curl "http://localhost:8000/v1/tasks/${TASK_ID}/status"
 curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
 ```
 
-Relative output paths are resolved under the server's managed output directory, which defaults to `save_results/server_cache/outputs`. Use a different output path for each request to retain previous results. Specify `.npz` or `.glb`; omitting the suffix adds `.npz`. If `save_result_path` is omitted or `null`, the shared HTTP worker saves an NPZ in a unique request directory and makes it downloadable. The downloaded NPZ uses the fields listed under Outputs, with the same format as command-line inference.
+Relative output paths are resolved under the server's managed output directory, which defaults to `save_results/server_cache/outputs`. Use a different output path for each request to retain previous results. Specify `.npz` or `.glb`; omitting the suffix adds `.npz`. If `save_result_path` is omitted or `null`, the service saves an NPZ in a unique request directory and makes it downloadable. The downloaded NPZ uses the fields listed under Outputs, with the same format as command-line inference.
 
 For a GLB result, use `--save_result_path vggt/scene.glb`; the client and JSON API accept the scene export options above with the same names and defaults.
 
