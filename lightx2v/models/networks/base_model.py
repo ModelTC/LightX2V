@@ -815,7 +815,6 @@ class BaseTransformerModel(ABC):
 
         return distributed_weight_dict
 
-    @abstractmethod
     @torch.no_grad()
     def _infer_cond_uncond(self, inputs, infer_condition=True):
         """Run conditional/unconditional inference.
@@ -824,11 +823,10 @@ class BaseTransformerModel(ABC):
             inputs: Input dictionary
             infer_condition: Whether to infer condition
 
-        Subclasses must implement this method.
+        Models that support conditional/unconditional inference override this method.
         """
-        pass
+        raise NotImplementedError(f"{type(self).__name__} does not support conditional/unconditional inference")
 
-    @abstractmethod
     @torch.no_grad()
     def _seq_parallel_pre_process(self, pre_infer_out):
         """Pre-process for sequence parallel mode.
@@ -839,11 +837,10 @@ class BaseTransformerModel(ABC):
         Returns:
             Processed pre_infer_out
 
-        Subclasses must implement this method.
+        Models that support sequence parallelism override this method.
         """
-        pass
+        raise NotImplementedError(f"{type(self).__name__} does not support sequence parallelism")
 
-    @abstractmethod
     @torch.no_grad()
     def _seq_parallel_post_process(self, x):
         """Post-process for sequence parallel mode.
@@ -854,9 +851,9 @@ class BaseTransformerModel(ABC):
         Returns:
             Processed x
 
-        Subclasses must implement this method.
+        Models that support sequence parallelism override this method.
         """
-        pass
+        raise NotImplementedError(f"{type(self).__name__} does not support sequence parallelism")
 
     def set_scheduler(self, scheduler):
         """Set the scheduler for all inference modules."""
