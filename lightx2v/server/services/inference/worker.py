@@ -7,6 +7,7 @@ from typing import Any, Dict
 import torch
 from loguru import logger
 
+from lightx2v.models.runners.registry import RUNNER_MODULES
 from lightx2v.utils.image_io import sync_image_format
 from lightx2v.utils.parallel import init_parallel
 from lightx2v.utils.set_config import build_startup_config
@@ -49,15 +50,17 @@ class TorchrunInferenceWorker:
                 else:
                     logger.info(f"LoRA directory set to: {self.lora_dir}")
 
-            config = build_startup_config(
-                {
-                    "config_json": args.config_json,
-                    "model_cls": args.model_cls,
-                    "model_variant": args.model_variant,
-                    "model_path": args.model_path,
-                    "task": args.task,
-                }
-            )
+            startup_options = {
+                "config_json": getattr(args, "config_json", None),
+                "model_cls": args.model_cls,
+                "model_variant": args.model_variant,
+                "model_path": args.model_path,
+                "task": args.task,
+            }
+            for name in RUNNER_MODULES[args.model_cls].startup_arguments:
+                if getattr(args, name, None) is not None:
+                    startup_options[name] = getattr(args, name)
+            config = build_startup_config(startup_options)
 
             if config.get("parallel", False):
                 init_parallel(config)

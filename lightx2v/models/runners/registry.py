@@ -1,16 +1,26 @@
 """Model registration with import paths relative to this package."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import import_module
+
+from lightx2v.utils.request_spec import Argument
 
 
 @dataclass(frozen=True)
 class ModelEntry:
     runner: str
     config: str = "config.load_config"
+    config_required: bool = True
+    startup_arguments: dict[str, Argument] = field(default_factory=dict)
 
 
 RUNNER_MODULES = {
+    "vggt": ModelEntry(
+        "vggt.vggt_runner",
+        config="vggt.config.load_config",
+        config_required=False,
+        startup_arguments={"skyseg_model_path": Argument(help="Local skyseg.onnx path; load once at startup to enable sky filtering.")},
+    ),
     "yingmusic": ModelEntry("yingmusic.yingmusic_runner", "yingmusic.config.load_config"),
     "yue2": ModelEntry("yue2.yue2_runner", "yue2.config.load_config"),
     "seedvc": ModelEntry("seedvc.seedvc_runner", "seedvc.config.load_config"),
