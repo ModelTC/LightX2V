@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-根据单张 RGB/RGBA 图片生成网格及 PBR 材质体素。Flow 模型复用 LightX2V 的权重容器和注册算子，图像编码器、解码器保留原版精度策略；平台层负责稀疏计算和网格操作。命令行与 HTTP 服务共用 Runner 和请求定义。
+根据单张 RGB/RGBA 图片生成网格及 PBR 材质体素，支持通过命令行或 HTTP 服务启动，保存网格几何、材质体素或带纹理的三维模型。
 
 支持 `512`、`1024`、`1024_cascade`、`1536_cascade` 四种流程。以下命令均在 LightX2V 仓库根目录执行。
 
@@ -10,7 +10,7 @@
 
 先按设备完成 [LightX2V 环境安装](../../docs/ZH_CN/source/getting_started/quickstart.md)，再执行 `pip install -e .`。使用与平台 SDK 匹配的 PyTorch/torchvision：NVIDIA 使用 CUDA，MLU 使用 Neuware/torch_mlu，MetaX 使用 MACA，Ascend 使用 CANN/torch_npu。
 
-NVIDIA 推理需要 FlashAttention 2、FlexGEMM 和 CuMesh；带纹理的 GLB 导出还需要 O-Voxel、nvdiffrast。在同一 Python 环境中，使用与 PyTorch 匹配的 CUDA 编译器安装原版扩展：
+NVIDIA 推理需要 FlashAttention 2、FlexGEMM 和 CuMesh；带纹理的 GLB 导出还需要 O-Voxel、nvdiffrast。在同一 Python 环境中，使用与 PyTorch 匹配的 CUDA 编译器安装以下扩展：
 
 ```bash
 pip install ninja
@@ -20,7 +20,7 @@ bash setup.sh --flash-attn --flexgemm --cumesh --o-voxel --nvdiffrast
 cd /path/to/LightX2V
 ```
 
-其他设备通过平台算子运行推理，不安装 NVIDIA 扩展。MLU 补洞需要编译 [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md)。当前带纹理 GLB 烘焙使用 NVIDIA 原版导出器；各平台均可保存包含完整几何与材质体素的 NPZ，或仅包含几何的 PLY。
+其他设备通过平台算子运行推理，不安装 NVIDIA 扩展。MLU 补洞需要编译 [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md)。带纹理 GLB 烘焙需要 CUDA 导出扩展；各平台均可保存包含完整几何与材质体素的 NPZ，或仅包含几何的 PLY。
 
 一次性下载发布的模型组件，运行时只读取本地文件，不自动下载：
 
@@ -51,7 +51,7 @@ export SAVE_RESULT_PATH="$PWD/save_results/trellis2/result.glb"
 CUDA_VISIBLE_DEVICES=0 bash scripts/trellis2/run_trellis2.sh --pipeline_type 512
 ```
 
-用相同参数选择 `1024`、`1024_cascade`、`1536_cascade`。省略时读取 `pipeline.json` 中的默认模式，通常为 `1024_cascade`。级联流程先生成 512 形状，再预测细分坐标并重新采样高分辨率形状和纹理。1536 级联沿用原版 token 预算规则，必要时以 128 为步长降低最终分辨率，最低为 1024；实际分辨率写入 NPZ。
+用相同参数选择 `1024`、`1024_cascade`、`1536_cascade`。省略时读取 `pipeline.json` 中的默认模式，通常为 `1024_cascade`。级联流程先生成 512 形状，再预测细分坐标并重新采样高分辨率形状和纹理。`1536_cascade` 通过 `--max_num_tokens` 设置稀疏坐标数量目标，以 128 为步长降低最终分辨率，直到坐标数低于目标或分辨率降至 1024；降至 1024 后坐标数仍可能超过目标。实际分辨率写入 NPZ。
 
 | 平台 | 启动脚本 | 设备可见性变量 |
 | --- | --- | --- |
@@ -66,30 +66,30 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/trellis2/run_trellis2.sh --pipeline_type 512
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `--max_num_tokens` | `49152` | 级联流程的 token 预算 |
+| `--max_num_tokens` | `49152` | 用于降低 `1536_cascade` 分辨率的稀疏坐标数量目标；分辨率最低降至 1024 |
 | `--preprocess_image` / `--no-preprocess_image` | 开启 | 背景移除和前景裁剪 |
 | `--sparse_structure_sampler_params` | `{}` | 稀疏结构采样参数覆盖值 |
 | `--shape_slat_sampler_params` | `{}` | 形状采样参数覆盖值；级联两轮均生效 |
 | `--tex_slat_sampler_params` | `{}` | 纹理采样参数覆盖值 |
 | `--decimation_target` | `1000000` | GLB 简化目标面数 |
 | `--texture_size` | `2048` | GLB 纹理图尺寸 |
-| `--remesh` / `--no-remesh` | 关闭 | 纹理烘焙前使用原版重网格化 |
+| `--remesh` / `--no-remesh` | 关闭 | 纹理烘焙前重新构建网格拓扑 |
 
-采样覆盖值使用 JSON，例如 `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'`；省略的字段仍使用 `pipeline.json`。关闭预处理时应提供已适当裁剪的输入；图像特征编码与原版一样转为 RGB，不使用 alpha 通道。
+采样覆盖值使用 JSON，例如 `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'`；省略的字段仍使用 `pipeline.json`。关闭预处理时应提供已适当裁剪的输入。图像特征编码器将输入转为 RGB，不使用 alpha 通道。`decimation_target`、`texture_size`、`remesh` 仅影响 GLB 导出。
 
 ## 输出结果
 
-- `.glb`：使用原版 O-Voxel 完成清理、简化、UV 展开和 PBR 纹理烘焙，需要 NVIDIA 导出扩展。
+- `.glb`：使用 O-Voxel 完成网格清理、简化、UV 展开和 PBR 纹理烘焙，需要 NVIDIA 导出扩展。
 - `.npz`：保留完整、未筛选的几何与 PBR 属性体素，以及坐标元数据。
 - `.ply`：保存网格几何，不烘焙纹理。
 
-GLB 简化及 UV/纹理导出沿用原版工具；固定生成种子也不保证 GLB 逐字节重复。需要保留精确、未简化的生成结果时，使用 NPZ。
+即使生成种子相同，网格简化和纹理烘焙仍可能产生不同的 GLB 网格或文件。需要保留简化和烘焙前的完整几何与材质体素时，使用 NPZ。
 
 NPZ 字段与内存返回的 CPU 张量：
 
 | 字段 | 形状 | 含义 |
 | --- | --- | --- |
-| `vertices` | `[V,3]` | 完成原版式补洞后的顶点 |
+| `vertices` | `[V,3]` | 完成补洞后的网格顶点 |
 | `faces` | `[F,3]` | 三角面索引 |
 | `texture_coords` | `[N,4]` | 稀疏体素坐标，首列为 batch 编号 |
 | `texture_attrs` | `[N,6]` | 依次为 RGB、metallic、roughness、alpha |
@@ -101,7 +101,7 @@ NPZ 字段与内存返回的 CPU 张量：
 
 ## HTTP 服务
 
-启动 LightX2V 公共任务服务：
+启动 HTTP 服务：
 
 ```bash
 MODEL_PATH="$PWD/weights/trellis2" CUDA_VISIBLE_DEVICES=0 \
@@ -116,4 +116,4 @@ python scripts/trellis2/server/post_reconstruction.py \
   --pipeline_type 1024_cascade --save_result_path trellis2/result.glb --seed 42
 ```
 
-客户端与推理共用同一份请求定义。`POST /v1/tasks/` 提交任务，`GET /v1/tasks/{task_id}/status` 查询状态，`GET /v1/tasks/{task_id}/result` 下载 NPZ、PLY 或 GLB。相对输出路径由服务管理。启动脚本可用 `HOST`、`PORT` 设置监听地址；其他设备按上表设置 `PLATFORM` 和可见性变量。
+`POST /v1/tasks/` 提交任务，`GET /v1/tasks/{task_id}/status` 查询状态，`GET /v1/tasks/{task_id}/result` 下载 NPZ、PLY 或 GLB。相对输出路径由服务管理。启动脚本可用 `HOST`、`PORT` 设置监听地址；其他设备按上表设置 `PLATFORM` 和可见性变量。

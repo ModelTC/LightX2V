@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-Generate a mesh and PBR attribute voxels from one RGB/RGBA image. The flow models use LightX2V weight containers and registered operators; image encoders and decoders retain their upstream precision policy. Sparse kernels and mesh operations are selected by the platform layer. The CLI and HTTP service share the same Runner and request definitions.
+Generate a mesh and PBR material voxels from one RGB/RGBA image. Run generation through the command line or HTTP service, and save geometry, material voxels, or a textured 3D asset.
 
 Supported modes are `512`, `1024`, `1024_cascade` and `1536_cascade`. Run the following commands from the LightX2V repository root.
 
@@ -10,7 +10,7 @@ Supported modes are `512`, `1024`, `1024_cascade` and `1536_cascade`. Run the fo
 
 Install the [LightX2V environment](../../docs/EN/source/getting_started/quickstart.md) for your device, then install this repository with `pip install -e .`. Use the matching PyTorch/torchvision and vendor runtime: CUDA for NVIDIA, Neuware/torch_mlu for MLU, MACA for MetaX, or CANN/torch_npu for Ascend.
 
-NVIDIA requires FlashAttention 2, FlexGEMM and CuMesh. Textured GLB export additionally requires O-Voxel and nvdiffrast. Install these upstream extensions in the same Python environment, using the CUDA compiler matching PyTorch:
+NVIDIA requires FlashAttention 2, FlexGEMM and CuMesh. Textured GLB export additionally requires O-Voxel and nvdiffrast. Install these extensions in the same Python environment, using the CUDA compiler matching PyTorch:
 
 ```bash
 pip install ninja
@@ -20,7 +20,7 @@ bash setup.sh --flash-attn --flexgemm --cumesh --o-voxel --nvdiffrast
 cd /path/to/LightX2V
 ```
 
-Other devices use their platform operators instead of the NVIDIA extensions for inference. MLU mesh hole filling requires the package in [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md). Textured GLB baking currently uses the NVIDIA upstream exporter; all platforms can save complete geometry/PBR voxels as NPZ and geometry as PLY.
+Other devices use their platform operators instead of the NVIDIA extensions for inference. MLU mesh hole filling requires the package in [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md). Textured GLB baking requires the CUDA export extensions; all platforms can save complete geometry/PBR voxels as NPZ and geometry as PLY.
 
 Download the released model components once. Inference reads local files and does not download weights:
 
@@ -51,7 +51,7 @@ export SAVE_RESULT_PATH="$PWD/save_results/trellis2/result.glb"
 CUDA_VISIBLE_DEVICES=0 bash scripts/trellis2/run_trellis2.sh --pipeline_type 512
 ```
 
-Select `1024`, `1024_cascade` or `1536_cascade` with the same argument. If omitted, the mode follows `pipeline.json`, normally `1024_cascade`. Cascades sample a 512 shape, predict subdivision coordinates, then sample the high-resolution shape and texture. The 1536 cascade can reduce its final resolution in 128-pixel increments, down to 1024, to respect the upstream token-budget rule. The actual resolution is included in NPZ output.
+Select `1024`, `1024_cascade` or `1536_cascade` with the same argument. If omitted, the mode follows `pipeline.json`, normally `1024_cascade`. Cascades sample a 512 shape, predict subdivision coordinates, then sample the high-resolution shape and texture. For `1536_cascade`, `--max_num_tokens` sets the target sparse-coordinate count. The final resolution is reduced in 128-pixel increments until the count is below the target or the resolution reaches 1024; the count may still exceed the target at 1024. The actual resolution is included in NPZ output.
 
 | Platform | Launcher | Visibility variable |
 | --- | --- | --- |
@@ -66,30 +66,30 @@ Additional request controls:
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `--max_num_tokens` | `49152` | Cascade token budget |
+| `--max_num_tokens` | `49152` | Sparse-coordinate target used to reduce the resolution of `1536_cascade`; resolution stops decreasing at 1024 |
 | `--preprocess_image` / `--no-preprocess_image` | Enabled | Background removal and foreground crop |
 | `--sparse_structure_sampler_params` | `{}` | Sparse-structure sampler overrides |
 | `--shape_slat_sampler_params` | `{}` | Shape sampler overrides, applied to both cascade passes |
 | `--tex_slat_sampler_params` | `{}` | Texture sampler overrides |
 | `--decimation_target` | `1000000` | GLB target triangle count |
 | `--texture_size` | `2048` | GLB texture-atlas resolution |
-| `--remesh` / `--no-remesh` | Disabled | Upstream remeshing before texture baking |
+| `--remesh` / `--no-remesh` | Disabled | Rebuild mesh topology before texture baking |
 
-Sampler overrides use JSON, for example `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'`. Omitted values follow `pipeline.json`. With preprocessing disabled, prepare an appropriately cropped input; alpha is ignored by the image feature encoder, as upstream.
+Sampler overrides use JSON, for example `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'`. Omitted values follow `pipeline.json`. With preprocessing disabled, prepare an appropriately cropped input. The image feature encoder converts its input to RGB and ignores alpha. `decimation_target`, `texture_size` and `remesh` affect GLB export only.
 
 ## Outputs
 
-- `.glb`: upstream O-Voxel cleaning, decimation, UV unwrapping and PBR texture baking. Requires the NVIDIA export extensions.
+- `.glb`: mesh cleaning, decimation, UV unwrapping and PBR texture baking with O-Voxel. Requires the NVIDIA export extensions.
 - `.npz`: full, unfiltered geometry and PBR attribute voxels, with their coordinate metadata.
 - `.ply`: mesh geometry without texture baking.
 
-GLB simplification and UV/texture export follow the upstream tools and are not guaranteed to be byte-for-byte repeatable, even with a fixed generation seed. Use NPZ when you need the exact, unsimplified generation outputs.
+Mesh simplification and texture baking can produce different GLB meshes or files across runs, even with the same generation seed. Use NPZ to retain the full geometry and material voxels before simplification and baking.
 
 NPZ fields and in-memory CPU tensors:
 
 | Field | Shape | Meaning |
 | --- | --- | --- |
-| `vertices` | `[V,3]` | Mesh vertices after upstream-style hole filling |
+| `vertices` | `[V,3]` | Mesh vertices after hole filling |
 | `faces` | `[F,3]` | Triangle indices |
 | `texture_coords` | `[N,4]` | Sparse voxel coordinates, including the leading batch index |
 | `texture_attrs` | `[N,6]` | Base RGB, metallic, roughness and alpha, in that order |
@@ -116,4 +116,4 @@ python scripts/trellis2/server/post_reconstruction.py \
   --pipeline_type 1024_cascade --save_result_path trellis2/result.glb --seed 42
 ```
 
-The client derives its arguments from the same request specification as inference. Use `POST /v1/tasks/` to submit, `GET /v1/tasks/{task_id}/status` to poll, and `GET /v1/tasks/{task_id}/result` to download the NPZ, PLY or GLB file. Relative output paths are managed by the server. Set `HOST`/`PORT` for the startup script; set `PLATFORM` and the visibility variable for another device.
+Use `POST /v1/tasks/` to submit, `GET /v1/tasks/{task_id}/status` to poll, and `GET /v1/tasks/{task_id}/result` to download the NPZ, PLY or GLB file. Relative output paths are managed by the server. Set `HOST`/`PORT` for the startup script; set `PLATFORM` and the visibility variable for another device.
