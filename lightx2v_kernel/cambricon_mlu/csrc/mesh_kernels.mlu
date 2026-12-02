@@ -400,44 +400,6 @@ __mlu_global__ void fill_kernel(T* array, int N, T value) {
     }
 }
 
-// CUDA: src/shared.h :: scatter_kernel
-template<typename T>
-__mlu_global__ void scatter_kernel(
-    const int* indices,
-    const T* values,
-    const size_t N,
-    T* output
-) {
-    for (int tid = taskId; tid < N; tid += taskDim) {
-    output[indices[tid]] = values[tid];
-    }
-}
-
-// CUDA: src/shared.h :: index_kernel
-template<typename T>
-__mlu_global__ void index_kernel(
-    const T* values,
-    const int* indices,
-    const size_t N,
-    T* output
-) {
-    for (int tid = taskId; tid < N; tid += taskDim) {
-    output[tid] = values[indices[tid]];
-    }
-}
-
-// CUDA: src/shared.h :: diff_kernel
-template<typename T>
-__mlu_global__ void diff_kernel(
-    const T* values,
-    const size_t N,
-    T* output
-) {
-    for (int tid = taskId; tid < N; tid += taskDim) {
-    output[tid] = values[tid+1] - values[tid];
-    }
-}
-
 // CUDA: src/shared.h :: set_flag_kernel
 template<typename T>
 __mlu_global__ void set_flag_kernel(
@@ -473,26 +435,6 @@ __mlu_global__ void inplace_div_kernel(
 ) {
     for (int tid = taskId; tid < N; tid += taskDim) {
     a[tid] = a[tid] / static_cast<float>(b[tid]);
-    }
-}
-
-// CUDA: src/shared.h :: get_diff_kernel
-template<typename T>
-__mlu_global__ void get_diff_kernel(
-    const T* ids_sorted,
-    T* ids_diff,
-    const int N
-) {
-    for (int tid = taskId; tid < N; tid += taskDim) {
-    if (tid == N-1) {
-        ids_diff[tid] = 1;
-        continue;
-    }
-    if (ids_sorted[tid] != ids_sorted[tid+1]) {
-        ids_diff[tid] = 1;
-    } else {
-        ids_diff[tid] = 0;
-    }
     }
 }
 
@@ -543,13 +485,9 @@ extern "C" void launch_mesh(int op, cnrtQueue_t queue, void** p, int n, int arg,
     case 13: connect_new_vertices_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const Edge*)p[0], (const int*)p[1], (const int*)p[2], n, arg, (int3*)p[3]); break;
     case 14: arange_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((int*)p[0], n, arg); break;
     case 15: fill_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((int*)p[0], n, arg); break;
-    case 16: scatter_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const int*)p[0], (const int*)p[1], n, (int*)p[2]); break;
-    case 17: index_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const int*)p[0], (const int*)p[1], n, (int*)p[2]); break;
-    case 18: diff_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const int*)p[0], n, (int*)p[1]); break;
     case 19: set_flag_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const int*)p[0], n, (int*)p[1]); break;
     case 20: compare_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const float*)p[0], threshold, n, LessThanOp(), (uint8_t*)p[1]); break;
     case 21: inplace_div_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((Vec3f*)p[0], (const int*)p[1], n); break;
-    case 22: get_diff_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const int*)p[0], (int*)p[1], n); break;
     case 23: copy_vec3f_to_float3_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const Vec3f*)p[0], n, (float3*)p[1]); break;
     }
 }

@@ -9,13 +9,14 @@ extern "C" void launch_mesh(int, cnrtQueue_t, void**, int, int, float);
 // Private launch entry. Buffer shapes are constructed by mesh.py. The Python
 // public API validates vertex/face shapes and indices before constructing them.
 void run(int op, const std::vector<torch::Tensor>& tensors, int n, int arg, float threshold) {
-    TORCH_CHECK(op >= 0 && op <= 24, "Unknown mesh kernel");
     TORCH_CHECK(n >= 0 && tensors.size() > 0 && tensors.size() <= 6, "Invalid launch");
+    // Empty entries reserve removed operation IDs; active IDs stay unchanged.
     static const std::vector<std::string> schemas = {
         "il", "li", "liii", "liib", "lii", "liiii", "iiib", "iiii", "iii", "i",
-        "liiiii", "flif", "flif", "liii", "i", "i", "iii", "iii", "ii", "ii",
-        "fb", "fi", "ii", "ff", "fif"
+        "liiiii", "flif", "flif", "liii", "i", "i", "", "", "", "ii",
+        "fb", "fi", "", "ff", "fif"
     };
+    TORCH_CHECK(op >= 0 && op < static_cast<int>(schemas.size()) && !schemas[op].empty(), "Unknown mesh kernel");
     TORCH_CHECK(tensors.size() == schemas[op].size(), "Wrong mesh kernel buffer count");
     const auto device = tensors[0].device();
     TORCH_CHECK(device.type() == c10::DeviceType::PrivateUse1, "MLU tensors required");

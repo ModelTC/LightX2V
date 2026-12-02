@@ -61,7 +61,7 @@ def _components(adjacency, count):
 
 
 @torch.no_grad()
-def fill_mesh_holes(vertices, faces, max_hole_perimeter=3e-2, *, return_debug=False):
+def fill_mesh_holes(vertices, faces, max_hole_perimeter=3e-2):
     """Fill closed manifold boundary components with perimeter < threshold.
 
     Inputs: contiguous-convertible float vertices [V,3], integer faces [F,3],
@@ -85,21 +85,15 @@ def fill_mesh_holes(vertices, faces, max_hole_perimeter=3e-2, *, return_debug=Fa
     if faces.numel() and ((faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 2] == faces[:, 0])).any().item():
         raise ValueError("Faces with repeated vertex indices are unsupported")
     vertices, faces = vertices.float().contiguous(), faces.int().contiguous()
-    debug = {}
-
-    def finish(v=vertices, f=faces):
-        return (v, f, debug) if return_debug else (v, f)
-
     if not len(faces):
-        return finish()
+        return vertices, faces
     expanded = torch.empty(3 * len(faces), dtype=torch.int64, device=faces.device)
     _run(0, faces, expanded, n=len(faces))
     edges, incidence = torch.unique(expanded, sorted=True, return_counts=True)
     incidence = incidence.int()
     boundaries = _indices(incidence == 1)
-    debug.update(edges=edges, edge2face_cnt=incidence, boundaries=boundaries)
     if not len(boundaries):
-        return finish()
+        return vertices, faces
     vertex_boundary = torch.zeros(len(vertices), device=faces.device, dtype=torch.uint8)
     _run(3, edges, boundaries, incidence, vertex_boundary, n=len(boundaries))
     vedges, vedge_offsets, _ = _adjacency(edges, len(vertices))
@@ -119,9 +113,8 @@ def fill_mesh_holes(vertices, faces, max_hole_perimeter=3e-2, *, return_debug=Fa
     keep = is_loop[ordered_components.long()] != 0
     loop_edges = boundaries[order][keep].contiguous()
     loop_components = ordered_components[keep].contiguous()
-    debug.update(vert_is_boundary=vertex_boundary, vert_is_manifold=manifold, manifold_bound_adj=pairs, bound_conn_comp_ids=components, is_loop=is_loop)
     if not len(loop_edges):
-        return finish()
+        return vertices, faces
     _, counts = torch.unique_consecutive(loop_components, return_counts=True)
     offsets = _offsets(counts.int())
     lengths = vertices.new_empty(len(loop_edges))
@@ -130,9 +123,8 @@ def fill_mesh_holes(vertices, faces, max_hole_perimeter=3e-2, *, return_debug=Fa
     _run(24, lengths, offsets, perimeters, n=len(counts), arg=1)
     mask = torch.empty(len(counts), device=faces.device, dtype=torch.uint8)
     _run(20, perimeters, mask, n=len(counts), threshold=max_hole_perimeter)
-    debug.update(loop_boundaries=loop_edges, loop_boundaries_offset=offsets, loop_boundary_lengths=lengths, loop_perimeters=perimeters, loop_mask=mask)
     if not mask.any().item():
-        return finish()
+        return vertices, faces
     loop_ids = boundaries.new_zeros(len(loop_edges))
     _run(19, offsets[1:-1].contiguous(), loop_ids, n=max(0, len(counts) - 1))
     loop_ids = loop_ids.cumsum(0, dtype=torch.int32)
@@ -152,5 +144,4 @@ def fill_mesh_holes(vertices, faces, max_hole_perimeter=3e-2, *, return_debug=Fa
     _run(23, centers, new_vertices, n=len(centers))
     new_faces = faces.new_empty((len(selected_edges), 3))
     _run(13, edges, selected_edges, selected_ids, new_faces, n=len(selected_edges), arg=len(vertices))
-    debug.update(selected_edges=selected_edges, selected_offsets=selected_offsets, selected_loop_ids=selected_ids, midpoints=midpoints, centers=centers, new_vertices=new_vertices, new_faces=new_faces)
-    return finish(torch.cat((vertices, new_vertices)), torch.cat((faces, new_faces)))
+    return torch.cat((vertices, new_vertices)), torch.cat((faces, new_faces))
