@@ -2,7 +2,10 @@
 
 import torch
 import torch.nn.functional as F
+from transformers import AutoTokenizer, CLIPTokenizer
+from transformers.models.clip.tokenization_clip import BasicTokenizer
 
+from lightx2v.models.networks.native_components.clip import CLIPTextInfer
 from lightx2v.models.networks.native_components.ops import Attention
 from lightx2v.utils.registry_factory import ROPE_REGISTER
 
@@ -47,11 +50,49 @@ class Qwen3TextInfer:
         return w.rms("model.norm", cfg["rms_norm_eps"])(x)
 
 
-def encode_text(w, texts):
-    batch = w.tokenizer([w.format(t) for t in texts], truncation=True, max_length=128 + w.crop_start, padding="max_length", return_attention_mask=True, return_tensors="pt")
-    ids, mask = batch.input_ids.cuda(), batch.attention_mask.cuda()
-    context = w.qwen_infer.infer(w.qwen, ids, mask)[:, w.crop_start : w.crop_start + 128].contiguous()
-    lengths = (mask.sum(-1) - w.crop_start).clamp(min=0, max=128)
-    clip_batch = w.clip_tokenizer(texts, truncation=True, max_length=77, padding=True, return_tensors="pt")
-    _, pooled = w.clip_infer.infer(w.clip, clip_batch.input_ids.cuda())
-    return pooled.unsqueeze(1), context, lengths
+PROMPT_TEMPLATE_ENCODE_HUMAN_MOTION = """
+    Summarize human motion only from the user text for representation: action categories, key body-part movements, order/transitions, trajectory/direction, posture; include style/emotion/speed only if present. Explicitly capture laterality (left/right) when mentioned; do not guess. If multiple actions are described, indicate the count of distinct actions (e.g., actions=3) and their order. Do not invent missing info. Keep one concise paragraph.
+"""
+
+
+def load_clip_tokenizer(path, cleanup):
+    tokenizer = CLIPTokenizer.from_pretrained(path, local_files_only=True)
+    if cleanup == "basic":
+        # HY-Motion's released requirements do not install ftfy. Transformers
+        # then uses this exact fallback. Make it independent of other models'
+        # optional packages, especially for curly quotes and Unicode text.
+        tokenizer.fix_text = None
+        tokenizer.nlp = BasicTokenizer(strip_accents=False, do_split_on_punc=False)
+    elif cleanup == "ftfy":
+        if tokenizer.fix_text is None:
+            raise ImportError("clip_text_cleanup=ftfy requires the ftfy package")
+    else:
+        raise ValueError("clip_text_cleanup must be basic or ftfy")
+    return tokenizer
+
+
+class HYTextEncoder:
+    def __init__(self, weights, text_encoder_cfg, clip_text_cleanup="basic"):
+        self.max_length = text_encoder_cfg.get("max_length_llm", 128)
+        self.tokenizer = AutoTokenizer.from_pretrained(weights.qwen_path, padding_side="right", local_files_only=True)
+        self.clip_tokenizer = load_clip_tokenizer(weights.clip_path, clip_text_cleanup)
+        marker = "<BOC>"
+        full = self.tokenizer(self.format(marker), return_tensors="pt", add_special_tokens=True).input_ids[0].tolist()
+        needle = self.tokenizer(marker, add_special_tokens=False).input_ids
+        self.crop_start = next((i for i in range(len(full) - len(needle) + 1) if full[i : i + len(needle)] == needle), max(0, len(full) - 1))
+        self.qwen_infer = Qwen3TextInfer(weights.qwen_config)
+        self.clip_infer = CLIPTextInfer(weights.clip_config)
+
+    def format(self, text):
+        return self.tokenizer.apply_chat_template(
+            [{"role": "system", "content": PROMPT_TEMPLATE_ENCODE_HUMAN_MOTION}, {"role": "user", "content": text}], tokenize=False, add_generation_prompt=False, enable_thinking=False
+        )
+
+    def infer(self, weights, texts):
+        batch = self.tokenizer([self.format(t) for t in texts], truncation=True, max_length=self.max_length + self.crop_start, padding="max_length", return_attention_mask=True, return_tensors="pt")
+        ids, mask = batch.input_ids.cuda(), batch.attention_mask.cuda()
+        context = self.qwen_infer.infer(weights.qwen, ids, mask)[:, self.crop_start : self.crop_start + self.max_length].contiguous()
+        lengths = (mask.sum(-1) - self.crop_start).clamp(min=0, max=self.max_length)
+        clip_batch = self.clip_tokenizer(texts, truncation=True, max_length=weights.clip_config["max_position_embeddings"], padding=True, return_tensors="pt")
+        _, pooled = self.clip_infer.infer(weights.clip, clip_batch.input_ids.cuda())
+        return pooled.unsqueeze(1), context, lengths

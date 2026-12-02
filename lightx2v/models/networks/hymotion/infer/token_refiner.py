@@ -1,23 +1,28 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
+# Source port; attribution and licensing: see LICENSE.txt in the model directory.
 from __future__ import annotations
 
-from lightx2v.models.networks.hymotion.weights.token_refiner import Optional, Tensor, apply_gate, attention, rearrange, torch
+import torch
+from einops import rearrange
+from torch import Tensor
+
+from .attention import attention
+from .modulate_layers import apply_gate
 
 
-def IndividualTokenRefinerBlock_forward(self, x: Tensor, c: Tensor, attn_mask: Optional[Tensor] = None) -> Tensor:
+def IndividualTokenRefinerBlock_forward(self, x: Tensor, c: Tensor, attn_mask: Tensor | None = None) -> Tensor:
     gate_msa, gate_mlp = self.adaLN_modulation(c).chunk(2, dim=-1)
     norm_x = self.norm1(x)
     qkv = self.self_attn_qkv(norm_x)
     q, k, v = rearrange(qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads)
     q = self.self_attn_q_norm(q).to(v)
     k = self.self_attn_k_norm(k).to(v)
-    attn = attention(q, k, v, mode="torch", attn_mask=attn_mask)
+    attn = attention(q, k, v, attn_mask=attn_mask)
     x = x + apply_gate(self.self_attn_proj(attn), gate_msa)
     x = x + apply_gate(self.mlp(self.norm2(x)), gate_mlp)
     return x
 
 
-def IndividualTokenRefiner_forward(self, x: Tensor, c: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+def IndividualTokenRefiner_forward(self, x: Tensor, c: Tensor, mask: Tensor | None = None) -> Tensor:
     self_attn_mask = None
     if mask is not None:
         batch_size = mask.shape[0]
@@ -38,7 +43,7 @@ def IndividualTokenRefiner_forward(self, x: Tensor, c: Tensor, mask: Optional[Te
     return x
 
 
-def SingleTokenRefiner_forward(self, x: Tensor, t: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+def SingleTokenRefiner_forward(self, x: Tensor, t: Tensor, mask: Tensor | None = None) -> Tensor:
     timestep_aware_representations = self.timestep_encoder(t)
     if mask is None:
         context_aware_representations = x.mean(dim=1)

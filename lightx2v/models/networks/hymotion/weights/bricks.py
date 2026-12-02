@@ -1,8 +1,8 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
+# Source port; attribution and licensing: see LICENSE.txt in the model directory.
 from collections.abc import Callable
 
 import torch
-from torch import Tensor, nn
+from torch import nn
 
 
 def get_activation_layer(act_type: str) -> Callable[[], nn.Module]:
@@ -35,6 +35,3 @@ class RMSNorm(nn.Module):
         self.eps = eps
         if elementwise_affine:
             self.weight = nn.Parameter(torch.ones(dim))
-
-
-__all__ = ["Tensor", "torch"]

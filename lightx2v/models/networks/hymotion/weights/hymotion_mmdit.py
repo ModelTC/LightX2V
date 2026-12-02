@@ -1,17 +1,12 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
-from typing import Optional, Tuple  # noqa: UP035 - exported aliases used by the split infer modules
+# Source port; attribution and licensing: see LICENSE.txt in the model directory.
 
 import torch
-import torch.distributed as dist
-from einops import rearrange
 from torch import Tensor, nn
 
-from ..infer.attention import attention
-from ..utils.loaders import load_object
-from ..utils.type_converter import get_module_device
 from .bricks import get_activation_layer, get_norm_layer
 from .encoders import MLP, MLPEncoder, TimestepEmbeddingEncoder
-from .modulate_layers import ModulateDiT, apply_gate, modulate
+from .loader import load_object
+from .modulate_layers import ModulateDiT
 from .positional_encoding import RotaryEmbedding
 
 
@@ -217,6 +212,3 @@ class HunyuanMotionMMDiT(nn.Module):
         from lightx2v.models.networks.hymotion.infer.hymotion_mmdit import HunyuanMotionMMDiT__build_smm_attn_mask_shared
 
         return HunyuanMotionMMDiT__build_smm_attn_mask_shared(self, bsz, split_len, total_len, dtype, key_padding_mask, attn_mask, device)
-
-
-__all__ = ["Optional", "Tensor", "Tuple", "apply_gate", "attention", "dist", "get_module_device", "modulate", "rearrange", "torch"]

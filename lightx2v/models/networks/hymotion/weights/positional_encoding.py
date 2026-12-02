@@ -1,5 +1,4 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
-from typing import Tuple, Union  # noqa: UP035 - exported aliases used by the split infer modules
+# Source port; attribution and licensing: see LICENSE.txt in the model directory.
 
 import torch
 from torch import Tensor, nn
@@ -44,6 +43,3 @@ class RotaryEmbedding(nn.Module):
         repr_str += f"theta_rescale_factor={self.theta_rescale_factor}, "
         repr_str += f"interpolation_factor={self.interpolation_factor})"
         return repr_str
-
-
-__all__ = ["Tensor", "Tuple", "Union", "torch"]

@@ -1,10 +1,11 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
+# Source port; attribution and licensing: see LICENSE.txt in the model directory.
 from __future__ import annotations
 
-from lightx2v.models.networks.hymotion.weights.positional_encoding import Tensor, Tuple, torch
+import torch
+from torch import Tensor
 
 
-def RotaryEmbedding_apply_rotary_emb(self, xq: Tensor, xk: Tensor) -> Tuple[Tensor, Tensor]:
+def RotaryEmbedding_apply_rotary_emb(self, xq: Tensor, xk: Tensor) -> tuple[Tensor, Tensor]:
     from lightx2v.utils.registry_factory import ROPE_REGISTER
 
     if not hasattr(self, "_registered_rope"):

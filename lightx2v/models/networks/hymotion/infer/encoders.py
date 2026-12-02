@@ -1,7 +1,10 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
+# Source port; attribution and licensing: see LICENSE.txt in the model directory.
 from __future__ import annotations
 
-from lightx2v.models.networks.hymotion.weights.encoders import Tensor, modulate, torch
+import torch
+from torch import Tensor
+
+from .modulate_layers import modulate
 
 
 def MLPEncoder_forward(self, x: Tensor) -> Tensor:

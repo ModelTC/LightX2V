@@ -1,12 +1,11 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
+# Source port; attribution and licensing: see LICENSE.txt in the model directory.
 
-import torch
 from torch import Tensor, nn
 
 from lightx2v.models.networks.worldmirror.models.layers.mlp import Mlp
 
 from .bricks import get_activation_layer
-from .modulate_layers import ModulateDiT, modulate
+from .modulate_layers import ModulateDiT
 
 
 class MLP(Mlp):
@@ -69,6 +68,3 @@ class TimestepEmbeddingEncoder(nn.Module):
         from lightx2v.models.networks.hymotion.infer.encoders import TimestepEmbeddingEncoder_sinusodial_embedding
 
         return TimestepEmbeddingEncoder_sinusodial_embedding(timesteps, embedding_dim, temperature, time_factor)
-
-
-__all__ = ["Tensor", "modulate", "torch"]

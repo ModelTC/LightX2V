@@ -1,14 +1,10 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
-from typing import Optional
+# Source port; attribution and licensing: see LICENSE.txt in the model directory.
 
-import torch
-from einops import rearrange
 from torch import Tensor, nn
 
-from ..infer.attention import attention
 from .bricks import get_norm_layer
 from .encoders import MLP, MLPEncoder, TimestepEmbeddingEncoder
-from .modulate_layers import ModulateDiT, apply_gate
+from .modulate_layers import ModulateDiT
 
 
 class IndividualTokenRefinerBlock(nn.Module):
@@ -83,6 +79,3 @@ class SingleTokenRefiner(nn.Module):
         from lightx2v.models.networks.hymotion.infer.token_refiner import SingleTokenRefiner_forward
 
         return SingleTokenRefiner_forward(self, x, t, mask)
-
-
-__all__ = ["Optional", "Tensor", "apply_gate", "attention", "rearrange", "torch"]

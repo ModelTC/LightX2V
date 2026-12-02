@@ -2,8 +2,9 @@ import torch
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
 
-from .infer.motion import HYMotionTransformerInfer
-from .infer.text import encode_text
+from .infer.motion import HYMotionTransformerInfer, generate_motion
+from .infer.post_infer import HYMotionPostInfer
+from .infer.text import HYTextEncoder
 from .weights.loader import load_hymotion
 
 
@@ -15,7 +16,9 @@ class HYMotionModel(BaseTransformerModel):
         self._init_infer()
 
     def _init_infer_class(self):
+        self.pre_infer_class = HYTextEncoder
         self.transformer_infer_class = HYMotionTransformerInfer
+        self.post_infer_class = HYMotionPostInfer
 
     def _init_weights_impl(self, weight_dict=None):
         # The released checkpoint includes motion buffers as well as DiT weights.
@@ -24,7 +27,9 @@ class HYMotionModel(BaseTransformerModel):
         self.weights, self.text_weights = load_hymotion(self.config)
 
     def _init_infer(self):
+        self.pre_infer = self.pre_infer_class(self.text_weights, self.weights.text_encoder_cfg, self.config.get("clip_text_cleanup", "basic"))
         self.transformer_infer = self.transformer_infer_class()
+        self.post_infer = self.post_infer_class()
 
     def _infer_cond_uncond(self, inputs):
         # The native sampler batches conditional and null-text inputs together.
@@ -40,12 +45,12 @@ class HYMotionModel(BaseTransformerModel):
     def infer(self, inputs):
         return self._infer_cond_uncond(inputs)
 
-    def generate(self, prompt, seed, num_frames, steps, cfg_scale):
+    def generate(self, prompt, seed, num_frames, steps=None, cfg_scale=None):
         if not isinstance(num_frames, int) or not 0 < num_frames < 5000:
             raise ValueError("HY-Motion requires an integer frame count in [1,4999]")
         # The released pipeline clamps short/long requests to 20–360 frames.
         # Keep that behavior instead of rejecting valid native inputs here.
-        vtxt, ctxt, length = encode_text(self.text_weights, [prompt])
-        self.weights.validation_steps = steps
+        vtxt, ctxt, length = self.pre_infer.infer(self.text_weights, [prompt])
+        steps = self.weights.validation_steps if steps is None else steps
         hidden = {"text_vec_raw": vtxt, "text_ctxt_raw": ctxt, "text_ctxt_raw_length": length}
-        return self.weights.generate(prompt, [seed], num_frames / 30, cfg_scale=cfg_scale, hidden_state_dict=hidden, length=num_frames, infer_fn=self.infer)
+        return generate_motion(self.weights, prompt, [seed], num_frames, steps, cfg_scale, hidden, self.infer, self.post_infer.infer)

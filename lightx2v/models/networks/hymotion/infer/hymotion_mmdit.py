@@ -1,10 +1,15 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
+# Source port; attribution and licensing: see LICENSE.txt in the model directory.
 from __future__ import annotations
 
-from lightx2v.models.networks.hymotion.weights.hymotion_mmdit import Optional, Tensor, Tuple, apply_gate, attention, get_module_device, modulate, rearrange, torch
+import torch
+from einops import rearrange
+from torch import Tensor
+
+from .attention import attention
+from .modulate_layers import apply_gate, modulate
 
 
-def MMDoubleStreamBlock_forward(self, motion_feat: Tensor, text_feat: Tensor, adapter: Tensor, attn_mask: Optional[Tensor] = None) -> Tuple[Tensor, Tensor]:
+def MMDoubleStreamBlock_forward(self, motion_feat: Tensor, text_feat: Tensor, adapter: Tensor, attn_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
     motion_shift_msa, motion_scale_msa, motion_gate_msa, motion_shift_mlp, motion_scale_mlp, motion_gate_mlp = self.motion_mod(adapter).chunk(6, dim=-1)
     text_shift_msa, text_scale_msa, text_gate_msa, text_shift_mlp, text_scale_mlp, text_gate_mlp = self.text_mod(adapter).chunk(6, dim=-1)
     motion_modulated = self.motion_norm1(motion_feat)
@@ -26,25 +31,8 @@ def MMDoubleStreamBlock_forward(self, motion_feat: Tensor, text_feat: Tensor, ad
     v = torch.cat((motion_v, text_v), dim=1)
     if not self.apply_rope_to_single_branch:
         q, k = self.rotary_emb.apply_rotary_emb(q, k)
-    bsz, _total_len, _, _ = q.shape
     motion_len = motion_feat.shape[1]
-    text_len = text_feat.shape[1]
-    dropout_p = 0.0 if not self.training else self.dropout
-    attn_output = attention(
-        q,
-        k,
-        v,
-        mode="torch",
-        drop_rate=dropout_p,
-        attn_mask=attn_mask,
-        causal=False,
-        cu_seqlens_q=None,
-        cu_seqlens_kv=None,
-        max_seqlen_q=None,
-        max_seqlen_kv=None,
-        batch_size=bsz,
-        training=self.training,
-    )
+    attn_output = attention(q, k, v, attn_mask=attn_mask)
     motion_attn_output, text_attn_output = (attn_output[:, :motion_len, ...], attn_output[:, motion_len:, ...])
     motion_feat = motion_feat + apply_gate(self.motion_out_proj(motion_attn_output), gate=motion_gate_msa)
     motion_feat = motion_feat + apply_gate(self.motion_mlp(modulate(self.motion_norm2(motion_feat), shift=motion_shift_mlp, scale=motion_scale_mlp)), gate=motion_gate_mlp)
@@ -53,7 +41,7 @@ def MMDoubleStreamBlock_forward(self, motion_feat: Tensor, text_feat: Tensor, ad
     return (motion_feat, text_feat)
 
 
-def MMSingleStreamBlock_forward(self, x: Tensor, split_len: int, adapter: Tensor, attn_mask: Optional[Tensor] = None) -> Tensor:
+def MMSingleStreamBlock_forward(self, x: Tensor, split_len: int, adapter: Tensor, attn_mask: Tensor | None = None) -> Tensor:
     shift_msa, scale_msa, gate_msa = self.modulation(adapter).chunk(3, dim=-1)
     x_modulated = modulate(self.norm(x), shift_msa, scale_msa)
     qkv, mlp_hidden = torch.split(self.linear1(x_modulated), [3 * self.feat_dim, self.mlp_hidden_dim], dim=-1)
@@ -68,29 +56,13 @@ def MMSingleStreamBlock_forward(self, x: Tensor, split_len: int, adapter: Tensor
     k = torch.cat((k1, k2), dim=1)
     if not self.apply_rope_to_single_branch:
         q, k = self.rotary_emb.apply_rotary_emb(q, k)
-    bsz, _total_len = x_modulated.shape[:2]
-    dropout_p = 0.0 if not self.training else self.dropout
-    attn_output = attention(
-        q,
-        k,
-        v,
-        mode="torch",
-        drop_rate=dropout_p,
-        attn_mask=attn_mask,
-        causal=False,
-        cu_seqlens_q=None,
-        cu_seqlens_kv=None,
-        max_seqlen_q=None,
-        max_seqlen_kv=None,
-        batch_size=bsz,
-        training=self.training,
-    )
+    attn_output = attention(q, k, v, attn_mask=attn_mask)
     output = self.linear2(torch.cat((attn_output, self.mlp_act(mlp_hidden)), 2))
     return x + apply_gate(output, gate=gate_msa)
 
 
 def HunyuanMotionMMDiT_forward(self, x: Tensor, ctxt_input: Tensor, vtxt_input: Tensor, timesteps: Tensor, x_mask_temporal: Tensor, ctxt_mask_temporal: Tensor, **kwargs) -> Tensor:
-    device = get_module_device(self)
+    device = x.device
     motion_feat = self.input_encoder(x)
     if self.with_long_skip_connection:
         origin_feat = motion_feat
@@ -152,7 +124,7 @@ def HunyuanMotionMMDiT__canonical_mask(input_mask: Tensor) -> Tensor:
 
 
 def HunyuanMotionMMDiT__build_dmm_attn_mask_shared(
-    self, bsz: int, motion_len: int, text_len: int, dtype: torch.dtype, key_padding_mask: Optional[Tensor], attn_mask: Optional[Tensor], device: torch.device
+    self, bsz: int, motion_len: int, text_len: int, dtype: torch.dtype, key_padding_mask: Tensor | None, attn_mask: Tensor | None, device: torch.device
 ) -> Tensor:
     """
     NOTE:
@@ -178,7 +150,7 @@ def HunyuanMotionMMDiT__build_dmm_attn_mask_shared(
 
 
 def HunyuanMotionMMDiT__build_smm_attn_mask_shared(
-    self, bsz: int, split_len: int, total_len: int, dtype: torch.dtype, key_padding_mask: Optional[Tensor], attn_mask: Optional[Tensor], device: torch.device
+    self, bsz: int, split_len: int, total_len: int, dtype: torch.dtype, key_padding_mask: Tensor | None, attn_mask: Tensor | None, device: torch.device
 ) -> Tensor:
     """
     NOTE:
