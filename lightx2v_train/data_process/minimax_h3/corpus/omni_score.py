@@ -3,6 +3,7 @@
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 from io import BytesIO
+from itertools import chain
 import json
 import math
 from pathlib import Path
@@ -168,21 +169,19 @@ def quality(dimensions, model, digest):
             "evaluator": str(model), "rubric_version": RUBRIC_VERSION, "fingerprint": digest}
 
 
-def score_records(records, args, errors):
-    """Retain record order; persist every completed task, including low scores, independently."""
-    pending = []
+def _score_error(record, exc, errors):
+    entry = {"stage": "score", "key": record["sample_id"], "error": str(exc)}
+    errors.append(entry)
+    print(json.dumps(entry, ensure_ascii=False), flush=True)
 
-    def failed(record, exc):
-        entry = {"stage": "score", "key": record["sample_id"], "error": str(exc)}
-        errors.append(entry)
-        print(json.dumps(entry, ensure_ascii=False), flush=True)
 
+def _pending_scores(records, model, errors):
     for record in records:
         record["quality"] = None
         try:
             sidecar = Path(record["prompt_path"]).with_name(f"score_{record['task']}.json")
             video_digest = file_digest(record["teacher_video"])
-            digest = fingerprint(record, args.omni_model, video_digest)
+            digest = fingerprint(record, model, video_digest)
             if sidecar.is_file():
                 try:
                     saved = json.loads(sidecar.read_text())
@@ -191,10 +190,16 @@ def score_records(records, args, errors):
                 if saved.get("fingerprint") == digest:
                     record["quality"] = saved
                     continue
-            pending.append((record, sidecar, digest, video_digest))
+            yield record, sidecar, digest, video_digest
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            failed(record, exc)
-    if not pending:
+            _score_error(record, exc, errors)
+
+
+def score_records(records, args, errors):
+    """Start Omni at the first cache miss and check subsequent inputs as slots open."""
+    pending = _pending_scores(records, args.omni_model, errors)
+    first = next(pending, None)
+    if first is None:
         return records
 
     import cv2
@@ -221,7 +226,7 @@ def score_records(records, args, errors):
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
             active = {}
-            items = iter(pending)
+            items = chain((first,), pending)
             while True:
                 while len(active) < workers:
                     item = next(items, None)
@@ -236,5 +241,5 @@ def score_records(records, args, errors):
                     try:
                         future.result()
                     except Exception as exc:
-                        failed(record, exc)
+                        _score_error(record, exc, errors)
     return records
