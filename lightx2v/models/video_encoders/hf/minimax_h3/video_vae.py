@@ -976,14 +976,16 @@ class MiniMaxH3VideoVAE(nn.Module):
     def to_cpu(self):
         self.offload()
 
-    def enable_decode_parallel(self) -> None:
-        """Enable tiled parallel decoding; must be called on every rank."""
+    def enable_decode_parallel(self, group=None) -> None:
+        """Enable tiled decoding on every rank, optionally reusing a full-world group."""
         if not self.use_tiling:
             raise RuntimeError("MiniMax-H3 VAE decode parallel requires tiling")
         if not dist.is_initialized() or dist.get_world_size() <= 1:
             raise RuntimeError("MiniMax-H3 VAE decode parallel requires an initialized multi-rank process group")
         # Initialize the full-group communicator on the VAE device before subset P2P.
-        self.decode_group = dist.new_group()
+        if group is not None and dist.get_process_group_ranks(group) != list(range(dist.get_world_size())):
+            raise ValueError("MiniMax-H3 VAE decode group must contain all ranks in global order")
+        self.decode_group = dist.new_group() if group is None else group
         dist.all_reduce(torch.zeros(1, device=self.execution_device), group=self.decode_group)
         self.decode_parallel = True
 
@@ -1146,7 +1148,7 @@ class MiniMaxH3VideoVAE(nn.Module):
             moments = moments[:, :, : -self.token_drop]
         return moments
 
-    def _encode_parallel(self, pixels: torch.Tensor, video: bool) -> torch.Tensor:
+    def _encode_parallel(self, pixels: torch.Tensor, video: bool, posterior_noise: torch.Tensor | None = None) -> torch.Tensor:
         """Encode the global ``(clip, row, column)`` tile pool across all ranks.
 
         Rank 0 stitches and samples the conditioning latent, then broadcasts it
@@ -1199,7 +1201,7 @@ class MiniMaxH3VideoVAE(nn.Module):
                     moments = moments[:, :, : -self.token_drop]
             else:
                 moments = clip_moments[0]
-            latents = self._sample_condition_latents(moments).contiguous()
+            latents = self._sample_condition_latents(moments, posterior_noise).contiguous()
             latent_shape = torch.tensor(latents.shape, dtype=torch.int64, device=pixels.device)
         else:
             latent_shape = torch.empty(5, dtype=torch.int64, device=pixels.device)
@@ -1212,17 +1214,29 @@ class MiniMaxH3VideoVAE(nn.Module):
         return latents
 
     @staticmethod
-    def _sample_posterior(moments: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+    def sample_condition_noise(shape, dtype: torch.dtype) -> torch.Tensor:
+        """Draw the released whole-reference posterior noise on CPU."""
+        generator = torch.Generator(device="cpu").manual_seed(42)
+        return torch.randn(shape, generator=generator, device="cpu", dtype=dtype)
+
+    @staticmethod
+    def _sample_posterior(moments: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
         mean, logvar = torch.chunk(moments, 2, dim=1)
+        if noise.shape != mean.shape:
+            raise ValueError(f"Posterior noise shape {tuple(noise.shape)} does not match moments {tuple(mean.shape)}")
         logvar = torch.clamp(logvar, -30.0, 20.0)
         # Diffusers' randn_tensor preserves a CPU generator by drawing on CPU
         # and moving the result, even when the posterior itself is on CUDA.
-        noise = torch.randn(mean.shape, generator=generator, device="cpu", dtype=mean.dtype).to(mean.device)
-        return mean + torch.exp(0.5 * logvar) * noise
+        return mean + torch.exp(0.5 * logvar) * noise.to(mean.device)
 
-    def _sample_condition_latents(self, moments: torch.Tensor) -> torch.Tensor:
-        generator = torch.Generator(device="cpu").manual_seed(42)
-        latents = self._sample_posterior(moments, generator).to(self.infer_dtype)
+    def _sample_condition_latents(self, moments: torch.Tensor, posterior_noise: torch.Tensor | None = None) -> torch.Tensor:
+        if posterior_noise is None:
+            shape = (moments.shape[0], moments.shape[1] // 2, *moments.shape[2:])
+            posterior_noise = self.sample_condition_noise(shape, moments.dtype)
+        else:
+            # A streamed final clip retains only the whole video's valid prefix.
+            moments = moments[:, :, : posterior_noise.shape[2]]
+        latents = self._sample_posterior(moments, posterior_noise).to(self.infer_dtype)
         return self.normalize_latents(latents)
 
     def normalize_latents(self, latents: torch.Tensor) -> torch.Tensor:
@@ -1235,8 +1249,13 @@ class MiniMaxH3VideoVAE(nn.Module):
         std = self.pixel_std.to(pixels.device).view(1, -1, 1, 1, 1)
         return (pixels.to(self.sensitive_layer_dtype) - mean) / std
 
-    def encode_condition(self, pixels: torch.Tensor, *, video: bool = False, return_cpu: bool = True) -> torch.Tensor:
-        """Encode an RGB ``[1,3,F,H,W]`` reference with the released seed-42 posterior."""
+    def encode_condition(self, pixels: torch.Tensor, *, video: bool = False, return_cpu: bool = True, posterior_noise: torch.Tensor | None = None) -> torch.Tensor:
+        """Encode an RGB [1,3,F,H,W] reference with the released seed-42 posterior.
+
+        For streaming, encode each padded clip with video=False and a temporal
+        slice of the whole-reference noise. Its length selects the valid prefix.
+        Only rank 0 needs to supply noise during parallel encoding.
+        """
         try:
             if pixels.ndim != 5 or pixels.shape[0] != 1 or pixels.shape[1] != 3:
                 raise ValueError(f"reference pixels must be [1,3,F,H,W], got {tuple(pixels.shape)}")
@@ -1246,10 +1265,10 @@ class MiniMaxH3VideoVAE(nn.Module):
                 pixels = pixels.contiguous(memory_format=torch.channels_last_3d)
             with torch.no_grad():
                 if self.encode_parallel:
-                    latents = self._encode_parallel(pixels, video)
+                    latents = self._encode_parallel(pixels, video, posterior_noise)
                 else:
                     moments = self._encode(pixels) if video else self._encode_clip(pixels)
-                    latents = self._sample_condition_latents(moments)
+                    latents = self._sample_condition_latents(moments, posterior_noise)
             return latents.cpu() if return_cpu else latents
         finally:
             if self.cpu_offload:

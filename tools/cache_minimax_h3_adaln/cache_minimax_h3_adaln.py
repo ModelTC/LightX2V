@@ -1,6 +1,5 @@
 import argparse
 
-from builder import build_persistent_adaln_cache
 from loguru import logger
 
 from lightx2v.utils.set_config import build_startup_config
@@ -13,12 +12,12 @@ def parse_args():
     parser.add_argument("--model_path", required=True, help="MiniMax-H3 model root")
     parser.add_argument("--config_json", required=True, help="Inference JSON config")
     parser.add_argument("--overwrite", action="store_true", help="Remove an existing cache directory and regenerate its contents")
-    parser.add_argument("--model_cls", choices=("minimax_h3", "minimax_h3_image", "minimax_h3_causal", "taomate_h3", "streamrender_h3"), default="minimax_h3")
+    parser.add_argument("--model_cls", choices=("minimax_h3", "minimax_h3_image", "minimax_h3_causal", "taomate_h3", "streamrender_h3", "solarrenderer"), default="minimax_h3")
     parser.add_argument("--task", choices=("refa2v", "refa2av"), help="Required for minimax_h3_causal")
     parser.add_argument(
         "--model-variant",
-        choices=("fl2av", "ref2av"),
-        help="Select the base (fl2av) or reference (ref2av) transformer cache profiles for minimax_h3",
+        choices=("fl2av", "ref2av", "causal"),
+        help="Select fl2av/ref2av for minimax_h3 (defaults to the inference JSON); solarrenderer supports causal only",
     )
     args = parser.parse_args()
     if args.model_cls == "minimax_h3_causal" and args.task is None:
@@ -30,7 +29,9 @@ def parse_args():
 
 def main() -> None:
     args = parse_args()
-    task = args.task if args.model_cls == "minimax_h3_causal" else {"minimax_h3_image": "t2i", "taomate_h3": "t2av", "streamrender_h3": "refv2v"}.get(args.model_cls)
+    from builder import build_persistent_adaln_cache
+
+    task = args.task if args.model_cls == "minimax_h3_causal" else {"minimax_h3_image": "t2i", "taomate_h3": "t2av", "streamrender_h3": "refv2v", "solarrenderer": "v2v"}.get(args.model_cls)
     config = build_startup_config(
         {
             "model_cls": args.model_cls,

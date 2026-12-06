@@ -1,0 +1,44 @@
+{
+  "model_variant": "causal",
+  "infer_steps": 4,
+  "fps": 24,
+  "enable_cfg": false,
+  "cpu_offload": true,
+  "offload_granularity": "block",
+  "allow_online_adaln_offload": true,
+  "use_adaln_cache": true,
+  "text_encoder_cpu_offload": true,
+  "text_encoder_offload_granularity": "block",
+  "text_encoder_release_block_offload_buffers": true,
+  "vae_cpu_offload": false,
+  "attn_type": "flash_attn3",
+  "rms_type": "sgl-kernel",
+  "rope_type": "solarrenderer_rope",
+  "feature_caching": "NoCaching",
+  "use_compile": false,
+  "warmup": false,
+  "lora_configs": [
+    {
+      "path": "/path/to/SolarRenderer/solarrenderer_causal_4step_lora.safetensors"
+    },
+    {
+      "path": "/path/to/SolarRenderer/solarrenderer_causal_control_lora.safetensors"
+    }
+  ],
+  "silence_latents_path": "/path/to/SolarRenderer/assets/h3_silence_153_158_170.safetensors",
+  "request_defaults": {
+    "size": [
+      768,
+      1344
+    ],
+    "num_frames": 158,
+    "seed": 0
+  },
+  "use_fused_qkv": false,
+  "vae_use_compile": true,
+  "vae_attn_type": "flash_attn3",
+  "cache_text_refiner": true,
+  "use_kv_buffer": true,
+  "vae_decode_parallel": false,
+  "adaln_cache_dir": "/path/to/SolarRenderer/adaln_cache"
+}

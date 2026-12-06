@@ -117,9 +117,18 @@ def resolve_adaln_cache(config) -> tuple[Path, dict]:
     else:
         spec = _video_cache_spec(config, plan)
     name = plan.cache_name
-    if config["model_cls"] == "minimax_h3":
+    if config["model_cls"] in ("minimax_h3", "solarrenderer"):
         spec["checkpoint"] = [_file_identity(path) for path in checkpoint_files(config["dit_original_ckpt"])]
-        spec["lora_configs"] = _modulation_loras(config)
+        if config["model_cls"] == "solarrenderer":
+            from lightx2v.models.networks.minimax_h3.solarrenderer.adaln_cache import adapter_identities
+
+            # Released Solar adapters do not modify modulation. Validate that
+            # contract rather than silently ignoring future adapter targets.
+            spec["solar_adapters"] = adapter_identities(config)
+            spec["model_variant"] = config["model_variant"]
+            spec["lora_configs"] = []
+        else:
+            spec["lora_configs"] = _modulation_loras(config)
         if spec["lora_configs"]:
             # Consumer and separate use identical arithmetic for modulation.
             mode = config.get("lora_mode", "merge")
