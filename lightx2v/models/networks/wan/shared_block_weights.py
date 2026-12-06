@@ -62,6 +62,83 @@ def _target_dtype(name: str, source_dtype: torch.dtype, infer_dtype: torch.dtype
     return source_dtype, False
 
 
+WAN_SENSITIVE_LAYERS = frozenset(
+    {
+        "norm",
+        "embedding",
+        "modulation",
+        "time",
+        "img_emb.proj.0",
+        "img_emb.proj.4",
+        "before_proj",  # vace
+        "after_proj",  # vace
+    }
+)
+
+_QUANT_SCALE_FP32_SCHEMES = frozenset(
+    {
+        "fp8-vllm",
+        "int8-vllm",
+        "int8-metal",
+        "fp8-q8f",
+        "int8-q8f",
+        "int8-triton",
+        "int8-convrot",
+        "fp8-sgl",
+        "fp8-f16-accum",
+        "fp8-f32-accum",
+        "int8-sgl",
+        "fp8-torchao",
+        "int8-torchao",
+        "fp8-pertensor",
+        "int8-rocm",
+        "fp8-musa",
+    }
+)
+_QUANT_BIAS_FP32_SCHEMES = frozenset({"fp8-q8f", "int8-q8f", "fp8-triton", "int8-triton"})
+_FLOAT_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float32})
+
+
+def _dtype_tag(dtype: torch.dtype) -> str:
+    return {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}[dtype]
+
+
+def wan_dit_store_layout(config):
+    """Return ``(WeightLayout | None, entry_dtype)`` matching WanModel loading."""
+    from lightx2v.common.offload.cpu_weight_store import WeightLayout, block_contiguous_manifest
+
+    infer_dtype = GET_DTYPE()
+    sensitive_dtype = GET_SENSITIVE_DTYPE()
+    contiguous = bool(config.get("cpu_offload_block_contiguous", False))
+    quantized = bool(config.get("dit_quantized", False))
+    scheme = config.get("dit_quant_scheme", "Default") if quantized else "Default"
+
+    if not quantized and infer_dtype == sensitive_dtype and not contiguous:
+        return None, infer_dtype
+
+    def resolve_dtype(key: str, source_dtype: torch.dtype) -> torch.dtype:
+        if source_dtype not in _FLOAT_DTYPES:
+            return source_dtype
+        if quantized:
+            if key.endswith(".weight_scale"):
+                return torch.float32 if scheme in _QUANT_SCALE_FP32_SCHEMES else infer_dtype
+            if key.endswith(".bias") and key.startswith("blocks.") and not any(s in key for s in WAN_SENSITIVE_LAYERS):
+                return torch.float32 if scheme in _QUANT_BIAS_FP32_SCHEMES else infer_dtype
+        if any(s in key for s in WAN_SENSITIVE_LAYERS):
+            return sensitive_dtype
+        return infer_dtype
+
+    def manifest(metadata, signature):
+        resolved = {key: torch.empty(tensor.shape, dtype=resolve_dtype(key, tensor.dtype), device="meta") for key, tensor in metadata.items()}
+        if contiguous:
+            return block_contiguous_manifest(resolved, signature, block_prefix="blocks.")
+        return SharedWeightManifest.from_tensors(resolved, weight_signature=signature, alignment=4096)
+
+    mode = "contiguous" if contiguous else "native"
+    name = f"wan-dit-{scheme}-{_dtype_tag(infer_dtype)}-{_dtype_tag(sensitive_dtype)}-{mode}-v1"
+    return WeightLayout(name, manifest), None
+
+
 class WanFp8VllmSharedBlockAdapter:
     """Describe and materialize Wan DiT blocks without private rank copies."""
 

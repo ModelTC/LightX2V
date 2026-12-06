@@ -121,19 +121,30 @@ def load_h3_shared_weights(path, config, component, *, expected=None, runtime_dt
     return SharedWeightViewMap(private, allocation.tensor_views(), owner=allocation)
 
 
-def dit_store_layout(fused_qkv):
-    from lightx2v.common.offload.cpu_weight_store import WeightLayout
+def dit_store_layout(fused_qkv, *, contiguous=False, quant_scheme="Default"):
+    from lightx2v.common.offload.cpu_weight_store import WeightLayout, block_contiguous_manifest
 
     def manifest(tensors, signature):
         # These media projections and the timestep MLP use Default-ForceFp32.
         for name, tensor in tensors.items():
             if name.rpartition(".")[0] in {"proj_in", "audio_proj_in", "time_embedder.linear_1", "time_embedder.linear_2", "proj_out", "audio_proj_out"}:
                 tensors[name] = tensor.to(torch.float32)
+            elif quant_scheme in ("fp8-f16-accum", "fp8-f32-accum") and tensor.dtype == torch.float32 and not name.endswith(".weight_scale") and ".lora_" not in name:
+                if name.split(".", 1)[0] not in {"proj_in", "audio_proj_in", "time_embedder", "proj_out", "audio_proj_out", "norm_out"}:
+                    tensors[name] = tensor.to(torch.bfloat16)
+        if contiguous:
+            return block_contiguous_manifest(tensors, signature, block_prefix="transformer_blocks.")
         if fused_qkv:
             return _qkv_manifest(tensors, signature)
         return SharedWeightManifest.from_tensors(tensors, signature, alignment=4096)
 
-    return WeightLayout("h3-dit-fused-qkv-v1" if fused_qkv else "h3-dit-v1", manifest)
+    if contiguous:
+        name = "h3-dit-contiguous-v1"
+    elif quant_scheme != "Default":
+        name = f"h3-dit-{quant_scheme}-{'fused-qkv' if fused_qkv else 'native'}-v1"
+    else:
+        name = "h3-dit-fused-qkv-v1" if fused_qkv else "h3-dit-v1"
+    return WeightLayout(name, manifest)
 
 
 def _qkv_manifest(tensors, signature):

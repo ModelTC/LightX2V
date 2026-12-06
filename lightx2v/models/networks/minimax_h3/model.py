@@ -434,7 +434,10 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
             from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
             from lightx2v.models.networks.minimax_h3.shared_block_weights import dit_store_layout
 
-            layout = dit_store_layout(self.config.get("use_fused_qkv", False))
+            layout = dit_store_layout(
+                self.config.get("use_fused_qkv", False),
+                contiguous=self.config.get("cpu_offload_block_contiguous", False),
+            )
             checkpoint = attach_checkpoint(store, self.model_path, None, register_cuda=True, layout=layout.name)
             self._record_checkpoint_metadata(checkpoint.tensors)
             weights = {name: tensor for name, tensor in checkpoint.tensors.items() if not any(part in name for part in self.remove_keys)}
@@ -469,6 +472,21 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
         return tensor.to(torch.bfloat16)
 
     def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
+        if store := self.config.get("cpu_weight_store"):
+            from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+            from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
+            from lightx2v.models.networks.minimax_h3.shared_block_weights import dit_store_layout
+
+            layout = dit_store_layout(
+                self.config.get("use_fused_qkv", False),
+                contiguous=self.config.get("cpu_offload_block_contiguous", False),
+                quant_scheme=self.config.get("dit_quant_scheme", "Default"),
+            )
+            checkpoint_path = self.config.get("dit_quantized_ckpt") or self.model_path
+            checkpoint = attach_checkpoint(store, checkpoint_path, None, register_cuda=True, layout=layout.name)
+            self._record_checkpoint_metadata(checkpoint.tensors)
+            weights = {name: tensor for name, tensor in checkpoint.tensors.items() if not any(part in name for part in self.remove_keys)}
+            return PinnedWeightViewMap(shared=weights, owner=checkpoint)
         fp8_f16_profile = self.config.get("dit_quant_scheme") in ("fp8-f16-accum", "fp8-f32-accum")
         if not self.use_tp and not fp8_f16_profile:
             return super()._load_quant_ckpt(unified_dtype, sensitive_layer)
