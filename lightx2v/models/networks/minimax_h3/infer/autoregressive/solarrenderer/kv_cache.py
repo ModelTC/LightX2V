@@ -55,12 +55,6 @@ class SolarKVBuffer:
         if self.chunks and self.chunks[-1][0] == self.prepared_chunk:
             raise RuntimeError("Solar KV chunk was committed twice")
         self.chunks.append((self.prepared_chunk, self.current_rows))
-        offset = 0
-        views = {}
-        for chunk, rows in self.chunks:
-            views[chunk] = (self.key[offset : offset + rows], self.value[offset : offset + rows])
-            offset += rows
-        return views
 
 
 @lru_cache
@@ -90,7 +84,11 @@ def segment_attention(
         if history and history_key.shape[0]:
             keys.append(history_key)
             values.append(history_value)
-        attended = attention.apply(q=query[start:stop].contiguous(), k=torch.cat(keys).contiguous(), v=torch.cat(values).contiguous(), causal=False)
+        if len(keys) == 1:
+            k, v = keys[0], values[0]
+        else:
+            k, v = torch.cat(keys), torch.cat(values)
+        attended = attention.apply(q=query[start:stop].contiguous(), k=k.contiguous(), v=v.contiguous(), causal=False)
         output[start:stop].copy_(attended.reshape(stop - start, query.shape[1], query.shape[2]))
         if history and write_key.shape[0]:
             write_key.copy_(key[start:stop])

@@ -74,6 +74,7 @@ class SolarScheduler(BaseScheduler):
 
     def prepare_chunk(self, chunk_index):
         self.chunk_index = chunk_index
+        self.chunk_rope = None
         layout, self.segment_plan, pick, self.row_times, self.target_span, self.frame_span, audio_pick, self.source_rows = causal_document(
             self.full_layout, self.frames, self.height, self.width, chunk_index
         )
@@ -120,9 +121,11 @@ class SolarScheduler(BaseScheduler):
         else:
             self.current = renoise(self.current, velocity, sigma, next_sigma, self.draw(self.current.shape))
 
-    def prepare_commit(self):
+    def finish_chunk(self):
         f0, f1 = self.frame_span
         self.latents[:, :, f0:f1] = self.current
+
+    def prepare_commit(self):
         jitter = self.draw(self.current.shape)
         clean = KEYFRAME_NOISE_AUG * self.current + (1 - KEYFRAME_NOISE_AUG) * jitter
         self.video_latents = torch.cat((self.condition, patchify_video_latents(clean)))
@@ -134,7 +137,7 @@ class SolarScheduler(BaseScheduler):
         self.cache.clear()
         self.kv_buffers.clear()
         self.refined_text = None
-        self.projected_text = None
+        self.chunk_rope = None
         self.condition_cache = None
         for name in (
             "current",
