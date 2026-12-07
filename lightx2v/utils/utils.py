@@ -227,17 +227,19 @@ def save_to_video(
     method: str = "imageio",
     lossless: bool = False,
     output_pix_fmt: Optional[str] = "yuv420p",
+    audio_path: Optional[str] = None,
 ) -> None:
     """
     Save ComfyUI Image tensor to video file
 
     Args:
-        images: ComfyUI Image tensor [N, H, W, C] in range [0, 1]
+        images: RGB [N, H, W, C] tensor, uint8 pixels or floats in [0, 1]
         output_path: Path to save the video
         fps: Frames per second
         method: Save method - "imageio" or "ffmpeg"
         lossless: Whether to use lossless encoding (ffmpeg method only)
         output_pix_fmt: Pixel format for output (ffmpeg method only)
+        audio_path: Optional audio to mux during ffmpeg encoding
     """
     assert images.dim() == 4 and images.shape[-1] == 3, "Input must be [N, H, W, C] with C=3"
 
@@ -245,16 +247,14 @@ def save_to_video(
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
 
     if method == "imageio":
-        # Convert to uint8
-        frames = (images * 255).to(torch.uint8).cpu().numpy()
+        if audio_path is not None:
+            raise ValueError("Muxing audio requires the ffmpeg method")
+        frames = (images if images.dtype == torch.uint8 else (images * 255).to(torch.uint8)).cpu().numpy()
         imageio.mimsave(output_path, frames, fps=fps)  # type: ignore
 
     elif method == "ffmpeg":
-        # Convert to numpy and scale to [0, 255]
-        frames = (images * 255).clamp(0, 255).to(torch.uint8).cpu().numpy()
-
-        # Convert RGB to BGR for OpenCV/FFmpeg
-        frames = frames[..., ::-1].copy()
+        pixels = images if images.dtype == torch.uint8 else (images * 255).clamp(0, 255).to(torch.uint8)
+        frames = pixels.contiguous().cpu().numpy()
 
         N, height, width, _ = frames.shape
 
@@ -272,81 +272,21 @@ def save_to_video(
             )
             out_pix = "yuv444p"
 
-        if lossless:
-            command = [
-                ffmpeg_exe,
-                "-y",  # Overwrite output file if it exists
-                "-f",
-                "rawvideo",
-                "-s",
-                f"{int(width)}x{int(height)}",
-                "-pix_fmt",
-                "bgr24",
-                "-r",
-                f"{fps}",
-                "-loglevel",
-                "error",
-                "-threads",
-                "4",
-                "-i",
-                "-",  # Input from pipe
-                "-vcodec",
-                "libx264rgb",
-                "-crf",
-                "0",
-                "-an",  # No audio
-                output_path,
-            ]
+        command = [ffmpeg_exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-s", f"{width}x{height}", "-pix_fmt", "rgb24", "-r", str(fps), "-threads", "4", "-i", "-"]
+        if audio_path is not None:
+            command.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"])
+        command.extend(["-vcodec", "libx264rgb", "-crf", "0"] if lossless else ["-vcodec", "libx264", "-pix_fmt", out_pix])
+        if audio_path is not None:
+            command.extend(["-c:a", "aac", "-b:a", "192k", "-t", str(N / fps), "-movflags", "+faststart"])
         else:
-            command = [
-                ffmpeg_exe,
-                "-y",  # Overwrite output file if it exists
-                "-f",
-                "rawvideo",
-                "-s",
-                f"{int(width)}x{int(height)}",
-                "-pix_fmt",
-                "bgr24",
-                "-r",
-                f"{fps}",
-                "-loglevel",
-                "error",
-                "-threads",
-                "4",
-                "-i",
-                "-",  # Input from pipe
-                "-vcodec",
-                "libx264",
-                "-pix_fmt",
-                out_pix,
-                "-an",  # No audio
-                output_path,
-            ]
-
-        # Run FFmpeg (stderr to DEVNULL: avoids pipe buffer deadlock; no need to capture for errors)
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-
-        if process.stdin is None:
-            raise BrokenPipeError("No stdin buffer received.")
-
-        # Write frames to FFmpeg
-        for frame in frames:
-            # Pad frame if needed
-            if frame.shape[0] < height or frame.shape[1] < width:
-                padded = np.zeros((height, width, 3), dtype=np.uint8)
-                padded[: frame.shape[0], : frame.shape[1]] = frame
-                frame = padded
-            process.stdin.write(frame.tobytes())
-
-        process.stdin.close()
-        process.wait()
-
-        if process.returncode != 0:
-            raise RuntimeError("FFmpeg failed.")
+            command.append("-an")
+        command.append(output_path)
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            with process.stdin as pipe:
+                for frame in frames:
+                    pipe.write(memoryview(frame))
+        if process.returncode:
+            raise RuntimeError(f"FFmpeg exited with status {process.returncode}")
 
     else:
         raise ValueError(f"Unknown save method: {method}")
