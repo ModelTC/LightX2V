@@ -191,15 +191,16 @@ class WanAnimate2TransformerInfer(WanOffloadTransformerInfer):
         reference_k = self.reference_kv_cache.k_cache(self.block_idx)
         reference_v = self.reference_kv_cache.v_cache(self.block_idx)
 
-        layout = animate2_token_layout(args["origin_len"], args["origin_area"])
+        reference_frame_tokens = reference_grid[1] * reference_grid[2]
+        layout = animate2_token_layout(args["origin_len"], args["origin_area"], reference_frame_tokens)
         q_total, reference_total, frame_capacity = layout.padded_query_tokens, layout.padded_reference_tokens, layout.frame_tokens
         q_padding = q[int(pre_infer_out.valid_token_len) :].clone()
         q_packed = self._pack_stream(q, grid, frame_capacity, q_total)
         k_packed = self._pack_stream(k, grid, frame_capacity, q_total + reference_total)
         v_packed = self._pack_stream(v, grid, frame_capacity, q_total + reference_total)
 
-        reference_k_packed = self._pack_stream(reference_k, reference_grid, frame_capacity, reference_total)
-        reference_v_packed = self._pack_stream(reference_v, reference_grid, frame_capacity, reference_total)
+        reference_k_packed = self._pack_stream(reference_k, reference_grid, reference_frame_tokens, reference_total)
+        reference_v_packed = self._pack_stream(reference_v, reference_grid, reference_frame_tokens, reference_total)
         k_packed[q_total:] = reference_k_packed
         v_packed[q_total:] = reference_v_packed
 
@@ -209,6 +210,7 @@ class WanAnimate2TransformerInfer(WanOffloadTransformerInfer):
             v_packed,
             origin_len=args["origin_len"],
             origin_area=args["origin_area"],
+            reference_frame_tokens=reference_frame_tokens,
             log_scale=self.log_scale,
         )
         output = self._unpack_stream(output, grid, frame_capacity)
