@@ -20,6 +20,7 @@ from lightx2v.common.offload.shared_pinned_arena import SharedWeightManifest
 from lightx2v.common.offload.shared_weight_coordinator import SharedArenaAllocation, materialize_shared_weight_arena, validate_shared_weight_config
 from lightx2v.common.offload.shared_weight_map import SharedWeightViewMap
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
+from lightx2v.utils.quantized_checkpoint import keep_fp32_weight_scale, load_nvfp4_calibration, quantized_checkpoint_dtype
 
 _BLOCK_FILE_RE = re.compile(r"^block_(\d+)\.safetensors$")
 _BLOCK_KEY_RE = re.compile(r"^blocks\.(\d+)\.")
@@ -60,6 +61,88 @@ def _target_dtype(name: str, source_dtype: torch.dtype, infer_dtype: torch.dtype
     if source_dtype in (torch.float16, torch.bfloat16, torch.float32):
         return infer_dtype, source_dtype != infer_dtype
     return source_dtype, False
+
+
+WAN_SENSITIVE_LAYERS = frozenset(
+    {
+        "norm",
+        "embedding",
+        "modulation",
+        "time",
+        "img_emb.proj.0",
+        "img_emb.proj.4",
+        "before_proj",  # vace
+        "after_proj",  # vace
+    }
+)
+
+_QUANT_SCALE_FP32_SCHEMES = frozenset(
+    {
+        "fp8-vllm",
+        "int8-vllm",
+        "int8-metal",
+        "fp8-q8f",
+        "int8-q8f",
+        "int8-triton",
+        "int8-convrot",
+        "fp8-sgl",
+        "fp8-f16-accum",
+        "fp8-f32-accum",
+        "int8-sgl",
+        "fp8-torchao",
+        "int8-torchao",
+        "fp8-pertensor",
+        "int8-rocm",
+        "fp8-musa",
+    }
+)
+_QUANT_BIAS_FP32_SCHEMES = frozenset({"fp8-q8f", "int8-q8f", "fp8-triton", "int8-triton"})
+_FLOAT_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float32})
+
+
+def _dtype_tag(dtype: torch.dtype) -> str:
+    return {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}[dtype]
+
+
+def wan_dit_store_layout(config):
+    """Return ``(WeightLayout | None, entry_dtype)`` matching WanModel loading."""
+    from lightx2v.common.offload.cpu_weight_store import WeightLayout, block_contiguous_manifest
+
+    infer_dtype = GET_DTYPE()
+    sensitive_dtype = GET_SENSITIVE_DTYPE()
+    contiguous = bool(config.get("cpu_offload_block_contiguous", False))
+    quantized = bool(config.get("dit_quantized", False))
+    scheme = config.get("dit_quant_scheme", "Default") if quantized else "Default"
+
+    if not quantized and infer_dtype == sensitive_dtype and not contiguous:
+        return None, infer_dtype
+
+    def loaded_dtype(key, source_dtype):
+        return quantized_checkpoint_dtype(key, source_dtype, infer_dtype, sensitive_dtype, WAN_SENSITIVE_LAYERS, keep_fp32_scale=keep_fp32_weight_scale(key, scheme))
+
+    def storage_dtype(key, dtype):
+        if dtype not in _FLOAT_DTYPES:
+            return dtype
+        if quantized:
+            # The ordinary loader rounds first, then MM operators widen their CPU buffers.
+            if key.endswith(".weight_scale") and scheme in _QUANT_SCALE_FP32_SCHEMES:
+                return torch.float32
+            if key.endswith(".bias") and key.startswith("blocks.") and not any(s in key for s in WAN_SENSITIVE_LAYERS) and scheme in _QUANT_BIAS_FP32_SCHEMES:
+                return torch.float32
+            return dtype
+        return sensitive_dtype if any(s in key for s in WAN_SENSITIVE_LAYERS) else infer_dtype
+
+    def manifest(metadata, signature):
+        resolved = {key: torch.empty(tensor.shape, dtype=storage_dtype(key, tensor.dtype), device="meta") for key, tensor in metadata.items()}
+        if contiguous:
+            return block_contiguous_manifest(resolved, signature, block_prefix="blocks.")
+        return SharedWeightManifest.from_tensors(resolved, weight_signature=signature, alignment=4096)
+
+    mode = "contiguous" if contiguous else "native"
+    version = 2 if quantized else 1
+    name = f"wan-dit-{scheme}-{_dtype_tag(infer_dtype)}-{_dtype_tag(sensitive_dtype)}-{mode}-v{version}"
+    sidecar = ("calib.pt", load_nvfp4_calibration) if scheme == "nvfp4" else None
+    return WeightLayout(name, manifest, loaded_dtype=loaded_dtype if quantized else None, sidecar=sidecar), None
 
 
 class WanFp8VllmSharedBlockAdapter:

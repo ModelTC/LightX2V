@@ -4,7 +4,8 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from lightx2v.common.offload.block_layout import BlockBuffer, BlockLayout, BlockLoadContext
+from lightx2v.common.offload.block_layout import ALIGNMENT_BYTES, BlockBuffer, BlockLayout, BlockLoadContext, TensorSpec
+from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap, is_store_tensor
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.offload import get_block_offload_backend
@@ -80,8 +81,76 @@ def _describe(leaf, metadata, path):
     raise ValueError(f"Missing storage contract: {path} ({type(leaf).__name__})")
 
 
+def _shared_block_storage(entries, sources):
+    """Adopt a pre-packed shared arena slice when all block tensors live contiguously."""
+    if not isinstance(sources, PinnedWeightViewMap):
+        return None
+    arenas = getattr(getattr(sources, "owner", None), "arenas", None)
+    if not arenas:
+        return None
+    arena_by_shmid = {arena.shmid: arena for arena in arenas}
+
+    placed = []
+    block_arena = None
+    for key, name, shape, dtype, transpose in entries:
+        tensor = sources[name]
+        if not is_store_tensor(tensor) or not tensor.is_pinned() or not tensor.is_contiguous():
+            raise ValueError(f"Contiguous cpu_weight_store requires pinned contiguous tensor: {name}")
+        shmid = tensor.untyped_storage()._lightx2v_weight_store_shmid
+        arena = arena_by_shmid.get(shmid)
+        if arena is None:
+            raise ValueError(f"Contiguous cpu_weight_store arena not found for tensor: {name}")
+        if block_arena is None:
+            block_arena = arena
+        elif block_arena is not arena:
+            raise ValueError(f"Contiguous cpu_weight_store block spans multiple arenas at {name}; preload with cpu_offload_block_contiguous=true")
+        if tensor.dtype != dtype or tuple(tensor.shape) != tuple(shape):
+            raise ValueError(f"Contiguous cpu_weight_store tensor mismatch for {name}: got {tuple(tensor.shape)} {tensor.dtype}, expected {tuple(shape)} {dtype}")
+        arena_offset = tensor.data_ptr() - arena.address
+        placed.append((arena_offset, key, name, tuple(shape), dtype, transpose))
+
+    if not placed:
+        raise ValueError("A contiguous block must contain weights")
+    placed.sort(key=lambda item: item[0])
+    block_base = placed[0][0]
+    if block_base < 0 or block_base % ALIGNMENT_BYTES:
+        raise ValueError(f"Contiguous cpu_weight_store block base offset {block_base} is not {ALIGNMENT_BYTES}-byte aligned")
+
+    specs = []
+    prev_end = 0
+    for arena_offset, key, name, shape, dtype, transpose in placed:
+        rel_offset = arena_offset - block_base
+        if rel_offset < prev_end or rel_offset % ALIGNMENT_BYTES:
+            raise ValueError(f"Contiguous cpu_weight_store tensor {name} has invalid relative offset {rel_offset}")
+        spec = TensorSpec(key, name, shape, dtype, transpose, rel_offset)
+        specs.append(spec)
+        prev_end = rel_offset + spec.nbytes
+
+    if block_base + prev_end > block_arena.raw.numel():
+        raise ValueError("Contiguous cpu_weight_store block exceeds its arena")
+    layout = BlockLayout(tuple(specs), prev_end)
+    return layout, block_arena.raw.narrow(0, block_base, prev_end)
+
+
+def _match_slot_layout(entries, target_layout):
+    by_key = {}
+    for key, name, shape, dtype, transpose in entries:
+        if key in by_key:
+            raise ValueError(f"Duplicate device slot entry: {name}")
+        by_key[key] = (name, tuple(torch.Size(shape)), dtype, transpose)
+    if by_key.keys() != {spec.key for spec in target_layout.tensors}:
+        raise ValueError("Device slot operators do not match shared CPU block layout")
+    specs = []
+    for spec in target_layout.tensors:
+        name, shape, dtype, transpose = by_key[spec.key]
+        if (shape, dtype, transpose) != (spec.shape, spec.dtype, spec.transpose):
+            raise ValueError(f"Device slot tensor mismatch for {name}: {(shape, dtype, transpose)} != {(spec.shape, spec.dtype, spec.transpose)}")
+        specs.append(TensorSpec(spec.key, name, shape, dtype, transpose, spec.offset))
+    return BlockLayout(tuple(specs), target_layout.nbytes)
+
+
 class BlockLoadPlan:
-    def __init__(self, block, metadata, source_names, prefix=None, device_buffer=False):
+    def __init__(self, block, metadata, source_names, prefix=None, device_buffer=False, sources=None, layout=None):
         self.operators = dict(block.named_weight_leaves())
         self.auxiliary = {}
         entries = []
@@ -93,7 +162,13 @@ class BlockLoadPlan:
                 entries.append(((path, spec.attr), spec.name, spec.shape, spec.dtype, spec.transpose))
             for attr, name in description.auxiliary:
                 self.auxiliary[path, attr] = name
-        self.layout = BlockLayout.build(entries)
+        self._shared_storage = None
+        if not device_buffer and sources is not None and (shared := _shared_block_storage(entries, sources)) is not None:
+            self.layout, self._shared_storage = shared
+        elif device_buffer and layout is not None:
+            self.layout = _match_slot_layout(entries, layout)
+        else:
+            self.layout = BlockLayout.build(entries)
         names = {spec.name for spec in self.layout.tensors}
         if prefix is not None:
             scoped = {name for name in source_names if name.startswith(prefix)}
@@ -103,8 +178,12 @@ class BlockLoadPlan:
         self.device_buffer = device_buffer
 
     def load(self, block, sources):
-        backend = get_block_offload_backend()
-        buffer = BlockBuffer.allocate(self.layout, self.device, backend=backend)
+        if self._shared_storage is not None:
+            buffer = BlockBuffer(self.layout, self._shared_storage)
+            self._shared_storage = None
+        else:
+            backend = get_block_offload_backend()
+            buffer = BlockBuffer.allocate(self.layout, self.device, backend=backend)
         context = BlockLoadContext(sources, buffer)
         for leaf in self.operators.values():
             if hasattr(leaf, "bind_storage"):
@@ -129,6 +208,7 @@ class BlockLoadPlan:
             raise ValueError(f"Undeclared contiguous block state: {sorted(extra)}")
         block.block_buffer = buffer
         block.block_auxiliary = {(path, attr): getattr(self.operators[path], attr) for path, attr in self.auxiliary}
+        block._block_load_plan = None
 
 
 def prepare_contiguous_group(group, sources, metadata=None):
@@ -142,16 +222,16 @@ def prepare_contiguous_group(group, sources, metadata=None):
         metadata = {name: replace(metadata[name], loaded_dtype=tensor.dtype) for name, tensor in sources.items()}
     plans, owned = [], set()
     for block, prefix in zip(group.blocks, group.checkpoint_prefixes):
-        plan = BlockLoadPlan(block, metadata, sources.keys(), prefix)
+        plan = BlockLoadPlan(block, metadata, sources.keys(), prefix, sources=sources)
         names = {spec.name for spec in plan.layout.tensors}
         if names & owned:
             raise ValueError(f"Overlapping offload block ownership: {sorted(names & owned)}")
         owned.update(names)
         plans.append((block, plan))
+    cpu_layout = plans[0][1].layout
     for slot in group.device_slots:
-        plans.append((slot, BlockLoadPlan(slot, metadata, sources.keys(), device_buffer=True)))
-    layout = plans[0][1].layout
-    if any(plan.layout != layout for _, plan in plans):
+        plans.append((slot, BlockLoadPlan(slot, metadata, sources.keys(), device_buffer=True, layout=cpu_layout)))
+    if any(plan.layout != cpu_layout for _, plan in plans):
         raise ValueError("CPU blocks and device slots must have matching layouts within an offload group")
     for name in owned:
         if sources[name].device.type != "cpu":

@@ -906,7 +906,7 @@ class T5EncoderModel:
                 from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
                 from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
 
-                checkpoint = attach_checkpoint(cpu_weight_store, self.checkpoint_path, dtype, register_cuda=cpu_offload)
+                checkpoint = attach_checkpoint(cpu_weight_store, self.checkpoint_path, None if t5_quantized else dtype, register_cuda=cpu_offload)
                 weights_dict = checkpoint.tensors
             else:
                 weights_dict = load_weights(self.checkpoint_path, cpu_offload=cpu_offload, load_from_rank0=load_from_rank0)

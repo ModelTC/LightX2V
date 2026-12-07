@@ -32,7 +32,7 @@ DTYPE=BF16 SENSITIVE_LAYER_DTYPE=None python -m lightx2v.infer \
   --prompt "A cat walking in a garden" --seed 42 --save_result_path /tmp/wan21.mp4
 ```
 
-- 这是 2 步、5 帧的验证配置，不是出片质量推荐。首版接入 Linux/CUDA、单卡、原始非量化 Wan2.1 T2V block offload；不与作业内 `shared_cpu_weights`、LoRA、量化、lazy load 或 TP/SP 混用。
+- 默认配置在单卡上运行 2 步、5 帧。要让八卡共同运行一个 SP4 × CFG2 的 Wan 任务，preload 和推理使用同一份 store 配置，将 `parallel` 设为 `{"seq_p_size": 4, "seq_p_attn_type": "ulysses", "cfg_p_size": 2}`，开启 `enable_cfg`，并将引导系数设为大于 1。用 `torchrun --standalone --nproc_per_node=8 -m lightx2v.infer` 启动上面的推理命令。每个 rank 挂接本机的权重服务。多卡并行时保持 `cpu_offload_block_contiguous` 关闭。
 - 服务只占主机内存。每个文件对应一个 SysV 段。DiT、T5 和 VAE 的 CPU 权重直接引用共享张量，上卡计算结束后重新绑定原来的 CPU 视图。preload 和推理使用相同的 `USE_CHANNELS_LAST_3D` 设置，以匹配 VAE 的权重布局。配置、tokenizer、检查文件身份的 `stat` 及每次推理所需的 H2D 仍然存在。1.3B 示例的常驻权重约为 13.46 GiB，预加载时还需要源 checkpoint 的临时内存。
 - 只向同一用户、同一 IPC 和网络命名空间内的 worker 发布描述信息，不通过 socket 传张量。使用本地不可变 checkpoint；路径、inode、大小、修改时间或加载 dtype 不匹配会报错，不会回退读盘。更换 checkpoint 时先停旧服务再预加载。底层 `python -m lightx2v.common.offload.cpu_weight_store` 命令可用 `--numa-node N` 指定主机内存放置位置。
 - 每次启动的 `Attached` 日志应显示新 PID、相同的 `shmid`。可在推理命令前加 `strace -f -e trace=open,openat,openat2` 核对不再打开上述权重。停止服务后新 worker 不再能挂接；所有进程都退出后内核自动回收共享段。

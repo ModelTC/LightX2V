@@ -133,4 +133,6 @@ python -m lightx2v.infer --model_cls minimax_h3 --model-variant fl2av --task t2a
   --prompt "A fox walks through a snowy forest." --save_result_path /tmp/h3.mp4
 ```
 
+要运行八卡 Ulysses 序列并行，在 store 配置中添加 `"parallel": {"seq_p_size": 8, "seq_p_attn_type": "ulysses"}`，用 `torchrun --standalone --nproc_per_node=8 -m lightx2v.infer` 启动并沿用上面的推理参数。本机只需启动一个 preload 进程供八个 rank 挂接，保持 `text_encoder_tensor_parallel` 关闭。多卡并行时保持 `cpu_offload_block_contiguous` 关闭。
+
 重复推理命令可复用同一份权重。结束或切换变体时，在终端 A 按 Ctrl-C，再启动另一份 preload。

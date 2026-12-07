@@ -133,4 +133,6 @@ python -m lightx2v.infer --model_cls minimax_h3 --model-variant fl2av --task t2a
   --prompt "A fox walks through a snowy forest." --save_result_path /tmp/h3.mp4
 ```
 
+For an eight-GPU Ulysses job, add `"parallel": {"seq_p_size": 8, "seq_p_attn_type": "ulysses"}` to the store config and run the same inference arguments with `torchrun --standalone --nproc_per_node=8 -m lightx2v.infer`. Start one preload process on the host for all eight ranks. Keep `text_encoder_tensor_parallel` disabled. Leave `cpu_offload_block_contiguous` disabled for multi-rank inference.
+
 Repeat the inference command to reuse the weights. Press Ctrl-C in terminal A when finished or before switching variants with the same store name.

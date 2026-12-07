@@ -363,8 +363,8 @@ def build_tensor_aware_registration_regions(
             raise ValueError(f"tensor {spec.name!r} exceeds registration size {nbytes}")
         if spec.nbytes:
             if spec.register_with_previous:
-                if not ranges or ranges[-1][1] != spec.offset:
-                    raise ValueError(f"Fused registration requires adjacent storage for {spec.name}")
+                if not ranges or ranges[-1][1] > spec.offset:
+                    raise ValueError(f"Fused registration requires ordered storage for {spec.name}")
                 ranges[-1] = (ranges[-1][0], end)
             else:
                 ranges.append((spec.offset, end))
