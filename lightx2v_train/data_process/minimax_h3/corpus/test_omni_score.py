@@ -140,6 +140,31 @@ class OmniScoreTests(unittest.TestCase):
             self.assertNotEqual(json.loads(sidecar.read_text())["fingerprint"],
                                 scoring.fingerprint(self.record, self.args.omni_model))
 
+    def test_first_clip_is_scored_before_next_clip_is_hashed(self):
+        self.args.omni_concurrency = 1
+        second_dir = self.root / "second"
+        second_dir.mkdir()
+        second_video = second_dir / "video.mp4"
+        second_video.write_bytes(b"another clip")
+        second = dict(self.record, sample_id="second", teacher_video=str(second_video),
+                      prompt_path=str(second_dir / "prompt_t2av.txt"))
+        errors = []
+        digest = scoring.file_digest
+
+        def check_order(path):
+            if Path(path) == second_video:
+                self.assertTrue((self.root / "score_t2av.json").is_file())
+            return digest(path)
+
+        with patch.object(scoring, "file_digest", side_effect=check_order), patch.object(
+            scoring, "serve_omni", return_value=nullcontext(["test"])
+        ), patch.object(scoring, "judge", return_value=self.result), patch.object(
+            evidence, "observe_blind", return_value={}
+        ), patch.dict("sys.modules", {"cv2": Mock()}):
+            scoring.score_records([self.record, second], self.args, errors)
+        self.assertFalse(errors)
+        self.assertIsNotNone(second["quality"])
+
     def test_visual_observation_deduplicated_across_simultaneous_tasks(self):
         blind_cache = evidence.BlindEvidenceCache("model")
         t2av = self.record

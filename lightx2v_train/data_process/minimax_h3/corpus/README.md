@@ -119,6 +119,18 @@ Set `OMNI_MODEL=/path/to/Omni` to use an existing checkpoint for stages 2 and 4,
 
 ### Use the scored manifest
 
+Run the score analysis once on a CPU machine with the shared corpus mounted. From the repository root:
+
+```bash
+ANALYZE=lightx2v_train/data_process/minimax_h3/analyze_corpus_scores.py
+python3 "$ANALYZE" --root "$CORPUS_ROOT" --report "$CORPUS_ROOT/score_distribution.json"
+# Example cutoffs for a training manifest. Omit --output to preview the retained counts.
+python3 "$ANALYZE" --root "$CORPUS_ROOT" --min-score 8 --min-temporal 7 --min-audio 7 \
+  --output "$CORPUS_ROOT/train_selected.json"
+```
+
+The report covers every split and includes exact score frequencies, nearest-rank percentiles, and summaries by task, source dataset and split. Selection defaults to scored training rows. Use `--tasks t2av i2av` to select FL2AV tasks, or `--min-conditioning` to require a minimum conditioning score on image-conditioned rows. The output preserves the original rows and media paths. The terminal reports both retained task rows and distinct video assets.
+
 `dataset.json` is a JSON array. Each record includes its unique sample ID, source, task, split, source frame range, output dimensions, frame rate and count, original and enhanced prompts, absolute media paths, conditioning inputs and provenance. Stage 4 reads the final prompt from each record's `training_prompt`. Keep edits intended for scoring in that field.
 
 To write a filtered JSONL without modifying the full manifest, choose a minimum score for your experiment. For example:
