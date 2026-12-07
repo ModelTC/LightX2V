@@ -2,11 +2,13 @@
 
 from pathlib import Path
 
+import numpy as np
 import torch
 from loguru import logger
+from safetensors import safe_open
 
 from lightx2v.models.input_encoders.hf.hubert.model import HubertAudioEncoder, load_audio
-from lightx2v.models.input_encoders.hf.tbdub.video import continuation_frames, match_reference_colors, read_video, video_tensor
+from lightx2v.models.input_encoders.hf.tbdub.video import continuation_frames, match_reference_colors, match_reference_colors_gpu, read_video, video_tensor
 from lightx2v.models.networks.wan.tbdub_model import TBDubModel
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.models.runners.wan.wan_runner import Wan22DenseRunner
@@ -15,7 +17,7 @@ from lightx2v.models.video_encoders.hf.wan.tbdub_vae import TBDubVAE
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_video
+from lightx2v.utils.utils import is_main_process, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -31,7 +33,7 @@ class TBDubRunner(Wan22DenseRunner):
     fps = 25
 
     def __init__(self, config):
-        if config.get("color_correction", True):
+        if config.get("color_correction", True) and not config.get("tbdub_gpu_color", False):
             try:
                 import skimage.color  # noqa: F401
             except ImportError as error:
@@ -42,7 +44,7 @@ class TBDubRunner(Wan22DenseRunner):
             raise ValueError("TBDub's audio/video conditioning requires fps=25")
         if GET_DTYPE() != torch.bfloat16 or GET_SENSITIVE_DTYPE() != torch.bfloat16:
             raise ValueError("TBDub student requires DTYPE=BF16 and SENSITIVE_LAYER_DTYPE=BF16 (or None)")
-        for option in ("lazy_load", "unload_modules", "disagg_mode", "use_tae", "use_stream_vae", "use_tiling_vae", "warmup"):
+        for option in ("lazy_load", "unload_modules", "disagg_mode", "use_tae", "use_stream_vae", "use_tiling_vae"):
             if config.get(option):
                 raise NotImplementedError(f"TBDub does not support {option}; use native resident/model/block offload")
         if config.get("lora_configs"):
@@ -57,9 +59,14 @@ class TBDubRunner(Wan22DenseRunner):
         return TBDubModel(self.config["model_path"], self.config, self.init_device)
 
     def load_text_encoder(self):
-        self.prompt_embedding = torch.load(self.config["prompt_embedding_path"], map_location="cpu", weights_only=True)
+        path = Path(self.config["prompt_embedding_path"])
+        if path.suffix == ".safetensors":
+            with safe_open(path, framework="pt") as weights:
+                self.prompt_embedding = weights.get_tensor("null_prompt_embedding")
+        else:
+            self.prompt_embedding = torch.load(path, map_location="cpu", weights_only=True)
         if not isinstance(self.prompt_embedding, torch.Tensor) or self.prompt_embedding.shape not in ((512, 4096), (1, 512, 4096)):
-            raise ValueError("TBDub null_prompt_emb.pt must contain a [512,4096] or [1,512,4096] tensor")
+            raise ValueError("TBDub requires a [512,4096] or [1,512,4096] null prompt tensor")
         return None
 
     def load_image_encoder(self):
@@ -76,6 +83,7 @@ class TBDubRunner(Wan22DenseRunner):
             device=AI_DEVICE,
             cpu_offload=self.config.get("audio_encoder_cpu_offload", self.config.get("cpu_offload", False)),
             num_frames=self.clip_frames,
+            fp8=self.config.get("hubert_fp8", False),
         )
 
     def prepare_request(self, request_data):
@@ -93,6 +101,47 @@ class TBDubRunner(Wan22DenseRunner):
         if not inputs.return_result_tensor and not inputs.save_result_path:
             raise ValueError("TBDub requires save_result_path or return_result_tensor=true")
         return inputs
+
+    def _run_window(self, index, pixels, features, context, motion):
+        ref_latents = self.get_vae_encoder_output(pixels).to(GET_DTYPE())
+        if motion is None:
+            # The causal encoder emits the same two latents for the five-frame prefix.
+            motion = ref_latents[:, : self.motion_latent_frames]
+        offset = index * self.stride_frames - self.motion_frames
+        self.inputs = {
+            "ref_latents": ref_latents,
+            "motion_latents": motion,
+            "audio_feats": self.audio_encoder.crop_overlap_audio_window(features, offset).to(device=AI_DEVICE, dtype=GET_DTYPE()),
+            "text_encoder_output": {"context": context},
+        }
+        self.scheduler.prepare_loop(ref_latents, self.input_info.seed + index, motion)
+        return self.run_segment(index)
+
+    @torch.no_grad()
+    def run_warmup(self):
+        logger.info("Warming up TBDub at 512x512, one 77-frame conditioning window")
+        self.input_info = self.create_input_info({"task": "v2v", "size": [512, 512], "seed": 42})
+        self.video_segment_num = 1
+        try:
+            waveform = np.zeros(self.stride_frames * 16000 // self.fps, dtype=np.float32)
+            features = self.audio_encoder.audio2feat(waveform, pad_end=True)
+            pixels = torch.zeros((3, self.clip_frames, 512, 512), device=AI_DEVICE, dtype=GET_DTYPE())
+            context = self.prompt_embedding.to(device=AI_DEVICE, dtype=GET_DTYPE())
+            latents = self._run_window(0, pixels, features, context, motion=None)
+            if is_main_process():
+                self.vae_decoder.decode(latents)
+            del pixels, features, context, latents
+            if is_main_process() and self.config.get("color_correction", True) and self.config.get("tbdub_gpu_color", False):
+                colors = torch.zeros((8, 512, 512, 3), device=AI_DEVICE, dtype=torch.uint8)
+                # Inductor specializes singleton batches separately from larger batches.
+                match_reference_colors_gpu(colors, colors.clone())
+                match_reference_colors_gpu(colors[:1], colors[:1].clone())
+        except BaseException as error:
+            self._cleanup_failed_request(error)
+            raise
+        finally:
+            self.end_run()
+        self._maybe_freeze_gc()
 
     @torch.no_grad()
     def run_pipeline(self, input_info):
@@ -112,37 +161,40 @@ class TBDubRunner(Wan22DenseRunner):
             context = self.prompt_embedding.to(device=AI_DEVICE, dtype=GET_DTYPE())
             motion = None
             segments = []
+            deliver_video = is_main_process() or input_info.return_result_tensor
             for index in range(self.video_segment_num):
                 self.check_stop()
                 logger.info("TBDub window {}/{}", index + 1, self.video_segment_num)
                 start = index * self.stride_frames
                 pixels = video_tensor(reference[start : start + self.clip_frames], AI_DEVICE, GET_DTYPE())
-                ref_latents = self.get_vae_encoder_output(pixels).to(GET_DTYPE())
-                if motion is None:
-                    motion = self.get_vae_encoder_output(pixels[:, : self.motion_frames]).to(GET_DTYPE())
-                self.inputs = {
-                    "ref_latents": ref_latents,
-                    "motion_latents": motion,
-                    "audio_feats": self.audio_encoder.crop_overlap_audio_window(features, start - self.motion_frames).to(device=AI_DEVICE, dtype=GET_DTYPE()),
-                    "text_encoder_output": {"context": context},
-                }
-                self.scheduler.prepare_loop(ref_latents, input_info.seed + index, motion)
-                latents = self.run_segment(index)
+                latents = self._run_window(index, pixels, features, context, motion)
                 motion = latents[:, -self.motion_latent_frames :].clone()
-                segments.append(latents[:, self.motion_latent_frames if index else 0 :].cpu())
+                if deliver_video:
+                    segment = latents[:, self.motion_latent_frames if index else 0 :]
+                    segments.append(segment.cpu() if self.video_segment_num > 1 else segment)
+            if not deliver_video:
+                return {"video": None, "audio": None}
             # Decode the stitched latent stream once. Independent per-window
             # VAE calls discard temporal history and introduce boundary flicker.
-            joined = torch.cat(segments, dim=1).to(device=AI_DEVICE, dtype=GET_DTYPE())
-            decoded = self.vae_decoder.decode(joined)[0, :, self.motion_frames : self.motion_frames + frame_count]
-            frames = ((decoded.to(GET_DTYPE()).permute(1, 2, 3, 0) + 1) * 127.5).clamp(0, 255).byte().cpu().numpy()
+            joined = torch.cat(segments, dim=1).to(device=AI_DEVICE, dtype=GET_DTYPE()) if self.video_segment_num > 1 else segments[0]
+            # The first latent decodes to one frame, and each subsequent latent
+            # adds four. A short final window only needs its causal prefix.
+            latent_count = 1 + (self.motion_frames + frame_count - 1 + 3) // 4
+            decoded = self.vae_decoder.decode(joined[:, :latent_count])[0, :, self.motion_frames : self.motion_frames + frame_count]
+            frames = ((decoded.to(GET_DTYPE()).permute(1, 2, 3, 0) + 1) * 127.5).clamp(0, 255).byte()
             if self.config.get("color_correction", True):
-                frames = match_reference_colors(frames, output_reference[:frame_count])
-            images = torch.from_numpy(frames).float().div_(255)
+                if self.config.get("tbdub_gpu_color", False):
+                    chunks = []
+                    for start in range(0, frame_count, 8):
+                        batch = frames[start : start + 8].contiguous().to(AI_DEVICE)
+                        reference_batch = torch.from_numpy(output_reference[start : start + len(batch)]).to(AI_DEVICE)
+                        chunks.append(match_reference_colors_gpu(batch, reference_batch).cpu())
+                    frames = torch.cat(chunks)
+                else:
+                    frames = torch.from_numpy(match_reference_colors(frames.cpu().numpy(), output_reference[:frame_count]))
             if is_main_process() and input_info.save_result_path:
-                save_to_video(images, input_info.save_result_path, fps=self.fps, method="ffmpeg", lossless=self.config.get("save_lossless", False))
-                if mux_audio_from_video(input_info.audio_path, input_info.save_result_path, prefer_copy=False) is None:
-                    raise RuntimeError("TBDub generated video, but muxing its driving audio failed")
-            return {"video": images if input_info.return_result_tensor else None, "audio": None}
+                save_to_video(frames, input_info.save_result_path, fps=self.fps, method="ffmpeg", lossless=self.config.get("save_lossless", False), audio_path=input_info.audio_path)
+            return {"video": frames.cpu().float().div_(255) if input_info.return_result_tensor else None, "audio": None}
         except BaseException as error:
             self._cleanup_failed_request(error)
             raise

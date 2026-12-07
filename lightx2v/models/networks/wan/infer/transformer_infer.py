@@ -288,6 +288,11 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             q = phase.self_attn_norm_q.apply(self._mxfp8_apply_quantized(phase.self_attn_q, norm1_quant, norm1_scale)).view(s, n, d)
             k = phase.self_attn_norm_k.apply(self._mxfp8_apply_quantized(phase.self_attn_k, norm1_quant, norm1_scale)).view(s, n, d)
             v = self._mxfp8_apply_quantized(phase.self_attn_v, norm1_quant, norm1_scale).view(s, n, d)
+        elif (qkv := getattr(phase, "self_attn_projection_group", None)) is not None:
+            q, k, v = qkv.apply(norm1_out)
+            q = phase.self_attn_norm_q.apply(q).view(s, n, d)
+            k = phase.self_attn_norm_k.apply(k).view(s, n, d)
+            v = v.view(s, n, d)
         else:
             q = phase.self_attn_norm_q.apply(phase.self_attn_q.apply(norm1_out)).view(s, n, d)
             k = phase.self_attn_norm_k.apply(phase.self_attn_k.apply(norm1_out)).view(s, n, d)
@@ -312,6 +317,9 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         }
 
         if self.seq_parallel:
+            if self.seq_p_prepost_backend == "triton":
+                # A fused QKV GEMM returns column slices with a packed row stride.
+                q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
             attn_out, aux_attn_out = phase.self_attn_1_parallel.apply(
                 q=q,
                 k=k,
@@ -348,10 +356,11 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         return y
 
     def infer_cross_attn(self, phase, x, context, y_out, gate_msa):
-        if self.sensitive_layer_dtype != self.infer_dtype:
-            x = x.to(self.sensitive_layer_dtype) + y_out.to(self.sensitive_layer_dtype) * gate_msa.squeeze()
-        else:
-            x.add_(y_out * gate_msa.squeeze())
+        if y_out is not None:
+            if self.sensitive_layer_dtype != self.infer_dtype:
+                x = x.to(self.sensitive_layer_dtype) + y_out.to(self.sensitive_layer_dtype) * gate_msa.squeeze()
+            else:
+                x.add_(y_out * gate_msa.squeeze())
 
         norm3_out = phase.norm3.apply(x)
         if self.has_image_context:
@@ -367,8 +376,9 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
 
         n, d = self.num_heads, self.head_dim
         q = phase.cross_attn_norm_q.apply(phase.cross_attn_q.apply(norm3_out)).view(-1, n, d)
-        k = phase.cross_attn_norm_k.apply(phase.cross_attn_k.apply(context)).view(-1, n, d)
-        v = phase.cross_attn_v.apply(context).view(-1, n, d)
+        kv = getattr(phase, "text_kv", None)
+        k, v = kv.apply(context) if kv is not None else (phase.cross_attn_k.apply(context), phase.cross_attn_v.apply(context))
+        k, v = phase.cross_attn_norm_k.apply(k).view(-1, n, d), v.view(-1, n, d)
 
         attn_out = phase.cross_attn_1.apply(
             q=q,
@@ -407,7 +417,8 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         return x, attn_out
 
     def infer_ffn(self, phase, x, attn_out, c_shift_msa, c_scale_msa, c_gate_msa=None):
-        x.add_(attn_out)
+        if attn_out is not None:
+            x.add_(attn_out)
 
         if self.clean_cuda_cache:
             del attn_out
@@ -451,6 +462,8 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         if self.clean_cuda_cache:
             del norm2_out, x
             torch_device_module.empty_cache()
+        if (ffn := getattr(phase, "ffn_gelu", None)) is not None:
+            return ffn.apply(y)
         y = torch.nn.functional.gelu(y, approximate="tanh")
         if self.clean_cuda_cache:
             torch_device_module.empty_cache()
