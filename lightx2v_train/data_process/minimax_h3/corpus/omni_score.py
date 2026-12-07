@@ -165,10 +165,14 @@ def judge(record, endpoint, blind=None):
     return {**checked_dimensions(seen, names), **checked_dimensions(heard, ["audio"])}
 
 
-def quality(dimensions, model, digest):
+def weighted_score(dimensions):
     weight = sum(WEIGHTS[k] for k in dimensions)
     score = sum(WEIGHTS[k] * dim["score"] for k, dim in dimensions.items()) / weight
-    return {"score": round(score, 1), "dimensions": dimensions,
+    return round(score, 1)
+
+
+def quality(dimensions, model, digest):
+    return {"score": weighted_score(dimensions), "dimensions": dimensions,
             "reasons": [f"{k}: {d['evidence']}" for k, d in dimensions.items() if d["score"] < 10],
             "evaluator": str(model), "rubric_version": RUBRIC_VERSION, "fingerprint": digest}
 
@@ -181,7 +185,24 @@ def _score_error(record, exc, errors):
     print(json.dumps(entry, ensure_ascii=False), flush=True)
 
 
+def _matches_score(saved, task, model, digest):
+    if not isinstance(saved, dict) or saved.get("fingerprint") != digest:
+        return False
+    if saved.get("evaluator") != str(model) or saved.get("rubric_version") != RUBRIC_VERSION:
+        return False
+    if type(saved.get("score")) not in (int, float):
+        return False
+    names = ("visual", "temporal", "audio") if task == "t2av" else ("visual", "temporal", "audio", "conditioning")
+    try:
+        dims = checked_dimensions(saved["dimensions"], names)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return saved["score"] == weighted_score(dims)
+
+
 def _score_input(record, model, video_hash):
+    published = record.get("quality")
+    record["quality"] = None
     sidecar = Path(record["prompt_path"]).with_name(f"score_{record['task']}.json")
     path = record["teacher_video"]
     st = Path(path).stat()
@@ -191,8 +212,13 @@ def _score_input(record, model, video_hash):
         saved = json.loads(sidecar.read_text())
     except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
         saved = None
-    if isinstance(saved, dict) and saved.get("fingerprint") == digest:
+    if _matches_score(saved, record["task"], model, digest):
         record["quality"] = saved
+        return None
+    if _matches_score(published, record["task"], model, digest):
+        # Distributed publication reads the final per-task files after all ranks finish.
+        atomic_json(sidecar, published, compact=True)
+        record["quality"] = published
         return None
     return sidecar, digest, video_digest
 
@@ -231,7 +257,6 @@ def iter_scored_records(records, args, errors):
     ordered = deque()
     with ExitStack() as stack:
         for record in records:
-            record["quality"] = None
             future = None
             try:
                 item = _score_input(record, args.omni_model, video_hash)

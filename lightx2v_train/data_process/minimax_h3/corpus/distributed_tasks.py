@@ -110,7 +110,7 @@ def _compute_score(args, node):
 
     node.mkdir(parents=True, exist_ok=True)
     version = _manifest_version(args.root)
-    rows = (row for row in pipeline.iter_rewritten_records(args.root)
+    rows = (row for row in pipeline.iter_rewritten_records(args.root, keep_fingerprinted_scores=True)
             if _score_rank(row, args.num_nodes) == args.node_rank)
     print(f"Stage score: node {args.node_rank} streaming its clips from the published manifest", flush=True)
     digest = hashlib.sha256()

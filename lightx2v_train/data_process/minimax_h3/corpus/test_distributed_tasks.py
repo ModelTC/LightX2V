@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from . import distributed_tasks as dt
-from . import pipeline
+from . import omni_score, pipeline, score_evidence
 
 
 class DistributedTaskTests(unittest.TestCase):
@@ -17,16 +18,17 @@ class DistributedTaskTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def run_nodes(self, stage, mode="local"):
-        rendezvous = Barrier(2, timeout=8)
+    def run_nodes(self, stage, mode="local", num_nodes=2):
+        rendezvous = Barrier(num_nodes, timeout=8)
         directory = self.root / stage
         sync = SimpleNamespace(directory=directory, barrier=lambda name: rendezvous.wait())
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=num_nodes) as pool:
             ranks = [pool.submit(dt.distributed_tasks,
-                                 SimpleNamespace(node_rank=r, num_nodes=2, root=self.root, stage=stage,
+                                 SimpleNamespace(node_rank=r, num_nodes=num_nodes, root=self.root, stage=stage,
+                                                 omni_model="test-omni", omni_concurrency=1,
                                                  rewriter_model_dir=None, prompt_mode=mode,
                                                  vllm_log_dir=directory / str(r)), sync)
-                     for r in [1, 0]]
+                     for r in reversed(range(num_nodes))]
             return [f.result() for f in ranks]
 
     def test_manifest_reader_crosses_chunks_and_accepts_pretty_edited_records(self):
@@ -156,6 +158,59 @@ class DistributedTaskTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "quality differs"):
             dt._publish(args, directory, 0)
         self.assertEqual([path.read_bytes() for path in outputs], before)
+
+    def test_resume_two_node_scores_on_four_nodes(self):
+        rows = []
+        # These asset IDs occupy four distinct ranks. Keep siblings nonadjacent.
+        for task in ("t2av", "i2av"):
+            for asset in ("a", "c", "d", "f"):
+                directory = self.root / asset
+                directory.mkdir(exist_ok=True)
+                video, image = directory / "clip.mp4", directory / "first.jpg"
+                video.write_bytes(asset.encode())
+                image.write_bytes(asset.encode())
+                rows.append(dict(asset_id=asset, sample_id=f"{asset}_{task}", task=task, split="train",
+                                 training_prompt="original", prompt_path=str(directory / f"prompt_{task}.txt"),
+                                 teacher_video=str(video), image=str(image), shots=[{"start": 0, "end": 6}],
+                                 duration=6, fps=24, num_frames=144, width=640, height=360))
+        pipeline.write_manifests(self.root, rows)
+        missing = {"c_i2av", "f_t2av"}
+
+        def judge(row, rank, blind):
+            if row["sample_id"] in missing:
+                raise ValueError("unavailable during the two-node run")
+            dimensions = ("visual", "temporal", "audio") if row["task"] == "t2av" else (
+                "visual", "temporal", "audio", "conditioning")
+            return {name: {"score": 8, "evidence": "observed"} for name in dimensions}
+
+        with patch.object(omni_score, "serve_omni", side_effect=lambda args, **kw: nullcontext([args.node_rank])) as serve, \
+                patch.object(omni_score, "judge", side_effect=judge) as inference, \
+                patch.object(score_evidence, "observe_blind", return_value={}), \
+                patch.dict("sys.modules", {"cv2": SimpleNamespace(setNumThreads=lambda n: None)}):
+            self.assertEqual(self.run_nodes("score"), [1, 1])
+            self.assertCountEqual([(row["sample_id"], dt._score_rank(row, 2)) for row in rows],
+                                  [(call.args[0]["sample_id"], call.args[1]) for call in inference.call_args_list])
+            inference.reset_mock()
+            serve.reset_mock()
+            retry = missing | {"d_t2av"}
+            missing.clear()
+            rows = pipeline.read_records(self.root / "dataset.json")
+            # This completed task now has a published score but no per-task file.
+            (self.root / "a/score_t2av.json").unlink()
+            for row in rows:
+                if row["sample_id"] == "d_t2av":
+                    row["training_prompt"] = "edited after scoring"
+            pipeline.write_manifests(self.root, rows)
+            self.assertEqual(self.run_nodes("score", num_nodes=4), [0] * 4)
+            expected = [(r["sample_id"], dt._score_rank(r, 4)) for r in rows if r["sample_id"] in retry]
+            self.assertCountEqual(expected, [(c.args[0]["sample_id"], c.args[1]) for c in inference.call_args_list])
+            self.assertCountEqual([1, 2, 3], [c.args[0].node_rank for c in serve.call_args_list])
+
+        published = pipeline.read_records(self.root / "dataset.json")
+        self.assertEqual([r["sample_id"] for r in published], [r["sample_id"] for r in rows])
+        for row in published:
+            self.assertEqual(row["quality"]["fingerprint"], omni_score.fingerprint(row, "test-omni"))
+        self.assertEqual(pipeline.read_records(self.root / "report.json")["scoring"]["scored"], len(rows))
 
 
 if __name__ == "__main__":

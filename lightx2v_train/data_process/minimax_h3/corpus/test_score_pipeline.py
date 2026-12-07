@@ -113,8 +113,13 @@ class ScorePipelineTests(unittest.TestCase):
             self.assertEqual((serve.call_count, observe.call_count, judge.call_count), (1, 1, 2))
             published = pipeline.read_records(self.root / "fl2av_dataset" / "dataset.json")
             self.assertTrue(all(r["quality"]["rubric_version"] == omni_score.RUBRIC_VERSION for r in published))
+            (clip_dir / "score_t2av.json").unlink()
+            invalid = dict(published[1]["quality"], dimensions={})
+            pipeline.atomic_json(clip_dir / "score_i2av.json", invalid)
             self.assertEqual(self.run_cli("--stage", "score"), 0)
             self.assertEqual((serve.call_count, observe.call_count, judge.call_count), (1, 1, 2))
+            for row in published:
+                self.assertEqual(pipeline.read_records(clip_dir / f"score_{row['task']}.json"), row["quality"])
 
             published[0]["training_prompt"] += " They close the door."
             pipeline.write_manifests(self.root, published)

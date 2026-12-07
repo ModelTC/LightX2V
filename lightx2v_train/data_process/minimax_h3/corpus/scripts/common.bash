@@ -9,7 +9,7 @@ run_stage() {
     python=${PYTHON:-python3}
     root=${CORPUS_ROOT:-}
     nodes=${CORPUS_NUM_NODES:-1}
-    rank=${CORPUS_NODE_RANK:-0}
+    rank=${CORPUS_NODE_RANK:-}
     for arg in "$@"; do
         if [[ -n $pending ]]; then
             case "$pending" in
@@ -35,9 +35,26 @@ run_stage() {
     fi
     local -a options=()
     local log_dir="$root/logs/stages"
+    if [[ $stage == score && $nodes != 1 && -z $rank ]]; then
+        local host
+        host=$(hostname -s)
+        if [[ $host == master-0 || $host == *-master-0 ]]; then
+            rank=0
+        elif [[ $host =~ (^|-)worker-(0|[1-9][0-9]*)$ ]]; then
+            rank=$((BASH_REMATCH[2] + 1))
+        else
+            echo "Cannot infer score rank from '$host'. Pass --node-rank or set CORPUS_NODE_RANK." >&2
+            return 2
+        fi
+    fi
+    rank=${rank:-0}
     if [[ $stage != download && ( $nodes != 1 || $rank != 0 ) ]]; then
         if ! [[ $nodes =~ ^[1-9][0-9]*$ && $rank =~ ^(0|[1-9][0-9]*)$ ]]; then
             echo 'Expected numeric node count and rank.' >&2
+            return 2
+        fi
+        if (( rank >= nodes )); then
+            echo "Node rank $rank must be smaller than the node count $nodes." >&2
             return 2
         fi
         options+=(--num-nodes "$nodes" --node-rank "$rank")

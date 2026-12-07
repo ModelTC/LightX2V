@@ -536,13 +536,10 @@ def write_manifests(root, records):
             handle.write("\n]\n")
 
 
-def iter_rewritten_records(root):
-    """Use the published task prompts, including held-out and review records."""
+def _published_task_rows(root):
     canonical = root / "dataset.json"
     if canonical.is_file():
-        for row in iter_manifest(canonical):
-            row["quality"] = None
-            yield row
+        yield from iter_manifest(canonical)
         return
     found = False
     for family, tasks in FAMILY_TASKS.items():
@@ -556,10 +553,18 @@ def iter_rewritten_records(root):
                 row.setdefault("split", split)
                 if row["task"] not in tasks or row["split"] != split:
                     raise ValueError(f"{row['sample_id']} has a task or split inconsistent with {path}")
-                row["quality"] = None
                 yield row
     if not found:
         raise FileNotFoundError(f"No rewritten task manifests in {root}. Run --stage rewrite first.")
+
+
+def iter_rewritten_records(root, *, keep_fingerprinted_scores=False):
+    """Read published task prompts in order, including held-out and review records."""
+    for row in _published_task_rows(root):
+        saved = row.get("quality")
+        if not (keep_fingerprinted_scores and isinstance(saved, dict) and saved.get("fingerprint")):
+            row["quality"] = None
+        yield row
 
 
 def load_rewritten_records(root):
@@ -629,7 +634,8 @@ def score_published(args, summary, pipeline_started=None):
 
     started = time.monotonic()
     with ScoreErrors(args.root / "logs" / "score_errors.jsonl") as errors:
-        rows = iter_scored_records(iter_rewritten_records(args.root), args, errors)
+        published = iter_rewritten_records(args.root, keep_fingerprinted_scores=True)
+        rows = iter_scored_records(published, args, errors)
         summary["scoring"] = publish_scores(args.root, rows, started)
     score_errors, summary["errors"] = publish_score_errors(args.root)
     summary["manifest_records"] = summary["scoring"]["task_prompts"]

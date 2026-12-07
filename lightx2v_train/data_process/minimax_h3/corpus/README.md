@@ -58,7 +58,18 @@ At startup, look for `Node 0/2 joined preprocess` and `Node 1/2 joined preproces
 
 Both nodes process different videos. Stage 2 distributes every prepared window across the nodes for captioning. Stage 3 uses the available GPUs for FL2VA, then for Ref2VA. Stage 4 keeps all task variants of a video on one node, so they share the visual evidence. Each model uses one vLLM replica per local GPU, with 4 concurrent Omni jobs or 16 concurrent H3 rewrite jobs per replica by default. Set `OMNI_CONCURRENCY` and `REWRITER_CONCURRENCY` in the two GPU shells to tune these limits. Throughput also depends on CPU decoding, shared storage and the number of pending samples.
 
-Stage logs are in `logs/stages/node-0/` and `logs/stages/node-1/`. Engine logs are in `logs/vllm/node-0/` and `logs/vllm/node-1/`. Stage 4 streams the published manifest on each node and assigns assets by a stable hash. Each node starts scoring when it finds its first missing or stale score. Rank 0 publishes the final manifest and split files in their original order after both nodes finish. To resume, use the same corpus root and model identifier, with `CORPUS_NUM_NODES=2 CORPUS_NODE_RANK=0 bash "$STAGES/04_score.sh"` on the first GPU machine and rank 1 on the second.
+Stage logs are in `logs/stages/node-<rank>/` and engine logs are in `logs/vllm/node-<rank>/`. Stage 4 assigns videos by a stable hash of the asset ID. Every task for a given video goes to the same node. Each node streams its assigned tasks and starts Omni on its first cache miss. Rank 0 publishes the final manifests in their original order after all nodes finish.
+
+### Resume scoring on four nodes
+
+Use the same shared `CORPUS_ROOT` and Omni model identifier as the previous run. After the previous job has stopped, run this in each of the four ZTA shells (`master-0`, `worker-0`, `worker-1`, `worker-2`). The launcher assigns ranks 0, 1, 2 and 3 respectively.
+
+```bash
+unset CORPUS_NODE_RANK
+bash "$STAGES/04_score.sh" --num-nodes 4
+```
+
+For other hostnames, add `--node-rank N` on each host, with a distinct rank from 0 to 3. Changing the node count redistributes the work. A valid per-task score is reused on any rank. When a score file is missing or damaged, a matching published `quality` in the manifest can restore it. New and changed inputs are scored as each rank encounters them.
 
 Once stage 2 has published `.pipeline/prepared.jsonl`, pass `--caption-only` as the first argument to `02_caption.sh` to resume directly from those windows. Each rank uses its existing clip captions and runs Omni for the missing ones. The exit code reports caption errors for this run. Earlier media failures remain in `logs/media_errors.jsonl`. Run the command on both nodes with their original ranks:
 

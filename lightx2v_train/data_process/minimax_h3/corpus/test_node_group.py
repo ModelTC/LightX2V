@@ -3,6 +3,7 @@
 from multiprocessing import get_context
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
@@ -42,6 +43,28 @@ def participate_without_shared_flock(*args):
 
 
 class NodeGroupTest(unittest.TestCase):
+    def test_score_launcher_assigns_four_ztas_and_accepts_explicit_ranks(self):
+        launcher = Path(__file__).parent / "scripts" / "04_score.sh"
+        with TemporaryDirectory() as tmp:
+            hostname = Path(tmp) / "hostname"
+            hostname.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_HOST"\n')
+            hostname.chmod(0o755)
+            env = dict(os.environ, CORPUS_ROOT=tmp, CORPUS_NODE_RANK="", PYTHON="/bin/echo",
+                       PATH=tmp + os.pathsep + os.environ["PATH"])
+            for rank, suffix in enumerate(("master-0", "worker-0", "worker-1", "worker-2")):
+                result = subprocess.run(["bash", launcher, "--num-nodes", "4"], check=True, text=True,
+                                        capture_output=True, env=dict(env, TEST_HOST="cluster-" + suffix))
+                self.assertIn(f"--node-rank {rank} ", result.stdout)
+                self.assertTrue((Path(tmp) / f"logs/stages/node-{rank}/04_score.log").is_file())
+            for host in ("custom", "cluster-worker-3"):
+                with self.subTest(host=host):
+                    result = subprocess.run(["bash", launcher, "--num-nodes", "4"], capture_output=True,
+                                            env=dict(env, TEST_HOST=host))
+                    self.assertEqual(result.returncode, 2)
+            result = subprocess.run(["bash", launcher, "--num-nodes=4", "--node-rank=2"], check=True,
+                                    text=True, capture_output=True, env=dict(env, TEST_HOST="custom"))
+            self.assertIn("--node-rank 2 ", result.stdout)
+
     def run_group(self, root, mode, *, worker=participate):
         context = get_context("spawn")
         results = context.Queue()
