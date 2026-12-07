@@ -15,7 +15,7 @@ from loguru import logger
 
 from lightx2v.models.input_encoders.hf.minimax_h3 import MiniMaxH3Qwen3VLTextEncoder
 from lightx2v.models.networks.minimax_h3.packing import FRAMES_PER_CHUNK, LATENTS_PER_CHUNK, video_latent_num_frames
-from lightx2v.models.networks.minimax_h3.packing_ref2av import MiniMaxH3PreparedReference, decode_reference_video, resample_reference_frames
+from lightx2v.models.networks.minimax_h3.packing_ref2av import MiniMaxH3PreparedReference, decode_reference_video
 from lightx2v.models.networks.minimax_h3.solarrenderer.model import SolarModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.solarrenderer.scheduler import SolarScheduler
@@ -139,11 +139,10 @@ class SolarRendererRunner(DefaultRunner):
         else:
             if not self.input_info.video_path:
                 raise ValueError("SolarRenderer v2v requires video_path")
-            frames, fps, _ = decode_reference_video(self.input_info.video_path)
-            frames = resample_reference_frames(frames, fps)
+            frames, _, _ = decode_reference_video(self.input_info.video_path, max_frames_at_24fps=count)
             if len(frames) < count:
                 raise ValueError(f"Structure video holds {len(frames)} frames at 24 FPS, but {count} were requested")
-            frames = fit_frames(frames[:count], height, width)
+            frames = fit_frames(frames, height, width)
         refs = [MiniMaxH3PreparedReference(kind="video", frames=frames)]
         if self.input_info.image_path or dummy:
             image = Image.new("RGB", (width, height)) if dummy else Image.open(self.input_info.image_path).convert("RGB")
