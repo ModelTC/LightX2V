@@ -3,7 +3,7 @@
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 from itertools import islice
 import json
@@ -89,14 +89,24 @@ def iter_manifest(path, chunk_size=1 << 20):
             raise ValueError(f"Unexpected content after the JSON array in {path}")
 
 
-def write_records(path, records):
+@contextmanager
+def atomic_text_output(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w") as handle:
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            yield handle
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def write_records(path, records):
+    with atomic_text_output(path) as handle:
         for record in records:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    temporary.replace(path)
 
 
 def download_sources(args):
@@ -507,14 +517,14 @@ def source_split(sample):
 def write_manifests(root, records):
     """Write each training row once to its split and the canonical manifest."""
     families = {task: family for family, tasks in FAMILY_TASKS.items() for task in tasks}
-    paths = {(family, split): root / f"{family}_dataset" / name
-             for family in FAMILY_TASKS for split, name in SPLIT_FILES.items()}
-    paths[None] = root / "dataset.json"
+    # ExitStack closes in reverse order. Publish the canonical manifest last.
+    paths = {None: root / "dataset.json"}
+    paths.update({(family, split): root / f"{family}_dataset" / name
+                  for family in FAMILY_TASKS for split, name in SPLIT_FILES.items()})
     with ExitStack() as stack:
         handles = {}
         for key, path in paths.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            handles[key] = stack.enter_context(path.with_suffix(".json.tmp").open("w", encoding="utf-8"))
+            handles[key] = stack.enter_context(atomic_text_output(path))
             handles[key].write("[")
         populated = set()
         for row in records:
@@ -524,9 +534,6 @@ def write_manifests(root, records):
                 populated.add(key)
         for handle in handles.values():
             handle.write("\n]\n")
-    # Commit the canonical manifest after publishing all of its derived views.
-    for path in paths.values():
-        path.with_suffix(".json.tmp").replace(path)
 
 
 def iter_rewritten_records(root):
@@ -559,18 +566,77 @@ def load_rewritten_records(root):
     return list(iter_rewritten_records(root))
 
 
-def score_manifests(records, args, errors):
-    from .omni_score import score_records
+class ScoreErrors:
+    """Append per-row errors as they arrive without retaining them until publication."""
+    def __init__(self, path):
+        self.output = atomic_text_output(path)
+        self.count = 0
+
+    def __enter__(self):
+        self.handle = self.output.__enter__()
+        return self
+
+    def append(self, error):
+        self.handle.write(json.dumps(error, ensure_ascii=False) + "\n")
+        self.count += 1
+
+    def __exit__(self, *exc):
+        return self.output.__exit__(*exc)
+
+
+def publish_score_errors(root, paths=None):
+    logs = root / "logs"
+    scores = logs / "score_errors.jsonl"
+    if paths is not None:
+        write_records(scores, (entry for path in paths for entry in iter_jsonl(path)))
+    combined = logs / "errors.jsonl"
+    score_count = total = 0
+    with atomic_text_output(combined) as handle:
+        if combined.is_file():
+            for entry in iter_jsonl(combined):
+                if entry["stage"] != "score":
+                    handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    total += 1
+        with scores.open(encoding="utf-8") as current:
+            for line in current:
+                handle.write(line)
+                score_count += 1
+    return score_count, total + score_count
+
+
+def publish_scores(root, records, started):
+    rows = scored = 0
+    total_score = 0.0
+
+    def counted():
+        nonlocal rows, scored, total_score
+        for row in records:
+            rows += 1
+            if row["quality"] is not None:
+                scored += 1
+                total_score += row["quality"]["score"]
+            yield row
+
+    write_manifests(root, counted())
+    print(f"Stage 4: {scored}/{rows} prompts scored in {root / 'dataset.json'}", flush=True)
+    return {"task_prompts": rows, "scored": scored, "unscored": rows - scored,
+            "mean_score": round(total_score / scored, 3) if scored else None,
+            "elapsed_seconds": round(time.monotonic() - started, 2)}
+
+
+def score_published(args, summary, pipeline_started=None):
+    from .omni_score import iter_scored_records
 
     started = time.monotonic()
-    scored = score_records(records, args, errors)
-    write_manifests(args.root, scored)
-    write_records(args.root / "logs" / "score_errors.jsonl", [e for e in errors if e["stage"] == "score"])
-    values = [row["quality"]["score"] for row in scored if row["quality"] is not None]
-    print(f"Stage 4: {len(values)}/{len(scored)} prompts scored in {args.root / 'dataset.json'}", flush=True)
-    return {"task_prompts": len(scored), "scored": len(values), "unscored": len(scored) - len(values),
-            "mean_score": round(sum(values) / len(values), 3) if values else None,
-            "elapsed_seconds": round(time.monotonic() - started, 2)}
+    with ScoreErrors(args.root / "logs" / "score_errors.jsonl") as errors:
+        rows = iter_scored_records(iter_rewritten_records(args.root), args, errors)
+        summary["scoring"] = publish_scores(args.root, rows, started)
+    score_errors, summary["errors"] = publish_score_errors(args.root)
+    summary["manifest_records"] = summary["scoring"]["task_prompts"]
+    if pipeline_started is not None:
+        summary["elapsed_seconds"] = round(time.monotonic() - pipeline_started, 2)
+    atomic_json(args.root / "report.json", summary)
+    return score_errors
 
 
 def rewrite_local(samples, args, errors):
@@ -675,18 +741,11 @@ def main(argv=None):
         return run_gpu_stage(args)
     started = time.monotonic()
     if args.stage == "score":
-        records = load_rewritten_records(args.root)
-        error_path = args.root / "logs" / "errors.jsonl"
-        errors = [e for e in read_records(error_path) if e["stage"] != "score"] if error_path.is_file() else []
         summary_path = args.root / "report.json"
-        summary = json.loads(summary_path.read_text()) if summary_path.is_file() else {}
-        summary["manifest_records"] = len(records)
-        summary["scoring"] = score_manifests(records, args, errors)
-        summary["errors"] = len(errors)
-        write_records(error_path, errors)
-        atomic_json(summary_path, summary)
+        summary = read_records(summary_path) if summary_path.is_file() else {}
+        score_errors = score_published(args, summary)
         print(json.dumps(summary["scoring"], indent=2), flush=True)
-        return int(any(e["stage"] == "score" for e in errors))
+        return int(bool(score_errors))
     errors = []
     if args.stage in ("all", "download"):
         sources = download_sources(args)
@@ -744,10 +803,7 @@ def main(argv=None):
     write_records(args.root / "logs" / "errors.jsonl", errors)
     atomic_json(args.root / "report.json", summary)
     if args.stage == "all":
-        summary["scoring"] = score_manifests(records, args, errors)
-        summary["elapsed_seconds"] = round(time.monotonic() - started, 2)
-        summary["errors"] = len(errors)
-        write_records(args.root / "logs" / "errors.jsonl", errors)
-        atomic_json(args.root / "report.json", summary)
+        del records, samples, skipped, errors, rewrite_errors
+        score_published(args, summary, started)
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return int(bool(rewrite_errors if args.stage == "rewrite" else errors))
+    return int(bool(rewrite_errors if args.stage == "rewrite" else summary["errors"]))

@@ -1,5 +1,6 @@
 """Candidate-blind visual evidence shared by all prompts for a target clip."""
 
+from collections import OrderedDict
 from concurrent.futures import Future
 from io import BytesIO
 import hashlib
@@ -11,7 +12,6 @@ from threading import Lock
 import requests
 
 from .omni_caption import TEXT, call, data_part, object_schema
-from .prompts import atomic_json
 
 
 BLIND = """Observe the target clip without any caption. Each row of the contact sheet shows
@@ -100,10 +100,17 @@ def read_evidence_frames(record):
     indices = [range(a, b + 1, 8) for a, b in bounds]
     tracking = {idx for part in indices for idx in part}
     gray, stills = {}, {}
+    last = None
     with av.open(record["teacher_video"]) as source:
         for i, frame in enumerate(source.decode(video=0)):
             if i in thumbs or i == count - 1:
-                stills[i] = frame.to_image()
+                image = frame.to_image()
+                if i == count - 1:
+                    last = image.copy() if i in thumbs else image
+                    last.thumbnail((960, 960), Image.Resampling.LANCZOS)
+                if i in thumbs:
+                    image.thumbnail((332, 204), Image.Resampling.LANCZOS)
+                    stills[i] = image
             if i in tracking:
                 gray[i] = frame.reformat(width=400, height=max(8, round(400 * frame.height / frame.width)),
                                          format="gray").to_ndarray()
@@ -111,13 +118,12 @@ def read_evidence_frames(record):
     draw = ImageDraw.Draw(sheet)
     for row, triplet in enumerate(triplets):
         for col, idx in enumerate(triplet):
-            image = stills[idx].copy()
-            image.thumbnail((332, 204), Image.Resampling.LANCZOS)
+            image = stills[idx]
             x, y = col * 336, row * 230
             sheet.paste(image, (x + (336 - image.width) // 2, y + 22))
             draw.text((x + 3, y + 2), f"{idx / fps:.3f} s", fill="white")
-    last = stills[count - 1]
-    last.thumbnail((960, 960), Image.Resampling.LANCZOS)
+    if last is None:
+        raise ValueError(f"Final frame {count - 1} missing from {record['teacher_video']}")
     motion = []
     for (a, b), part in zip(bounds, indices):
         drift = stable_drift(gray, part)
@@ -134,6 +140,7 @@ def observe_blind(record, endpoint):
         clip = call(session, endpoint, BLIND, [video, sheet, {"type": "text", "text": json.dumps(motion)}],
                     object_schema(actions=TEXT, final_state=TEXT, motion=TEXT), max_tokens=500, length_retry_tokens=1200, seed=0,
                     **video_options(record))
+        del video, sheet
         still = call(session, endpoint, STILL, [last, {"type": "text", "text": "Describe this still."}],
                      object_schema(appearance=TEXT, physical_state=TEXT, occluded=TEXT), max_tokens=400, seed=0,
                      mm_processor_kwargs={"size": {"shortest_edge": 65536, "longest_edge": 589824}})
@@ -145,11 +152,12 @@ def rubric_signature():
 
 
 class BlindEvidenceCache:
-    """Deduplicate simultaneous task variants; resume each completed media observation from disk."""
+    """Share observations across active and adjacent task variants, including legacy cache hits."""
 
     def __init__(self, model):
         self.model = str(model)
         self.pending = {}
+        self.recent = OrderedDict()
         self.lock = Lock()
 
     def get(self, record, video_digest, endpoint):
@@ -157,6 +165,9 @@ class BlindEvidenceCache:
                   [(s["start"], s["end"]) for s in record["shots"]]]
         identity = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
         with self.lock:
+            if identity in self.recent:
+                self.recent.move_to_end(identity)
+                return self.recent[identity]
             future = self.pending.get(identity)
             if future is None:
                 future = self.pending[identity] = Future()
@@ -169,13 +180,18 @@ class BlindEvidenceCache:
             path = Path(record["teacher_video"]).with_name("score_blind_visual.json")
             try:
                 cached = json.loads(path.read_text())
-            except (FileNotFoundError, json.JSONDecodeError):
-                cached = {}
-            if cached.get("fingerprint") != identity:
-                cached = {"fingerprint": identity, "observation": observe_blind(record, endpoint)}
-                atomic_json(path, cached)
-            future.set_result(cached["observation"])
-            return future.result()
+            except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+                cached = None
+            if isinstance(cached, dict) and cached.get("fingerprint") == identity and "observation" in cached:
+                observation = cached["observation"]
+            else:
+                observation = observe_blind(record, endpoint)
+            with self.lock:
+                self.recent[identity] = observation
+                if len(self.recent) > 64:
+                    self.recent.popitem(last=False)
+            future.set_result(observation)
+            return observation
         except BaseException as exc:
             future.set_exception(exc)
             raise

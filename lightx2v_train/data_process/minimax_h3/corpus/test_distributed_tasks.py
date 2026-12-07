@@ -89,10 +89,13 @@ class DistributedTaskTests(unittest.TestCase):
 
     def test_scores_return_in_original_order_even_for_separated_siblings_and_failed_rows(self):
         rows = [dict(sample_id=a + "_" + t, asset_id=a, task=t, training_prompt="prompt", quality={"score": 0},
-                     split=s, final_frames=[12, 45])
+                     split=s, final_frames=[12, 45], prompt_path=str(self.root / a / f"prompt_{t}.txt"))
                 for a, t, s in [("b", "i2av", "validation"), ("c", "ref2av", "train"),
                                 ("a", "t2av", "review"), ("b", "t2av", "validation")]]
         pipeline.write_manifests(self.root, rows)
+        old = self.root / "a/score_t2av.json"
+        old.parent.mkdir()
+        old.write_text('{"score": 10}')
         owners = {}
         def score(shard, args, errors):
             for row in shard:
@@ -104,14 +107,19 @@ class DistributedTaskTests(unittest.TestCase):
                     errors.append({"stage": "score", "key": row["sample_id"], "error": "model failed"})
                 else:
                     row["quality"] = {"score": 7}
-            return shard
+                    path = Path(row["prompt_path"]).with_name(f"score_{row['task']}.json")
+                    path.parent.mkdir(exist_ok=True)
+                    pipeline.atomic_json(path, row["quality"])
+                yield row
 
-        with patch(f"{dt.__package__}.omni_score.score_records", side_effect=score), \
+        with patch(f"{dt.__package__}.omni_score.iter_scored_records", side_effect=score), \
                 patch.object(pipeline, "write_manifests", wraps=pipeline.write_manifests) as publish:
             self.assertEqual(self.run_nodes("score"), [1, 1])
         self.assertTrue(all(len(ranks) == 1 for ranks in owners.values()))
         self.assertEqual(set.union(*owners.values()), {0, 1})
         self.assertEqual(publish.call_count, 1)
+        self.assertFalse(list((self.root / "score").rglob("input.jsonl")))
+        self.assertFalse(list((self.root / "score").rglob("result.jsonl")))
         final = pipeline.read_records(self.root / "dataset.json")
         self.assertEqual(final, [dict(r, quality=None if r["asset_id"] == "a" else {"score": 7}) for r in rows])
         summary = pipeline.read_records(self.root / "report.json")["scoring"]
@@ -119,21 +127,35 @@ class DistributedTaskTests(unittest.TestCase):
         self.assertEqual(len(pipeline.read_records(self.root / "logs/score_errors.jsonl")), 1)
         self.assertEqual(pipeline.read_records(self.root / "fl2av_dataset/validation.json"), [final[0], final[3]])
 
-    def test_empty_node_skips_model_and_incomplete_shard_cannot_publish(self):
-        row = dict(asset_id="a", sample_id="a_t2av", task="t2av", split="train", quality=None)
+    def test_empty_node_skips_model_and_changed_score_cannot_publish(self):
+        row = dict(asset_id="a", sample_id="a_t2av", task="t2av", split="train", quality=None,
+                   prompt_path=str(self.root / "prompt_t2av.txt"))
         pipeline.write_manifests(self.root, [row])
+        sidecar = self.root / "score_t2av.json"
+
         def score(shard, args, errors):
-            return [dict(shard[0], quality={"score": 10})]
-        with patch(f"{dt.__package__}.omni_score.score_records", side_effect=score) as call:
+            for item in shard:
+                item["quality"] = {"score": 10}
+                pipeline.atomic_json(sidecar, item["quality"])
+                yield item
+
+        with patch(f"{dt.__package__}.omni_score.iter_scored_records", side_effect=score) as call:
             self.assertEqual(self.run_nodes("score"), [0, 0])
         self.assertEqual(call.call_count, 1)
-        path = self.root / "score" / "rank-0000" / "result.jsonl"
-        path.write_text("")
-        out = self.root / "dataset.json"
-        before = out.read_bytes()
-        with self.assertRaisesRegex(ValueError, "row count"):
-            dt._publish(SimpleNamespace(stage="score", root=self.root, num_nodes=2), self.root / "score", 0)
-        self.assertEqual(out.read_bytes(), before)
+        # Freeze a second attempt against the current manifest, then corrupt its
+        # final sidecar after scoring but before publication.
+        directory = self.root / "score"
+        args = SimpleNamespace(stage="score", root=self.root, num_nodes=2, node_rank=0)
+        with patch(f"{dt.__package__}.omni_score.iter_scored_records", side_effect=score):
+            for rank in (0, 1):
+                args.node_rank = rank
+                dt._compute_score(args, dt._node_dir(directory, rank))
+        pipeline.atomic_json(sidecar, {"score": 9})
+        outputs = [self.root / "dataset.json", self.root / "fl2av_dataset/dataset.json"]
+        before = [path.read_bytes() for path in outputs]
+        with self.assertRaisesRegex(ValueError, "quality differs"):
+            dt._publish(args, directory, 0)
+        self.assertEqual([path.read_bytes() for path in outputs], before)
 
 
 if __name__ == "__main__":

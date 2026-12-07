@@ -1,6 +1,8 @@
 import base64
 from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
+import errno
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -136,7 +138,8 @@ class OmniScoreTests(unittest.TestCase):
             result = scoring.score_records([self.record], self.args, errors)
             self.assertIsNone(result[0]["quality"])
             self.assertEqual(errors[-1]["stage"], "score")
-            self.assertEqual(observe.call_count, 1)
+            self.assertEqual(observe.call_count, 2)
+            self.assertFalse((self.root / "score_blind_visual.json").exists())
             self.assertNotEqual(json.loads(sidecar.read_text())["fingerprint"],
                                 scoring.fingerprint(self.record, self.args.omni_model))
 
@@ -177,6 +180,72 @@ class OmniScoreTests(unittest.TestCase):
             self.assertEqual(observe.call_count, 1)
             blind_cache.get(t2av, "new_video_hash", "test_endpoint")
             self.assertEqual(observe.call_count, 2)
+
+    def test_stream_reads_legacy_blind_once_and_reuses_video_hash_for_siblings(self):
+        model = self.args.omni_model
+        clip_hash = scoring.file_digest(self.video)
+        identity = [evidence.rubric_signature(), model, clip_hash, self.record["fps"], self.record["num_frames"],
+                    [(s["start"], s["end"]) for s in self.record["shots"]]]
+        blind_path = self.root / "score_blind_visual.json"
+        blind = {"actions": "dog runs"}
+        blind_path.write_text(json.dumps({"fingerprint": hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
+                                          "observation": blind}))
+        image = self.root / "first.jpg"
+        image.write_bytes(b"image")
+        sibling = dict(self.record, sample_id="s_i2av", task="i2av", image=str(image))
+        with patch.object(scoring, "serve_omni", return_value=nullcontext(["test"])), patch.object(
+            scoring, "judge", return_value=self.result
+        ) as judge, patch.object(evidence, "observe_blind") as observe, patch.object(
+            scoring, "file_digest", wraps=scoring.file_digest
+        ) as digest, patch.dict("sys.modules", {"cv2": Mock()}):
+            graded = list(scoring.iter_scored_records(iter([self.record, sibling]), self.args, []))
+        self.assertEqual([r["sample_id"] for r in graded], ["s_t2av", "s_i2av"])
+        self.assertEqual([args[0] for args, _ in digest.call_args_list].count(str(self.video)), 1)
+        self.assertTrue(all(c.args[2] == blind for c in judge.call_args_list))
+        observe.assert_not_called()
+
+    def test_stream_stops_when_score_storage_is_full(self):
+        errors = []
+        with patch.object(scoring, "serve_omni", return_value=nullcontext(["test"])), patch.object(
+            scoring, "judge", return_value=self.result
+        ), patch.object(evidence, "observe_blind", return_value={}), patch.object(
+            scoring, "atomic_json", side_effect=OSError(errno.ENOSPC, "No space left on device")
+        ), patch.dict("sys.modules", {"cv2": Mock()}):
+            with self.assertRaises(OSError) as raised:
+                list(scoring.iter_scored_records([self.record], self.args, errors))
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        self.assertFalse(errors)
+
+    def test_failed_atomic_score_write_preserves_last_complete_json(self):
+        directory = self.root / "nested"
+        final = directory / "score_t2av.json"
+        scoring.atomic_json(final, {"score": 8}, compact=True)
+        self.assertEqual(final.read_text(), '{"score":8}\n')
+        with patch.object(Path, "replace", side_effect=OSError(errno.ENOSPC, "storage full")):
+            with self.assertRaises(OSError):
+                scoring.atomic_json(final, {"score": 6}, compact=True)
+        self.assertEqual(list(directory.iterdir()), [final])
+        self.assertEqual(json.loads(final.read_text()), {"score": 8})
+
+    def test_stream_yields_cached_prefix_and_reports_errors_in_input_order(self):
+        cached = dict(self.record)
+        cached_path = self.root / "score_t2av.json"
+        cached_path.write_text(json.dumps(scoring.quality(
+            self.result, self.args.omni_model, scoring.fingerprint(cached, self.args.omni_model))))
+        failed = dict(self.record, sample_id="judge-fails")
+        missing = dict(self.record, sample_id="file-missing", teacher_video=str(self.root / "absent.mp4"))
+        errors = []
+        with patch.object(scoring, "serve_omni", return_value=nullcontext(["test"])) as server, patch.object(
+            scoring, "judge", side_effect=ValueError("judge failed")
+        ), patch.object(evidence, "observe_blind", return_value={}), patch.dict("sys.modules", {"cv2": Mock()}):
+            graded = scoring.iter_scored_records(iter([cached, failed, missing]), self.args, errors)
+            self.assertIs(next(graded), cached)
+            server.assert_not_called()
+            self.assertIs(next(graded), failed)
+            self.assertEqual([e["key"] for e in errors], ["judge-fails"])
+            self.assertIs(next(graded), missing)
+            self.assertEqual([e["key"] for e in errors], ["judge-fails", "file-missing"])
+            self.assertEqual(list(graded), [])
 
     def test_motion_accepts_consistent_distributed_displacement_and_abstains_on_blank_frames(self):
         import numpy as np

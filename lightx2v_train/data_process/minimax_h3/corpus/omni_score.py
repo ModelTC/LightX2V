@@ -1,9 +1,12 @@
 """Score a final H3 prompt against its actual target clip and conditioning images."""
 
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack
+import errno
+from functools import lru_cache
 import hashlib
 from io import BytesIO
-from itertools import chain
 import json
 import math
 from pathlib import Path
@@ -152,6 +155,7 @@ def judge(record, endpoint, blind=None):
         session.trust_env = False
         seen = call(session, endpoint, VISUAL, visual, object_schema(**{k: DIMENSION for k in names}),
                     seed=0, max_tokens=900, **video_options(record))
+        del visual
         wav = subprocess.run(
             ["ffmpeg", "-nostdin", "-v", "error", "-i", str(movie), "-map", "0:a:0", "-ac", "1",
              "-ar", "16000", "-f", "wav", "pipe:1"], check=True, capture_output=True,
@@ -170,76 +174,104 @@ def quality(dimensions, model, digest):
 
 
 def _score_error(record, exc, errors):
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        raise exc
     entry = {"stage": "score", "key": record["sample_id"], "error": str(exc)}
     errors.append(entry)
     print(json.dumps(entry, ensure_ascii=False), flush=True)
 
 
-def _pending_scores(records, model, errors):
-    for record in records:
-        record["quality"] = None
+def _score_input(record, model, video_hash):
+    sidecar = Path(record["prompt_path"]).with_name(f"score_{record['task']}.json")
+    path = record["teacher_video"]
+    st = Path(path).stat()
+    video_digest = video_hash(path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    digest = fingerprint(record, model, video_digest)
+    try:
+        saved = json.loads(sidecar.read_text())
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+        saved = None
+    if isinstance(saved, dict) and saved.get("fingerprint") == digest:
+        record["quality"] = saved
+        return None
+    return sidecar, digest, video_digest
+
+
+def iter_scored_records(records, args, errors):
+    """Yield every input in order, reusing completed scores and bounding in-flight work."""
+    @lru_cache(maxsize=64)
+    def video_hash(path, *_file_version):
+        return file_digest(path)
+
+    slots = Queue()
+    observations = BlindEvidenceCache(args.omni_model)
+
+    def run(record, sidecar, digest, video_digest):
+        endpoint = slots.get()
         try:
-            sidecar = Path(record["prompt_path"]).with_name(f"score_{record['task']}.json")
-            video_digest = file_digest(record["teacher_video"])
-            digest = fingerprint(record, model, video_digest)
-            if sidecar.is_file():
-                try:
-                    saved = json.loads(sidecar.read_text())
-                except json.JSONDecodeError:
-                    saved = {}
-                if saved.get("fingerprint") == digest:
-                    record["quality"] = saved
-                    continue
-            yield record, sidecar, digest, video_digest
-        except (OSError, ValueError, TypeError, KeyError) as exc:
-            _score_error(record, exc, errors)
+            blind = observations.get(record, video_digest, endpoint)
+            result = quality(judge(record, endpoint, blind), args.omni_model, digest)
+            atomic_json(sidecar, result, compact=True)
+            record["quality"] = result
+            print(json.dumps({"stage": "score", "key": record["sample_id"], "score": result["score"]}), flush=True)
+        finally:
+            slots.put(endpoint)
+
+    def finish(record, future):
+        if future is not None:
+            try:
+                future.result()
+            except Exception as exc:
+                _score_error(record, exc, errors)
+        return record
+
+    executor = None
+    workers = 1
+    active = set()
+    ordered = deque()
+    with ExitStack() as stack:
+        for record in records:
+            record["quality"] = None
+            future = None
+            try:
+                item = _score_input(record, args.omni_model, video_hash)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                future = Future()
+                future.set_exception(exc)
+                item = None
+
+            if item is not None:
+                if executor is None:
+                    import cv2
+                    cv2.setNumThreads(1)
+                    endpoints = stack.enter_context(serve_omni(args, stage="score"))
+                    for _ in range(args.omni_concurrency):
+                        for endpoint in endpoints:
+                            slots.put(endpoint)
+                    workers = slots.qsize()
+                    executor = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+                future = executor.submit(run, record, *item)
+                active.add(future)
+            ordered.append((record, future))
+            if len(active) == workers:
+                _, active = wait(active, return_when=FIRST_COMPLETED)
+
+            # Keep serving available slots when an early row takes longer than its peers.
+            # Backpressure bounds completed rows waiting for their turn in the output.
+            while ordered:
+                head = ordered[0][1]
+                if head is not None and not head.done() and len(ordered) < 4 * workers:
+                    break
+                yield finish(*ordered.popleft())
+        for record, future in ordered:
+            yield finish(record, future)
 
 
 def score_records(records, args, errors):
-    """Start Omni at the first cache miss and check subsequent inputs as slots open."""
-    pending = _pending_scores(records, args.omni_model, errors)
-    first = next(pending, None)
-    if first is None:
+    """Compatibility entry point for callers that expect the input list back."""
+    graded = iter_scored_records(records, args, errors)
+    if isinstance(records, list):
+        for _ in graded:
+            pass
         return records
-
-    import cv2
-    cv2.setNumThreads(1)
-    with serve_omni(args, stage="score") as endpoints:
-        slots = Queue()
-        for _ in range(args.omni_concurrency):
-            for endpoint in endpoints:
-                slots.put(endpoint)
-        workers = slots.qsize()
-
-        observations = BlindEvidenceCache(args.omni_model)
-
-        def run(record, sidecar, digest, video_digest):
-            endpoint = slots.get()
-            try:
-                blind = observations.get(record, video_digest, endpoint)
-                result = quality(judge(record, endpoint, blind), args.omni_model, digest)
-                atomic_json(sidecar, result)
-                record["quality"] = result
-                print(json.dumps({"stage": "score", "key": record["sample_id"], "score": result["score"]}), flush=True)
-            finally:
-                slots.put(endpoint)
-
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            active = {}
-            items = chain((first,), pending)
-            while True:
-                while len(active) < workers:
-                    item = next(items, None)
-                    if item is None:
-                        break
-                    active[executor.submit(run, *item)] = item[0]
-                if not active:
-                    break
-                done, _ = wait(active, return_when=FIRST_COMPLETED)
-                for future in done:
-                    record = active.pop(future)
-                    try:
-                        future.result()
-                    except Exception as exc:
-                        _score_error(record, exc, errors)
-    return records
+    return list(graded)

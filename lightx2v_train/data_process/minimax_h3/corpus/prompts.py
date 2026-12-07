@@ -1,6 +1,7 @@
 """Rewrite segment captions while keeping the measured timeline immutable."""
 
 import base64
+from contextlib import suppress
 import copy
 import hashlib
 import json
@@ -99,12 +100,24 @@ _SCORE_CUE = re.compile(
 _AUDIO_UNSPECIFIED = "Unspecified in source audio annotations."
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, compact=False):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
-    temporary.replace(path)
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(12)}.tmp")
+    text = json.dumps(value, ensure_ascii=False, indent=None if compact else 2,
+                      separators=(",", ":") if compact else None) + "\n"
+    try:
+        handle = temporary.open("x", encoding="utf-8")
+    except FileNotFoundError:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = temporary.open("x", encoding="utf-8")
+    try:
+        with handle:
+            handle.write(text)
+        temporary.replace(path)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink()
+        raise
 
 
 def prepare_guides(directory):

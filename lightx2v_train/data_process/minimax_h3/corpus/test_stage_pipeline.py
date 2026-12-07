@@ -164,11 +164,12 @@ class CorpusStagesTests(unittest.TestCase):
         pipeline.atomic_json(self.root / "ref2av_dataset" / "dataset.json", [{"invalid": "obsolete mirror"}])
 
         def grade(records, args, errors):
+            records = list(records)
             self.assertEqual([s["sample_id"] for s in records], ["z", "a"])
             self.assertTrue(all(s["quality"] is None for s in records))
             return [dict(r, quality={"score": i}) for i, r in enumerate(records)]
 
-        with patch(f"{pipeline.__package__}.omni_score.score_records", side_effect=grade):
+        with patch(f"{pipeline.__package__}.omni_score.iter_scored_records", side_effect=grade):
             self.assertEqual(self.run_stage("score"), 0)
         expected = [dict(r, quality={"score": i}) for i, r in enumerate(rows)]
         self.assertEqual(pipeline.read_records(self.root / "dataset.json"), expected)
@@ -179,7 +180,7 @@ class CorpusStagesTests(unittest.TestCase):
     def test_score_imports_old_split_manifests_if_no_master_exists(self):
         pipeline.atomic_json(self.root / "ref2av_dataset" / "review.json",
                              [{"sample_id": "legacy", "task": "ref2av", "quality": {"score": 3}}])
-        with patch(f"{pipeline.__package__}.omni_score.score_records", side_effect=lambda rows, *args: rows):
+        with patch(f"{pipeline.__package__}.omni_score.iter_scored_records", side_effect=lambda rows, *args: rows):
             self.assertEqual(self.run_stage("score"), 0)
         self.assertEqual(pipeline.read_records(self.root / "dataset.json"),
                          [{"sample_id": "legacy", "task": "ref2av", "quality": None, "split": "review"}])

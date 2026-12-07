@@ -36,6 +36,7 @@ class ScorePipelineTests(unittest.TestCase):
         pipeline.write_records(self.root/"logs/errors.jsonl", [{"stage": "score", "key": "a_t2av"}])
 
         def grade(records, args, errors):
+            records = list(records)
             self.assertEqual(len(records), 3)
             self.assertTrue(all(row["quality"] is None for row in records))
             for row in records:
@@ -46,7 +47,7 @@ class ScorePipelineTests(unittest.TestCase):
             return records
 
         with patch.object(pipeline, "rewrite_local", side_effect=AssertionError("unnecessary rewrite")), \
-                patch(f"{pipeline.__package__}.omni_score.score_records", side_effect=grade) as scorer:
+                patch(f"{pipeline.__package__}.omni_score.iter_scored_records", side_effect=grade) as scorer:
             self.assertEqual(self.run_cli("--stage", "score"), 1)
         scorer.assert_called_once()
         fl, ref = self.root/"fl2av_dataset", self.root/"ref2av_dataset"
@@ -64,7 +65,8 @@ class ScorePipelineTests(unittest.TestCase):
         pipeline.write_records(self.root/"sources.jsonl", [])
 
         def grade(records, args, errors):
-            self.assertEqual(list(records), self.records)
+            records = list(records)
+            self.assertEqual(records, self.records)
             # The rewrite checkpoint is already usable if GPU scoring is interrupted.
             published = pipeline.load_rewritten_records(self.root)
             self.assertEqual({r["sample_id"] for r in published}, {r["sample_id"] for r in records})
@@ -73,14 +75,14 @@ class ScorePipelineTests(unittest.TestCase):
         with patch.object(pipeline, "run_media", return_value=(samples, [], [])), \
                 patch(f"{pipeline.__package__}.omni_caption.caption_samples", return_value=samples), \
                 patch.object(pipeline, "rewrite_local", return_value=self.records), \
-                patch(f"{pipeline.__package__}.omni_score.score_records", side_effect=grade) as scorer:
+                patch(f"{pipeline.__package__}.omni_score.iter_scored_records", side_effect=grade) as scorer:
             self.assertEqual(self.run_cli("--local-manifest", str(self.root/"sources.jsonl")), 0)
         scorer.assert_called_once()
         report = pipeline.read_records(self.root/"report.json")
         self.assertEqual((report["manifest_records"], report["scoring"]["scored"]), (3, 3))
         self.assertEqual(pipeline.read_records(self.root/"ref2av_dataset/review.json")[0]["quality"]["score"], 7)
 
-    def test_score_cli_resumes_both_caches_and_regrades_edited_prompt(self):
+    def test_score_cli_resumes_final_scores_and_regrades_edited_prompt(self):
         from . import omni_score, score_evidence
 
         clip_dir = self.root / "fl2av_dataset" / "data" / "window"
@@ -117,7 +119,7 @@ class ScorePipelineTests(unittest.TestCase):
             published[0]["training_prompt"] += " They close the door."
             pipeline.write_manifests(self.root, published)
             self.assertEqual(self.run_cli("--stage", "score"), 0)
-            self.assertEqual((serve.call_count, observe.call_count, judge.call_count), (2, 1, 3))
+            self.assertEqual((serve.call_count, observe.call_count, judge.call_count), (2, 2, 3))
             video.write_bytes(b"replacement window")
             self.assertEqual(self.run_cli("--stage", "score"), 0)
-            self.assertEqual((serve.call_count, observe.call_count, judge.call_count), (3, 2, 5))
+            self.assertEqual((serve.call_count, observe.call_count, judge.call_count), (3, 3, 5))
