@@ -51,7 +51,7 @@ class SolarCausalTransformerInfer(MiniMaxH3TransformerInfer):
         output = super().run_block(block_idx, block, hidden_states, prepared)
         if self.scheduler.clean_phase:
             if pool is not None:
-                self.scheduler.cache[block_idx] = pool.commit()
+                pool.commit()
             else:
                 layers[self.scheduler.chunk_index] = (write_key, write_value)
         return output

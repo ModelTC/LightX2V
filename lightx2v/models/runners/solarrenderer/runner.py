@@ -15,7 +15,7 @@ from loguru import logger
 
 from lightx2v.models.input_encoders.hf.minimax_h3 import MiniMaxH3Qwen3VLTextEncoder
 from lightx2v.models.networks.minimax_h3.packing import FRAMES_PER_CHUNK, LATENTS_PER_CHUNK, video_latent_num_frames
-from lightx2v.models.networks.minimax_h3.packing_ref2av import MiniMaxH3PreparedReference, decode_reference_video, resample_reference_frames
+from lightx2v.models.networks.minimax_h3.packing_ref2av import MiniMaxH3PreparedReference, decode_reference_video
 from lightx2v.models.networks.minimax_h3.solarrenderer.model import SolarModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.solarrenderer.scheduler import SolarScheduler
@@ -139,11 +139,10 @@ class SolarRendererRunner(DefaultRunner):
         else:
             if not self.input_info.video_path:
                 raise ValueError("SolarRenderer v2v requires video_path")
-            frames, fps, _ = decode_reference_video(self.input_info.video_path)
-            frames = resample_reference_frames(frames, fps)
+            frames, _, _ = decode_reference_video(self.input_info.video_path, max_frames_at_24fps=count)
             if len(frames) < count:
                 raise ValueError(f"Structure video holds {len(frames)} frames at 24 FPS, but {count} were requested")
-            frames = fit_frames(frames[:count], height, width)
+            frames = fit_frames(frames, height, width)
         refs = [MiniMaxH3PreparedReference(kind="video", frames=frames)]
         if self.input_info.image_path or dummy:
             image = Image.new("RGB", (width, height)) if dummy else Image.open(self.input_info.image_path).convert("RGB")
@@ -257,23 +256,27 @@ class SolarRendererRunner(DefaultRunner):
         chunk_times = []
         try:
             chunks = math.ceil(self.scheduler.frames / LATENTS_PER_CHUNK)
+            steps = self.scheduler.infer_steps
             for chunk in range(chunks):
                 self.check_stop()
                 if self.vae_encode_streaming:
                     self._encode_structure_chunk(chunk, posterior_noise)
                 start = time.perf_counter()
                 self.scheduler.prepare_chunk(chunk)
-                for step in range(self.scheduler.infer_steps):
+                for step in range(steps):
                     self.check_stop()
                     with self.measured(f"chunk_{chunk}_step_{step}"):
                         self.scheduler.step_pre(step, warmup=warmup)
                         self.model.infer(self.inputs)
                         self.scheduler.step_post()
                     if self.progress_callback and not warmup:
-                        self.progress_callback(100 * (chunk * 4 + step + 1) / (chunks * 4), 100)
-                with self.measured(f"chunk_{chunk}_commit"):
-                    self.scheduler.prepare_commit()
-                    self.model.infer(self.inputs)
+                        self.progress_callback(100 * (chunk * steps + step + 1) / (chunks * steps), 100)
+                self.scheduler.finish_chunk()
+                # Only a subsequent chunk consumes this chunk's clean K/V.
+                if chunk + 1 < chunks:
+                    with self.measured(f"chunk_{chunk}_commit"):
+                        self.scheduler.prepare_commit()
+                        self.model.infer(self.inputs)
                 torch.cuda.synchronize()
                 chunk_times.append(time.perf_counter() - start)
                 if main_rank():
@@ -320,10 +323,13 @@ class SolarRendererRunner(DefaultRunner):
             import imageio.v2 as imageio
 
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-            frames = (video[0].permute(1, 2, 3, 0).float().clamp(0, 1) * 255).round().byte().numpy()
+            frames = video[0].permute(1, 2, 3, 0)
             with imageio.get_writer(path, fps=24, codec="libx264", quality=8, macro_block_size=None) as writer:
-                for frame in frames:
-                    writer.append_data(frame)
+                for frame_batch in frames.split(8):
+                    pixels = frame_batch.float().clamp(0, 1).mul_(255).round_()
+                    rgb = pixels.to(torch.uint8, memory_format=torch.contiguous_format).numpy()
+                    for frame in rgb:
+                        writer.append_data(frame)
             self.record_output("video", path)
             logger.info("SolarRenderer saved {} frames to {}", len(frames), path)
         return {"video": None}
