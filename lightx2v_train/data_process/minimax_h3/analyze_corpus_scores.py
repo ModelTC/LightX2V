@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from functools import lru_cache
 import json
 import math
 from pathlib import Path
@@ -61,6 +62,48 @@ def selected_manifest(path):
             temp.unlink(missing_ok=True)
 
 
+def rows_with_cached_scores(rows, counts, evaluators, expected_evaluator=None):
+    from corpus import omni_score
+
+    # Adjacent T2AV and I2AV rows usually refer to the same immutable video.
+    video_digest = lru_cache(maxsize=64)(omni_score.file_digest)
+    for row in rows:
+        if row.get("quality") is not None:
+            yield row
+            continue
+        path = Path(row["prompt_path"]).with_name(f"score_{row['task']}.json")
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            counts["missing"] += 1
+        except (ValueError, UnicodeError):
+            counts["malformed"] += 1
+        else:
+            try:
+                model = saved["evaluator"]
+                if not isinstance(model, str) or not model or not scale_value(saved["score"]):
+                    raise ValueError("invalid score or evaluator")
+                if saved["rubric_version"] != omni_score.RUBRIC_VERSION or (expected_evaluator and model != expected_evaluator):
+                    counts["model_or_rubric_mismatch"] += 1
+                elif saved["fingerprint"] != omni_score.fingerprint(row, model, video_digest(row["teacher_video"])):
+                    counts["stale"] += 1
+                else:
+                    names = ["visual", "temporal", "audio"]
+                    if row["task"] != "t2av":
+                        names.append("conditioning")
+                    dims = omni_score.checked_dimensions(saved["dimensions"], names)
+                    if saved["score"] != omni_score.quality(dims, model, saved["fingerprint"])["score"]:
+                        raise ValueError("inconsistent weighted score")
+                    row["quality"] = saved
+                    counts["verified"] += 1
+                    evaluators[model] += 1
+            except FileNotFoundError:
+                counts["missing_media"] += 1
+            except (ValueError, KeyError, TypeError):
+                counts["malformed"] += 1
+        yield row
+
+
 def analyze(args):
     metrics = {key: Counter() for key in ("score", *DIMENSIONS)}
     totals = Counter()
@@ -71,10 +114,15 @@ def analyze(args):
     eligible = selected = rows = 0
     minima = {name: getattr(args, "min_" + name) for name in DIMENSIONS
               if getattr(args, "min_" + name) is not None}
+    records = iter_manifest(args.root / "dataset.json")
+    cache, evaluators = Counter(), Counter()
+    if args.from_cache:
+        records = rows_with_cached_scores(records, cache, evaluators, args.evaluator)
     with selected_manifest(args.output) as handle:
-        for rows, row in enumerate(iter_manifest(args.root / "dataset.json"), start=1):
-            if rows % 50000 == 0:
-                print(f"Read {rows:,} task rows", file=sys.stderr, flush=True)
+        for rows, row in enumerate(records, start=1):
+            if rows % (5000 if args.from_cache else 50000) == 0:
+                detail = f", {cache['verified']:,} verified sidecars" if args.from_cache else ""
+                print(f"Read {rows:,} task rows{detail}", file=sys.stderr, flush=True)
             task = row["task"]
             asset_ids.add(row["asset_id"])
             keys = [(name, row[name]) for name in ("task", "dataset", "split")]
@@ -112,7 +160,7 @@ def analyze(args):
                 selected += 1
                 selected_assets.add(row["asset_id"])
         if handle is not None and not metrics["score"]:
-            raise ValueError("No valid scores in dataset.json. Check report.json and the stage-4 publication.")
+            raise ValueError(f"No valid scores to export. Sidecar checks: {dict(cache)}")
 
     groups = {name: {} for name in ("task", "dataset", "split")}
     for (name, value), total in sorted(totals.items()):
@@ -120,6 +168,8 @@ def analyze(args):
     return {
         "rows": rows, "assets": len(asset_ids), "unscored": missing["unscored"],
         "invalid_total": missing["invalid_total"],
+        "verified_sidecars": dict(cache) if args.from_cache else None,
+        "sidecar_evaluators": dict(evaluators),
         "scores": {key: summarize(counts) for key, counts in metrics.items()}, "groups": groups,
         "selection": {
             "split": args.split, "tasks": args.tasks, "minimum": {"score": args.min_score, **minima},
@@ -134,7 +184,9 @@ def print_report(report):
     total = scores["score"]
     print(f"Task rows {report['rows']:,} | unique clips {report['assets']:,} | scored {total['n']:,} | "
           f"unscored {report['unscored']:,} | invalid total {report['invalid_total']:,}")
-    print("\nPublished total score distribution")
+    if report["verified_sidecars"] is not None:
+        print("Sidecar checks:", report["verified_sidecars"], "| evaluators:", report["sidecar_evaluators"])
+    print("\nTotal score distribution (scored rows)")
     bins = Counter()
     for value, count in total["counts"].items():
         bins[int(value)] += count
@@ -161,6 +213,9 @@ def print_report(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="CORPUS_ROOT containing the merged dataset.json")
+    parser.add_argument("--from-cache", action="store_true",
+                        help="fill missing scores from verified per-task sidecars for this analysis")
+    parser.add_argument("--evaluator", help="only accept sidecars from this exact stage-4 model identifier")
     parser.add_argument("--report", type=Path, help="write exact score counts and summaries to a new JSON file")
     parser.add_argument("--output", type=Path, help="write selected original rows to a new JSON training manifest")
     parser.add_argument("--split", choices=SPLIT_FILES, default="train", help="split to select (default: train)")
@@ -170,6 +225,8 @@ def main():
         parser.add_argument("--min-" + name, type=threshold,
                             help="inclusive minimum; conditioning applies only to image-conditioned tasks")
     args = parser.parse_args()
+    if args.evaluator and not args.from_cache:
+        parser.error("--evaluator applies to --from-cache")
     paths = [p.resolve() for p in (args.output, args.report) if p is not None]
     reserved = {(args.root / name).resolve() for name in ("dataset.json", "report.json")}
     if len(set(paths)) != len(paths) or any(p.exists() or p in reserved for p in paths):
@@ -186,11 +243,12 @@ def main():
         print("Stage 04 has no published scoring summary in report.json.", file=sys.stderr)
     report = analyze(args)
     report["published_scoring"] = scoring
-    if scoring and (report["rows"], report["scores"]["score"]["n"]) != (scoring["task_prompts"], scoring["scored"]):
+    published_count = report["scores"]["score"]["n"] - (report["verified_sidecars"] or {}).get("verified", 0)
+    if scoring and (report["rows"], published_count) != (scoring["task_prompts"], scoring["scored"]):
         print("The manifest counts differ from report.json. Check the latest 04_score log.", file=sys.stderr)
     print_report(report)
     if not report["scores"]["score"]["n"]:
-        print("No valid scores in the published manifest. Check stage 04 and report.json.", file=sys.stderr)
+        print("No valid scores in this scan. Check stage 04 and the per-task score files.", file=sys.stderr)
     if args.report:
         atomic_json(args.report, report)
 

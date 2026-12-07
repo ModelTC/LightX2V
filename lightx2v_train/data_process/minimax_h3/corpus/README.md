@@ -142,6 +142,8 @@ python3 "$ANALYZE" --root "$CORPUS_ROOT" --min-score 8 --min-temporal 7 --min-au
 
 The report covers every split and includes exact score frequencies, nearest-rank percentiles, and summaries by task, source dataset and split. Selection defaults to scored training rows. Use `--tasks t2av i2av` to select FL2AV tasks, or `--min-conditioning` to require a minimum conditioning score on image-conditioned rows. The output preserves the original rows and media paths. The terminal reports both retained task rows and distinct video assets.
 
+If scoring stopped before the two nodes published their results, add `--from-cache` to either command and give each new file a fresh name. Rows with missing scores are matched to their completed per-task score files. The script verifies the stored fingerprint against the prompt, rubric, clip and conditioning images, which requires reading media for cache hits. The report lists missing, stale and verified files and the evaluator used; `--evaluator` can restrict recovered scores to one model. The distribution describes the scored rows available during the scan.
+
 `dataset.json` is a JSON array. Each record includes its unique sample ID, source, task, split, source frame range, output dimensions, frame rate and count, original and enhanced prompts, absolute media paths, conditioning inputs and provenance. Stage 4 reads the final prompt from each record's `training_prompt`. Keep edits intended for scoring in that field.
 
 To write a filtered JSONL without modifying the full manifest, choose a minimum score for your experiment. For example:
