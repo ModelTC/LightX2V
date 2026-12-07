@@ -28,8 +28,8 @@ def _scheduled_timesteps(config, profiles):
     batches = {}
     for profile in profiles:
         for step, (video_t, audio_t) in enumerate(zip(video.tolist(), audio.tolist())):
-            values = [video_t, audio_t]
-            if profile in {"conditioned", "ref2av_video", "ref2av_video_audio"}:
+            values = [video_t, CONDITION_AUDIO_TIMESTEP if profile == "conditioned_fixed_audio" else audio_t]
+            if profile in {"conditioned", "conditioned_fixed_audio", "ref2av_video", "ref2av_video_audio"}:
                 values.append(max(video_t, KEYFRAME_NOISE_AUG))
             if profile in {"ref2av_video_audio", "taomate_base10_continue"}:
                 values.append(CONDITION_AUDIO_TIMESTEP)
@@ -124,6 +124,9 @@ def cache_plan(config) -> AdaLNCachePlan:
     if variant == "ref2av":
         # The reference transformer must stay separate from base-model tasks.
         profiles = ["ref2av_video", "ref2av_video_audio"]
+    elif model == "minimax_h3_edit" and variant == "fl2av":
+        # Remake can generate audio or freeze an externally supplied soundtrack.
+        profiles = ["conditioned", "conditioned_fixed_audio"]
     elif variant == "fl2av":
         profiles = ["t2av", "conditioned"]
         if not config.get("text_encoder_disk_streaming", False):

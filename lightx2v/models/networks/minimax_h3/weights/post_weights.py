@@ -22,7 +22,7 @@ class MiniMaxH3PostWeights(WeightModule):
             )
         self.add_module(
             "proj_out",
-            MM_WEIGHT_REGISTER["Default-ForceFp32"]("proj_out.weight", "proj_out.bias"),
+            MM_WEIGHT_REGISTER["Default-ForceFp32"]("proj_out.weight", "proj_out.bias", lora_prefix=None),
         )
         self.add_module(
             "audio_proj_out",

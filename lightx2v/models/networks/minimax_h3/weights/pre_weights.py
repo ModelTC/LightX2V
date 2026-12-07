@@ -6,7 +6,6 @@ from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER, MM_WEIGHT_REGI
 
 def _linear(name, bias=False, force_fp32=False, config=None, tp_split=None):
     kind = "Default-ForceFp32" if force_fp32 else "Default"
-    lora_kwargs = {"lora_prefix": "token_refiner"} if name.startswith("token_refiner.") else {}
     use_tp = config is not None and config.get("tensor_parallel", False) and tp_split is not None
     if name.startswith("token_refiner.") and config is not None:
         use_tp = use_tp and config.get("text_refiner_tensor_parallel", True)
@@ -22,9 +21,9 @@ def _linear(name, bias=False, force_fp32=False, config=None, tp_split=None):
             tp_size=dist.get_world_size(tp_group),
             split_dim=tp_split,
             lora_column_chunks=2 if ".ff.net.0.proj" in name else 1,
-            **lora_kwargs,
+            lora_prefix=None,
         )
-    return MM_WEIGHT_REGISTER[kind](f"{name}.weight", f"{name}.bias" if bias else None, **lora_kwargs)
+    return MM_WEIGHT_REGISTER[kind](f"{name}.weight", f"{name}.bias" if bias else None, lora_prefix=None)
 
 
 def _rms(config, name, eps):

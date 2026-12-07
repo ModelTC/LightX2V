@@ -18,9 +18,80 @@
 
 启动时须指定 `--model-variant`：`fl2av` 支持表中前四种任务，`ref2av` 支持参考任务。请求通过 `task` 选择任务，基础分支切换任务无需重新加载。两个分支可共用推理 JSON，LoRA 和量化权重须与分支匹配。
 
+## 视频编辑
+
+视频编辑使用 `--model_cls minimax_h3_edit`，在推理 JSON 中用必填字段 `edit_mode` 选择模式。普通生成使用 `--model_cls minimax_h3`。每份配置将编辑 LoRA 和 LightX2V 加速 LoRA 合并到 BF16 Transformer，强度均为 1.0，使用 Euler 采样 8 步，视频和音频的 flow shift 分别为 12 和 3。[编辑配置](../../configs/minimax_h3/editing)
+
+| `edit_mode` | JSON 配置 | 请求任务 | 输入与输出 |
+| --- | --- | --- | --- |
+| `remake` | `remake_swap.json` 或 `remake_edit.json` | `i2av` 或 `fl2av` | 输入改好的首帧和提示词，可提供尾帧控制结尾。角色替换用 swap LoRA，场景或物体编辑用 edit LoRA，两者都搭配 FL2V Turbo v1.2。 |
+| `swap` | `head_swap.json` | `ref2av` | 输入驱动视频和目标人像，替换头部，保留对应时长的驱动视频原声。使用 Ref2V Turbo Fusion v1.0。 |
+| `removal` | `person_removal.json` | `ref2av` | 输入用纯绿色遮住待移除人物的 24 fps 视频，以及一张已去人、补好背景的干净首帧。输出补全遮挡区域，音轨静音。使用 Ref2V Turbo Fusion v1.0。 |
+
+人物移除要求引导视频与干净首帧尺寸一致，宽、高均为 32 的倍数。长视频按 22 帧的重叠窗口处理，拼接后还原输入时长，也可用 `--num_frames` 限制长度。
+
+**下载权重。** 使用原生 [MiniMax-H3 权重](https://huggingface.co/MiniMaxAI/MiniMax-H3)。Remake 使用 `transformer` 分支，换脸和人物移除使用 `transformer_ref` 分支。按需运行以下命令。配置里 LoRA 的相对路径以启动命令的 `--model_path` 为起点，已有本地权重也可以直接填写绝对路径。
+
+```bash
+export H3_MODEL_PATH=/path/to/MiniMax-H3
+
+# Remake
+hf download lightx2v/Minimax-h3-Turbo minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+hf download Viggle/Viggle-Remake lora/swap/pytorch_lora_weights.safetensors lora/edit/pytorch_lora_weights.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras/viggle"
+
+# 换脸和人物移除共用同一个加速 LoRA
+hf download lightx2v/Minimax-H3-Turbo-Fusion minimax_h3_ref2v_turbo_fusion_8step_v1.0.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+hf download Alissonerdx/BFS-Best-Face-Swap-Video h3/minimax_h3_head_swap_v1.0_r32.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+hf download akatz-ai/MiniMax-H3-Person-Remover-LoRA H3-Person-Remover-V1.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+```
+
+**离线推理**
+
+在所选脚本中填写仓库、权重和输入文件路径，从仓库根目录运行对应命令。
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_remake.sh
+bash scripts/minimax_h3/run_minimax_h3_head_swap.sh
+bash scripts/minimax_h3/run_minimax_h3_person_removal.sh
+```
+
+Remake 示例默认用 `remake_swap.json` 和 `--task i2av`。编辑场景或物体时，将配置改成 `remake_edit.json`。两个配置都支持首末帧，将任务改成 `--task fl2av` 并补上 `--last_frame_path` 即可。动作和运镜写入提示词。可选的 `--video_path` 提供音轨，`--audio_path` 可指定替代音轨。两者都省略时由 H3 生成音频，传入无音轨的视频时输出静音。
+
+**HTTP 服务**
+
+启动服务时选定编辑配置。下面用单卡启动换头服务，在仓库根目录执行，`H3_MODEL_PATH` 指向上面下载好的权重目录。
+
+```bash
+lightx2v_path="$PWD"
+model_path="$H3_MODEL_PATH"
+source "${lightx2v_path}/scripts/base/base.sh"
+export CUDA_VISIBLE_DEVICES=0
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+python -m lightx2v.server \
+  --model_cls minimax_h3_edit \
+  --model-variant ref2av \
+  --model_path "${model_path}" \
+  --config_json "${lightx2v_path}/configs/minimax_h3/editing/head_swap.json" \
+  --host 127.0.0.1 --port 8000
+```
+
+在第二个终端提交任务，输入文件须使用服务端可见的路径。换头和人物移除各自只提供一个任务，请求中填写文件路径和提示词即可。启动 Remake 服务时指定 `--model-variant fl2av` 和对应的 Remake JSON，请求中填写 `"task": "i2av"` 或 `"task": "fl2av"`。
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/tasks/video/ -H 'Content-Type: application/json' \
+  -d '{"video_path":"/data/driving.mp4","image_path":"/data/portrait.png","prompt":"人物转身看向镜头。"}'
+```
+
+通过 `GET /v1/tasks/{task_id}/status` 查询状态，完成后从 `GET /v1/tasks/{task_id}/result` 获取视频。
+
 ## AdaLN 缓存
 
-AdaLN 缓存会预先保存推理中可复用的计算结果，减少重复计算。**示例配置已启用缓存，首次推理或启动服务前需先生成；已有匹配缓存可跳过。**
+AdaLN 缓存会预先保存推理中可复用的计算结果，减少重复计算。使用启用了 `use_adaln_cache` 的配置时，请在首次推理或启动服务前生成缓存。视频编辑配置默认在线计算 AdaLN。
 
 1. **确认缓存配置。** 推理 JSON 中保留以下字段（示例配置已包含）：
 
@@ -38,6 +109,7 @@ AdaLN 缓存会预先保存推理中可复用的计算结果，减少重复计�
    | `lightx2v_path`、`model_path` | 与推理脚本使用相同的仓库路径和模型路径。 |
    | `CUDA_VISIBLE_DEVICES` | 选择用于生成缓存的 GPU，例如 `0`；生成缓存只需单卡。 |
    | `--config_json` | 指向推理使用的 JSON。 |
+   | `--model_cls` | 与推理一致，使用 `minimax_h3` 或 `minimax_h3_edit`。 |
    | `--model-variant` | `t2av`、`i2av`、`l2av`、`fl2av` 均填 `fl2av`；参考任务填 `ref2av`。 |
 
 3. **生成缓存。** 在仓库根目录运行：
@@ -305,4 +377,4 @@ python scripts/minimax_h3/server/post_ref2av.py
 - **启动与请求**：启动时设置模型路径、分支、权重／LoRA、算子、卸载、并行、编译和预热；通过 Python、CLI 或 POST 传入 `prompt`、媒体路径、`seed` 和输出路径。
 - **输出规格**：JSON 的 `request_defaults` 子字典提供 `num_frames`、`size` 的默认值，请求可覆盖。`size` 为 `[高度, 宽度]`，宽高须为 32 的倍数。帧数向上对齐到 `17*n+5`（如 125 → 141），对齐后须在 22–362 帧之间。输出为 MP4，包含 24 FPS 视频和 32 kHz 立体声音频。
 - **随机种子**：`seed` 省略或传 `null` 时使用 42；可指定包含 0 在内的非负整数。
-- **结果保存**：CLI 不指定输出路径时跳过保存。服务的 `save_result_path` 建议使用 `./minimax_h3_t2av.mp4` 等相对路径，按服务输出目录解析；省略或传 `null` 时跳过保存，已保存的结果可下载。
+- **结果保存**：CLI 不指定输出路径时跳过保存。服务的 `save_result_path` 建议使用 `./minimax_h3_t2av.mp4` 等相对路径，按服务输出目录解析。异步视频任务省略该字段时，服务会在任务输出目录内生成 MP4，完成后可下载。

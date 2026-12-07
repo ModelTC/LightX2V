@@ -6,6 +6,10 @@ MODEL_GUIDES = {
         f"{TOOL_DIR}/run_cache_minimax_h3_adaln.sh",
         "Set --model-variant fl2av for t2av/i2av/l2av/fl2av, or ref2av for ref2av.",
     ),
+    "minimax_h3_edit": (
+        f"{TOOL_DIR}/run_cache_minimax_h3_adaln.sh",
+        "Use --model_cls minimax_h3_edit and set --model-variant to the editing preset's model_variant.",
+    ),
     "minimax_h3_causal": (
         f"{TOOL_DIR}/run_cache_minimax_h3_causal_adaln.sh",
         "Set --task refa2v or refa2av to match inference.",

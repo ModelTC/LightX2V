@@ -56,6 +56,8 @@ def _layout_to_device(layout: MiniMaxH3PackedSequence, device) -> MiniMaxH3Packe
 class MiniMaxH3Scheduler(BaseScheduler):
     """Two synchronized MiniMax-H3 data-ward rectified-flow schedules."""
 
+    _validate_geometry = staticmethod(validate_t2av_geometry)
+
     def __init__(self, config):
         super().__init__(config)
         infer_steps = int(config["infer_steps"])
@@ -93,13 +95,14 @@ class MiniMaxH3Scheduler(BaseScheduler):
         keyframe_anchors: tuple[str, ...] = (),
         condition_video_latents: list[torch.Tensor] | None = None,
         condition_audio_latents: list[torch.Tensor] | None = None,
+        target_audio_latents: torch.Tensor | None = None,
         references=None,
         source_video_latents: torch.Tensor | None = None,
         source_audio_latents: torch.Tensor | None = None,
         resample_start_step: int = 1,
         draft_steps: int | None = None,
     ):
-        validate_t2av_geometry(num_frames, height, width)
+        self._validate_geometry(num_frames, height, width)
         latent_frames = video_latent_num_frames(num_frames)
         latent_height = height // int(self.config.get("vae_spatial_scale_factor", 16))
         latent_width = width // int(self.config.get("vae_spatial_scale_factor", 16))
@@ -178,7 +181,10 @@ class MiniMaxH3Scheduler(BaseScheduler):
             clean_rows = patchify_video_latents(source_video_latents.float(), patch_size)
             target_video_rows = flow_renoise(clean_rows, target_video_rows, self.video_sigmas[self.start_step_index])
         self.video_latents = torch.cat(condition_video_rows + [target_video_rows])
-        if not lcm:
+        self.fixed_audio = target_audio_latents is not None
+        if self.fixed_audio:
+            target_audio_rows = target_audio_latents.float().transpose(1, 2).reshape(num_audio_latents * AUDIO_CHANNELS, -1)
+        elif not lcm:
             target_audio_rows = torch.randn(
                 (num_audio_latents * AUDIO_CHANNELS, int(self.config.get("audio_in_channels", 32))),
                 generator=self.generator,
@@ -213,7 +219,7 @@ class MiniMaxH3Scheduler(BaseScheduler):
         self.step_index = int(step_index)
         self.is_warmup_step = warmup
         video_timestep = float(self.video_timesteps[self.step_index])
-        audio_timestep = float(self.audio_timesteps[self.step_index])
+        audio_timestep = 1.0 if self.fixed_audio else float(self.audio_timesteps[self.step_index])
         unique, inverse = build_row_timesteps(self.layout_cpu, video_timestep, audio_timestep)
         self.unique_timesteps_cpu = unique
         self.unique_timesteps = unique.to(AI_DEVICE)
@@ -263,6 +269,8 @@ class MiniMaxH3Scheduler(BaseScheduler):
             self.scheduler_type,
             video_noise,
         )
+        if self.fixed_audio:
+            return
         self.audio_latents[condition_audio_rows:] = self._step(
             self.audio_latents[condition_audio_rows:],
             self.audio_noise_pred[condition_audio_rows:].float(),
