@@ -63,7 +63,10 @@ def preload_files(config):
 
     def dit_entries(target):
         path = Path(target)
-        return [path] if (contiguous or path.is_file()) else checkpoint_files(path)
+        # Publish an NVFP4 shard set and its optional calibration as one snapshot.
+        if contiguous or (dit_layout and dit_layout.sidecar):
+            return [path]
+        return checkpoint_files(path)
 
     if config["model_cls"] == "wan2.2_moe":
         dit_files = []

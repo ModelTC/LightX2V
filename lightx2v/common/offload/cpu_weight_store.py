@@ -109,6 +109,8 @@ class WeightLayout:
 
     name: str
     manifest: Callable[[dict[str, torch.Tensor], str], SharedWeightManifest]
+    loaded_dtype: Callable[[str, torch.dtype], torch.dtype] | None = None
+    sidecar: tuple[str, Callable[[Path], dict[str, torch.Tensor]]] | None = None
 
 
 @dataclass
@@ -216,12 +218,24 @@ def _checkpoint_path(path):
     return path.parent.resolve(strict=True) / path.name
 
 
-def _signature(path, dtype):
+def _sidecar_path(checkpoint, filename):
+    return (checkpoint if checkpoint.is_dir() else checkpoint.parent) / filename
+
+
+def _signature(path, dtype, sidecar=None):
     files = sorted(path.glob("*.safetensors")) if path.is_dir() else [path]
     identity = []
+    if sidecar is not None:
+        files.append(sidecar)
     for file in files:
-        stat = file.stat()
-        identity.append((str(file), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+        try:
+            stat = file.stat()
+        except FileNotFoundError:
+            if file != sidecar:
+                raise
+            identity.append((str(file), None))
+        else:
+            identity.append((str(file), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
     return hashlib.sha256(json.dumps((identity, str(dtype))).encode()).hexdigest()
 
 
@@ -240,7 +254,13 @@ def _target_dtype(source_dtype, target_dtype):
 
 
 def _preload(path, dtype, numa_node, layout=None):
-    signature = _signature(path, dtype)
+    sidecar = _sidecar_path(path, layout.sidecar[0]) if layout and layout.sidecar else None
+    signature = _signature(path, dtype, sidecar)
+    extra = layout.sidecar[1](sidecar) if sidecar is not None and sidecar.exists() else {}
+
+    def loaded_dtype(key, source_dtype):
+        return layout.loaded_dtype(key, source_dtype) if layout and layout.loaded_dtype else _target_dtype(source_dtype, dtype)
+
     files = sorted(path.glob("*.safetensors")) if path.is_dir() else [path]
     tensors = None
     metadata = {}
@@ -248,7 +268,7 @@ def _preload(path, dtype, numa_node, layout=None):
         tensors = _read_weights(files[0])
         if not all(isinstance(t, torch.Tensor) and t.dtype in _SUPPORTED_STORE_DTYPES for t in tensors.values()):
             raise ValueError(f"Unsupported tensor dtype in {path}")
-        metadata = {key: torch.empty(value.shape, dtype=_target_dtype(value.dtype, dtype), device="meta") for key, value in tensors.items()}
+        metadata = {key: torch.empty(value.shape, dtype=loaded_dtype(key, value.dtype), device="meta") for key, value in tensors.items()}
     else:
         # Plan offsets from headers, then stream each safetensors shard tensor-by-tensor
         # into its final position in the common arena without materializing whole files.
@@ -259,22 +279,36 @@ def _preload(path, dtype, numa_node, layout=None):
                     source_dtype = _SAFETENSORS_DTYPES.get(header.get_dtype())
                     if key in metadata or source_dtype is None:
                         raise ValueError(f"Duplicate or unsupported tensor {key} in {file}")
-                    metadata[key] = torch.empty(header.get_shape(), dtype=_target_dtype(source_dtype, dtype), device="meta")
+                    metadata[key] = torch.empty(header.get_shape(), dtype=loaded_dtype(key, source_dtype), device="meta")
     if not metadata:
         raise ValueError(f"Empty checkpoint: {path}")
+    metadata.update({key: value.to(device="meta") for key, value in extra.items()})
     manifest = layout.manifest(metadata, signature) if layout else SharedWeightManifest.from_tensors(metadata, weight_signature=signature, alignment=4096)
     arena = SharedPinnedArena.create(manifest=manifest, numa_node=numa_node, register_cuda=False, auto_remove=True)
     try:
         views = arena.tensor_views()
+
+        def copy_weight(key, tensor):
+            if key in extra:
+                return  # Calibration overrides an inline tensor with the same name.
+            target = views[key]
+            if layout and layout.loaded_dtype:
+                intermediate = layout.loaded_dtype(key, tensor.dtype)
+                if intermediate != target.dtype:
+                    tensor = tensor.to(intermediate)
+            target.copy_(tensor)
+
         if tensors is not None:
             for key in list(tensors):
-                views[key].copy_(tensors.pop(key))
+                copy_weight(key, tensors.pop(key))
         else:
             for file in files:
                 with safe_open(file, framework="pt", device="cpu") as shard:
                     for key in shard.keys():
-                        views[key].copy_(shard.get_tensor(key))
-        if _signature(path, dtype) != signature:
+                        copy_weight(key, shard.get_tensor(key))
+        for key, tensor in extra.items():
+            views[key].copy_(tensor)
+        if _signature(path, dtype, sidecar) != signature:
             raise RuntimeError(f"Checkpoint changed during preload: {path}")
     except BaseException:
         arena.close()
@@ -378,6 +412,8 @@ def serve(name, files, dtype=None, numa_node=None, *, layouts=None):
                         raise ValueError(f"Duplicate checkpoint: {path}")
                     arena = owners.enter_context(_preload(path, entry_dtype, numa_node, layout))
                     catalog[str(path)] = {"shmid": arena.shmid, "layout": layout.name if layout else "native", "manifest": arena.manifest.to_dict()}
+                    if layout and layout.sidecar:
+                        catalog[str(path)]["sidecar"] = layout.sidecar[0]
                 if not stop_event.is_set():
                     set_state({"status": "ready", "pid": pid, "catalog": catalog})
                     logger.info("CPU weight store '{}' ready ({} entries, pid={}, preload={:.3f}s)", name, len(catalog), pid, time.perf_counter() - started)
@@ -489,7 +525,9 @@ def attach_checkpoint(name, checkpoint, dtype, *, register_cuda, layout="native"
     views, arenas = {}, []
     for path in paths:
         entry = catalog.get(str(path))
-        if entry is None or entry["manifest"]["weight_signature"] != _signature(path, dtype):
+        sidecar_name = entry.get("sidecar") if entry else None
+        sidecar = _sidecar_path(path, sidecar_name) if sidecar_name else None
+        if entry is None or entry["manifest"]["weight_signature"] != _signature(path, dtype, sidecar):
             raise ValueError(f"CPU weight store {name!r} has no matching snapshot of {path} at {dtype}; restart the preloader with the matching checkpoint and dtype")
         if entry["layout"] != layout:
             raise ValueError(f"Weight layout mismatch for {path}: expected {layout}, found {entry['layout']}; rerun preload with the inference configuration")

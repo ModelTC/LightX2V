@@ -20,6 +20,7 @@ from lightx2v.common.offload.shared_pinned_arena import SharedWeightManifest
 from lightx2v.common.offload.shared_weight_coordinator import SharedArenaAllocation, materialize_shared_weight_arena, validate_shared_weight_config
 from lightx2v.common.offload.shared_weight_map import SharedWeightViewMap
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
+from lightx2v.utils.quantized_checkpoint import keep_fp32_weight_scale, load_nvfp4_calibration, quantized_checkpoint_dtype
 
 _BLOCK_FILE_RE = re.compile(r"^block_(\d+)\.safetensors$")
 _BLOCK_KEY_RE = re.compile(r"^blocks\.(\d+)\.")
@@ -116,27 +117,32 @@ def wan_dit_store_layout(config):
     if not quantized and infer_dtype == sensitive_dtype and not contiguous:
         return None, infer_dtype
 
-    def resolve_dtype(key: str, source_dtype: torch.dtype) -> torch.dtype:
-        if source_dtype not in _FLOAT_DTYPES:
-            return source_dtype
+    def loaded_dtype(key, source_dtype):
+        return quantized_checkpoint_dtype(key, source_dtype, infer_dtype, sensitive_dtype, WAN_SENSITIVE_LAYERS, keep_fp32_scale=keep_fp32_weight_scale(key, scheme))
+
+    def storage_dtype(key, dtype):
+        if dtype not in _FLOAT_DTYPES:
+            return dtype
         if quantized:
-            if key.endswith(".weight_scale"):
-                return torch.float32 if scheme in _QUANT_SCALE_FP32_SCHEMES else infer_dtype
-            if key.endswith(".bias") and key.startswith("blocks.") and not any(s in key for s in WAN_SENSITIVE_LAYERS):
-                return torch.float32 if scheme in _QUANT_BIAS_FP32_SCHEMES else infer_dtype
-        if any(s in key for s in WAN_SENSITIVE_LAYERS):
-            return sensitive_dtype
-        return infer_dtype
+            # The ordinary loader rounds first, then MM operators widen their CPU buffers.
+            if key.endswith(".weight_scale") and scheme in _QUANT_SCALE_FP32_SCHEMES:
+                return torch.float32
+            if key.endswith(".bias") and key.startswith("blocks.") and not any(s in key for s in WAN_SENSITIVE_LAYERS) and scheme in _QUANT_BIAS_FP32_SCHEMES:
+                return torch.float32
+            return dtype
+        return sensitive_dtype if any(s in key for s in WAN_SENSITIVE_LAYERS) else infer_dtype
 
     def manifest(metadata, signature):
-        resolved = {key: torch.empty(tensor.shape, dtype=resolve_dtype(key, tensor.dtype), device="meta") for key, tensor in metadata.items()}
+        resolved = {key: torch.empty(tensor.shape, dtype=storage_dtype(key, tensor.dtype), device="meta") for key, tensor in metadata.items()}
         if contiguous:
             return block_contiguous_manifest(resolved, signature, block_prefix="blocks.")
         return SharedWeightManifest.from_tensors(resolved, weight_signature=signature, alignment=4096)
 
     mode = "contiguous" if contiguous else "native"
-    name = f"wan-dit-{scheme}-{_dtype_tag(infer_dtype)}-{_dtype_tag(sensitive_dtype)}-{mode}-v1"
-    return WeightLayout(name, manifest), None
+    version = 2 if quantized else 1
+    name = f"wan-dit-{scheme}-{_dtype_tag(infer_dtype)}-{_dtype_tag(sensitive_dtype)}-{mode}-v{version}"
+    sidecar = ("calib.pt", load_nvfp4_calibration) if scheme == "nvfp4" else None
+    return WeightLayout(name, manifest, loaded_dtype=loaded_dtype if quantized else None, sidecar=sidecar), None
 
 
 class WanFp8VllmSharedBlockAdapter:
