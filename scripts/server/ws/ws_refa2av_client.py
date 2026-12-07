@@ -2,6 +2,7 @@
 """RefA2AV：上传参考图/声音，用文本驱动生成，保存 WS 片段或持续推流。"""
 
 import argparse
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,11 +14,12 @@ from websockets.sync.client import connect
 
 # 直接加载生成的协议类，客户端无需导入模型包或安装 GPU 运行时。
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lightx2v/server/ws/pb"))
-from lightx2v_v1_pb2 import ClientMessage, ServerEvent, ServerMessage, SetPrompt, Start
+from lightx2v_v1_pb2 import ClientMessage, Empty, ServerEvent, ServerMessage, SetPrompt, Start, TextChunk
 
 FPS = 24
 OUTPUT_AUDIO_SR = 24000
 EXAMPLE_NUM_FRAMES = 957
+TEXT_STREAM_REPEAT_SECONDS = 60
 
 # Start.prompt：人物、场景、镜头等全局描述；请与参考图保持一致。
 GLOBAL_PROMPT = (
@@ -207,16 +209,93 @@ def play_sequence(ws, args, request_id, video_file, audio_file):
     return audio_size, video_size
 
 
+def send_text_round(ws, idle_prompt, round_id):
+    """按序发送 MOTION_SEQUENCE 的全部中文台词，首片携带说话模板。"""
+    stream_id = f"{round_id}-speech"
+    after_id = f"{round_id}-after-speech"
+    motions = "\n".join(cue["text"] for cue in MOTION_SEQUENCE)
+    lines = re.findall(r"<d>\s*\[Chinese\]\s*(.*?)</d>", motions, re.DOTALL)
+    dialogue = "".join(line.strip() for line in lines)
+    if not dialogue:
+        raise ValueError("MOTION_SEQUENCE 中没有中文台词")
+
+    ws.send(ClientMessage(text_start=Empty()).SerializeToString())
+    offsets = range(0, len(dialogue), 2)
+    for index, offset in enumerate(offsets, start=1):
+        piece = TextChunk(text=dialogue[offset : offset + 2])
+        if offset == 0:
+            piece.command_id = stream_id
+            piece.prompt_template = "<Subject 1> faces the camera and speaks in an upbeat voice matching <Audio 1>: <d>[Chinese] {text}</d>"
+            piece.word_per_5chunk = 11
+        ws.send(ClientMessage(text=piece).SerializeToString())
+        print(f"已发送 TextChunk {index}/{len(offsets)} stream_id={stream_id} text={piece.text!r}", flush=True)
+    after = SetPrompt(prompt=idle_prompt, duration=-1, command_id=after_id)
+    ws.send(ClientMessage(set_prompt=after).SerializeToString())
+    ws.send(ClientMessage(text_end=Empty()).SerializeToString())
+    return after_id
+
+
+def play_text_stream(ws, args, request_id, video_file=None, audio_file=None):
+    if args.output_url:
+        deadline = time.monotonic() + args.seconds if args.seconds is not None else None
+        round_number = 1
+        while deadline is None or time.monotonic() < deadline:
+            send_text_round(ws, args.idle_prompt, f"{request_id}-round-{round_number}")
+            wake_at = time.monotonic() + TEXT_STREAM_REPEAT_SECONDS
+            if deadline is not None:
+                wake_at = min(wake_at, deadline)
+            print(f"已发送第 {round_number} 轮台词")
+            # 等待期间继续接收服务端错误，推流正常时 WS 可以一直没有回包。
+            while (remaining := wake_at - time.monotonic()) > 0:
+                try:
+                    receive_message(ws, min(args.timeout, remaining))
+                except TimeoutError:
+                    continue
+            round_number += 1
+        return 0, 0
+
+    after_id = send_text_round(ws, args.idle_prompt, request_id)
+    audio_size = video_size = 0
+    action_applied = speech_stopped = False
+    finish_at = None
+    while True:
+        message = receive_message(ws, args.timeout)
+        if message is None:
+            continue
+        kind = message.WhichOneof("body")
+        if kind == "video":
+            video_file.write(message.video.video_data)
+            audio_file.write(message.video.audio_data)
+            video_size += len(message.video.video_data)
+            audio_size += len(message.video.audio_data)
+        elif kind == "event" and message.event.request_id == request_id:
+            event = message.event
+            if event.type == ServerEvent.PROMPT_UPDATE and event.command_id == after_id:
+                action_applied = True
+            elif event.type == ServerEvent.START_SPEAKING:
+                speech_stopped = False
+            elif event.type == ServerEvent.STOP_SPEAKING:
+                speech_stopped = True
+        received_seconds = audio_size / (OUTPUT_AUDIO_SR * 2)
+        if action_applied and speech_stopped and finish_at is None:
+            finish_at = received_seconds + args.tail_seconds
+        if (finish_at is not None and received_seconds >= finish_at) or (args.seconds is not None and received_seconds >= args.seconds):
+            break
+    return audio_size, video_size
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="ws://127.0.0.1:8765/v1/live")
     parser.add_argument("--image", required=True)
     parser.add_argument("--reference_audio", required=True, help="完整 PCM WAV 声音参考，仅在 Start 上传一次")
     parser.add_argument("--output", default="save_results/refa2av_ws.mp4")
-    parser.add_argument("--output_url", default="", help="RTMP 或 HTTP(S) WHIP 推流地址；指定后循环发送 motion，Ctrl-C 停止，不保存本地文件")
+    parser.add_argument("--output_url", default="", help="RTMP 或 HTTP(S) WHIP 推流地址；循环发送动作或台词，Ctrl-C 停止")
     parser.add_argument("--prompt", default=GLOBAL_PROMPT, help="Start 的全局人物/场景描述")
     parser.add_argument("--idle_prompt", default=IDLE_PROMPT, help="初始及每段动作结束后的静默 motion")
-    parser.add_argument("--motion", help="可选：使用单条 motion；不指定时使用完整 11 段序列，URL 模式会循环发送")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--text_stream", action="store_true", help="每片发送 1–2 个字符，首片附说话模板；URL 推流每轮台词发完后等待 60 秒再发")
+    mode.add_argument("--motion", help="可选：使用单条 motion；不指定时使用完整 11 段序列，URL 模式会循环发送")
     parser.add_argument("--duration", type=float, help="可选：统一覆盖每段生成预算；必须 > 0，以便自动恢复 idle")
     parser.add_argument("--seconds", type=float, help="可选时长上限：WS 模式按收到的音频计时，URL 模式按墙钟计时；URL 默认持续推流")
     parser.add_argument("--idle_seconds", type=float, default=1, help="启动及段间的等待秒数；WS 模式按音频计时，URL 模式按墙钟计时")
@@ -251,8 +330,11 @@ def main(argv=None):
         try:
             with connect(args.url, max_size=None) as ws:
                 ws.send(ClientMessage(start=start).SerializeToString())
-                print(f"Start request_id={request_id}; URL 推流模式，循环发送 motion，Ctrl-C 停止")
-                stream_sequence(ws, args, request_id)
+                print(f"Start request_id={request_id}，URL 推流模式，Ctrl-C 停止")
+                if args.text_stream:
+                    play_text_stream(ws, args, request_id)
+                else:
+                    stream_sequence(ws, args, request_id)
         except KeyboardInterrupt:
             print("停止推流并关闭 WS 会话")
         return
@@ -268,7 +350,8 @@ def main(argv=None):
                 with connect(args.url, max_size=None) as ws:
                     ws.send(ClientMessage(start=start).SerializeToString())
                     print(f"Start request_id={request_id}; motion 初始状态为 idle_prompt")
-                    audio_size, video_size = play_sequence(ws, args, request_id, video_file, audio_file)
+                    play = play_text_stream if args.text_stream else play_sequence
+                    audio_size, video_size = play(ws, args, request_id, video_file, audio_file)
             except KeyboardInterrupt:
                 print("停止接收并保存已收到的片段")
                 audio_size, video_size = audio_file.tell(), video_file.tell()

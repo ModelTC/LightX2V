@@ -551,10 +551,13 @@ class OmniVAReader:
             data = self.chat_adapter.take_image_switch()
         return self.broadcast_data(data)
 
-    def get_action_switch(self):
+    def get_action_switch(self, chunk_index=None):
         data = ""
         if self.rank == self.target_rank and self.chat_adapter is not None:
-            data = self.chat_adapter.take_action_switch()
+            if chunk_index is not None and hasattr(self.chat_adapter, "take_action_switch_at"):
+                data = self.chat_adapter.take_action_switch_at(chunk_index)
+            else:
+                data = self.chat_adapter.take_action_switch()
         return self.broadcast_data(data)
 
     def broadcast_data(self, data):

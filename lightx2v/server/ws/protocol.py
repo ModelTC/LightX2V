@@ -17,6 +17,7 @@ from lightx2v.server.ws.pb.lightx2v_v1_pb2 import (
     SetImage,
     SetPrompt,
     Start,
+    TextChunk,
     VideoChunk,
     VideoStart,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "SetImage",
     "SetPrompt",
     "Start",
+    "TextChunk",
     "VideoChunk",
     "VideoStart",
     "error_message",
@@ -65,6 +67,7 @@ for _cls in (
     Empty,
     Start,
     AudioChunk,
+    TextChunk,
     Interrupt,
     SetImage,
     SetPrompt,

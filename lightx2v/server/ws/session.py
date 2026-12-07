@@ -25,6 +25,7 @@ from lightx2v.server.ws.protocol import (
     video_start_message,
 )
 from lightx2v.utils.va_reader_ws import WsAudioSource, parse_pcm_audio_format
+from lightx2v.utils.va_text_source_ws import RefA2AVWsTextSource
 
 ASPECT_RATIOS = {
     "480p": {
@@ -355,7 +356,8 @@ class LiveSession:
             except Exception:
                 pass
 
-            self.audio_source = WsAudioSource(
+            source_cls = RefA2AVWsTextSource if self.supports_text_input else WsAudioSource
+            self.audio_source = source_cls(
                 seg_duration=seg_duration,
                 sample_rate=int(self.runner.config.get("audio_sr", 16000)),
                 audio_format=start.audio_format or "pcm_s16le/16000/1",
@@ -392,6 +394,10 @@ class LiveSession:
     @property
     def has_input(self) -> bool:
         return self.video_input or self.bilibili_input or self.audio_source is not None
+
+    @property
+    def supports_text_input(self) -> bool:
+        return self.runner.config.get("model_cls") == "minimax_h3_causal" and self.input_info.task == "refa2av" and not self.stream_config.get("input_url")
 
     def _live_reader(self):
         return getattr(getattr(self.runner, "va_controller", None), "reader", None)
@@ -433,7 +439,11 @@ class LiveSession:
 
     def handle_client_body(self, msg: ClientMessage):
         which = msg.which()
-        command_id = getattr(msg, which).command_id if which in {"interrupt", "set_prompt", "set_image"} else ""
+        if which in {"text_start", "text", "text_end"} and not self.supports_text_input:
+            raise ValueError("Text messages require minimax_h3_causal RefA2AV with WebSocket input")
+        if self.video_input:
+            logger.info(f"Rank {self.rank} ignore {which} during video input session")
+            return
         if which in {"audio_start", "audio", "audio_end"} and (self.bilibili_input or self.input_info.task == "refa2av"):
             raise ValueError("This session generates audio on the server; client audio messages are disabled")
         target = self._control_target()
@@ -444,8 +454,20 @@ class LiveSession:
             target.on_audio_chunk(chunk.data, chunk.sequence)
         elif which == "audio_end":
             target.on_audio_end()
+        elif which == "text_start":
+            target.on_text_start()
+        elif which == "text":
+            text = msg.text
+            target.on_text_chunk(
+                text.text,
+                prompt_template=text.prompt_template,
+                word_per_5chunk=text.word_per_5chunk if text.HasField("word_per_5chunk") else None,
+                command_id=text.command_id,
+            )
+        elif which == "text_end":
+            target.on_text_end()
         elif which == "interrupt":
-            target.on_clear_audio(msg.interrupt.reason, command_id=command_id)
+            target.on_clear_audio(msg.interrupt.reason, command_id=msg.interrupt.command_id)
         elif which == "set_image":
             self._set_image(msg.set_image, target)
         elif which == "set_prompt":
@@ -453,7 +475,7 @@ class LiveSession:
             duration = resolve_set_prompt_duration(msg.set_prompt.duration)
             if not prompt.strip():
                 raise ValueError("SetPrompt.prompt must be nonempty")
-            target.on_action_switch(prompt, duration, command_id=command_id)
+            target.on_action_switch(prompt, duration, command_id=msg.set_prompt.command_id)
         else:
             raise ValueError(f"unexpected client message {which}")
 

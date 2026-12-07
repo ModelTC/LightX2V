@@ -140,7 +140,8 @@ async def run_websocket_server(args, runner, input_info):
                 data = await websocket.receive_bytes()
                 msg = ClientMessage.parse(data)
                 which = msg.which()
-                command_id = getattr(msg, which).command_id if which in {"interrupt", "set_prompt", "set_image"} else ""
+                if which is not None:
+                    command_id = getattr(getattr(msg, which), "command_id", "")
                 if which == "start":
                     async with session_lock:
                         # Ownership lasts through thread shutdown and rank sync.
@@ -177,9 +178,6 @@ async def run_websocket_server(args, runner, input_info):
 
                 if session is None or not session.has_input:
                     await websocket.send_bytes(error_message("no_session", "send Start first", True, request_id=session.request_id if session else "", command_id=command_id))
-                    continue
-                if session.video_input:
-                    logger.info(f"Rank {RANK} ignore {which} during video input session")
                     continue
                 if which is None:
                     await websocket.send_bytes(error_message("invalid_message", "empty ClientMessage", False, request_id=session.request_id))

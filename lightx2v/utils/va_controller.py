@@ -291,12 +291,12 @@ class VAController:
         if self.world_size > 1:
             dist.barrier()
 
-    def next_control(self):
+    def next_control(self, chunk_index=None):
         from lightx2v.utils.va_reader_omni import OmniVAReader
         from lightx2v.utils.video_reader import VideoOnlyReader
 
         if isinstance(self.reader, (OmniVAReader, VideoOnlyReader)):
-            action_control = self.omni_reader_action_control()
+            action_control = self.omni_reader_action_control(chunk_index)
             if action_control is not None:
                 return action_control
             image_control = self.omni_reader_image_control()
@@ -367,8 +367,8 @@ class VAController:
         # self.truncate_buffer(self.est_switch_image_end_idx + self.est_infer_end_idx, "image switch")
         return NextControl(action="switch_image", data=image_switch)
 
-    def omni_reader_action_control(self):
-        action_switch = self.reader.get_action_switch()
+    def omni_reader_action_control(self, chunk_index=None):
+        action_switch = self.reader.get_action_switch() if chunk_index is None else self.reader.get_action_switch(chunk_index)
         if not action_switch:
             return None
         # self.truncate_buffer(self.est_switch_action_end_idx + self.est_infer_end_idx, "action switch")

@@ -431,6 +431,8 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         self.set_vae_decode_tile_shape()
         origin_motion = (self.inputs["motion_text_output"], self.motion_by_chunk[0], "")
         active_prompt = None
+        speech_valid_durations = deque()
+        text_input = self.generate_audio and self.input_info.audio_path.get("type") == "ws"
         restore_at = -1
         chunk_index = stream_start_idx = 0
         output_rank = self.va_controller.target_recorder_rank
@@ -465,7 +467,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             try:
                 while True:
                     self.check_stop()
-                    control = self.va_controller.next_control()
+                    control = self.va_controller.next_control(chunk_index) if text_input else self.va_controller.next_control()
                     local_index = chunk_index - stream_start_idx
 
                     if control.action == "switch_image":
@@ -477,8 +479,14 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                         continue
 
                     if control.action == "perform_action":
-                        prompt, duration = control.data["prompt"], control.data["duration"]
-                        command_id = control.data["command_id"]
+                        prompt, command_id = control.data["prompt"], control.data["command_id"]
+                        speech_valid_durations = deque(control.data.get("valid_durations", ()))
+                        if speech_valid_durations:
+                            duration_chunks = control.data["duration_chunks"]
+                            duration = duration_chunks * FRAMES_PER_CHUNK / FPS
+                        else:
+                            duration = control.data["duration"]
+                            duration_chunks = max(1, math.ceil(duration * FPS / FRAMES_PER_CHUNK)) if duration > 0 else 0
                         text = self.text_encoders[0].infer(prompt)
                         self._commit_live_motion(text, local_index, prompt=prompt, command_id=command_id)
                         active_prompt = prompt
@@ -486,7 +494,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                             origin_motion = text, prompt, command_id
                         elif duration > 0 and control.data.get("superseded_prompt"):
                             origin_motion = None, control.data["superseded_prompt"], control.data["superseded_command_id"]
-                        restore_at = chunk_index + max(1, math.ceil(duration * FPS / FRAMES_PER_CHUNK)) if duration > 0 else -1
+                        restore_at = chunk_index + duration_chunks if duration_chunks else -1
                         if is_main_process():
                             logger.info("H3 live motion switched at chunk {} for {}s | command_id={}", chunk_index, duration, command_id)
                         continue
@@ -499,6 +507,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                             origin_motion = text, prompt, origin_command_id
                         self._commit_live_motion(text, local_index, prompt=prompt, command_id=origin_command_id)
                         active_prompt = prompt
+                        speech_valid_durations.clear()
                         restore_at = -1
 
                     if control.action == "wait":
@@ -522,7 +531,9 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                     spec = self.scheduler.plan.chunk_spec(local_index)
                     video = unpatchify_video_tokens(self.scheduler.video_latents, spec[1] - spec[0], self.scheduler.latent_height, self.scheduler.latent_width)
                     if is_recorder_rank:
-                        if self.generate_audio:
+                        if speech_valid_durations:
+                            valid_duration = speech_valid_durations.popleft()
+                        elif self.generate_audio:
                             valid_duration = FRAMES_PER_CHUNK / self.va_controller.record_fps if "<Audio 1>" in (active_prompt or self.motion_by_chunk[0]) else 0.0
                         pending_valid_duration.append(valid_duration)
                     frames = video_decoder.push(video)

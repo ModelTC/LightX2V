@@ -13,6 +13,9 @@ message ClientMessage {
     Interrupt interrupt = 5; // 打断
     SetPrompt set_prompt = 6; // 设置提示词
     SetImage set_image = 7; // 切换参考图
+    Empty text_start = 8; // 开始一条 RefA2AV 台词流
+    TextChunk text = 9;
+    Empty text_end = 10; // 结束输入，已接收的台词继续播放
   }
 }
 
@@ -56,6 +59,13 @@ message Start {
 message AudioChunk {
   uint64 sequence = 1;
   bytes data = 3;
+}
+
+message TextChunk {
+  string text = 1; // 增量台词，可跨片发送
+  string prompt_template = 2; // 首片必填；在 <d>...</d> 内用 {text} 放置台词
+  optional uint32 word_per_5chunk = 3; // 每 5 个推理 chunk 的朗读单位数，初始默认 11
+  string command_id = 4; // 首片设置，所有说话段共用
 }
 
 message VideoChunk {
