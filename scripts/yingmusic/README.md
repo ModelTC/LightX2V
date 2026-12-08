@@ -1,5 +1,24 @@
 # YingMusic-SVC end-to-end audio inference
 
+## Apple Silicon (MPS)
+
+From the repository root, activate an arm64 LightX2V environment with MPS-enabled PyTorch and the model dependencies. Prepare the weights as described below. Run sample 1 with the CLI, or start the HTTP service and submit the same sample with the client below.
+
+```bash
+export PLATFORM=mps
+export MODEL_PATH="/path/to/models/YingMusic-SVC"
+export DATA_DIR="/path/to/lightx2v_examples/a2a/yingmusic"
+bash scripts/yingmusic/run_yingmusic.sh 1
+bash scripts/yingmusic/server/start_server.sh
+```
+
+In another terminal with the same environment:
+
+```bash
+export DATA_DIR="/path/to/lightx2v_examples/a2a/yingmusic"
+python scripts/yingmusic/server/post_a2a.py --data-dir "$DATA_DIR" --function-id 1 --output yingmusic.wav
+```
+
 The environment is assumed to be ready. Scripts use the active `python` / `torchrun`. The three examples share one data directory and one `run_yingmusic.sh`; select the example with the first argument.
 
 Run the commands below from the LightX2V repository root. Before running, set `lightx2v_path` and `model_path` at the top of the launch script to your actual locations. Sample data defaults to `lightx2v_examples/a2a/yingmusic` beside the code repository.

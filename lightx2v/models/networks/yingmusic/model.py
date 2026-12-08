@@ -64,7 +64,7 @@ class YingMusicModel(BaseTransformerModel):
         return self.projections[name].apply(x)
 
     def infer(self, x, prompt, lengths, t, style, condition, style_residual):
-        with torch.autocast(device_type="cuda", dtype=self.compute_dtype, enabled=self.compute_dtype == torch.float16):
+        with torch.autocast(device_type=self.device.type, dtype=self.compute_dtype, enabled=self.compute_dtype == torch.float16):
             angles = 1000 * t[:, None].float() * self.time_freq[None]
             embedding = self.proj("t_embedder.mlp.2", F.silu(self.proj("t_embedder.mlp.0", torch.cat((angles.cos(), angles.sin()), -1))))
             timbre = style[:, None, :].repeat(1, x.shape[-1], 1) + style_residual
