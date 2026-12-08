@@ -119,7 +119,6 @@ class MiniMaxH3StreamingVideoDecoder:
         self.latents = latents if self.latents is None else torch.cat((self.latents, latents), dim=2)
         while self.latents.shape[2] >= 7:
             window = self.latents[:, :, :7]
-            first = self.emitted_frames == 0
             if self.decode_graph is None:
                 decoded = self._decode_window(window)
                 if decoded is not None:
@@ -140,7 +139,7 @@ class MiniMaxH3StreamingVideoDecoder:
             self.latents = self.latents[:, :, LATENTS_PER_CHUNK:].clone()
             # Logical frames drive actions on every rank, even while RGB waits.
             self.emitted_frames += FRAMES_PER_CHUNK
-            if self.decode_graph is not None and (first or self.latents.shape[2] >= 7):
+            if self.decode_graph is not None and self.latents.shape[2] >= 7:
                 ready = self.flush()
                 if ready is not None:
                     outputs.append(ready)
