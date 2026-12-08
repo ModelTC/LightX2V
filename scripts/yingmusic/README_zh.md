@@ -1,5 +1,24 @@
 # YingMusic-SVC 端到端音频推理
 
+## Apple Silicon 单设备推理
+
+在仓库根目录激活带 MPS 版 PyTorch 的 arm64 LightX2V 环境，按下文准备权重。运行 CLI 样例 1，或启动 HTTP 服务，再用下文的客户端提交同一样例。
+
+```bash
+export PLATFORM=mps
+export MODEL_PATH="/path/to/models/YingMusic-SVC"
+export DATA_DIR="/path/to/lightx2v_examples/a2a/yingmusic"
+bash scripts/yingmusic/run_yingmusic.sh 1
+bash scripts/yingmusic/server/start_server.sh
+```
+
+在另一个终端激活相同环境，并使用相同的数据目录。
+
+```bash
+export DATA_DIR="/path/to/lightx2v_examples/a2a/yingmusic"
+python scripts/yingmusic/server/post_a2a.py --data-dir "$DATA_DIR" --function-id 1 --output yingmusic.wav
+```
+
 环境默认已经配置好，脚本直接使用当前环境的 `python` / `torchrun`。3 个样例共用一个数据目录和一个 `run_yingmusic.sh`，第一个参数指定样例序号。
 
 以下命令均在 LightX2V 仓库根目录执行。运行前，按实际位置设置启动脚本顶部的 `lightx2v_path` 和 `model_path`；样例数据默认读取仓库同级的 `lightx2v_examples/a2a/yingmusic`。

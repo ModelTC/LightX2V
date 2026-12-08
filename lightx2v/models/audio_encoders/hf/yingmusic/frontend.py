@@ -96,8 +96,15 @@ class YingMusicFrontend:
         features = torchaudio.compliance.kaldi.fbank(ref16, num_mel_bins=80, dither=0, sample_frequency=16000)
         features = features - features.mean(0, keepdim=True)
         style = self.speaker(features.unsqueeze(0))
-        ref_f0 = torch.from_numpy(self.pitch.infer_from_audio(ref16[0], thred=0.03))[None].to(self.device)
-        source_f0 = torch.from_numpy(self.pitch.infer_from_audio(source16[0], thred=0.03))[None].to(self.device)
+
+        def pitch(wave):
+            values = torch.from_numpy(self.pitch.infer_from_audio(wave[0], thred=0.03))
+            if self.device.type == "mps":
+                values = values.float()
+            return values[None].to(self.device)
+
+        ref_f0 = pitch(ref16)
+        source_f0 = pitch(source16)
         return {"source_content": content, "reference_content": ref_content, "reference_mel": ref_mel, "style": style, "source_f0": source_f0, "reference_f0": ref_f0}, {
             "source": audio_identity(source_path),
             "reference": audio_identity(reference_path),
