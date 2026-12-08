@@ -349,11 +349,13 @@ class BiliLiveChatAdapter(WsAudioSource):
             loop.call_soon_threadsafe(turn_task.cancel)
 
     def on_image_switch(self, image_path: str, command_id: str = "", global_prompt: str = "") -> None:
+        if not image_path:
+            return super().on_image_switch(image_path, command_id=command_id, global_prompt=global_prompt)
         image_path = str(image_path)
         if not Path(image_path).is_file():
             raise ValueError("Generated reference image is missing")
         with self._lock:
-            self.image_switch = {"image_path": image_path, "command_id": command_id, "global_prompt": global_prompt}
+            self._merge_image_switch_locked(image_path, command_id, global_prompt)
             self.requested_image_path = image_path
         logger.info("[Bili] 参考图已提交 | path={}", log_preview(image_path, self.config, 180))
 

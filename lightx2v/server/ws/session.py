@@ -421,7 +421,10 @@ class LiveSession:
             raise RuntimeError("session not started")
         data = message.image_data
         if not data:
-            raise ValueError("SetImage.image_data is required")
+            if not message.global_prompt.strip():
+                raise ValueError("SetImage requires image_data or a nonempty global_prompt")
+            handler("", command_id=message.command_id, global_prompt=message.global_prompt)
+            return
         try:
             with Image.open(io.BytesIO(data)) as image:
                 image.load()

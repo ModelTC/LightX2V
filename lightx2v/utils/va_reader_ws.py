@@ -141,10 +141,20 @@ class WsAudioSource:
                 self.action_switch = {"prompt": str(idle), "duration": 0, "command_id": command_id}
 
     def on_image_switch(self, image_path: str, command_id: str = "", global_prompt: str = ""):
-        if not Path(image_path).is_file():
+        if not image_path and not global_prompt.strip():
+            raise ValueError("SetImage requires an image or a global prompt")
+        if image_path and not Path(image_path).is_file():
             raise ValueError("Reference image is missing")
         with self._lock:
-            self.image_switch = {"image_path": str(image_path), "command_id": command_id, "global_prompt": global_prompt}
+            self._merge_image_switch_locked(image_path, command_id, global_prompt)
+
+    def _merge_image_switch_locked(self, image_path, command_id, global_prompt):
+        pending = self.image_switch or {}
+        self.image_switch = {
+            "image_path": str(image_path) if image_path else pending.get("image_path", ""),
+            "global_prompt": global_prompt if global_prompt.strip() else pending.get("global_prompt", ""),
+            "command_id": command_id,
+        }
 
     def on_action_switch(self, prompt: str, duration: float = 0, command_id: str = ""):
         prompt = str(prompt).strip()

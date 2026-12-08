@@ -4,7 +4,7 @@
 Flow:
   1. Start + send full audio once
   2. Wait 10s (keep draining server messages)
-  3. Send Interrupt, then SetImage when --switch_image is given; otherwise send the idle and action SetPrompt
+  3. Send Interrupt, then SetImage for --switch_image or --global_prompt; otherwise send idle and action SetPrompt
   4. Wait 15s (keep draining)
   5. Send full audio again
   6. Exit after receiving STOP_SPEAKING twice, then disconnect and mux output
@@ -72,11 +72,15 @@ def _try_recv(ws, chunks, size, timeout=0.01):
             msg.event.type, str(msg.event.type)
         )
         print(f"event {name} {msg.event.message} request_id={msg.event.request_id} command_id={msg.event.command_id}")
+        if msg.event.type == ServerEvent.IMAGE_UPDATE:
+            return (msg.event.request_id, msg.event.command_id)
         if msg.event.type == ServerEvent.STOP_SPEAKING:
             return "stop_speaking"
     elif which == "video":
         chunks.append(msg.video)
         print(f"video seq={msg.video.sequence} audio={len(msg.video.audio_data)} video={len(msg.video.video_data)}")
+        if msg.video.video_data and msg.video.audio_data:
+            return "media"
     return ""
 
 
@@ -126,7 +130,8 @@ def send_full_audio(ws, pcm: bytes, chunk_bytes: int, seq: int) -> int:
     return seq
 
 
-def drain_for(ws, chunks, size, seconds: float, stop_counter: list) -> None:
+def drain_for(ws, chunks, size, seconds: float, stop_counter: list, image_ack=None) -> None:
+    applied = False
     deadline = time.monotonic() + seconds
     print(f"drain for {seconds}s ...")
     while True:
@@ -134,11 +139,20 @@ def drain_for(ws, chunks, size, seconds: float, stop_counter: list) -> None:
         if remaining <= 0:
             break
         reason = _try_recv(ws, chunks, size, timeout=min(1.0, remaining))
-        if reason == "stop_speaking":
+        if image_ack and isinstance(reason, tuple):
+            if applied or reason != image_ack:
+                raise RuntimeError(f"expected IMAGE_UPDATE {image_ack}, got {reason}")
+            applied = True
+        elif applied and reason == "media":
+            print(f"Media after IMAGE_UPDATE command_id={image_ack[1]}, seq={chunks[-1].sequence}")
+            return
+        elif reason == "stop_speaking":
             stop_counter[0] += 1
             print(f"STOP_SPEAKING count={stop_counter[0]}")
         elif reason == "closed":
             raise RuntimeError("websocket closed while waiting")
+    if image_ack:
+        raise TimeoutError(f"missing IMAGE_UPDATE or subsequent audio/video for {image_ack}")
 
 
 def recv_until_stop_count(ws, chunks, size, target: int, stop_counter: list) -> None:
@@ -156,8 +170,10 @@ def parse_args():
     parser = argparse.ArgumentParser(description="LightX2V interrupt/resume and H3 image-switch websocket test client")
     parser.add_argument("--url", type=str, default="ws://127.0.0.1:8765/v1/live")
     parser.add_argument("--image", type=str, required=True, help="initial reference image for Start")
-    parser.add_argument("--switch_image", type=str, default="", help="replacement image for SetImage; omit to test SetPrompt")
-    parser.add_argument("--global_prompt", type=str, default="", help="global conditioning prompt for SetImage; empty keeps the current prompt")
+    parser.add_argument("--switch_image", default="", help="test three updates: switch image + global prompt, restore initial image only, then change global prompt only")
+    parser.add_argument("--global_prompt", default="", help="global prompt for the replacement image, or a standalone update when --switch_image is omitted")
+    parser.add_argument("--separate_global_prompt", default="", help="text for the final global-only update in the three-step image test")
+    parser.add_argument("--switch_interval", type=float, default=2.0, help="seconds to stream between confirmed SetImage updates (default: 2)")
     parser.add_argument("--audio", type=str, required=True, help="16-bit mono 16kHz wav")
     parser.add_argument("--output", type=str, default="save_results/seko_talk_ar_ws_interrupt.mp4")
     parser.add_argument("--request_id", type=str, default="ws-interrupt-client")
@@ -175,7 +191,12 @@ def parse_args():
     parser.add_argument("--wait_before_interrupt", type=float, default=10.0)
     parser.add_argument("--wait_after_interrupt", type=float, default=15.0)
     parser.add_argument("--stop_speaking_count", type=int, default=2)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.switch_image and not (args.global_prompt.strip() and args.separate_global_prompt.strip()):
+        parser.error("--switch_image requires both --global_prompt and --separate_global_prompt to contain text")
+    if not 0 <= args.switch_interval < float("inf"):
+        parser.error("--switch_interval must be a finite, nonnegative number")
+    return args
 
 
 def main():
@@ -187,17 +208,20 @@ def main():
     args = parse_args()
     with open(args.image, "rb") as f:
         image_data = f.read()
-    image_update = None
+    ext = os.path.splitext(args.image)[1].lstrip(".") or "jpg"
+    updates = []
     if args.switch_image:
         with open(args.switch_image, "rb") as f:
-            image_update = SetImage(
-                image_data=f.read(),
-                image_format=os.path.splitext(args.switch_image)[1].lstrip(".") or "jpg",
-                global_prompt=args.global_prompt,
-                command_id=f"{args.request_id}:image",
-            )
+            replacement = f.read()
+        updates = [
+            SetImage(image_data=replacement, image_format=os.path.splitext(args.switch_image)[1].lstrip(".") or "jpg", global_prompt=args.global_prompt, command_id=f"{args.request_id}:image-global"),
+            SetImage(image_data=image_data, image_format=ext, command_id=f"{args.request_id}:image"),
+            SetImage(global_prompt=args.separate_global_prompt, command_id=f"{args.request_id}:global"),
+        ]
+        print(f"Testing SetImage: {args.switch_image} + global prompt, then {args.image} only, then separate global prompt only")
+    elif args.global_prompt.strip():
+        updates = [SetImage(global_prompt=args.global_prompt, command_id=f"{args.request_id}:global")]
     pcm = read_wav_pcm16_mono(args.audio)
-    ext = os.path.splitext(args.image)[1].lstrip(".") or "jpg"
     audio_secs = len(pcm) / 16000.0 / 2
     stream_config = {}
     if args.resolution:
@@ -237,9 +261,13 @@ def main():
 
         drain_for(ws, chunks, size, 3, stop_counter)
 
-        if image_update is not None:
-            ws.send(ClientMessage(set_image=image_update).serialize())
-            print(f"SetImage sent: {args.switch_image} global_prompt={args.global_prompt!r} command_id={image_update.command_id}")
+        if updates:
+            for index, update in enumerate(updates):
+                if index:
+                    drain_for(ws, chunks, size, args.switch_interval, stop_counter)
+                ws.send(ClientMessage(set_image=update).serialize())
+                print(f"SetImage sent: command_id={update.command_id} image_bytes={len(update.image_data)} global_prompt={update.global_prompt!r}")
+                drain_for(ws, chunks, size, 120, stop_counter, image_ack=(args.request_id, update.command_id))
         else:
             ws.send(ClientMessage(set_prompt=SetPrompt(prompt=DEFAULT_IDLE_PROMPT, duration=-1, command_id=f"{args.request_id}:idle")).serialize())
             print(f"SetPrompt sent: {DEFAULT_IDLE_PROMPT} duration=-1 command_id={args.request_id}:idle")

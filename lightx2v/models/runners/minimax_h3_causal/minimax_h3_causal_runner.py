@@ -360,7 +360,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         if self.va_controller.ws_output is not None and recorder is not None:
             recorder.emit_prompt_update(prompt, command_id=command_id)
 
-    def _switch_live_image(self, image_path, chunk_index, *, command_id, global_prompt=""):
+    def _update_live_image_condition(self, image_path, command_id, global_prompt):
         # Validate on every rank before any reference encoder enters collectives.
         references, error = None, ""
         try:
@@ -383,15 +383,28 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             self.input_info.prompt = global_prompt
         self.prepared_references = references
         self.inputs["text_encoder_output"] = self._encode_reference_conditions()
+        return True
+
+    def _switch_live_image(self, image_path, chunk_index, *, command_id, global_prompt=""):
+        if not image_path and global_prompt.strip():
+            if global_prompt != self.input_info.prompt:
+                self.inputs["text_encoder_output"] = self.text_encoders[0].infer(global_prompt, references=self.prepared_references)
+                self.input_info.prompt = global_prompt
+        elif not self._update_live_image_condition(image_path, command_id, global_prompt):
+            return False
+
         self.model.reset_autoregressive_state()
         # Only conditioning/KV restart. Motion, audio VAE context, video history
         # and absolute action deadlines remain on the original live timeline.
         self.init_run(stream_start_idx=chunk_index)
         self._prefill_live_conditions()
         if is_main_process():
-            logger.info("H3 reference image switched at live chunk {} | command_id={} | global_prompt={}", chunk_index, command_id, self.input_info.prompt)
+            change = "reference image" if image_path else "global prompt"
+            logger.info("H3 {} switched at live chunk {} | command_id={} | global_prompt={}", change, chunk_index, command_id, self.input_info.prompt)
+        recorder = self.va_controller.recorder
         if self.va_controller.ws_output is not None and recorder is not None:
-            recorder.emit_image_update(command_id=command_id)
+            message = "Reference image updated" if image_path else "Global prompt updated"
+            recorder.emit_image_update(command_id=command_id, message=message)
         return True
 
     def _resample_live_audio(self, audio, *, sample_rate=None):

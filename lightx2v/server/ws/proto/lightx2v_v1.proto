@@ -12,7 +12,7 @@ message ClientMessage {
     Empty audio_end = 4;
     Interrupt interrupt = 5; // 打断
     SetPrompt set_prompt = 6; // 设置提示词
-    SetImage set_image = 7; // 切换参考图
+    SetImage set_image = 7; // 更新参考图或全局提示词
     Empty text_start = 8; // 开始一条 RefA2AV 台词流
     TextChunk text = 9;
     Empty text_end = 10; // 结束输入，已接收的台词继续播放
@@ -33,7 +33,7 @@ message ServerEvent {
     START_SPEAKING = 0; // 开始说话
     STOP_SPEAKING = 1;  // 说话结束，可能因为音频播放完毕或者中断
     PROMPT_UPDATE = 2; // 提示词更新
-    IMAGE_UPDATE = 3; // 参考图实际切换成功
+    IMAGE_UPDATE = 3; // 对应 command_id 的 SetImage 已生效
   }
 
   Type type = 1;
@@ -92,10 +92,11 @@ message SetPrompt {
 }
 
 message SetImage {
-  bytes image_data = 1;
+  // image_data 和 global_prompt 至少提供一项，同时提供时一起生效。
+  bytes image_data = 1; // 省略时沿用当前参考图
   string image_format = 2;
   string command_id = 3;
-  string global_prompt = 4; // 非空时随参考图更新 Start.prompt；空值保留原全局 prompt
+  string global_prompt = 4; // 省略或全为空白时沿用当前全局提示词
 }
 
 message Failure {
