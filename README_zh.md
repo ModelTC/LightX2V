@@ -203,6 +203,8 @@ python scripts/minimax_h3/server/post_t2av.py
 
 LightX2V 支持多种图像、视频与世界模型，并提供量化权重、蒸馏模型和轻量自编码器。
 
+[HY-Motion-1.0 文本生成动作](docs/ZH_CN/source/deploy_guides/hymotion.md) 支持单张 A100，将文本描述转换为人体动作 NPZ。
+
 <details>
 <summary><strong>🎬 视频与音视频生成</strong><br><br>
 <a href="https://huggingface.co/Wan-AI/">Wan</a> · <a href="scripts/ltx2/README_zh.md">LTX</a> · <a href="scripts/minimax_h3/README_zh.md">MiniMax-H3</a> · <a href="scripts/hunyuan_video_15/README.md">HunyuanVideo</a> · <a href="scripts/lingbot_video">LingBot-Video</a> · <a href="scripts/seko_talk">SekoTalk</a> · <a href="scripts/infinitetalk">InfiniteTalk</a> · <a href="scripts/self_forcing/README_zh.md">Self-Forcing</a>

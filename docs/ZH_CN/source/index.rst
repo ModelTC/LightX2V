@@ -68,6 +68,7 @@ HuggingFace: https://huggingface.co/lightx2v
    ComfyUI部署 <deploy_guides/deploy_comfyui.md>
    本地windows电脑部署 <deploy_guides/deploy_local_windows.md>
    Diffusion Model 分离部署 <deploy_guides/disagg.md>
+   HY-Motion 文本生成动作 <deploy_guides/hymotion.md>
    Qwen Image 文本编码器部署 <deploy_guides/qwen_image_encoder.md>
    Qwen Image TensorRT VAE <deploy_guides/qwen_image_vae_tensorrt.md>
 
