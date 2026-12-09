@@ -19,7 +19,7 @@ from lightx2v.models.networks.minimax_h3.infer.post_infer import MiniMaxH3PostIn
 from lightx2v.models.networks.minimax_h3.infer.pre_infer import MiniMaxH3PreInfer
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
 from lightx2v.models.networks.minimax_h3.lora import cached_modulation_shapes, read_lora_pairs
-from lightx2v.models.networks.minimax_h3.parallel import shard_packed_sequence, split_tensor_parallel_weight, tensor_parallel_split_type
+from lightx2v.models.networks.minimax_h3.parallel import split_tensor_parallel_weight, tensor_parallel_split_type
 from lightx2v.models.networks.minimax_h3.weights import (
     MiniMaxH3PostWeights,
     MiniMaxH3PreWeights,
@@ -592,10 +592,6 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
         if prepost_offload and self.scheduler.step_index == self.scheduler.infer_steps - 1:
             self.pre_weight.to_cpu()
             self.post_weight.to_cpu()
-
-    @torch.no_grad()
-    def _seq_parallel_pre_process(self, pre_infer_out):
-        return shard_packed_sequence(pre_infer_out, self.seq_p_group)
 
     def to_cpu(self):
         if self.config.get("dit_disk_streaming", False):

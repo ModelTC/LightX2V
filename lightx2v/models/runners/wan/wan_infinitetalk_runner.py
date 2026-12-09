@@ -30,6 +30,7 @@ from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
 from lightx2v.utils.utils import is_main_process, save_to_video, wan_vae_to_comfy
 from lightx2v.utils.va_controller import VAController
+from lightx2v.utils.video_io import x264_ffmpeg_args
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -714,6 +715,7 @@ class InfiniteTalkRunner(WanRunner):
                     "0:a?",
                     "-c:v",
                     "libx264",
+                    *x264_ffmpeg_args(),
                     "-r",
                     str(self.target_fps),
                     "-pix_fmt",

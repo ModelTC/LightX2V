@@ -141,15 +141,10 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
                 **attention_kwargs,
             )
         else:
-            aux_length = sp_state.aux_length
-            parallel_kwargs = {} if sp_state.valid_seq_len is None else {"valid_seq_len": sp_state.valid_seq_len}
-            out, aux_out = weights.calculate_parallel.apply(
-                q=q[aux_length:].contiguous(),
-                k=k[aux_length:].contiguous(),
-                v=v[aux_length:].contiguous(),
-                aux_q=q[:aux_length].contiguous() if aux_length else None,
-                aux_k=k[:aux_length].contiguous() if aux_length else None,
-                aux_v=v[:aux_length].contiguous() if aux_length else None,
+            out, _ = weights.calculate_parallel.apply(
+                q=q.contiguous(),
+                k=k.contiguous(),
+                v=v.contiguous(),
                 attention_module=weights.calculate,
                 seq_p_group=self.seq_p_group,
                 prepost_backend=self.seq_p_prepost_backend,
@@ -158,12 +153,9 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
                 tensor_fusion=self.seq_p_tensor_fusion,
                 head_parallel=self.seq_p_head_parallel,
                 head_parallel_group_size=self.seq_p_head_parallel_group_size,
-                aux_first=True,
+                valid_seq_len=sp_state.valid_seq_len,
                 attention_kwargs=attention_kwargs,
-                **parallel_kwargs,
             )
-            if aux_out is not None:
-                out = torch.cat((aux_out, out), dim=0)
         out = out.to(self.infer_dtype)
         return project_parts(weights.to_out, out, base_out) if self.use_lora_consumer else weights.to_out.apply(out)
 

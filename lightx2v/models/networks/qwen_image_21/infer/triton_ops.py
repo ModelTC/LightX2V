@@ -45,28 +45,6 @@ def fused_residual_norm_scale(x, update, gate, scale, eps):
 
 
 @triton.jit
-def _silu_mul_kernel(Gate, Up, Output, NUMEL: tl.constexpr, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < NUMEL
-    gate = tl.load(Gate + offsets, mask, other=0).to(tl.float32)
-    up = tl.load(Up + offsets, mask, other=0).to(tl.float32)
-    # F.silu returns the input dtype before the separate multiply in eager mode.
-    activated = tl.div_rn(gate, 1.0 + tl.exp(-gate)).to(Gate.dtype.element_ty).to(tl.float32)
-    tl.store(Output + offsets, activated * up, mask)
-
-
-def fused_silu_mul(gate, up):
-    """Compute silu(gate) * up for equally shaped contiguous projection outputs."""
-    output = torch.empty_like(gate)
-    kernel = _silu_mul_kernel
-    if torch.compiler.is_compiling() or _get_current_dispatch_mode() is not None:
-        kernel = torch.library.wrap_triton(kernel)
-    with torch_device_module.device(gate.device):
-        kernel[(triton.cdiv(gate.numel(), 1024),)](gate, up, output, gate.numel(), 1024, enable_fp_fusion=False)
-    return output
-
-
-@triton.jit
 def _residual_add_kernel(X, Update, Gate, Output, NUMEL: tl.constexpr, WIDTH: tl.constexpr, CLAMP: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < NUMEL
