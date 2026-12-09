@@ -4,13 +4,9 @@ import torch
 import torch.nn.functional as F
 from jaxtyping import Float, Integer
 from torch import Tensor
+from uv_unwrapper import Unwrapper
 
-from lightx2v.models.networks.sf3d.utils.base import dot
-
-try:
-    from uv_unwrapper import Unwrapper
-except ImportError:
-    Unwrapper = None
+from .geometry import dot
 
 
 class Mesh:
@@ -20,20 +16,7 @@ class Mesh:
         self._v_nrm: Float[Tensor, "Nv 3"] | None = None
         self._v_tng: Float[Tensor, "Nv 3"] | None = None
         self._v_tex: Float[Tensor, "Nt 3"] | None = None
-        self.unwrapper = Unwrapper() if Unwrapper is not None else None
-        if v_pos.device.type == "npu":
-            from lightx2v.models.networks.sf3d.utils.ascend import AscendUnwrapper
-
-            if self.unwrapper is None:
-                raise ImportError("Ascend textured mesh generation requires the CPU uv_unwrapper extension")
-            self.unwrapper = AscendUnwrapper(self.unwrapper)
-
-        if v_pos.device.type == "mlu":
-            from lightx2v.models.networks.sf3d.utils.mlu import MLUUnwrapper
-
-            if self.unwrapper is None:
-                raise ImportError("MLU textured mesh generation requires the CPU uv_unwrapper extension; run scripts/sf3d/install_mlu.sh")
-            self.unwrapper = MLUUnwrapper(self.unwrapper)
+        self.unwrapper = Unwrapper()
 
     @property
     def v_nrm(self):
@@ -73,9 +56,6 @@ class Mesh:
         # Normalize, replace zero (degenerated) normals with some default value
         v_nrm = torch.where(dot(v_nrm, v_nrm) > 1e-20, v_nrm, torch.as_tensor([0.0, 0.0, 1.0]).to(v_nrm))
         v_nrm = F.normalize(v_nrm, dim=1)
-
-        if torch.is_anomaly_enabled():
-            assert torch.all(torch.isfinite(v_nrm))
 
         return v_nrm
 
@@ -119,9 +99,6 @@ class Mesh:
         tangents = F.normalize(tangents, dim=1)
         tangents = F.normalize(tangents - dot(tangents, self.v_nrm) * self.v_nrm)
 
-        if torch.is_anomaly_enabled():
-            assert torch.all(torch.isfinite(tangents))
-
         return tangents
 
     @torch.no_grad()
@@ -129,8 +106,6 @@ class Mesh:
         self,
         island_padding: float = 0.02,
     ) -> Mesh:
-        if self.unwrapper is None:
-            raise RuntimeError("SF3D texture baking requires the optional uv_unwrapper extension")
         uv, indices = self.unwrapper(self.v_pos, self.v_nrm, self.t_pos_idx, island_padding)
 
         # Do store per vertex UVs.
@@ -142,7 +117,6 @@ class Mesh:
             dtype=self.t_pos_idx.dtype,
         ).reshape(-1, 3)
         uv_flat = uv[indices].reshape((-1, 2))
-        # uv_flat[:, 1] = 1 - uv_flat[:, 1]
 
         self.v_pos = individual_vertices
         self.t_pos_idx = individual_faces

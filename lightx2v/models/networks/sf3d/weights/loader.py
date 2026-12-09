@@ -3,14 +3,14 @@ from pathlib import Path
 import torch
 from omegaconf import OmegaConf
 
-from lightx2v.models.networks.native_components.checkpoint import TensorWeights
-from lightx2v.models.networks.native_components.ops import bind_modules
 from lightx2v.utils.utils import load_safetensors_from_path
 
+from .operators import bind_modules
 from .system import SF3D
+from .vision import TensorWeights
 
 
-def load_sf3d(config):
+def load_sf3d(config, device):
     root = Path(config["model_path"])
     cfg = OmegaConf.load(root / "config.yaml")
     cfg.pop("global_estimator_cls", None)
@@ -31,10 +31,9 @@ def load_sf3d(config):
             cfg[key] = "lightx2v.models.networks.sf3d.weights." + mapping[cfg[key]]
     cfg.tets_path = config.get("tets_path", str(root / "assets/160_tets.npz"))
     if not Path(cfg.tets_path).is_file():
-        raise FileNotFoundError("Prepare the fixed SF3D grid first: python scripts/sf3d/prepare_assets.py --model-path " + str(root))
+        raise FileNotFoundError(f"Missing SF3D tetrahedral grid: {cfg.tets_path}")
     model = SF3D(cfg).eval()
     tensors = load_safetensors_from_path(str(root / "model.safetensors"))
-    device = config["device"] if config.get("device", "").startswith("npu") else ("mlu" if config.get("device", "cuda").startswith("mlu") else "cuda")
     dino = {k.removeprefix("image_tokenizer.model."): tensors.pop(k).to(device=device, dtype=torch.bfloat16) for k in list(tensors) if k.startswith("image_tokenizer.model.")}
     clip = {k.removeprefix("image_estimator.model.visual."): tensors.pop(k).to(device=device, dtype=torch.bfloat16) for k in list(tensors) if k.startswith("image_estimator.model.visual.")}
     # CLIP's text tower is stored in the training checkpoint but never used by

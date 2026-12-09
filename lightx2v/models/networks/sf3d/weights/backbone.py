@@ -1,14 +1,10 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
+# Source port; attribution and licensing: see LICENSE.md and THIRD_PARTY_LICENSES.txt.
 from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
-from lightx2v.models.networks.native_components.ops import Attention
-from lightx2v.models.networks.sf3d.utils.base import BaseModule
-
-_registered_attention = Attention()
+from .config import BaseModule
 
 
 class GEGLU(nn.Module):
@@ -23,16 +19,6 @@ class GEGLU(nn.Module):
     def __init__(self, dim_in: int, dim_out: int):
         super().__init__()
         self.proj = nn.Linear(dim_in, dim_out * 2)
-
-    def gelu(self, gate: torch.Tensor) -> torch.Tensor:
-        from lightx2v.models.networks.sf3d.infer.backbone import GEGLU_gelu
-
-        return GEGLU_gelu(self, gate)
-
-    def forward(self, hidden_states, scale: float = 1.0):
-        from lightx2v.models.networks.sf3d.infer.backbone import GEGLU_forward
-
-        return GEGLU_forward(self, hidden_states, scale)
 
 
 class CrossAttention(nn.Module):
@@ -49,11 +35,6 @@ class CrossAttention(nn.Module):
         self.proj = nn.Linear(dim, dim)
         self.proj_drop = nn.Dropout(proj_drop)
 
-    def forward(self, x_q, x_kv):
-        from lightx2v.models.networks.sf3d.infer.backbone import CrossAttention_forward
-
-        return CrossAttention_forward(self, x_q, x_kv)
-
 
 class FeedForward(nn.Module):
     def __init__(self, dim: int, dim_out: int | None = None, mult: int = 4, dropout: float = 0.0):
@@ -66,11 +47,6 @@ class FeedForward(nn.Module):
         self.net.append(nn.Dropout(dropout))
         self.net.append(nn.Linear(inner_dim, dim_out))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from lightx2v.models.networks.sf3d.infer.backbone import FeedForward_forward
-
-        return FeedForward_forward(self, x)
-
 
 class BasicBlock(nn.Module):
     def __init__(self, dim: int, kv_dim: int | None = None, num_heads: int = 16, qkv_bias: bool = False, attn_drop: float = 0.0, proj_drop: float = 0.0, ff_drop: float = 0.0):
@@ -81,46 +57,6 @@ class BasicBlock(nn.Module):
         self.attn2 = CrossAttention(dim, kv_dim=kv_dim, num_heads=num_heads, qkv_bias=qkv_bias, attn_drop=attn_drop, proj_drop=proj_drop)
         self.norm3 = nn.LayerNorm(dim)
         self.ff = FeedForward(dim, dropout=ff_drop)
-
-    def forward(self, z, x):
-        from lightx2v.models.networks.sf3d.infer.backbone import BasicBlock_forward
-
-        return BasicBlock_forward(self, z, x)
-
-
-class SingleStreamTransformer(BaseModule):
-    @dataclass
-    class Config(BaseModule.Config):
-        num_attention_heads: int = 16
-        attention_head_dim: int = 88
-        in_channels: int | None = None
-        out_channels: int | None = None
-        num_layers: int = 16
-        dropout: float = 0.0
-        norm_num_groups: int = 32
-        cross_attention_dim: int | None = None
-        attention_bias: bool = False
-
-    cfg: Config
-
-    def configure(self) -> None:
-        self.num_attention_heads = self.cfg.num_attention_heads
-        self.attention_head_dim = self.cfg.attention_head_dim
-        inner_dim = self.num_attention_heads * self.attention_head_dim
-        self.norm = torch.nn.GroupNorm(num_groups=self.cfg.norm_num_groups, num_channels=self.cfg.in_channels, eps=1e-06, affine=True)
-        self.proj_in = nn.Linear(self.cfg.in_channels, inner_dim)
-        self.transformer_blocks = nn.ModuleList(
-            [
-                BasicBlock(inner_dim, kv_dim=self.cfg.cross_attention_dim, num_heads=self.num_attention_heads, qkv_bias=self.cfg.attention_bias, proj_drop=self.cfg.dropout, ff_drop=self.cfg.dropout)
-                for d in range(self.cfg.num_layers)
-            ]
-        )
-        self.proj_out = nn.Linear(inner_dim, self.cfg.in_channels)
-
-    def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
-        from lightx2v.models.networks.sf3d.infer.backbone import SingleStreamTransformer_forward
-
-        return SingleStreamTransformer_forward(self, hidden_states, encoder_hidden_states, **kwargs)
 
 
 class FuseBlock(nn.Module):
@@ -137,51 +73,6 @@ class FuseBlock(nn.Module):
         self.norm_z1 = nn.LayerNorm(dim_z)
         self.norm_z2 = nn.LayerNorm(dim_z)
         self.ff = FeedForward(dim_z, dropout=ff_drop)
-
-    def forward(self, z, x):
-        from lightx2v.models.networks.sf3d.infer.backbone import FuseBlock_forward
-
-        return FuseBlock_forward(self, z, x)
-
-
-@torch.no_grad()
-def get_triplane_attention_mask(res):
-    N = 3 * res * res
-    attn_mask = torch.zeros(3, res, res, 3, res, res)
-    i, j = torch.meshgrid(torch.arange(res), torch.arange(res))
-    attn_mask[0, i, j, 1, i, :] = 1.0
-    attn_mask[0, i, j, 2, j, :] = 1.0
-    attn_mask[1, i, j, 0, i, :] = 1.0
-    attn_mask[1, i, j, 2, :, j] = 1.0
-    attn_mask[2, i, j, 0, :, i] = 1.0
-    attn_mask[2, i, j, 1, :, j] = 1.0
-    attn_mask = attn_mask.bool()
-    attn_bias = torch.empty_like(attn_mask, dtype=torch.float)
-    attn_bias.masked_fill_(attn_mask, 0.0)
-    attn_bias.masked_fill_(~attn_mask, float("-inf"))
-    return attn_bias.reshape(N, N)
-
-
-class TriplaneAttention(nn.Module):
-    def __init__(self, dim: int, resolution: int, num_heads: int = 16, qkv_bias: bool = False, attn_drop: float = 0.0, proj_drop: float = 0.0, full_attention: bool = False):
-        super().__init__()
-        self.num_heads = num_heads
-        head_dim = dim // num_heads
-        self.scale = head_dim ** (-0.5)
-        self.wq = nn.Linear(dim, dim, bias=qkv_bias)
-        self.wk = nn.Linear(dim, dim, bias=qkv_bias)
-        self.wv = nn.Linear(dim, dim, bias=qkv_bias)
-        self.attn_drop = attn_drop
-        self.proj = nn.Linear(dim, dim)
-        self.proj_drop = nn.Dropout(proj_drop)
-        self.resolution = resolution
-        self.full_attention = full_attention
-        self.attn_mask = get_triplane_attention_mask(resolution) if not full_attention else None
-
-    def forward(self, x):
-        from lightx2v.models.networks.sf3d.infer.backbone import TriplaneAttention_forward
-
-        return TriplaneAttention_forward(self, x)
 
 
 class TwoStreamBlock(nn.Module):
@@ -204,11 +95,6 @@ class TwoStreamBlock(nn.Module):
             [BasicBlock(dim_latent, kv_dim=dim_cross, num_heads=num_heads, qkv_bias=qkv_bias, proj_drop=proj_drop, ff_drop=ff_drop) for _ in range(num_basic_blocks)]
         )
         self.fuse_block_out = FuseBlock(dim_input, dim_latent, num_heads=num_heads, qkv_bias=qkv_bias, attn_drop=attn_drop, proj_drop=proj_drop, ff_drop=ff_drop, norm_x_input=norm_x_input)
-
-    def forward(self, latent, input, cross_input):
-        from lightx2v.models.networks.sf3d.infer.backbone import TwoStreamBlock_forward
-
-        return TwoStreamBlock_forward(self, latent, input, cross_input)
 
 
 class TwoStreamInterleaveTransformer(BaseModule):
@@ -267,17 +153,3 @@ class TwoStreamInterleaveTransformer(BaseModule):
             ]
         )
         self.proj_out = nn.Linear(self.cfg.triplane_channels, self.cfg.raw_triplane_channels)
-
-    def forward(self, hidden_states, encoder_hidden_states, **kwargs):
-        from lightx2v.models.networks.sf3d.infer.backbone import TwoStreamInterleaveTransformer_forward
-
-        return TwoStreamInterleaveTransformer_forward(self, hidden_states, encoder_hidden_states, **kwargs)
-
-
-__all__ = ["F", "nn", "torch"]
-
-
-def _registered_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, scale=None):
-    if dropout_p:
-        raise ValueError("SF3D is inference-only")
-    return _registered_attention(q, k, v, mask=attn_mask, scale=scale)

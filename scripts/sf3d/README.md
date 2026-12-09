@@ -1,75 +1,48 @@
-# Stable Fast 3D → LightX2V (A100)
+# Stable Fast 3D single-image inference
 
-目标权重为 `stabilityai/stable-fast-3d`，revision
-`f0c9a8ffd62cb1bbc8a7a53c9f87a0be1b6be778`。
-代码移植自 `stability-ai/stable-fast-3d` commit
-`ff21fc491b4dc5314bf6734c7c0dabd86b5f5bb2`，模型目录保留其许可证。
-运行时不调用上游 SF3D、transformers 或 OpenCLIP 的神经网络实现。
+[English](README.md) | [简体中文](README_zh.md)
 
-先执行 `bash scripts/sf3d/install_a100.sh`。另外需要 CUDA toolkit、C++ 编译器
-及两个 SF3D 几何扩展。已有编译环境可直接复用；新环境从上述固定 commit 构建：
+Convert one image into a textured GLB on one NVIDIA A100. Run commands from the LightX2V repository root.
+
+## Environment and model inputs
+
+Complete the [LightX2V environment setup](../../docs/EN/source/getting_started/quickstart.md). The validated runtime uses PyTorch 2.6.0 / CUDA 12.4, torchvision 0.21.0 and NumPy 1.26.4.
+Install the image/mesh dependencies in that environment:
+
+```bash
+python -m pip install omegaconf==2.3.0 jaxtyping==0.2.31 trimesh==4.4.1 rembg==2.0.57 onnxruntime==1.23.2 pillow-heif
+```
+
+Build the two geometry extensions from the [official SF3D source](https://github.com/Stability-AI/stable-fast-3d), using a CUDA toolkit and C++ compiler. Existing installations can be reused:
 
 ```bash
 git clone https://github.com/Stability-AI/stable-fast-3d.git /tmp/sf3d-geometry-build
 git -C /tmp/sf3d-geometry-build checkout ff21fc491b4dc5314bf6734c7c0dabd86b5f5bb2
-# 每个扩展的 setup.py 依赖工作目录，须分别进入目录构建。
 (cd /tmp/sf3d-geometry-build/texture_baker && TORCH_CUDA_ARCH_LIST=8.0 python -m pip install --no-build-isolation .)
 (cd /tmp/sf3d-geometry-build/uv_unwrapper && python -m pip install --no-build-isolation .)
 ```
 
-只安装 `texture_baker` 和 `uv_unwrapper`，不安装上游 `sf3d` 神经网络包。
-背景去除使用 rembg 的 U2Net；首次使用需准备 `~/.u2net/u2net.onnx`，离线机器应预先复制。
-固定 tetrahedra 网格不提交到代码仓库。请先运行以下准备脚本；脚本固定上游版本并校验 SHA256，推理阶段只读取本地文件：
+Prepare [stabilityai/stable-fast-3d](https://huggingface.co/stabilityai/stable-fast-3d) locally with `config.yaml` and `model.safetensors`. The checkpoint includes DINOv2 and OpenCLIP image weights.
+Supply the official tetrahedral grid at `MODEL_PATH/assets/160_tets.npz`; reuse an existing copy or download it:
 
 ```bash
-python scripts/sf3d/prepare_assets.py --model-path /path/to/stable-fast-3d
-# 已有网格时避免重复下载：添加 --source /existing/160_tets.npz
+mkdir -p /path/to/stable-fast-3d/assets
+curl --fail --location https://raw.githubusercontent.com/Stability-AI/stable-fast-3d/ff21fc491b4dc5314bf6734c7c0dabd86b5f5bb2/load/tets/160_tets.npz --output /path/to/stable-fast-3d/assets/160_tets.npz
 ```
 
-网格保存到权重目录的 `assets/160_tets.npz`，也可通过部署 JSON 的 `tets_path` 指定。
+For background removal, rembg needs its `u2net.onnx` model in `~/.u2net`; prepare it before running offline.
 
-本地权重目录只需 `config.yaml` 和 `model.safetensors`。DINOv2 和 OpenCLIP 视觉塔
-已在根检查点中，不再按 config.yaml 的远程/本地预训练路径重复下载。适配器严格加载单图网格生成所需的网络参数。
+## Inference
 
 ```bash
 MODEL_PATH=/path/to/stable-fast-3d \
-INPUT_PATH=/path/to/one-image.jpg \
-SAVE_RESULT_PATH=save_results/sf3d/object.glb \
-bash scripts/platforms/nvidia/run_sf3d.sh
+INPUT_PATH=/path/to/one-image.png \
+SEED=42 SAVE_RESULT_PATH=save_results/sf3d/result.glb \
+bash scripts/sf3d/run_sf3d.sh
 ```
 
-每次输入一张图，前景比例 0.85，条件图 512，isosurface=160，纹理 1024，remesh=none。
-输出为包含 PBR 纹理、法线、roughness 和 metallic 的 GLB 文件。
+The input can be RGB or RGBA. Existing alpha is preserved; opaque inputs use background removal. The default foreground ratio is 0.85 and texture resolution is 1024. Use `PYTHON_BIN` to select the interpreter, or `CONFIG_JSON` to override `foreground_ratio`, `bake_resolution` or `tets_path`.
+Output includes mesh geometry, UVs, base color and normal textures, roughness and metallic factors. Neural features use BF16; normalization, material distributions, field decoding and geometry keep FP32.
 
-默认开启确定性推理，配合 SEED 控制生成结果。启动脚本会在 Python 启动前设置
-CUBLAS_WORKSPACE_CONFIG；使用 Python 接口时，此设置及确定性算法选项作用于整个进程。
-
-支持 NVIDIA A100 单卡。MLU 路径输出完整 GLB，包含 UV、PBR 颜色纹理、法线纹理、roughness 和 metallic。UV 展开和纹理烘焙复用上游 CPU 扩展，材质场解码在 MLU 上运行；CPU 计算及传输计入端到端时延。在已匹配 torch_mlu 与 torchvision 的环境中安装 `scripts/sf3d/requirements-mlu.txt`，运行 `PYTHON_BIN=python bash scripts/sf3d/install_mlu.sh` 构建上游 CPU 扩展，也可设置 `SF3D_EXTENSION_SOURCE` 使用固定上游源码。Ascend 的脚本和配置仍为占位入口。
-
-推理精度：DINOv2、OpenCLIP、相机嵌入、双流 Transformer 和三平面上采样使用 BF16；归一化统计、材质分布参数、三平面采样坐标、几何/材质场解码和等值面提取保留 FP32。MLU 的 UV 和纹理烘焙也保留 FP32。
-
-## MetaX C500
-
-Use a MetaX PyTorch/MACA environment and run `bash scripts/sf3d/install_metax.sh`. The installer preserves the installed MetaX PyTorch. It builds the released CPU `texture_baker` and `uv_unwrapper` extensions when needed. Set `SF3D_EXTENSION_SOURCE` to an existing checkout of the pinned SF3D source for offline installation. The MetaX path retains UVs and full PBR texture baking using the original CPU extension, with transfers and baking included in each request. Launch with `MACA_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 PYTHON_BIN=python3 bash scripts/platforms/metax/run_sf3d.sh`, using the same model and input environment variables documented above. The BF16/FP32 computation boundaries match the NVIDIA configuration.
-
-Build an isolated image from this checkout with `docker build --build-arg METAX_BASE_IMAGE=<compatible-metax-development-image> -f dockerfiles/platforms/Dockerfile_metax_sf3d -t lightx2v-sf3d-metax .`. The validated runtime uses Python 3.10, MetaX PyTorch 2.8.0+metax3.5.3.9 and MACA SDK 3.5.3.18. Keep weights and generated outputs in external mounts.
-
-## Ascend NPU
-
-Use an isolated environment with matching PyTorch, torch_npu and CANN already
-installed. Source the CANN `set_env.sh`, then run
-`PYTHON_BIN=/path/to/python bash scripts/sf3d/install_ascend.sh`.
-The installer keeps the installed accelerator PyTorch. Run the same requests with
-`ASCEND_RT_VISIBLE_DEVICES=0 PYTHON_BIN=/path/to/python bash scripts/platforms/ascend_npu/run_sf3d.sh`
-and the model/input environment variables documented above.
-
-The original BF16 neural computation and FP32 numerical boundaries are preserved.
-The NPU request disables HF32 convolution/matmul and restores the previous flags
-afterwards. No weights or inputs are globally recast and no quantization is used.
-
-Ascend uses the released CPU UV unwrapper and texture baker, returning their
-results to the original NPU devices. The 1024 texture dilation uses an equivalent
-fold overlap sum on NPU. UVs, albedo, normal maps and PBR material export remain
-part of the complete GLB output; CPU work and transfers belong in end-to-end timing.
-The installer builds CPU extensions from the same pinned upstream revision as the
-other platforms; set `SF3D_EXTENSION_SOURCE` to reuse a prepared source tree.
+The default seed is 42 and deterministic CUDA reductions are enabled. The launcher sets `CUBLAS_WORKSPACE_CONFIG=:4096:8`; set it before starting Python when using the shared [Python API](../../docs/EN/source/getting_started/python_api.md).
+Licensing: [SF3D license](../../lightx2v/models/networks/sf3d/LICENSE.md), [third-party notices](../../lightx2v/models/networks/sf3d/THIRD_PARTY_LICENSES.txt).

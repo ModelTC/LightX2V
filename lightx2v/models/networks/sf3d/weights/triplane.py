@@ -1,13 +1,11 @@
-# Source port; attribution and licensing: see the model directory LICENSE/NOTICE.
+# Source port; attribution and licensing: see LICENSE.md and THIRD_PARTY_LICENSES.txt.
 import math
 from dataclasses import dataclass
 
 import torch
-from einops import rearrange, repeat
-from jaxtyping import Float
-from torch import Tensor, nn
+from torch import nn
 
-from lightx2v.models.networks.sf3d.utils.base import BaseModule
+from .config import BaseModule
 
 
 class TriplaneLearnablePositionalEmbedding(BaseModule):
@@ -20,16 +18,3 @@ class TriplaneLearnablePositionalEmbedding(BaseModule):
 
     def configure(self) -> None:
         self.embeddings = nn.Parameter(torch.randn((3, self.cfg.num_channels, self.cfg.plane_size, self.cfg.plane_size), dtype=torch.float32) * 1 / math.sqrt(self.cfg.num_channels))
-
-    def forward(self, batch_size: int) -> Float[Tensor, "B Ct Nt"]:
-        from lightx2v.models.networks.sf3d.infer.triplane import TriplaneLearnablePositionalEmbedding_forward
-
-        return TriplaneLearnablePositionalEmbedding_forward(self, batch_size)
-
-    def detokenize(self, tokens: Float[Tensor, "B Ct Nt"]) -> Float[Tensor, "B 3 Ct Hp Wp"]:
-        from lightx2v.models.networks.sf3d.infer.triplane import TriplaneLearnablePositionalEmbedding_detokenize
-
-        return TriplaneLearnablePositionalEmbedding_detokenize(self, tokens)
-
-
-__all__ = ["Float", "Tensor", "rearrange", "repeat"]

@@ -7,11 +7,9 @@ import torch
 from torch import nn
 
 from lightx2v.utils.registry_factory import (
-    ATTN_WEIGHT_REGISTER,
     CONV2D_WEIGHT_REGISTER,
     LN_WEIGHT_REGISTER,
     MM_WEIGHT_REGISTER,
-    RMS_WEIGHT_REGISTER,
 )
 
 
@@ -25,12 +23,7 @@ class Linear(nn.Module):
         self.native_requires_grad = native_requires_grad
 
     def forward(self, x):
-        device_type = self.weight.device.type
-        try:
-            autocast_enabled = torch.is_autocast_enabled(device_type)
-            dtype = torch.get_autocast_dtype(device_type) if autocast_enabled else self.weight.dtype
-        except (RuntimeError, TypeError):
-            dtype = self.weight.dtype
+        dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else self.weight.dtype
         if dtype not in self._ops:
             op = MM_WEIGHT_REGISTER["Default"]("weight", "bias" if self.bias is not None else None)
             tensors = {"weight": self.weight.to(dtype)}
@@ -93,35 +86,6 @@ class LayerNorm(nn.Module):
             return self.op.apply(x.float()).to(x.dtype)
 
 
-class RMSNorm(nn.Module):
-    def __init__(self, weight, eps=1e-6):
-        super().__init__()
-        self.op = RMS_WEIGHT_REGISTER["torch"]("weight", eps=eps)
-        self.op.load({"weight": weight.float()})
-        self.register_buffer("weight", self.op.weight)
-
-    def forward(self, x):
-        self.op.infer_dtype = torch.float32
-        self.op.sensitive_layer_dtype = torch.float32
-        with torch.autocast(x.device.type, enabled=False):
-            return self.op.apply(x.float()).to(x.dtype)
-
-
-class Attention:
-    """Accept BHSD, preserve B=1, pass masks instead of silently dropping them."""
-
-    def __init__(self):
-        self.op = ATTN_WEIGHT_REGISTER["torch_sdpa"]()
-
-    def __call__(self, q, k, v, mask=None, causal=False, scale=None):
-        # Existing SDPA uses the standard scale. Preserve explicit CLIP scales.
-        if scale is not None:
-            q = q * (scale * q.shape[-1] ** 0.5)
-        b, h, n, d = q.shape
-        y = self.op.apply(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask, causal=causal)
-        return y.reshape(b, n, h, d).transpose(1, 2)
-
-
 def bind_modules(module, dtype=None):
     """Bind registered operators after loading; optionally cast matrix weights.
 
@@ -142,8 +106,6 @@ def bind_modules(module, dtype=None):
                 replacement = Conv2d(child.weight.detach(), None if child.bias is None else child.bias.detach(), child.stride, child.padding, child.dilation, child.groups)
             elif isinstance(child, nn.LayerNorm):
                 replacement = LayerNorm(None if child.weight is None else child.weight.detach(), None if child.bias is None else child.bias.detach(), child.eps)
-            elif type(child).__name__ == "RMSNorm" and hasattr(child, "weight"):
-                replacement = RMSNorm(child.weight.detach(), child.eps)
             if replacement is None:
                 visit(child)
             else:
