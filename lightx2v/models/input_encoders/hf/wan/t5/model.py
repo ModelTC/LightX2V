@@ -664,7 +664,11 @@ class T5Encoder(nn.Module):
 
     def forward(self, ids, mask=None):
         if self.cpu_offload:
-            return self.forward_with_offload(ids, mask)
+            try:
+                return self.forward_with_offload(ids, mask)
+            finally:
+                if (sources := getattr(self, "_cpu_weight_sources", None)) is not None:
+                    sources.restore()
         else:
             return self.forward_without_offload(ids, mask)
 
@@ -861,6 +865,7 @@ class T5EncoderModel:
         dummy_model=False,
         rms_norm_type="sgl-kernel",
         tp_group=None,
+        cpu_weight_store=None,
     ):
         self.text_len = text_len
         self.dtype = dtype
@@ -883,7 +888,7 @@ class T5EncoderModel:
                 encoder_only=True,
                 return_tokenizer=False,
                 dtype=dtype,
-                device=device,
+                device="meta" if cpu_weight_store else device,
                 cpu_offload=cpu_offload,
                 quantized=t5_quantized,
                 quant_scheme=quant_scheme,
@@ -897,11 +902,14 @@ class T5EncoderModel:
         )
 
         if not dummy_model:
-            weights_dict = load_weights(
-                self.checkpoint_path,
-                cpu_offload=cpu_offload,
-                load_from_rank0=load_from_rank0,
-            )
+            if cpu_weight_store:
+                from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+                from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
+
+                checkpoint = attach_checkpoint(cpu_weight_store, self.checkpoint_path, None if t5_quantized else dtype, register_cuda=cpu_offload)
+                weights_dict = checkpoint.tensors
+            else:
+                weights_dict = load_weights(self.checkpoint_path, cpu_offload=cpu_offload, load_from_rank0=load_from_rank0)
             if "shared.weight" in weights_dict:
                 weights_dict = remap_hf_umt5_weights(weights_dict, model.num_layers)
             if tp_group is not None:
@@ -917,14 +925,20 @@ class T5EncoderModel:
                 if lazy_load:
                     model.blocks_weights.load({})
                 else:
-                    if not t5_quantized:
+                    if cpu_weight_store:
+                        block_weights_dict = PinnedWeightViewMap(shared=block_weights_dict, owner=checkpoint)
+                    elif not t5_quantized:
                         for key in block_weights_dict:
                             block_weights_dict[key] = block_weights_dict[key].to(dtype)
                     model.blocks_weights.load(block_weights_dict)
                 del block_weights_dict
                 gc.collect()
 
-            model.load_state_dict(weights_dict)
+            model.load_state_dict(weights_dict, assign=bool(cpu_weight_store))
+            if cpu_weight_store and cpu_offload:
+                from lightx2v.common.offload.module_adapter import ModuleCPUWeights
+
+                model._cpu_weight_sources = ModuleCPUWeights(model)
             del weights_dict
             gc.collect()
         else:

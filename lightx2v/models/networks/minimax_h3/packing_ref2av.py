@@ -3,6 +3,7 @@
 import math
 import os
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any
 
 import numpy as np
@@ -105,8 +106,39 @@ def _decode_reference_soundtrack(av, container, stream) -> tuple[torch.Tensor, i
     return torch.cat(chunks, dim=-1).to(torch.float32), sample_rate
 
 
-def decode_reference_video(media) -> tuple[np.ndarray, float, tuple[torch.Tensor, int] | None]:
-    """Decode local reference video frames and its optional soundtrack."""
+def _rotate_reference_frames(frames, rotation):
+    turns = round(rotation / 90.0) % 4
+    return np.ascontiguousarray(np.rot90(frames, k=-turns, axes=(1, 2))) if turns else frames
+
+
+def _decode_24fps_prefix(av, container, stream, count):
+    decoded = _decode_skipping_invalid_packets(av, container, stream)
+    first = next(decoded, None)
+    if first is None:
+        raise ValueError(f"No video frames to decode in {container.name}")
+    fps = float(stream.average_rate or stream.guessed_rate)
+    if fps <= 0:
+        raise ValueError(f"A reference video needs positive fps, got {fps}")
+    scale = FPS / fps
+    height, width = first.height, first.width
+    storage = bytearray()
+    written = 0
+    for index, frame in enumerate(chain((first,), decoded)):
+        if (frame.height, frame.width) != (height, width):
+            raise ValueError(f"Reference video changes frame dimensions in {container.name}")
+        stop = min(count, math.floor((index + 1) * scale + 0.5))
+        if stop > written:
+            pixels = np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+            for _ in range(stop - written):
+                storage.extend(memoryview(pixels).cast("B"))
+            written = stop
+    frames = np.frombuffer(storage, dtype=np.uint8).reshape(written, height, width, 3)
+    # The full-video path uses the last decoded frame's display rotation.
+    return _rotate_reference_frames(frames, frame.rotation)
+
+
+def decode_reference_video(media, *, max_frames_at_24fps=None) -> tuple[np.ndarray, float, tuple[torch.Tensor, int] | None]:
+    """Decode a video with its soundtrack, or just the requested 24 FPS visual prefix."""
 
     path = os.fspath(media)
     if not os.path.isfile(path):
@@ -120,6 +152,8 @@ def decode_reference_video(media) -> tuple[np.ndarray, float, tuple[torch.Tensor
         if not container.streams.video:
             raise ValueError(f"No video stream to decode in {path}")
         stream = container.streams.video[0]
+        if max_frames_at_24fps is not None:
+            return _decode_24fps_prefix(av, container, stream, max_frames_at_24fps), FPS, None
         frames, rotation = [], 0.0
         for frame in _decode_skipping_invalid_packets(av, container, stream):
             rotation = frame.rotation
@@ -132,11 +166,7 @@ def decode_reference_video(media) -> tuple[np.ndarray, float, tuple[torch.Tensor
 
     if not frames:
         raise ValueError(f"No video frames to decode in {path}")
-    frames = np.stack(frames)
-    turns = round(rotation / 90.0) % 4
-    if turns:
-        frames = np.ascontiguousarray(np.rot90(frames, k=-turns, axes=(1, 2)))
-    return frames, frame_rate, soundtrack
+    return _rotate_reference_frames(np.stack(frames), rotation), frame_rate, soundtrack
 
 
 def decode_reference_audio(media) -> tuple[torch.Tensor, int]:

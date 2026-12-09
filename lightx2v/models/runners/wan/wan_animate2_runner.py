@@ -436,6 +436,8 @@ class WanAnimate2Runner(WanRunner):
         reference_rgb = reference_bgr[:, :, ::-1]
 
         target_height, target_width = self.get_target_size()
+
+        self.flex_attention_origin_area = (target_width, target_height)
         target_area = target_width * target_height
         self.reference_image, self.output_crop = self._resize_by_area(
             reference_rgb,
@@ -658,7 +660,6 @@ class WanAnimate2Runner(WanRunner):
         if list(generation_y.shape[1:]) != latent_shape[1:]:
             raise RuntimeError(f"Generation conditioning shape {tuple(generation_y.shape)} does not match latent shape {latent_shape}.")
 
-        target_height, target_width = self.get_target_size()
         animate2 = {
             "reference_latents": reference_latents,
             "reference_y": reference_y,
@@ -667,7 +668,7 @@ class WanAnimate2Runner(WanRunner):
             "generation_clip": self.generation_clip,
             "reference_kv_cache": self._build_reference_cache(reference_latents),
             "origin_len": clip_len,
-            "origin_area": [target_width, target_height],
+            "origin_area": self.flex_attention_origin_area,
             "clip_len": clip_len,
         }
         self.input_info.latent_shape = latent_shape
@@ -815,6 +816,7 @@ class WanAnimate2Runner(WanRunner):
                 "reference_image",
                 "segment_plan",
                 "output_crop",
+                "flex_attention_origin_area",
                 "stream_video_recorder",
                 "stream_save_video",
                 "stream_written_frames",

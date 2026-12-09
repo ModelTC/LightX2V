@@ -10,6 +10,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
 from lightx2v.models.runners.registry import get_model_spec
+from lightx2v.utils.outputs import Output
 from lightx2v.utils.request_spec import create_request_model, is_list_type
 
 from ..schema import TaskRequest, Usage, hide_request_defaults
@@ -60,39 +61,26 @@ def _shape_from_size(size: str) -> tuple[int, int]:
     return width, height
 
 
-def _build_url_response(request: Request, task_id: str, image_bytes: bytes) -> str:
+def _build_url_response(request: Request, task_id: str, image: Output) -> str:
     services = get_services()
     assert services.file_service is not None, "File service is not initialized"
 
-    file_name = f"{task_id}.png"
+    file_name = f"{task_id}.{image.image_format}"
     output_path = services.file_service.output_video_dir / file_name
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_bytes(image_bytes)
+    output_path.write_bytes(image.content)
 
     base = str(request.base_url).rstrip("/")
     return f"{base}/v1/files/download/{file_name}"
 
 
-def _build_openai_response(request: Request, task_id: str, image_bytes: bytes, response_format: Literal["url", "b64_json"], usage: Usage | dict | None = None, size: Optional[str] = None):
-    total_start = time.perf_counter()
-    usage_obj = Usage(**usage) if isinstance(usage, dict) else usage
+def _build_openai_response(request: Request, task_id: str, image: Output, response_format: Literal["url", "b64_json"], usage: Usage | dict | None = None, size: Optional[str] = None):
+    start = time.perf_counter()
     if response_format == "b64_json":
-        base64_start = time.perf_counter()
-        b64_json = base64.b64encode(image_bytes).decode("utf-8")
-        base64_elapsed_ms = (time.perf_counter() - base64_start) * 1000
-        response = OpenAIImageResponse(created=int(time.time()), data=[{"b64_json": b64_json}], output_format="png", usage=usage_obj, size=size)
-        total_elapsed_ms = (time.perf_counter() - total_start) * 1000
-        logger.info(
-            f"Task {task_id} OpenAI image response build cost total={total_elapsed_ms:.2f} ms base64={base64_elapsed_ms:.2f} ms format=b64_json png_bytes={len(image_bytes)} b64_chars={len(b64_json)}"
-        )
-        return response
-
-    url_start = time.perf_counter()
-    url = _build_url_response(request, task_id, image_bytes)
-    url_elapsed_ms = (time.perf_counter() - url_start) * 1000
-    response = OpenAIImageResponse(created=int(time.time()), data=[{"url": url}], output_format="png", usage=usage_obj, size=size)
-    total_elapsed_ms = (time.perf_counter() - total_start) * 1000
-    logger.info(f"Task {task_id} OpenAI image response build cost total={total_elapsed_ms:.2f} ms url_write={url_elapsed_ms:.2f} ms format=url png_bytes={len(image_bytes)}")
+        value = base64.b64encode(image.content).decode("utf-8")
+    else:
+        value = _build_url_response(request, task_id, image)
+    response = OpenAIImageResponse(created=int(time.time()), data=[{response_format: value}], output_format=image.image_format, usage=usage, size=size)
+    logger.info(f"Task {task_id} OpenAI image response took {(time.perf_counter() - start) * 1000:.2f} ms, format={response_format}, image_bytes={len(image.content)}")
     return response
 
 
@@ -145,8 +133,8 @@ def create_router(config, request_type):
         @router.post("/generations", response_model=OpenAIImageResponse)
         async def create_openai_image_generation(request: Request, body: generation_request):
             message = _build_image_task_request(body, request_type, task="t2i" if multi_task else None)
-            result_png, usage = await run_image_task(request, message, poll_interval_seconds=OPENAI_IMAGE_RESULT_POLL_INTERVAL_SECONDS)
-            return _build_openai_response(request, message.task_id, result_png, body.response_format, usage, size=body.size)
+            image, usage = await run_image_task(request, message, poll_interval_seconds=OPENAI_IMAGE_RESULT_POLL_INTERVAL_SECONDS)
+            return _build_openai_response(request, message.task_id, image, body.response_format, usage, size=body.size)
 
     if "i2i" in tasks and "image_path" in spec.get_fields(config, "i2i"):
         edit_request = request_model("i2i", OpenAIImageEditRequest)
@@ -195,7 +183,7 @@ def create_router(config, request_type):
             if mask is not None:
                 message.image_mask_path = await _save_upload_file(mask, services.file_service)
 
-            result_png, usage = await run_image_task(request, message, poll_interval_seconds=OPENAI_IMAGE_RESULT_POLL_INTERVAL_SECONDS)
-            return _build_openai_response(request, message.task_id, result_png, body.response_format, usage, size=body.size)
+            output, usage = await run_image_task(request, message, poll_interval_seconds=OPENAI_IMAGE_RESULT_POLL_INTERVAL_SECONDS)
+            return _build_openai_response(request, message.task_id, output, body.response_format, usage, size=body.size)
 
     return router

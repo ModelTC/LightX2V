@@ -115,8 +115,13 @@ class BlockLoadContext:
     def take(self, name, transpose=False):
         view = self.views.pop(name)
         if view.device.type == "cpu":
-            view.copy_(self.sources[name])
-            self.sources.pop(name)
+            source = self.sources[name]
+            if view.data_ptr() != source.data_ptr():
+                view.copy_(source)
+            if hasattr(self.sources, "take"):
+                self.sources.take(name)
+            else:
+                self.sources.pop(name)
         return view.t() if transpose else view
 
     def finish(self):

@@ -806,6 +806,33 @@ class MiniMaxH3VideoVAE(nn.Module):
             encoder_modules[name]._enable_fp8(policy)
         logger.info(f"Enabled FP8 on {len(checkpoint_info.quantized_module_names)} MiniMax-H3 Encoder Conv3D weights for mode {policy.mode!r}")
 
+    @staticmethod
+    def store_layout_name(sensitive_dtype, encoder_conv_mode):
+        return f"h3-video-vae-v1-{sensitive_dtype}-{encoder_conv_mode}"
+
+    @classmethod
+    def store_layout(cls, vae_dir, sensitive_dtype, encoder_conv_mode):
+        from lightx2v.common.offload.cpu_weight_store import WeightLayout
+        from lightx2v.common.offload.shared_pinned_arena import SharedWeightManifest
+
+        with (Path(vae_dir) / "config.json").open(encoding="utf-8") as handle:
+            config = json.load(handle)
+        with torch.device("meta"):
+            model = cls(config, device="cpu", sensitive_layer_dtype=sensitive_dtype)
+        original = model.state_dict()
+        model._prepare_inference_weights(use_channels_last_encoder=encoder_conv_mode == "torch_channels_last")
+        runtime = model.state_dict()
+
+        def manifest(metadata, signature):
+            for key in metadata.keys() & original.keys():
+                source = metadata[key]
+                if source.shape != original[key].shape or source.dtype != original[key].dtype:
+                    raise ValueError(f"H3 video VAE checkpoint shape/dtype mismatch for {key}")
+                metadata[key] = runtime[key]
+            return SharedWeightManifest.from_tensors(metadata, signature, alignment=4096, preserve_strides=True)
+
+        return WeightLayout(cls.store_layout_name(sensitive_dtype, encoder_conv_mode), manifest)
+
     @classmethod
     def from_pretrained(
         cls,
@@ -821,6 +848,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         attn_type: str = "torch_sdpa",
         offload_granularity: str = "model",
         shared_cpu_config: dict | None = None,
+        cpu_weight_store: str | None = None,
     ) -> "MiniMaxH3VideoVAE":
         if offload_granularity not in {"model", "block"}:
             raise ValueError("video_vae_offload_granularity must be model or block")
@@ -881,7 +909,13 @@ class MiniMaxH3VideoVAE(nn.Module):
         model._reset_runtime_buffers()
         if encoder_conv_policy is not None:
             model._enable_encoder_fp8_convs(encoder_conv_checkpoint_info, encoder_conv_policy)
-        if shared_cpu_config is not None:
+        use_channels_last_encoder = encoder_conv_mode == "torch_channels_last"
+        if cpu_weight_store:
+            model._prepare_inference_weights(use_channels_last_encoder=use_channels_last_encoder)
+            model.load_report = load_safetensors_subset(
+                model, weight_path, cpu_weight_store=cpu_weight_store, layout=cls.store_layout_name(sensitive_layer_dtype, encoder_conv_mode), register_cuda=offload_granularity == "block"
+            )
+        elif shared_cpu_config is not None:
             from lightx2v.models.video_encoders.hf.minimax_h3.weights import load_shared_video_vae
 
             model.load_report = load_shared_video_vae(model, weight_path, shared_cpu_config)
@@ -892,17 +926,16 @@ class MiniMaxH3VideoVAE(nn.Module):
             model._pack_decoder_fp8_qkv()
         if quant_scheme in ("fp8-f16-accum", "fp8-f32-accum"):
             model._configure_fp8_f16_accum_linears()
-        use_channels_last_encoder = encoder_conv_mode == "torch_channels_last"
-        if shared_cpu_config is None:
+        if shared_cpu_config is None and not cpu_weight_store:
             model._prepare_inference_weights(use_channels_last_encoder=use_channels_last_encoder)
         model._use_channels_last_encoder_input = use_channels_last_encoder
         model.eval().requires_grad_(False)
-        if offload_granularity == "block" or shared_cpu_config is not None:
+        if offload_granularity == "block" or shared_cpu_config is not None or cpu_weight_store:
             from lightx2v.common.offload.module_adapter import ModuleCPUWeights
             from lightx2v.models.video_encoders.hf.minimax_h3.offload import VideoVAEDecoderOffload
 
             if offload_granularity == "block":
-                model.decoder.block_offload_runner = VideoVAEDecoderOffload(model.decoder.transformer_blocks, model.execution_device, shared=shared_cpu_config is not None)
+                model.decoder.block_offload_runner = VideoVAEDecoderOffload(model.decoder.transformer_blocks, model.execution_device, shared=shared_cpu_config is not None or bool(cpu_weight_store))
             model._cpu_weight_sources = ModuleCPUWeights(model)
         if not cpu_offload:
             model.to(model.execution_device)
@@ -946,14 +979,16 @@ class MiniMaxH3VideoVAE(nn.Module):
     def to_cpu(self):
         self.offload()
 
-    def enable_decode_parallel(self) -> None:
-        """Enable tiled parallel decoding; must be called on every rank."""
+    def enable_decode_parallel(self, group=None) -> None:
+        """Enable tiled decoding on every rank, optionally reusing a full-world group."""
         if not self.use_tiling:
             raise RuntimeError("MiniMax-H3 VAE decode parallel requires tiling")
         if not dist.is_initialized() or dist.get_world_size() <= 1:
             raise RuntimeError("MiniMax-H3 VAE decode parallel requires an initialized multi-rank process group")
         # Initialize the full-group communicator on the VAE device before subset P2P.
-        self.decode_group = dist.new_group()
+        if group is not None and dist.get_process_group_ranks(group) != list(range(dist.get_world_size())):
+            raise ValueError("MiniMax-H3 VAE decode group must contain all ranks in global order")
+        self.decode_group = dist.new_group() if group is None else group
         dist.all_reduce(torch.zeros(1, device=self.execution_device), group=self.decode_group)
         self.decode_parallel = True
 
@@ -1116,7 +1151,7 @@ class MiniMaxH3VideoVAE(nn.Module):
             moments = moments[:, :, : -self.token_drop]
         return moments
 
-    def _encode_parallel(self, pixels: torch.Tensor, video: bool) -> torch.Tensor:
+    def _encode_parallel(self, pixels: torch.Tensor, video: bool, posterior_noise: torch.Tensor | None = None) -> torch.Tensor:
         """Encode the global ``(clip, row, column)`` tile pool across all ranks.
 
         Rank 0 stitches and samples the conditioning latent, then broadcasts it
@@ -1169,7 +1204,7 @@ class MiniMaxH3VideoVAE(nn.Module):
                     moments = moments[:, :, : -self.token_drop]
             else:
                 moments = clip_moments[0]
-            latents = self._sample_condition_latents(moments).contiguous()
+            latents = self._sample_condition_latents(moments, posterior_noise).contiguous()
             latent_shape = torch.tensor(latents.shape, dtype=torch.int64, device=pixels.device)
         else:
             latent_shape = torch.empty(5, dtype=torch.int64, device=pixels.device)
@@ -1182,17 +1217,29 @@ class MiniMaxH3VideoVAE(nn.Module):
         return latents
 
     @staticmethod
-    def _sample_posterior(moments: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+    def sample_condition_noise(shape, dtype: torch.dtype) -> torch.Tensor:
+        """Draw the released whole-reference posterior noise on CPU."""
+        generator = torch.Generator(device="cpu").manual_seed(42)
+        return torch.randn(shape, generator=generator, device="cpu", dtype=dtype)
+
+    @staticmethod
+    def _sample_posterior(moments: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
         mean, logvar = torch.chunk(moments, 2, dim=1)
+        if noise.shape != mean.shape:
+            raise ValueError(f"Posterior noise shape {tuple(noise.shape)} does not match moments {tuple(mean.shape)}")
         logvar = torch.clamp(logvar, -30.0, 20.0)
         # Diffusers' randn_tensor preserves a CPU generator by drawing on CPU
         # and moving the result, even when the posterior itself is on CUDA.
-        noise = torch.randn(mean.shape, generator=generator, device="cpu", dtype=mean.dtype).to(mean.device)
-        return mean + torch.exp(0.5 * logvar) * noise
+        return mean + torch.exp(0.5 * logvar) * noise.to(mean.device)
 
-    def _sample_condition_latents(self, moments: torch.Tensor) -> torch.Tensor:
-        generator = torch.Generator(device="cpu").manual_seed(42)
-        latents = self._sample_posterior(moments, generator).to(self.infer_dtype)
+    def _sample_condition_latents(self, moments: torch.Tensor, posterior_noise: torch.Tensor | None = None) -> torch.Tensor:
+        if posterior_noise is None:
+            shape = (moments.shape[0], moments.shape[1] // 2, *moments.shape[2:])
+            posterior_noise = self.sample_condition_noise(shape, moments.dtype)
+        else:
+            # A streamed final clip retains only the whole video's valid prefix.
+            moments = moments[:, :, : posterior_noise.shape[2]]
+        latents = self._sample_posterior(moments, posterior_noise).to(self.infer_dtype)
         return self.normalize_latents(latents)
 
     def normalize_latents(self, latents: torch.Tensor) -> torch.Tensor:
@@ -1205,8 +1252,13 @@ class MiniMaxH3VideoVAE(nn.Module):
         std = self.pixel_std.to(pixels.device).view(1, -1, 1, 1, 1)
         return (pixels.to(self.sensitive_layer_dtype) - mean) / std
 
-    def encode_condition(self, pixels: torch.Tensor, *, video: bool = False, return_cpu: bool = True) -> torch.Tensor:
-        """Encode an RGB ``[1,3,F,H,W]`` reference with the released seed-42 posterior."""
+    def encode_condition(self, pixels: torch.Tensor, *, video: bool = False, return_cpu: bool = True, posterior_noise: torch.Tensor | None = None) -> torch.Tensor:
+        """Encode an RGB [1,3,F,H,W] reference with the released seed-42 posterior.
+
+        For streaming, encode each padded clip with video=False and a temporal
+        slice of the whole-reference noise. Its length selects the valid prefix.
+        Only rank 0 needs to supply noise during parallel encoding.
+        """
         try:
             if pixels.ndim != 5 or pixels.shape[0] != 1 or pixels.shape[1] != 3:
                 raise ValueError(f"reference pixels must be [1,3,F,H,W], got {tuple(pixels.shape)}")
@@ -1216,10 +1268,10 @@ class MiniMaxH3VideoVAE(nn.Module):
                 pixels = pixels.contiguous(memory_format=torch.channels_last_3d)
             with torch.no_grad():
                 if self.encode_parallel:
-                    latents = self._encode_parallel(pixels, video)
+                    latents = self._encode_parallel(pixels, video, posterior_noise)
                 else:
                     moments = self._encode(pixels) if video else self._encode_clip(pixels)
-                    latents = self._sample_condition_latents(moments)
+                    latents = self._sample_condition_latents(moments, posterior_noise)
             return latents.cpu() if return_cpu else latents
         finally:
             if self.cpu_offload:
@@ -1394,7 +1446,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         if self._shared_weights_closed:
             raise RuntimeError("Video VAE shared weights have been closed; reload the model before inference")
         sources = self._cpu_weight_sources
-        if sources is not None:
+        if sources is not None and self.cpu_offload:
             if operation == "encode":
                 prefixes = ("encoder", "quant_conv")
             elif self.decoder.block_offload_runner is not None:
@@ -1415,7 +1467,8 @@ class MiniMaxH3VideoVAE(nn.Module):
         if sources is None:
             self.to("cpu")
         else:
-            torch.cuda.synchronize(self.execution_device)
+            if self.execution_device.type == "cuda":
+                torch.cuda.synchronize(self.execution_device)
             block_offload = self.decoder.block_offload_runner
             if block_offload is not None:
                 block_offload.release()

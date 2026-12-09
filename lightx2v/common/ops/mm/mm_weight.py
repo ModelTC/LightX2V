@@ -1819,6 +1819,24 @@ class MMWeightWfp8channelAfp8channeldynamicTriton(MMWeightQuantTemplate):
         self.weight_need_transpose = False
         self.bias_force_fp32 = True
 
+    def validate_checkpoint(self, metadata):
+        require_dtype(self.weight_name, metadata[self.weight_name].dtype, (torch.float8_e4m3fn,))
+
+    def describe_storage(self, metadata):
+        self.validate_checkpoint(metadata)
+        tensors = []
+        for name, attr, transpose in self.base_attrs:
+            source = metadata[name]
+            dtype = source.dtype
+            if attr == "weight":
+                transpose = self.weight_need_transpose
+            elif attr == "weight_scale":
+                dtype = torch.float32 if self.scale_force_fp32 else self.infer_dtype
+            elif attr == "bias":
+                dtype = torch.float32 if self.bias_force_fp32 else self.infer_dtype
+            tensors.append(WeightStorage(name, attr, source.shape, dtype, transpose))
+        return StorageDescription(tuple(tensors))
+
     def apply(self, input_tensor):
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
         bias = self._get_actual_bias()
@@ -1886,6 +1904,34 @@ class MMWeightWint8channelAint8channeldynamicTriton(MMWeightQuantTemplate):
         self._gemm_bias = int8_gemm_bias_triton
         self.weight_need_transpose = False
         self.bias_force_fp32 = True
+        self.scale_force_fp32 = True
+
+    def validate_checkpoint(self, metadata):
+        require_dtype(self.weight_name, metadata[self.weight_name].dtype, (torch.int8,))
+
+    def describe_storage(self, metadata):
+        self.validate_checkpoint(metadata)
+        tensors = []
+        for name, attr, transpose in self.base_attrs:
+            source = metadata[name]
+            dtype = source.dtype
+            if attr == "weight":
+                transpose = self.weight_need_transpose
+            elif attr == "weight_scale":
+                dtype = torch.float32 if self.scale_force_fp32 else self.infer_dtype
+            elif attr == "bias":
+                dtype = torch.float32 if self.bias_force_fp32 else self.infer_dtype
+            tensors.append(WeightStorage(name, attr, source.shape, dtype, transpose))
+        return StorageDescription(tuple(tensors))
+
+    def load(self, weight_dict):
+        if not self.lazy_load and not self.create_cpu_buffer and not isinstance(weight_dict, BlockLoadContext):
+            weight = weight_dict[self.weight_name]
+            scale = weight_dict[self.weight_scale_name]
+            require_dtype(self.weight_name, weight.dtype, (torch.int8,))
+            if scale.shape not in ((weight.shape[0],), (weight.shape[0], 1)):
+                raise ValueError(f"{self.weight_scale_name}: expected one scale per output channel")
+        super().load(weight_dict)
 
     def apply(self, input_tensor):
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)

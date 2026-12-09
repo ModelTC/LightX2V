@@ -51,11 +51,8 @@ class TaoMateH3NativeModel(H3AutoregressiveModel, MiniMaxH3Model):
         self.post_infer_class = TaoMateH3PostInfer
 
     def _seq_parallel_pre_process(self, pre):
-        # Stage3 keeps the conditioner prefix replicated and shards only media.
+        # Stage3 exchanges unpadded rows for its clean-history attention.
         return MiniMaxH3Model._seq_parallel_pre_process(self, pre)
-
-    def _seq_parallel_post_process(self, output, pre):
-        return MiniMaxH3Model._seq_parallel_post_process(self, output, pre)
 
     def initialize_kv_cache(self, capacity):
         pool = self._bind_rolling_kv_cache(capacity, step_cache=False)

@@ -12,6 +12,7 @@ import torch
 from loguru import logger
 from safetensors import SafetensorError, safe_open
 
+from lightx2v.common.offload.cpu_weight_store import open_cpu_shard
 from lightx2v.models.networks.minimax_h3.adaln_cache_guide import get_adaln_cache_guide
 from lightx2v.models.networks.minimax_h3.adaln_profiles import cache_plan
 from lightx2v.models.networks.minimax_h3.lora import cached_modulation_shapes, read_lora_pairs
@@ -116,9 +117,18 @@ def resolve_adaln_cache(config) -> tuple[Path, dict]:
     else:
         spec = _video_cache_spec(config, plan)
     name = plan.cache_name
-    if config["model_cls"] == "minimax_h3":
+    if config["model_cls"] in ("minimax_h3", "solarrenderer"):
         spec["checkpoint"] = [_file_identity(path) for path in checkpoint_files(config["dit_original_ckpt"])]
-        spec["lora_configs"] = _modulation_loras(config)
+        if config["model_cls"] == "solarrenderer":
+            from lightx2v.models.networks.minimax_h3.solarrenderer.adaln_cache import adapter_identities
+
+            # Released Solar adapters do not modify modulation. Validate that
+            # contract rather than silently ignoring future adapter targets.
+            spec["solar_adapters"] = adapter_identities(config)
+            spec["model_variant"] = config["model_variant"]
+            spec["lora_configs"] = []
+        else:
+            spec["lora_configs"] = _modulation_loras(config)
         if spec["lora_configs"]:
             # Consumer and separate use identical arithmetic for modulation.
             mode = config.get("lora_mode", "merge")
@@ -150,7 +160,7 @@ def _block_key(block_index: int, entry: dict) -> str:
     return f"block_{block_index:03d}.{entry['name']}"
 
 
-def _validate_cache(cache_path: Path, spec: dict) -> bool:
+def _validate_cache(cache_path: Path, spec: dict, cpu_weight_store=None) -> bool:
     manifest_path = cache_path / "manifest.json"
     if not manifest_path.is_file():
         return False
@@ -161,7 +171,7 @@ def _validate_cache(cache_path: Path, spec: dict) -> bool:
             return False
         expected_keys = {_norm_out_key(entry) for entry in spec["entries"]}
         expected_keys.update(_block_key(block_index, entry) for block_index in range(spec["num_layers"]) for entry in spec["entries"])
-        with safe_open(cache_path / "adaln_cache.safetensors", framework="pt", device="cpu") as source:
+        with open_cpu_shard(cache_path / "adaln_cache.safetensors", cpu_weight_store) as source:
             if set(source.keys()) != expected_keys:
                 return False
             for entry in spec["entries"]:
@@ -187,7 +197,8 @@ def load_persistent_adaln_cache(
 ]:
     """Load cached block AdaLN and final-norm modulation onto the device."""
     cache_path, spec = resolve_adaln_cache(config)
-    if not _validate_cache(cache_path, spec):
+    cpu_weight_store = config.get("cpu_weight_store")
+    if not _validate_cache(cache_path, spec, cpu_weight_store):
         config_summary = "".join(f"  {key}: {value}\n" for key, value in spec.items() if key not in {"entries", "checkpoint", "lora_configs"})
         config_summary += "".join(f"  LoRA: {adapter['path']} (strength={adapter['strength']})\n" for adapter in spec.get("lora_configs", []))
         message = (
@@ -208,7 +219,7 @@ def load_persistent_adaln_cache(
     keys = [tuple(_timesteps_from_bits(entry["timestep_bits"]).tolist()) for entry in spec["entries"]]
     cache = {key: [None] * spec["num_layers"] for key in keys}
     norm_out_cache = {}
-    with safe_open(cache_path / "adaln_cache.safetensors", framework="pt", device="cpu") as source:
+    with open_cpu_shard(cache_path / "adaln_cache.safetensors", cpu_weight_store) as source:
         for entry, key in zip(spec["entries"], keys):
             norm_out_cache[key] = source.get_tensor(_norm_out_key(entry)).to(device)
         for block_index in range(spec["num_layers"]):

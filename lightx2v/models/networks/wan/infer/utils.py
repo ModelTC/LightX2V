@@ -12,9 +12,9 @@ def image_latent_size(image_size, target_size, vae_stride, patch_size):
     """Wan I2V preserves aspect ratio within the requested pixel area."""
     height, width = image_size
     area = target_size[0] * target_size[1]
-    aspect = height / width
-    latent_h = round(math.sqrt(area * aspect) // vae_stride[1] // patch_size[1] * patch_size[1])
-    latent_w = round(math.sqrt(area / aspect) // vae_stride[2] // patch_size[2] * patch_size[2])
+    # Integer square roots keep exact patch boundaries from rounding down by a patch.
+    latent_h = math.isqrt(area * height // width) // (vae_stride[1] * patch_size[1]) * patch_size[1]
+    latent_w = math.isqrt(area * width // height) // (vae_stride[2] * patch_size[2]) * patch_size[2]
     return latent_h, latent_w
 
 

@@ -98,7 +98,8 @@ async def download_task_result(task_id: str, name: str):
         raise HTTPException(status_code=404, detail="Result not found")
     content = output.content
     if content is not None:
-        return Response(content=content, media_type="image/png" if output.type == "image" else output.media_type)
+        headers = {"Content-Disposition": f'attachment; filename="{output.name}.{output.image_format}"'} if output.image_format else None
+        return Response(content=content, media_type=output.media_type, headers=headers)
     if output.path is None:
         raise HTTPException(status_code=410, detail="Result is no longer in memory; submit a new task to regenerate it")
     path = Path(output.path)

@@ -86,6 +86,11 @@ class WanRunner(DisaggMixin, DefaultRunner):
         self.vae_name = config.get("vae_name", "Wan2.1_VAE.pth")
         self.tiny_vae_name = "taew2_1.pth"
 
+    def close(self):
+        super().close()
+        if self.config.get("cpu_weight_store"):
+            self.model = self.text_encoders = self.vae_encoder = self.vae_decoder = None
+
     def check_num_frames_override(self, request_data):
         attention_type = self.config.get("self_attn_1_type")
         if attention_type in self.FIXED_FRAME_ATTENTION_TYPES and request_data.get("num_frames") is not None:
@@ -377,6 +382,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
             load_from_rank0=False,
             lazy_load=self.config.get("t5_lazy_load", False),
             dummy_model=self.config.get("dummy_model", False),
+            cpu_weight_store=self.config.get("cpu_weight_store"),
         )
 
         text_encoders = [text_encoder]
@@ -427,8 +433,9 @@ class WanRunner(DisaggMixin, DefaultRunner):
         eden_video = self.config["task"] == "v2v" and "edenlive" in self.config.get("model_cls", "")
         if not eden_video and self.config["task"] not in ["i2v", "flf2v", "animate", "vace", "s2v", "rs2v"]:
             return None
-        else:
-            return self.vae_cls(**vae_config)
+        if self.config.get("cpu_weight_store"):
+            vae_config["cpu_weight_store"] = self.config["cpu_weight_store"]
+        return self.vae_cls(**vae_config)
 
     def load_vae_decoder(self):
         # offload config
@@ -454,6 +461,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
         if self.config.get("use_tae", False):
             vae_decoder = self.load_tiny_vae_decoder()
         else:
+            if self.config.get("cpu_weight_store"):
+                vae_config["cpu_weight_store"] = self.config["cpu_weight_store"]
             vae_decoder = self.vae_cls(**vae_config)
         return self._configure_vae_compile(vae_decoder, components=("decoder",))
 
@@ -931,8 +940,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
         # Calculate initial latent dimensions
         ori_latent_h, ori_latent_w = image_latent_size((h, w), (target_height, target_width), self.config["vae_stride"], self.config["patch_size"])
 
-        # Adjust latent dimensions for optimal 2D grid splitting when using distributed processing
-        if dist.is_initialized() and dist.get_world_size() > 1:
+        # Only the parallel VAE needs spatial dimensions divisible by its grid.
+        if self.get_vae_parallel() and dist.is_initialized() and dist.get_world_size() > 1:
             latent_h, latent_w, world_size_h, world_size_w = self._adjust_latent_for_grid_splitting(ori_latent_h, ori_latent_w, dist.get_world_size())
             logger.info(f"ori latent: {ori_latent_h}x{ori_latent_w}, adjust_latent: {latent_h}x{latent_w}, grid: {world_size_h}x{world_size_w}")
         else:

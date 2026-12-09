@@ -10,16 +10,16 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_accum_gemm, fp8_f16_accum_mm_unavailable_reason
-from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.minimax_h3.adaln_cache import load_persistent_adaln_cache, validate_adaln_cache_config
 from lightx2v.models.networks.minimax_h3.adaln_cache_guide import get_adaln_cache_guide
+from lightx2v.models.networks.minimax_h3.base_model import MiniMaxH3BaseModel
 from lightx2v.models.networks.minimax_h3.infer.offload import MiniMaxH3MpsOffloadTransformerInfer, MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import validate_minimax_h3_residency_config
 from lightx2v.models.networks.minimax_h3.infer.post_infer import MiniMaxH3PostInfer
 from lightx2v.models.networks.minimax_h3.infer.pre_infer import MiniMaxH3PreInfer
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
 from lightx2v.models.networks.minimax_h3.lora import cached_modulation_shapes, read_lora_pairs
-from lightx2v.models.networks.minimax_h3.parallel import gather_packed_sequence, shard_packed_sequence, split_tensor_parallel_weight, tensor_parallel_split_type
+from lightx2v.models.networks.minimax_h3.parallel import shard_packed_sequence, split_tensor_parallel_weight, tensor_parallel_split_type
 from lightx2v.models.networks.minimax_h3.weights import (
     MiniMaxH3PostWeights,
     MiniMaxH3PreWeights,
@@ -52,7 +52,7 @@ H3_CHANNEL_QUANT_SCHEMES = {
 }
 
 
-class MiniMaxH3Model(BaseTransformerModel):
+class MiniMaxH3Model(MiniMaxH3BaseModel):
     """LightX2V-native MiniMax-H3 joint audio/video transformer."""
 
     pre_weight_class = MiniMaxH3PreWeights
@@ -429,6 +429,20 @@ class MiniMaxH3Model(BaseTransformerModel):
         return {key: self._select_tensor_parallel_shard(key, tensor) for key, tensor in weight_dict.items()}
 
     def _load_ckpt(self, unified_dtype, sensitive_layer):
+        if store := self.config.get("cpu_weight_store"):
+            from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+            from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
+            from lightx2v.models.networks.minimax_h3.shared_block_weights import dit_store_layout
+
+            layout = dit_store_layout(
+                self.config.get("use_fused_qkv", False),
+                contiguous=self.config.get("cpu_offload_block_contiguous", False),
+            )
+            checkpoint = attach_checkpoint(store, self.model_path, None, register_cuda=True, layout=layout.name)
+            self._record_checkpoint_metadata(checkpoint.tensors)
+            weights = {name: tensor for name, tensor in checkpoint.tensors.items() if not any(part in name for part in self.remove_keys)}
+            return PinnedWeightViewMap(shared=weights, owner=checkpoint)
+
         # BaseTransformerModel forces rank-0 TP loading through CPU. H3 shards
         # locally instead, so retain the runner-selected CPU/GPU target.
         if not self.use_tp:
@@ -458,6 +472,21 @@ class MiniMaxH3Model(BaseTransformerModel):
         return tensor.to(torch.bfloat16)
 
     def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
+        if store := self.config.get("cpu_weight_store"):
+            from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+            from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
+            from lightx2v.models.networks.minimax_h3.shared_block_weights import dit_store_layout
+
+            layout = dit_store_layout(
+                self.config.get("use_fused_qkv", False),
+                contiguous=self.config.get("cpu_offload_block_contiguous", False),
+                quant_scheme=self.config.get("dit_quant_scheme", "Default"),
+            )
+            checkpoint_path = self.config.get("dit_quantized_ckpt") or self.model_path
+            checkpoint = attach_checkpoint(store, checkpoint_path, None, register_cuda=True, layout=layout.name)
+            self._record_checkpoint_metadata(checkpoint.tensors)
+            weights = {name: tensor for name, tensor in checkpoint.tensors.items() if not any(part in name for part in self.remove_keys)}
+            return PinnedWeightViewMap(shared=weights, owner=checkpoint)
         fp8_f16_profile = self.config.get("dit_quant_scheme") in ("fp8-f16-accum", "fp8-f32-accum")
         if not self.use_tp and not fp8_f16_profile:
             return super()._load_quant_ckpt(unified_dtype, sensitive_layer)
@@ -552,19 +581,6 @@ class MiniMaxH3Model(BaseTransformerModel):
             self._init_offload_manager()
 
     @torch.no_grad()
-    def _infer_cond_uncond(self, inputs, infer_condition=True):
-        if not infer_condition:
-            raise ValueError("MiniMax-H3 does not execute an unconditional pass")
-        prompt_embeds = inputs["text_encoder_output"]["prompt_embeds"]
-        pre = self.pre_infer.infer(self.pre_weight, prompt_embeds)
-        if self.config.get("seq_parallel", False):
-            pre = self._seq_parallel_pre_process(pre)
-        hidden_states = self.transformer_infer.infer(self.transformer_weights, pre)
-        if self.config.get("seq_parallel", False):
-            hidden_states = self._seq_parallel_post_process(hidden_states, pre)
-        return self.post_infer.infer(self.post_weight, hidden_states, pre)
-
-    @torch.no_grad()
     def infer(self, inputs):
         prepost_offload = self.block_offload and not self.prepost_resident
         if prepost_offload and self.scheduler.step_index == getattr(self.scheduler, "start_step_index", 0):
@@ -580,10 +596,6 @@ class MiniMaxH3Model(BaseTransformerModel):
     @torch.no_grad()
     def _seq_parallel_pre_process(self, pre_infer_out):
         return shard_packed_sequence(pre_infer_out, self.seq_p_group)
-
-    @torch.no_grad()
-    def _seq_parallel_post_process(self, output, pre_infer_out):
-        return gather_packed_sequence(output, pre_infer_out, self.seq_p_group)
 
     def to_cpu(self):
         if self.config.get("dit_disk_streaming", False):

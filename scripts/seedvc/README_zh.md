@@ -1,5 +1,24 @@
 # Seed-VC V1 音频转换
 
+## Apple Silicon 单设备推理
+
+在仓库根目录激活带 MPS 版 PyTorch 的 arm64 LightX2V 环境，按下文准备权重。运行 CLI 样例 1，或启动 HTTP 服务，再用下文的客户端提交同一样例。
+
+```bash
+export PLATFORM=mps
+export MODEL_PATH="/path/to/models/Seed-VC"
+export DATA_DIR="/path/to/lightx2v_examples/a2a/seedvc"
+bash scripts/seedvc/run_seedvc.sh 1
+bash scripts/seedvc/server/run_server.sh svc
+```
+
+在另一个终端激活相同环境，并使用相同的数据目录。
+
+```bash
+export DATA_DIR="/path/to/lightx2v_examples/a2a/seedvc"
+python scripts/seedvc/server/post_a2a.py --sample-path "$DATA_DIR/svc.json" --output seedvc.wav
+```
+
 输入应用侧已经准备好的内容特征、参考 mel、音色特征和可选 F0，通过 LightX2V 原生 Length Regulator、DiT、CFM 采样器和 BigVGAN 声码器生成完整 WAV/FLAC。
 
 当前支持 V1 44.1 kHz F0 歌声模型、V1 22.05 kHz 语音模型，以及本地 `seed-vc-lora-v1` 格式的固定歌声 LoRA。V2 AR 风格转换、tiny/HiFT、实时声卡输入输出及训练不在当前接入范围内。

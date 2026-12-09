@@ -11,6 +11,7 @@ class ModelEntry:
 
 
 RUNNER_MODULES = {
+    "yingmusic": ModelEntry("yingmusic.yingmusic_runner", "yingmusic.config.load_config"),
     "yue2": ModelEntry("yue2.yue2_runner", "yue2.config.load_config"),
     "seedvc": ModelEntry("seedvc.seedvc_runner", "seedvc.config.load_config"),
     "bagel": ModelEntry("bagel.bagel_runner"),
@@ -49,6 +50,7 @@ RUNNER_MODULES = {
     "seko_talk_ar": ModelEntry("wan.wan_audio_runner", config="wan.config.load_config"),
     "taomate_h3": ModelEntry("taomate_h3.runner", config="minimax_h3.config.load_config"),
     "streamrender_h3": ModelEntry("streamrender_h3.runner", config="h3.config.load_config"),
+    "solarrenderer": ModelEntry("solarrenderer.runner", config="solarrenderer.config.load_config"),
     "swiftvr": ModelEntry("swiftvr.swiftvr_runner"),
     "tbdub": ModelEntry("wan.wan_tbdub_runner", config="wan.tbdub_config.load_config"),
     "wan2.1": ModelEntry("wan.wan_runner", config="wan.config.load_config"),

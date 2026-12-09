@@ -248,7 +248,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         self.scheduler.prepare_condition(entry_key)
         self.model.infer({"text_encoder_output": text})
 
-    def _run_dit_chunk(self, index, media_inputs, audio_decoder, *, audio_latents=None):
+    def _denoise_chunk(self, index, media_inputs, *, audio_latents=None):
         scheduler = self.scheduler
         if not self.generate_audio and audio_latents is None:
             audio_latents = self.driving_audio.encode(scheduler.plan.chunk_slices(index)[1])
@@ -257,13 +257,6 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             scheduler.step_pre(step)
             self.model.infer(media_inputs)
             scheduler.step_post()
-        # Submit audio before the clean forward so decoding can overlap it.
-        if audio_decoder is not None and self.audio_decode_graph is not None:
-            audio_decoder.submit(scheduler.audio_latents)
-        # The final chunk has no successor that could read its clean KV.
-        if self.live_stream or index + 1 < scheduler.plan.num_chunks:
-            scheduler.prepare_chunk(index, clean=True)
-            self.model.infer(media_inputs)
 
     def run_segment(self, segment_idx=0):
         with no_sync_profiling(self.video_decode_graph is not None), ExitStack() as decoders:
@@ -314,11 +307,18 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                     scheduler.cache.retain_history_for(index)
                     if motion_text is not None:
                         self.prefill_clean_condition(prompt_key(scheduler.plan.segment_index(index)), motion_text)
-                    self._run_dit_chunk(index, media_inputs, audio_decoder)
+                    self._denoise_chunk(index, media_inputs)
+                    # Denoised latents are final. Both VAEs can run while DiT commits clean KV.
+                    if audio_decoder is not None and self.audio_decode_graph is not None:
+                        audio_decoder.submit(scheduler.audio_latents)
                     num_latent_frames = int(scheduler.plan.chunk_specs[index, 1] - scheduler.plan.chunk_specs[index, 0])
                     latents = unpatchify_video_tokens(scheduler.video_latents, num_latent_frames, scheduler.latent_height, scheduler.latent_width)
                     for frames in video_decoder.push(latents):
                         emit_video(frames)
+                    if index + 1 < scheduler.plan.num_chunks:
+                        scheduler.prepare_chunk(index, clean=True)
+                        self.model.infer(media_inputs)
+                    emit_video(video_decoder.flush())
                     if audio_decoder is not None:
                         ready_audio = audio_decoder.push(scheduler.audio_latents) if self.audio_decode_graph is None else audio_decoder.flush()
                         audio_outputs.extend(audio.cpu() for _, audio in ready_audio)
@@ -326,9 +326,6 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                         logger.info(f"{self.config['task']} chunk {index + 1}/{scheduler.plan.num_chunks}")
                     if self.progress_callback:
                         self.progress_callback(100 * (index + 1) / scheduler.plan.num_chunks, 100)
-                # Emit the pending 17 frames before the final 5, retaining CPU-ready
-                # batch boundaries for the stream callback.
-                emit_video(video_decoder.flush())
                 emit_video(video_decoder.finish(), final=True)
                 if main_rank:
                     if audio_decoder is not None:
@@ -540,7 +537,11 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                             audio_buffer = np.concatenate((audio_buffer, self._resample_live_audio(waveform, sample_rate=self.va_controller.audio_sr)))
 
                     self.scheduler.cache.retain_history_for(local_index)
-                    self._run_dit_chunk(local_index, media_inputs, audio_decoder, audio_latents=audio_latents)
+                    self._denoise_chunk(local_index, media_inputs, audio_latents=audio_latents)
+                    if audio_decoder is not None and self.audio_decode_graph is not None:
+                        audio_decoder.submit(self.scheduler.audio_latents)
+                    self.scheduler.prepare_chunk(local_index, clean=True)
+                    self.model.infer(media_inputs)
                     spec = self.scheduler.plan.chunk_spec(local_index)
                     video = unpatchify_video_tokens(self.scheduler.video_latents, spec[1] - spec[0], self.scheduler.latent_height, self.scheduler.latent_width)
                     if is_recorder_rank:

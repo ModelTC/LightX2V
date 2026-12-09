@@ -50,18 +50,10 @@ def split_tensor_parallel_weight(key, tensor, tp_size, tp_rank, *, text_refiner_
 def shard_packed_sequence(pre, group):
     world_size, rank = dist.get_world_size(group), dist.get_rank(group)
     total_length = pre.hidden_states.shape[0]
-    text_length = pre.text_indices.numel()
-    expected_text_indices = torch.arange(text_length, device=pre.text_indices.device)
-    if not torch.equal(pre.text_indices, expected_text_indices):
-        raise ValueError("MiniMax-H3 sequence parallel requires the conditioner rows to be a contiguous prefix")
-    remainder = total_length % world_size
-    if text_length < remainder:
-        raise ValueError(f"MiniMax-H3 cannot split packed length {total_length} over {world_size} ranks with only {text_length} prefix rows")
-    aux_length = text_length - ((text_length - remainder) % world_size)
-    main_length = total_length - aux_length
-    if main_length <= 0 or main_length % world_size:
-        raise ValueError(f"MiniMax-H3 sequence split is invalid: total={total_length}, aux={aux_length}, seq_p_size={world_size}")
-    main_shard_length = main_length // world_size
+    # Attention restores the original row order, including any media in the shared prefix.
+    main_shard_length, aux_length = divmod(total_length, world_size)
+    if main_shard_length == 0:
+        raise ValueError(f"MiniMax-H3 needs at least one packed row per SP rank, got {total_length} rows for {world_size} ranks")
     shard_start = aux_length + rank * main_shard_length
     shard_end = shard_start + main_shard_length
 
@@ -111,11 +103,13 @@ def gather_packed_sequence(output, pre, group):
     local_main = output[state.aux_length :]
     if local_main.shape[0] != state.main_shard_length:
         raise RuntimeError(f"MiniMax-H3 local sequence length changed from {state.main_shard_length} to {local_main.shape[0]}")
-    gathered = [torch.empty_like(local_main) for _ in range(dist.get_world_size(group))]
-    dist.all_gather(gathered, local_main.contiguous(), group=group)
-    output = torch.cat((output[: state.aux_length], *gathered), dim=0)
+    total_length = state.aux_length + state.main_shard_length * dist.get_world_size(group)
+    gathered = output.new_empty((total_length, *output.shape[1:]))
+    dist.all_gather_into_tensor(gathered[state.aux_length :], local_main.contiguous(), group=group)
+    if state.aux_length:
+        gathered[: state.aux_length].copy_(output[: state.aux_length])
     pre.timestep_indices = state.timestep_indices
     pre.adaln_indices = state.adaln_indices
     pre.rotary_emb = state.rotary_emb
     pre.sequence_parallel_state = None
-    return output[: state.valid_seq_len] if state.valid_seq_len is not None else output
+    return gathered[: state.valid_seq_len] if state.valid_seq_len is not None else gathered

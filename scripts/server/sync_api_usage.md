@@ -4,7 +4,9 @@
 
 本文档说明如何调用 `POST /v1/tasks/sync` 接口。
 
-文本、输入媒体和 seed 由请求提供，seed 省略时使用 42。尺寸、帧数、宽高比等规格可继承部署 JSON 的默认值，并由请求覆盖。`negative_prompt` 省略时不发送该字段；显式值（包括空字符串）会按当前模型的能力校验，开启 CFG 的模型仍可能对空字符串应用默认模板。同步图片接口从内存返回 PNG，客户端无需再轮询下载。
+文本、输入媒体和 seed 由请求提供，seed 省略时使用 42。尺寸、帧数、宽高比等规格可继承部署 JSON 的默认值，并由请求覆盖。`negative_prompt` 省略时不发送该字段；显式值（包括空字符串）会按当前模型的能力校验，开启 CFG 的模型仍可能对空字符串应用默认模板。
+
+同步请求省略 `save_result_path` 时沿用 `request_defaults.save_result_path`，由最终生效的路径后缀决定图片格式。`.jpg` 和 `.jpeg` 选择 JPEG，`.webp` 选择 WebP，`.png` 或省略后缀时选择 PNG。其他后缀会在任务入队前返回 HTTP 400。MiniMax-H3-Image 支持用 `quality` 设置 JPEG 和 WebP 质量，取值为 0 到 100 的整数。请求和部署都省略质量时，OpenCV 对 JPEG 使用质量 95，对 WebP 使用无损编码。
 
 ## 1. 接口说明
 
