@@ -7,7 +7,6 @@ import torch
 from torch import nn
 
 from lightx2v.utils.registry_factory import (
-    ATTN_WEIGHT_REGISTER,
     LN_WEIGHT_REGISTER,
     MM_WEIGHT_REGISTER,
     RMS_WEIGHT_REGISTER,
@@ -87,21 +86,6 @@ class RMSNorm(nn.Module):
         self.op.sensitive_layer_dtype = torch.float32
         with torch.autocast(x.device.type, enabled=False):
             return self.op.apply(x.float()).to(x.dtype)
-
-
-class Attention:
-    """Accept BHSD, preserve B=1, pass masks instead of silently dropping them."""
-
-    def __init__(self):
-        self.op = ATTN_WEIGHT_REGISTER["torch_sdpa"]()
-
-    def __call__(self, q, k, v, mask=None, causal=False, scale=None):
-        # Existing SDPA uses the standard scale. Preserve explicit CLIP scales.
-        if scale is not None:
-            q = q * (scale * q.shape[-1] ** 0.5)
-        b, h, n, d = q.shape
-        y = self.op.apply(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask, causal=causal)
-        return y.reshape(b, n, h, d).transpose(1, 2)
 
 
 def bind_modules(module, dtype=None):

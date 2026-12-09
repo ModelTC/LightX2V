@@ -5,8 +5,7 @@ from pathlib import Path
 import torch
 import yaml
 
-from lightx2v.models.networks.native_components.ops import bind_modules
-
+from .operators import bind_modules
 from .text import HYTextWeights
 
 
