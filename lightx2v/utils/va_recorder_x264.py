@@ -162,6 +162,7 @@ class X264VARecorder:
             origin_size = len(self.stream_buffer)
             self.stream_buffer.extend(rets)
             logger.info(f"Buffered {origin_size} + {len(rets)} = {len(self.stream_buffer)} stream segments")
+        return origin_size
 
     def get_buffer_stream_size(self):
         return len(self.stream_buffer)

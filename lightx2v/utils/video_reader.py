@@ -196,6 +196,9 @@ class VideoOnlyReader:
     def get_immediate_switch(self):
         return 0
 
+    def has_image_switch(self):
+        return False
+
     def get_image_switch(self):
         return ""
 

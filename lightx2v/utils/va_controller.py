@@ -1,5 +1,7 @@
 import math
 import os
+import time
+from collections import deque
 
 import torch
 import torch.distributed as dist
@@ -86,6 +88,17 @@ class VAController:
 
         max_end_idx = max(self.est_infer_end_idx, self.est_switch_image_end_idx, self.est_switch_action_end_idx)
         self.min_stay_queue_num = max_end_idx * 2 + 1
+
+        self.enable_dynamic_watermark = config.get("enable_dynamic_watermark", False)
+        if self.enable_dynamic_watermark:
+            self._queue_target = max(0, self.est_switch_action_end_idx)
+            self.min_stay_queue_num = max(1, 2 * self.est_infer_end_idx + 1, self._queue_target)
+            self._max_queue_threshold = self.min_stay_queue_num + self._queue_target
+            self._queue_residuals = deque(maxlen=5)
+            self.switch_image_max_wait_secs = config.get("switch_image_max_wait_secs", 0.0)
+            if not math.isfinite(self.switch_image_max_wait_secs) or self.switch_image_max_wait_secs < 0:
+                raise ValueError("switch_image_max_wait_secs must be finite and nonnegative")
+            self._image_wait_started = None
 
         # for seko_talk_ar, the audio_sr is the same as the sample_rate
         self.is_seko_talk_ar = config.get("model_cls") == "seko_talk_ar"
@@ -341,6 +354,13 @@ class VAController:
             ret = self.truncate_buffer(self.est_infer_end_idx, "immediate switch")
             if ret:
                 return NextControl(action="blank_to_voice", data=self.prev_tensor)
+        elif self.enable_dynamic_watermark:
+            # Only the recorder rank owns the queue and its adaptive threshold.
+            wait = False
+            if self.rank == self.target_recorder_rank and self.recorder.realtime:
+                wait = self.recorder.get_buffer_stream_size() >= self.min_stay_queue_num
+            if self._broadcast_recorder_flag(wait):
+                return NextControl(action="wait")
         else:
             # get the length of stream buffer, broadcast to all ranks
             if self.rank == self.target_recorder_rank:
@@ -354,7 +374,66 @@ class VAController:
                 return NextControl(action="wait")
         return NextControl(action="fetch")
 
+    def _broadcast_recorder_flag(self, value):
+        if self.world_size == 1:
+            return value
+        if self.rank == self.target_recorder_rank:
+            self.flag_tensor.fill_(int(value))
+        dist.broadcast(self.flag_tensor, src=self.target_recorder_rank)
+        return bool(self.flag_tensor.item())
+
+    def observe_queue_residual(self, origin_size):
+        """根据输出入队前剩余的切片数，调整下一轮推理的启动阈值。
+
+        换图蓄水期间跳过采样。最近 5 次余量的极差不超过 2 个切片，且中位数偏离目标超过 1 个切片时，
+        余量偏少就上调阈值以提前推理，偏多就下调。每次最多调 1 个切片，调整后保留滑动窗口。
+        """
+        if not self.enable_dynamic_watermark or origin_size is None or self._image_wait_started is not None:
+            return
+        samples = self._queue_residuals
+        samples.append(origin_size)
+        if len(samples) < samples.maxlen or max(samples) - min(samples) > 2:
+            return
+        remaining = sorted(samples)[len(samples) // 2]
+        error = self._queue_target - remaining
+        if abs(error) <= 1:
+            return
+        step = 1 if error > 0 else -1
+        threshold = max(1, self._queue_target, min(self._max_queue_threshold, self.min_stay_queue_num + step))
+        if threshold != self.min_stay_queue_num:
+            logger.warning("Live queue threshold {} -> {} slices | remaining={} target={} samples={}", self.min_stay_queue_num, threshold, remaining, self._queue_target, list(samples))
+            self.min_stay_queue_num = threshold
+
+    def _image_switch_ready(self):
+        """由 recorder rank 判断当前是否可以执行待处理的 SetImage，并将结果广播到所有 rank。
+
+        首次发现请求时开始计时。实时推流的蓄水目标为正常启动阈值加上换图所需的额外切片数。
+        水位不足且未超时就返回 False，由调用方保留请求并用旧条件继续生成。
+        水位达标、等待到期或跳过蓄水时，清除计时并返回 True。
+        """
+        ready = False
+        if self.rank == self.target_recorder_rank:
+            now = time.monotonic()
+            queue = self.recorder.get_buffer_stream_size()
+            target = 0
+            if self.recorder.realtime and self.switch_image_max_wait_secs > 0 and self.est_switch_image_end_idx > 0:
+                target = self.min_stay_queue_num + self.est_switch_image_end_idx
+            if self._image_wait_started is None:
+                self._image_wait_started = now
+                logger.warning("SetImage reserve start | queue={} target={} max_wait={}s", queue, target, self.switch_image_max_wait_secs)
+            waited = now - self._image_wait_started
+            ready = queue >= target or waited >= self.switch_image_max_wait_secs
+            if ready:
+                logger.warning("SetImage reserve end | queue={} target={} waited={:.3f}s timeout={}", queue, target, waited, queue < target)
+                self._image_wait_started = None
+        return self._broadcast_recorder_flag(ready)
+
     def omni_reader_image_control(self):
+        pending = self.reader.has_image_switch() if self.enable_dynamic_watermark else None
+        if pending is False:
+            return None
+        if pending and not self._image_switch_ready():
+            return NextControl(action="fetch")  # Fill the reserve with the current image.
         image_switch = self.reader.get_image_switch()
         if not image_switch:
             return None
@@ -376,7 +455,9 @@ class VAController:
 
     def pub_livestream(self, images: torch.Tensor, audios: torch.Tensor, gen_video: torch.Tensor, valid_duration=1e9):
         if self.recorder.realtime:
-            self.recorder.buffer_stream(images, audios, gen_video, valid_duration=valid_duration)
+            origin_size = self.recorder.buffer_stream(images, audios, gen_video, valid_duration=valid_duration)
+            if self.enable_dynamic_watermark:
+                self.observe_queue_residual(origin_size)
         else:
             self.recorder.pub_livestream(images, audios)
 

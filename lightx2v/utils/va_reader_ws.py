@@ -185,6 +185,10 @@ class WsAudioSource:
             self.immediate_switch = 0
             return value
 
+    def has_image_switch(self):
+        with self._lock:
+            return bool(self.image_switch)
+
     def take_image_switch(self):
         with self._lock:
             value = self.image_switch

@@ -212,6 +212,10 @@ class ChatAdapter:
             self.immediate_switch = 0
             return value
 
+    def has_image_switch(self):
+        with self._lock:
+            return bool(self.image_switch)
+
     def take_image_switch(self):
         with self._lock:
             value = self.image_switch
@@ -544,6 +548,15 @@ class OmniVAReader:
         if self.world_size > 1:
             dist.broadcast(self.immediate_switch_tensor, src=self.target_rank)
         return self.immediate_switch_tensor.item()
+
+    def has_image_switch(self):
+        """Return None for sources that only support taking a pending image switch."""
+        pending = None
+        if self.rank == self.target_rank:
+            peek = getattr(self.chat_adapter, "has_image_switch", None)
+            if peek is not None:
+                pending = peek()
+        return self.broadcast_data(pending)
 
     def get_image_switch(self):
         data = ""
