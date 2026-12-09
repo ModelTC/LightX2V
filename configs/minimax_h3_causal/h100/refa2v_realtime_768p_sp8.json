@@ -25,7 +25,6 @@
   "audio_flow_shift": 3.0,
   "scheduler_type": "renoise",
   "reuse_input_audio": true,
-  "dit_original_ckpt": "/data/zhangbilang/models/MiniMaxAI/minimax_h3_causal/SekoTalk-H3-v0.1.0.pt",
   "ar_config": {
     "latest_chunk_num": 2,
     "audio_latest_chunk_num": 9,

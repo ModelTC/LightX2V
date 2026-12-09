@@ -211,7 +211,8 @@ LightX2V supports image, video, and world models and provides quantized weights,
 
 | Models / Variants and Weights | Guides / Scripts |
 | --- | --- |
-| [MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) (causal RefA2V requires a separate checkpoint) | [Guide](scripts/minimax_h3/README.md) · [Causal](scripts/minimax_h3_causal) |
+| [MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) | [Guide](scripts/minimax_h3/README.md) |
+| [SenseNova-Realita-V1.0](https://huggingface.co/sensenova/SenseNova-Realita-V1.0) (RefA2AV and RefA2V) | [Inference and weights](scripts/minimax_h3_causal/README.md) |
 | TaoMate-H3 (autoregressive T2AV) | [Run script](scripts/taomate_h3/run_t2av_3step.sh) |
 | StreamRender-H3 (autoregressive RefV2V) | [Run script](scripts/streamrender_h3/run_refv2v_2step.sh) |
 | [LTX-2](https://huggingface.co/Lightricks/LTX-2) / [LTX-2.3](https://huggingface.co/Lightricks/LTX-2.3) / [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (distilled) | [Guide](scripts/ltx2/README.md) |
