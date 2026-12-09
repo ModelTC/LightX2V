@@ -80,7 +80,9 @@ class HYTextEncoder:
         marker = "<BOC>"
         full = self.tokenizer(self.format(marker), return_tensors="pt", add_special_tokens=True).input_ids[0].tolist()
         needle = self.tokenizer(marker, add_special_tokens=False).input_ids
-        self.crop_start = next((i for i in range(len(full) - len(needle) + 1) if full[i : i + len(needle)] == needle), max(0, len(full) - 1))
+        self.crop_start = next((i for i in range(len(full) - len(needle) + 1) if full[i : i + len(needle)] == needle), None)
+        if self.crop_start is None:
+            raise ValueError("The Qwen tokenizer/chat template does not preserve the HY-Motion conditioning boundary <BOC>")
         self.qwen_infer = Qwen3TextInfer(weights.qwen_config)
         self.clip_infer = CLIPTextInfer(weights.clip_config)
 
