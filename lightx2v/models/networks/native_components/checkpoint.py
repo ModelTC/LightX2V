@@ -11,7 +11,7 @@ from lightx2v.utils.utils import load_safetensors_from_path
 from .ops import Conv2d, LayerNorm, Linear, RMSNorm
 
 
-def load_tensors(directory, dtype=None, device="cuda", variant=None):
+def load_tensors(directory, *, device, dtype=None, variant=None):
     directory = Path(directory)
     index = sorted(directory.glob("*.safetensors.index.json"))
     if index:

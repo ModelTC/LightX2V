@@ -72,7 +72,8 @@ def load_clip_tokenizer(path, cleanup):
 
 
 class HYTextEncoder:
-    def __init__(self, weights, text_encoder_cfg, clip_text_cleanup="basic"):
+    def __init__(self, weights, text_encoder_cfg, clip_text_cleanup, device):
+        self.device = device
         self.max_length = text_encoder_cfg.get("max_length_llm", 128)
         self.tokenizer = AutoTokenizer.from_pretrained(weights.qwen_path, padding_side="right", local_files_only=True)
         self.clip_tokenizer = load_clip_tokenizer(weights.clip_path, clip_text_cleanup)
@@ -90,9 +91,9 @@ class HYTextEncoder:
 
     def infer(self, weights, texts):
         batch = self.tokenizer([self.format(t) for t in texts], truncation=True, max_length=self.max_length + self.crop_start, padding="max_length", return_attention_mask=True, return_tensors="pt")
-        ids, mask = batch.input_ids.cuda(), batch.attention_mask.cuda()
+        ids, mask = batch.input_ids.to(self.device), batch.attention_mask.to(self.device)
         context = self.qwen_infer.infer(weights.qwen, ids, mask)[:, self.crop_start : self.crop_start + self.max_length].contiguous()
         lengths = (mask.sum(-1) - self.crop_start).clamp(min=0, max=self.max_length)
         clip_batch = self.clip_tokenizer(texts, truncation=True, max_length=weights.clip_config["max_position_embeddings"], padding=True, return_tensors="pt")
-        _, pooled = self.clip_infer.infer(weights.clip, clip_batch.input_ids.cuda())
+        _, pooled = self.clip_infer.infer(weights.clip, clip_batch.input_ids.to(self.device))
         return pooled.unsqueeze(1), context, lengths

@@ -1,6 +1,6 @@
-# Source port; attribution and licensing: see LICENSE.txt in the model directory.
+# Modified for LightX2V inference from Tencent HY-Motion-1.0; see LICENSE.txt.
 
-from torch import Tensor, nn
+from torch import nn
 
 from .bricks import get_norm_layer
 from .encoders import MLP, MLPEncoder, TimestepEmbeddingEncoder
@@ -26,11 +26,6 @@ class IndividualTokenRefinerBlock(nn.Module):
         self.mlp = MLP(in_dim=feat_dim, feat_dim=self.mlp_hidden_dim, act_type=mlp_act_type, drop=dropout)
         self.adaLN_modulation = ModulateDiT(feat_dim=feat_dim, factor=2, act_type="silu")
 
-    def forward(self, x: Tensor, c: Tensor, attn_mask: Tensor | None = None) -> Tensor:
-        from lightx2v.models.networks.hymotion.infer.token_refiner import IndividualTokenRefinerBlock_forward
-
-        return IndividualTokenRefinerBlock_forward(self, x, c, attn_mask)
-
 
 class IndividualTokenRefiner(nn.Module):
     def __init__(
@@ -43,11 +38,6 @@ class IndividualTokenRefiner(nn.Module):
                 for _ in range(num_layers)
             ]
         )
-
-    def forward(self, x: Tensor, c: Tensor, mask: Tensor | None = None) -> Tensor:
-        from lightx2v.models.networks.hymotion.infer.token_refiner import IndividualTokenRefiner_forward
-
-        return IndividualTokenRefiner_forward(self, x, c, mask)
 
 
 class SingleTokenRefiner(nn.Module):
@@ -74,8 +64,3 @@ class SingleTokenRefiner(nn.Module):
         self.individual_token_refiner = IndividualTokenRefiner(
             feat_dim=feat_dim, num_heads=num_heads, num_layers=num_layers, mlp_ratio=mlp_ratio, dropout=dropout, mlp_act_type=mlp_act_type, qk_norm_type=qk_norm_type, qkv_bias=qkv_bias
         )
-
-    def forward(self, x: Tensor, t: Tensor, mask: Tensor | None = None) -> Tensor:
-        from lightx2v.models.networks.hymotion.infer.token_refiner import SingleTokenRefiner_forward
-
-        return SingleTokenRefiner_forward(self, x, t, mask)

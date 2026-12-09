@@ -25,7 +25,7 @@ class Linear(nn.Module):
         self.native_requires_grad = native_requires_grad
 
     def forward(self, x):
-        dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else self.weight.dtype
+        dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else self.weight.dtype
         if dtype not in self._ops:
             op = MM_WEIGHT_REGISTER["Default"]("weight", "bias" if self.bias is not None else None)
             tensors = {"weight": self.weight.to(dtype)}

@@ -2,15 +2,16 @@ import torch
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
 
-from .infer.motion import HYMotionTransformerInfer, generate_motion
+from .infer.hymotion_mmdit import HYMotionTransformerInfer
+from .infer.motion import generate_motion
 from .infer.post_infer import HYMotionPostInfer
 from .infer.text import HYTextEncoder
 from .weights.loader import load_hymotion
 
 
 class HYMotionModel(BaseTransformerModel):
-    def __init__(self, config):
-        super().__init__(config["model_path"], config, torch.device("cuda"), model_type="hymotion")
+    def __init__(self, config, device):
+        super().__init__(config["model_path"], config, device, model_type="hymotion")
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
@@ -24,10 +25,10 @@ class HYMotionModel(BaseTransformerModel):
         # The released checkpoint includes motion buffers as well as DiT weights.
         if weight_dict is not None:
             raise NotImplementedError("HY-Motion loads its native checkpoint through model_path")
-        self.weights, self.text_weights = load_hymotion(self.config)
+        self.weights, self.text_weights = load_hymotion(self.config, self.device)
 
     def _init_infer(self):
-        self.pre_infer = self.pre_infer_class(self.text_weights, self.weights.text_encoder_cfg, self.config.get("clip_text_cleanup", "basic"))
+        self.pre_infer = self.pre_infer_class(self.text_weights, self.weights.text_encoder_cfg, self.config.get("clip_text_cleanup", "basic"), device=self.device)
         self.transformer_infer = self.transformer_infer_class()
         self.post_infer = self.post_infer_class()
 

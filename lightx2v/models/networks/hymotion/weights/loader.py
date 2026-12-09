@@ -21,7 +21,7 @@ def load_object(name, args):
     return getattr(import_module(module), cls)(**args)
 
 
-def load_hymotion(config):
+def load_hymotion(config, device):
     from .motion import HYMotionWeights
 
     root = Path(config["model_path"])
@@ -45,11 +45,12 @@ def load_hymotion(config):
     geometry_buffers = {"body_model.v_template", "body_model.j_template", "body_model.skin_weights", "body_model.skin_indices", "body_model.parents"}
     if set(missing) != geometry_buffers or unexpected:
         raise ValueError(f"HY-Motion checkpoint mismatch: missing={missing}, unexpected={unexpected}")
-    weights = weights.eval().float().cuda()
+    weights = weights.eval().to(device=device, dtype=torch.float32)
     bind_modules(weights.motion_transformer, dtype=torch.bfloat16)
     weights.requires_grad_(False)
     text = HYTextWeights(
         config.get("qwen_model_path", os.getenv("QWEN_MODEL_PATH", str(root / "Qwen3-8B"))),
         config.get("clip_model_path", os.getenv("CLIP_MODEL_PATH", str(root / "clip-vit-large-patch14"))),
+        device=device,
     )
     return weights, text

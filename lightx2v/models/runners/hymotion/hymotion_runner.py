@@ -8,6 +8,7 @@ from lightx2v.models.networks.hymotion.model import HYMotionModel
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.models.runners.native_inference import validate_a100_config
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
+from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 @RUNNER_REGISTER("hymotion")
@@ -17,7 +18,7 @@ class HYMotionRunner(BaseRunner):
 
     def init_modules(self):
         validate_a100_config(self.config)
-        self.model = HYMotionModel(self.config)
+        self.model = HYMotionModel(self.config, torch.device(AI_DEVICE))
 
     @torch.inference_mode()
     def run_pipeline(self, input_info):

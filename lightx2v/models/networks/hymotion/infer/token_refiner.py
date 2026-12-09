@@ -1,4 +1,4 @@
-# Source port; attribution and licensing: see LICENSE.txt in the model directory.
+# Modified for LightX2V inference from Tencent HY-Motion-1.0; see LICENSE.txt.
 from __future__ import annotations
 
 import torch
@@ -6,23 +6,23 @@ from einops import rearrange
 from torch import Tensor
 
 from .attention import attention
-from .modulate_layers import apply_gate
+from .encoders import apply_gate, apply_layers, apply_mlp, modulation, timestep_embedding
 
 
-def IndividualTokenRefinerBlock_forward(self, x: Tensor, c: Tensor, attn_mask: Tensor | None = None) -> Tensor:
-    gate_msa, gate_mlp = self.adaLN_modulation(c).chunk(2, dim=-1)
-    norm_x = self.norm1(x)
-    qkv = self.self_attn_qkv(norm_x)
-    q, k, v = rearrange(qkv, "B L (K H D) -> K B L H D", K=3, H=self.num_heads)
-    q = self.self_attn_q_norm(q).to(v)
-    k = self.self_attn_k_norm(k).to(v)
+def infer_token_refiner_block(weights, x: Tensor, c: Tensor, attn_mask: Tensor | None = None) -> Tensor:
+    gate_msa, gate_mlp = modulation(weights.adaLN_modulation, c).chunk(2, dim=-1)
+    norm_x = weights.norm1(x)
+    qkv = weights.self_attn_qkv(norm_x)
+    q, k, v = rearrange(qkv, "B L (K H D) -> K B L H D", K=3, H=weights.num_heads)
+    q = weights.self_attn_q_norm(q).to(v)
+    k = weights.self_attn_k_norm(k).to(v)
     attn = attention(q, k, v, attn_mask=attn_mask)
-    x = x + apply_gate(self.self_attn_proj(attn), gate_msa)
-    x = x + apply_gate(self.mlp(self.norm2(x)), gate_mlp)
+    x = x + apply_gate(weights.self_attn_proj(attn), gate_msa)
+    x = x + apply_gate(apply_mlp(weights.mlp, weights.norm2(x)), gate_mlp)
     return x
 
 
-def IndividualTokenRefiner_forward(self, x: Tensor, c: Tensor, mask: Tensor | None = None) -> Tensor:
+def refine_tokens(weights, x: Tensor, c: Tensor, mask: Tensor | None = None) -> Tensor:
     self_attn_mask = None
     if mask is not None:
         batch_size = mask.shape[0]
@@ -38,21 +38,21 @@ def IndividualTokenRefiner_forward(self, x: Tensor, c: Tensor, mask: Tensor | No
         self_attn_mask = torch.where(all_false, diag.expand_as(self_attn_mask), self_attn_mask)
     if self_attn_mask is not None:
         self_attn_mask = torch.where(self_attn_mask, torch.zeros_like(self_attn_mask, dtype=torch.float), torch.full_like(self_attn_mask, float("-inf"), dtype=torch.float))
-    for block in self.blocks:
-        x = block(x, c, self_attn_mask)
+    for block in weights.blocks:
+        x = infer_token_refiner_block(block, x, c, self_attn_mask)
     return x
 
 
-def SingleTokenRefiner_forward(self, x: Tensor, t: Tensor, mask: Tensor | None = None) -> Tensor:
-    timestep_aware_representations = self.timestep_encoder(t)
+def refine_text(weights, x: Tensor, t: Tensor, mask: Tensor | None = None) -> Tensor:
+    timestep_aware_representations = timestep_embedding(weights.timestep_encoder, t)
     if mask is None:
         context_aware_representations = x.mean(dim=1)
     else:
         mask_float = mask.float().unsqueeze(-1)
         denom = mask_float.sum(dim=1).clamp_min(1e-06)
         context_aware_representations = (x * mask_float).sum(dim=1) / denom
-    context_aware_representations = self.context_encoder(context_aware_representations).unsqueeze(1)
+    context_aware_representations = apply_layers(weights.context_encoder.linears, context_aware_representations).unsqueeze(1)
     c = timestep_aware_representations + context_aware_representations
-    x = self.input_embedder(x)
-    x = self.individual_token_refiner(x, c, mask)
+    x = weights.input_embedder(x)
+    x = refine_tokens(weights.individual_token_refiner, x, c, mask)
     return x

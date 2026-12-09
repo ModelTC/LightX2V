@@ -1,4 +1,4 @@
-# Source port; attribution and licensing: see LICENSE.txt in the model directory.
+# Modified for LightX2V inference from Tencent HY-Motion-1.0; see LICENSE.txt.
 
 import torch
 from torch import Tensor, nn
@@ -28,11 +28,6 @@ class RotaryEmbedding(nn.Module):
         else:
             freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
             self.freqs_cis = freqs_cis
-
-    def apply_rotary_emb(self, xq: Tensor, xk: Tensor) -> tuple[Tensor, Tensor]:
-        from lightx2v.models.networks.hymotion.infer.positional_encoding import RotaryEmbedding_apply_rotary_emb
-
-        return RotaryEmbedding_apply_rotary_emb(self, xq, xk)
 
     def __repr__(self) -> str:
         repr_str = self.__class__.__name__

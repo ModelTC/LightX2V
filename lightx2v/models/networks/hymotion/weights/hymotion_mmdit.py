@@ -1,7 +1,7 @@
-# Source port; attribution and licensing: see LICENSE.txt in the model directory.
+# Modified for LightX2V inference from Tencent HY-Motion-1.0; see LICENSE.txt.
 
 import torch
-from torch import Tensor, nn
+from torch import nn
 
 from .bricks import get_activation_layer, get_norm_layer
 from .encoders import MLP, MLPEncoder, TimestepEmbeddingEncoder
@@ -60,11 +60,6 @@ class MMDoubleStreamBlock(MMBaseBlock):
         self.text_norm2 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=False, eps=1e-06)
         self.text_mlp = MLP(self.feat_dim, self.mlp_hidden_dim, act_type=mlp_act_type, bias=True)
 
-    def forward(self, motion_feat: Tensor, text_feat: Tensor, adapter: Tensor, attn_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
-        from lightx2v.models.networks.hymotion.infer.hymotion_mmdit import MMDoubleStreamBlock_forward
-
-        return MMDoubleStreamBlock_forward(self, motion_feat, text_feat, adapter, attn_mask)
-
 
 class MMSingleStreamBlock(MMBaseBlock):
     def __init__(
@@ -90,11 +85,6 @@ class MMSingleStreamBlock(MMBaseBlock):
         self.q_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
         self.k_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
         self.mlp_act = get_activation_layer(mlp_act_type)()
-
-    def forward(self, x: Tensor, split_len: int, adapter: Tensor, attn_mask: Tensor | None = None) -> Tensor:
-        from lightx2v.models.networks.hymotion.infer.hymotion_mmdit import MMSingleStreamBlock_forward
-
-        return MMSingleStreamBlock_forward(self, x, split_len, adapter, attn_mask)
 
 
 class HunyuanMotionMMDiT(nn.Module):
@@ -191,24 +181,3 @@ class HunyuanMotionMMDiT(nn.Module):
         final_layer_cfg.update(feat_dim=feat_dim, out_dim=self.output_dim)
         self._final_layer_cfg = final_layer_cfg.copy()
         self.final_layer = load_object(final_layer_module, final_layer_cfg)
-
-    def forward(self, x: Tensor, ctxt_input: Tensor, vtxt_input: Tensor, timesteps: Tensor, x_mask_temporal: Tensor, ctxt_mask_temporal: Tensor, **kwargs) -> Tensor:
-        from lightx2v.models.networks.hymotion.infer.hymotion_mmdit import HunyuanMotionMMDiT_forward
-
-        return HunyuanMotionMMDiT_forward(self, x, ctxt_input, vtxt_input, timesteps, x_mask_temporal, ctxt_mask_temporal, **kwargs)
-
-    @staticmethod
-    def _canonical_mask(input_mask: Tensor) -> Tensor:
-        from lightx2v.models.networks.hymotion.infer.hymotion_mmdit import HunyuanMotionMMDiT__canonical_mask
-
-        return HunyuanMotionMMDiT__canonical_mask(input_mask)
-
-    def _build_dmm_attn_mask_shared(self, bsz: int, motion_len: int, text_len: int, dtype: torch.dtype, key_padding_mask: Tensor | None, attn_mask: Tensor | None, device: torch.device) -> Tensor:
-        from lightx2v.models.networks.hymotion.infer.hymotion_mmdit import HunyuanMotionMMDiT__build_dmm_attn_mask_shared
-
-        return HunyuanMotionMMDiT__build_dmm_attn_mask_shared(self, bsz, motion_len, text_len, dtype, key_padding_mask, attn_mask, device)
-
-    def _build_smm_attn_mask_shared(self, bsz: int, split_len: int, total_len: int, dtype: torch.dtype, key_padding_mask: Tensor | None, attn_mask: Tensor | None, device: torch.device) -> Tensor:
-        from lightx2v.models.networks.hymotion.infer.hymotion_mmdit import HunyuanMotionMMDiT__build_smm_attn_mask_shared
-
-        return HunyuanMotionMMDiT__build_smm_attn_mask_shared(self, bsz, split_len, total_len, dtype, key_padding_mask, attn_mask, device)

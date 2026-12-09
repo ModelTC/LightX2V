@@ -6,22 +6,6 @@ from torch import Tensor
 from lightx2v.models.schedulers.hymotion.flow import noise_from_seeds, odeint
 
 
-class HYMotionTransformerInfer:
-    @staticmethod
-    def infer(weights, inputs):
-        # Matrix/attention work is BF16; integration and guidance stay FP32.
-        with torch.autocast(inputs["x"].device.type, dtype=torch.bfloat16):
-            prediction = weights(
-                x=inputs["x"].to(torch.bfloat16),
-                ctxt_input=inputs["ctxt_input"],
-                vtxt_input=inputs["vtxt_input"],
-                timesteps=inputs["timesteps"],
-                x_mask_temporal=inputs["x_mask_temporal"],
-                ctxt_mask_temporal=inputs["ctxt_mask_temporal"],
-            )
-        return prediction.float()
-
-
 def length_to_mask(lengths: Tensor, max_len: int) -> Tensor:
     """
         lengths: (B, 1)
