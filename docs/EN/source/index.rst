@@ -67,7 +67,6 @@ Documentation
    ComfyUI Deployment <deploy_guides/deploy_comfyui.md>
    Local Windows Deployment <deploy_guides/deploy_local_windows.md>
    Disaggregated Deployment <deploy_guides/disagg.md>
-   HY-Motion text-to-motion <deploy_guides/hymotion.md>
    Qwen Image Text Encoder <deploy_guides/qwen_image_encoder.md>
    Qwen Image TensorRT VAE <deploy_guides/qwen_image_vae_tensorrt.md>
 

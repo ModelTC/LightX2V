@@ -203,8 +203,6 @@ Use LightX2V server mode in ComfyUI for image/video generation and video upscali
 
 LightX2V supports image, video, and world models and provides quantized weights, distilled models, and lightweight autoencoders.
 
-[HY-Motion-1.0 text-to-motion](docs/EN/source/deploy_guides/hymotion.md) runs on a single A100 and exports human motion as NPZ.
-
 <details>
 <summary><strong>🎬 Video &amp; Audio-Video Generation</strong><br><br>
 <a href="https://huggingface.co/Wan-AI/">Wan</a> · <a href="scripts/ltx2/README.md">LTX</a> · <a href="scripts/minimax_h3/README.md">MiniMax-H3</a> · <a href="scripts/hunyuan_video_15/README.md">HunyuanVideo</a> · <a href="scripts/lingbot_video">LingBot-Video</a> · <a href="scripts/seko_talk">SekoTalk</a> · <a href="scripts/infinitetalk">InfiniteTalk</a> · <a href="scripts/self_forcing/README.md">Self-Forcing</a>
@@ -286,6 +284,7 @@ LightX2V supports image, video, and world models and provides quantized weights,
 | [Motus](https://huggingface.co/motus-robotics/Motus) | [Scripts](scripts/motus) |
 | [Fast-WAM](https://github.com/yuantianyuan01/FastWAM) | [Scripts](scripts/fastwam) |
 | [RealtimeWAM](https://huggingface.co/lightx2v/RealtimeWAM) (based on Fast-WAM / Faster-WAM) | [Guide](scripts/realtimewam/README.md) |
+| [HY-Motion-1.0](https://huggingface.co/tencent/HY-Motion-1.0) (text-to-motion) | [Guide](scripts/hymotion/README.md) |
 | [Hunyuan3D-2.1](https://huggingface.co/tencent/Hunyuan3D-2.1) (image-to-3D shape generation) | [Scripts](scripts/hunyuan3d) |
 
 </details>
