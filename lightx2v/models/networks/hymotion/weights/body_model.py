@@ -1,3 +1,4 @@
+# Modified for LightX2V inference from Tencent HY-Motion-1.0; see LICENSE.txt.
 """Fixed skeleton buffers loaded from the external model assets."""
 
 from pathlib import Path

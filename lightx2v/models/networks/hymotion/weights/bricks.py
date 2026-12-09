@@ -1,4 +1,4 @@
-# Source port; attribution and licensing: see LICENSE.txt in the model directory.
+# Modified for LightX2V inference from Tencent HY-Motion-1.0; see LICENSE.txt.
 from collections.abc import Callable
 
 import torch
