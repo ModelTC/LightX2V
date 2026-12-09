@@ -8,7 +8,6 @@ from torch import nn
 
 from lightx2v.utils.registry_factory import (
     ATTN_WEIGHT_REGISTER,
-    CONV2D_WEIGHT_REGISTER,
     LN_WEIGHT_REGISTER,
     MM_WEIGHT_REGISTER,
     RMS_WEIGHT_REGISTER,
@@ -59,18 +58,6 @@ class Linear(nn.Module):
             return y
         y = op.apply(x.reshape(-1, x.shape[-1]))
         return y.reshape(*shape, self.weight.shape[0])
-
-
-class Conv2d(nn.Module):
-    def __init__(self, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
-        super().__init__()
-        self.op = CONV2D_WEIGHT_REGISTER["Default"]("weight", "bias" if bias is not None else None, stride=stride, padding=padding, dilation=dilation, groups=groups)
-        self.op.load({"weight": weight, "bias": bias})
-        self.register_buffer("weight", self.op.weight)
-        self.register_buffer("bias", self.op.bias)
-
-    def forward(self, x):
-        return self.op.apply(x)
 
 
 class LayerNorm(nn.Module):
@@ -127,14 +114,10 @@ def bind_modules(module, dtype=None):
     def visit(parent):
         for name, child in list(parent.named_children()):
             replacement = None
-            if dtype is not None and isinstance(child, (nn.Linear, nn.Conv2d, nn.Embedding)):
+            if dtype is not None and isinstance(child, nn.Linear):
                 child.to(dtype=dtype)
             if isinstance(child, nn.Linear):
                 replacement = Linear(child.weight.detach(), None if child.bias is None else child.bias.detach(), child.weight.requires_grad)
-            elif isinstance(child, nn.Conv2d):
-                if child.padding_mode != "zeros":
-                    raise ValueError("Only zero padded convolutions are supported")
-                replacement = Conv2d(child.weight.detach(), None if child.bias is None else child.bias.detach(), child.stride, child.padding, child.dilation, child.groups)
             elif isinstance(child, nn.LayerNorm):
                 replacement = LayerNorm(None if child.weight is None else child.weight.detach(), None if child.bias is None else child.bias.detach(), child.eps)
             elif type(child).__name__ == "RMSNorm" and hasattr(child, "weight"):

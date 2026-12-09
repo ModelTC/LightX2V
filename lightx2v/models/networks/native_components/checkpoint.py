@@ -8,7 +8,7 @@ import torch
 from lightx2v.utils.registry_factory import EMBEDDING_WEIGHT_REGISTER
 from lightx2v.utils.utils import load_safetensors_from_path
 
-from .ops import Conv2d, LayerNorm, Linear, RMSNorm
+from .ops import LayerNorm, Linear, RMSNorm
 
 
 def load_tensors(directory, *, device, dtype=None, variant=None):
@@ -60,11 +60,6 @@ class TensorWeights:
             self.operators[name] = Linear(self.tensor(name + ".weight"), self.optional(name + ".bias"), self.native_requires_grad)
         return self.operators[name]
 
-    def conv(self, name, stride=1, padding=0):
-        if name not in self.operators:
-            self.operators[name] = Conv2d(self.tensor(name + ".weight"), self.optional(name + ".bias"), stride, padding)
-        return self.operators[name]
-
     def norm(self, name, eps=1e-5):
         if name not in self.operators:
             self.operators[name] = LayerNorm(self.optional(name + ".weight"), self.optional(name + ".bias"), eps)
@@ -73,12 +68,4 @@ class TensorWeights:
     def rms(self, name, eps=1e-6):
         if name not in self.operators:
             self.operators[name] = RMSNorm(self.tensor(name + ".weight"), eps)
-        return self.operators[name]
-
-    def group_norm(self, name):
-        # There is no general GroupNorm registry in this base revision.
-        # Weights stay separate from the model-specific group_norm call.
-        if name not in self.operators:
-            bias = self.optional(name + ".bias")
-            self.operators[name] = (self.tensor(name + ".weight").float(), None if bias is None else bias.float())
         return self.operators[name]
