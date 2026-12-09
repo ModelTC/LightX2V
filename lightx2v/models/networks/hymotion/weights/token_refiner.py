@@ -2,9 +2,10 @@
 
 from torch import nn
 
-from .bricks import get_norm_layer
-from .encoders import MLP, MLPEncoder, TimestepEmbeddingEncoder
-from .modulate_layers import ModulateDiT
+from lightx2v.models.networks.worldmirror.models.layers.mlp import Mlp
+
+from .bricks import get_activation_layer, get_norm_layer
+from .encoders import MLPEncoder, ModulateDiT, TimestepEmbeddingEncoder
 
 
 class IndividualTokenRefinerBlock(nn.Module):
@@ -23,7 +24,7 @@ class IndividualTokenRefinerBlock(nn.Module):
         self.self_attn_k_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
         self.self_attn_proj = nn.Linear(feat_dim, feat_dim, bias=qkv_bias)
         self.norm2 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=True, eps=1e-06)
-        self.mlp = MLP(in_dim=feat_dim, feat_dim=self.mlp_hidden_dim, act_type=mlp_act_type, drop=dropout)
+        self.mlp = Mlp(in_features=feat_dim, hidden_features=self.mlp_hidden_dim, act_layer=get_activation_layer(mlp_act_type), drop=dropout)
         self.adaLN_modulation = ModulateDiT(feat_dim=feat_dim, factor=2, act_type="silu")
 
 

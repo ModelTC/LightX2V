@@ -3,7 +3,7 @@
 import torch
 from torch import Tensor
 
-from lightx2v.models.schedulers.hymotion.flow import noise_from_seeds, odeint
+from lightx2v.models.schedulers.hymotion.flow import euler_sample, noise_from_seeds
 
 
 def length_to_mask(lengths: Tensor, max_len: int) -> Tensor:
@@ -12,9 +12,7 @@ def length_to_mask(lengths: Tensor, max_len: int) -> Tensor:
         max_len: int
     Returns: (B, max_len)
     """
-    assert lengths.max() <= max_len, f"lengths.max()={lengths.max()} > max_len={max_len}"
-    if lengths.ndim == 1:
-        lengths = lengths.unsqueeze(1)
+    lengths = lengths.unsqueeze(1)
     mask = torch.arange(max_len, device=lengths.device).expand(len(lengths), max_len) < lengths
     return mask
 
@@ -41,9 +39,6 @@ def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_s
         vtxt_input = weights.null_vtxt_feat.expand(repeat, 1, -1)
         ctxt_input = weights.null_ctxt_input.expand(repeat, 1, -1)
         ctxt_length = torch.tensor([1]).expand(repeat)
-    assert len(vtxt_input.shape) == 3, f"vtxt_input.shape: {vtxt_input.shape}, should be (B, 1, D)"
-    assert len(ctxt_input.shape) == 3, f"ctxt_input.shape: {ctxt_input.shape}, should be (B, 1, D)"
-    assert len(ctxt_length.shape) == 1, f"ctxt_length.shape: {ctxt_length.shape}, should be (B,)"
     ctxt_mask_temporal = length_to_mask(ctxt_length, ctxt_input.shape[1])
     x_length = torch.LongTensor([length] * repeat).to(device)
     x_mask_temporal = length_to_mask(x_length, weights.train_frames)
@@ -71,7 +66,6 @@ def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_s
 
     t = torch.linspace(0, 1, steps + 1, device=device)
     y0 = noise_from_seeds(torch.zeros(1, weights.train_frames, weights._network_module_args["input_dim"], device=device), seeds, random_generator_on_gpu=weights.random_generator_on_gpu)
-    trajectory = odeint(fn, y0, t, **weights._noise_scheduler_cfg)
-    sampled = trajectory[-1][:, :length, ...].clone()
+    sampled = euler_sample(fn, y0, t, **weights._noise_scheduler_cfg)[:, :length, ...].clone()
     output_dict = post_infer(weights, sampled)
     return {**output_dict, "text": text}

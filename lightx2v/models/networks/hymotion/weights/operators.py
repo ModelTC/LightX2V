@@ -59,31 +59,21 @@ class Linear(nn.Module):
         return y.reshape(*shape, self.weight.shape[0])
 
 
-class LayerNorm(nn.Module):
-    def __init__(self, weight=None, bias=None, eps=1e-5):
+class Norm(nn.Module):
+    """Bind LayerNorm/RMSNorm while keeping normalization arithmetic in FP32."""
+
+    def __init__(self, weight=None, bias=None, eps=1e-5, rms=False):
         super().__init__()
-        self.op = LN_WEIGHT_REGISTER["torch"]("weight" if weight is not None else None, "bias" if bias is not None else None, eps=eps)
+        if rms:
+            self.op = RMS_WEIGHT_REGISTER["torch"]("weight", eps=eps)
+        else:
+            self.op = LN_WEIGHT_REGISTER["torch"]("weight" if weight is not None else None, "bias" if bias is not None else None, eps=eps)
         self.op.load({"weight": None if weight is None else weight.float(), "bias": None if bias is None else bias.float()})
+        self.op.infer_dtype = self.op.sensitive_layer_dtype = torch.float32
         self.register_buffer("weight", self.op.weight)
-        self.register_buffer("bias", self.op.bias)
+        self.register_buffer("bias", None if rms else self.op.bias)
 
     def forward(self, x):
-        self.op.infer_dtype = torch.float32
-        self.op.sensitive_layer_dtype = torch.float32
-        with torch.autocast(x.device.type, enabled=False):
-            return self.op.apply(x.float()).to(x.dtype)
-
-
-class RMSNorm(nn.Module):
-    def __init__(self, weight, eps=1e-6):
-        super().__init__()
-        self.op = RMS_WEIGHT_REGISTER["torch"]("weight", eps=eps)
-        self.op.load({"weight": weight.float()})
-        self.register_buffer("weight", self.op.weight)
-
-    def forward(self, x):
-        self.op.infer_dtype = torch.float32
-        self.op.sensitive_layer_dtype = torch.float32
         with torch.autocast(x.device.type, enabled=False):
             return self.op.apply(x.float()).to(x.dtype)
 
@@ -103,9 +93,9 @@ def bind_modules(module, dtype=None):
             if isinstance(child, nn.Linear):
                 replacement = Linear(child.weight.detach(), None if child.bias is None else child.bias.detach(), child.weight.requires_grad)
             elif isinstance(child, nn.LayerNorm):
-                replacement = LayerNorm(None if child.weight is None else child.weight.detach(), None if child.bias is None else child.bias.detach(), child.eps)
+                replacement = Norm(None if child.weight is None else child.weight.detach(), None if child.bias is None else child.bias.detach(), child.eps)
             elif type(child).__name__ == "RMSNorm" and hasattr(child, "weight"):
-                replacement = RMSNorm(child.weight.detach(), child.eps)
+                replacement = Norm(child.weight.detach(), eps=child.eps, rms=True)
             if replacement is None:
                 visit(child)
             else:

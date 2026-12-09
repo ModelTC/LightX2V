@@ -28,13 +28,3 @@ class RotaryEmbedding(nn.Module):
         else:
             freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
             self.freqs_cis = freqs_cis
-
-    def __repr__(self) -> str:
-        repr_str = self.__class__.__name__
-        repr_str += f"(num_feats={self.num_feats}, "
-        repr_str += f"max_seq_len={self.max_seq_len}, "
-        repr_str += f"temperature={self.temperature}, "
-        repr_str += f"use_real={self.use_real}, "
-        repr_str += f"theta_rescale_factor={self.theta_rescale_factor}, "
-        repr_str += f"interpolation_factor={self.interpolation_factor})"
-        return repr_str

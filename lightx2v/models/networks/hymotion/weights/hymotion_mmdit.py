@@ -3,10 +3,11 @@
 import torch
 from torch import nn
 
+from lightx2v.models.networks.worldmirror.models.layers.mlp import Mlp
+
 from .bricks import get_activation_layer, get_norm_layer
-from .encoders import MLP, MLPEncoder, TimestepEmbeddingEncoder
+from .encoders import MLPEncoder, ModulateDiT, TimestepEmbeddingEncoder
 from .loader import load_object
-from .modulate_layers import ModulateDiT
 from .positional_encoding import RotaryEmbedding
 
 
@@ -49,7 +50,7 @@ class MMDoubleStreamBlock(MMBaseBlock):
         self.motion_k_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
         self.motion_out_proj = nn.Linear(self.feat_dim, self.feat_dim, bias=qkv_bias)
         self.motion_norm2 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=False, eps=1e-06)
-        self.motion_mlp = MLP(self.feat_dim, self.mlp_hidden_dim, act_type=mlp_act_type, bias=True)
+        self.motion_mlp = Mlp(self.feat_dim, self.mlp_hidden_dim, act_layer=get_activation_layer(mlp_act_type), bias=True)
         self.text_mod = ModulateDiT(self.feat_dim, factor=6, act_type="silu")
         self.text_norm1 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=False, eps=1e-06)
         text_qkv_out_dim = self.feat_dim * 3
@@ -58,7 +59,7 @@ class MMDoubleStreamBlock(MMBaseBlock):
         self.text_k_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
         self.text_out_proj = nn.Linear(self.feat_dim, self.feat_dim, bias=qkv_bias)
         self.text_norm2 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=False, eps=1e-06)
-        self.text_mlp = MLP(self.feat_dim, self.mlp_hidden_dim, act_type=mlp_act_type, bias=True)
+        self.text_mlp = Mlp(self.feat_dim, self.mlp_hidden_dim, act_layer=get_activation_layer(mlp_act_type), bias=True)
 
 
 class MMSingleStreamBlock(MMBaseBlock):

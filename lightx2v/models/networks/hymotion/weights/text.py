@@ -8,17 +8,16 @@ import torch
 from lightx2v.utils.registry_factory import EMBEDDING_WEIGHT_REGISTER
 from lightx2v.utils.utils import load_safetensors_from_path
 
-from .operators import LayerNorm, Linear, RMSNorm
+from .operators import Linear, Norm
 
 
-def load_tensors(directory, *, device, dtype=None, variant=None):
+def load_tensors(directory, *, device, dtype=None):
     directory = Path(directory)
     index = sorted(directory.glob("*.safetensors.index.json"))
     if index:
         files = sorted(set(json.loads(index[0].read_text())["weight_map"].values()))
     else:
-        files = sorted(directory.glob(f"*.{variant}.safetensors")) if variant else []
-        files = files or sorted(p for p in directory.glob("*.safetensors") if ".fp16." not in p.name)
+        files = sorted(p for p in directory.glob("*.safetensors") if ".fp16." not in p.name)
         if not files:
             bins = sorted(directory.glob("pytorch_model*.bin"))
             if len(bins) != 1:
@@ -36,38 +35,31 @@ def load_tensors(directory, *, device, dtype=None, variant=None):
 
 
 class TensorWeights:
-    def __init__(self, tensors, native_requires_grad=False):
+    def __init__(self, tensors):
         self.tensors = tensors
         self.operators = {}
-        self.native_requires_grad = native_requires_grad
-
-    def tensor(self, key):
-        return self.tensors[key]
-
-    def optional(self, key):
-        return self.tensor(key) if key in self.tensors else None
 
     def embedding(self, name):
         if name not in self.operators:
             key = name + ".weight"
             op = EMBEDDING_WEIGHT_REGISTER["Default"](key)
-            op.load({key: self.tensor(key)})
+            op.load({key: self.tensors[key]})
             self.operators[name] = op
         return self.operators[name]
 
     def linear(self, name):
         if name not in self.operators:
-            self.operators[name] = Linear(self.tensor(name + ".weight"), self.optional(name + ".bias"), self.native_requires_grad)
+            self.operators[name] = Linear(self.tensors[name + ".weight"], self.tensors.get(name + ".bias"))
         return self.operators[name]
 
     def norm(self, name, eps=1e-5):
         if name not in self.operators:
-            self.operators[name] = LayerNorm(self.optional(name + ".weight"), self.optional(name + ".bias"), eps)
+            self.operators[name] = Norm(self.tensors.get(name + ".weight"), self.tensors.get(name + ".bias"), eps)
         return self.operators[name]
 
     def rms(self, name, eps=1e-6):
         if name not in self.operators:
-            self.operators[name] = RMSNorm(self.tensor(name + ".weight"), eps)
+            self.operators[name] = Norm(self.tensors[name + ".weight"], eps=eps, rms=True)
         return self.operators[name]
 
 

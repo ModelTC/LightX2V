@@ -198,9 +198,8 @@ def smooth_quats(quats: np.ndarray, sigma: float = 1.0) -> np.ndarray:
 
     results = q_all.copy()
     truncate = 4.0
-    order = 0
     lw = int(truncate * float(sigma) + 0.5)
-    weights = gaussian_kernel1d(sigma=sigma, order=order, radius=lw)[::-1]
+    weights = gaussian_kernel1d(sigma=sigma, radius=lw)[::-1]
     kernel_len = len(weights)
 
     for fr in range(len(q_all)):
@@ -216,8 +215,6 @@ def smooth_quats(quats: np.ndarray, sigma: float = 1.0) -> np.ndarray:
 
 def smooth_rotation(
     quats: np.ndarray,
-    # joint_names: List[str],
-    # smooth_joints: List[str],
     sigma: float = 1.0,
 ) -> np.ndarray:
     from .geometry import quaternion_fix_continuity
@@ -322,9 +319,3 @@ def construct_smpl_data_dict(rot6d: Tensor, transl: Tensor, fps: int) -> dict:
         "num_frames": angle_axis.shape[0],
         "Rh": poses[:, :3],
     }
-
-
-class HYMotionPostInfer:
-    @staticmethod
-    def infer(weights, latent):
-        return decode_motion_from_latent(weights, latent)

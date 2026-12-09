@@ -21,13 +21,10 @@ def standardize_quaternion(quaternions: Tensor) -> Tensor:
 
 
 def _sqrt_positive_part(x: Tensor) -> Tensor:
-    """Returns torch.sqrt(torch.max(0, x)) but with a zero subgradient where x is 0."""
+    """Square root of the positive part for inference."""
     ret = torch.zeros_like(x)
     positive_mask = x > 0
-    if torch.is_grad_enabled():
-        ret[positive_mask] = torch.sqrt(x[positive_mask])
-    else:
-        ret = torch.where(positive_mask, torch.sqrt(x), ret)
+    ret = torch.where(positive_mask, torch.sqrt(x), ret)
     return ret
 
 
@@ -40,9 +37,6 @@ def matrix_to_quaternion(matrix: Tensor) -> Tensor:
     Returns:
         quaternions with real part first, as tensor of shape (..., 4).
     """
-    if matrix.size(-1) != 3 or matrix.size(-2) != 3:
-        raise ValueError(f"Invalid rotation matrix shape {matrix.shape}.")
-
     batch_dim = matrix.shape[:-2]
     m00, m01, m02, m10, m11, m12, m20, m21, m22 = torch.unbind(matrix.reshape(batch_dim + (9,)), dim=-1)
 
@@ -61,17 +55,9 @@ def matrix_to_quaternion(matrix: Tensor) -> Tensor:
     # we produce the desired quaternion multiplied by each of r, i, j, k
     quat_by_rijk = torch.stack(
         [
-            # pyre-fixme[58]: `**` is not supported for operand types `Tensor` and
-            #  `int`.
             torch.stack([q_abs[..., 0] ** 2, m21 - m12, m02 - m20, m10 - m01], dim=-1),
-            # pyre-fixme[58]: `**` is not supported for operand types `Tensor` and
-            #  `int`.
             torch.stack([m21 - m12, q_abs[..., 1] ** 2, m10 + m01, m02 + m20], dim=-1),
-            # pyre-fixme[58]: `**` is not supported for operand types `Tensor` and
-            #  `int`.
             torch.stack([m02 - m20, m10 + m01, q_abs[..., 2] ** 2, m12 + m21], dim=-1),
-            # pyre-fixme[58]: `**` is not supported for operand types `Tensor` and
-            #  `int`.
             torch.stack([m10 - m01, m20 + m02, m21 + m12, q_abs[..., 3] ** 2], dim=-1),
         ],
         dim=-2,
@@ -99,7 +85,6 @@ def quaternion_to_matrix(quaternions: Tensor) -> Tensor:
         Rotation matrices as tensor of shape (..., 3, 3).
     """
     r, i, j, k = torch.unbind(quaternions, -1)
-    # pyre-fixme[58]: `/` is not supported for operand types `float` and `Tensor`.
     two_s = 2.0 / (quaternions * quaternions).sum(-1)
 
     o = torch.stack(
@@ -174,11 +159,6 @@ def quaternion_to_angle_axis(quaternion: Tensor) -> Tensor:
         >>> quaternion = torch.rand(2, 4)  # Nx4
         >>> angle_axis = tgm.quaternion_to_angle_axis(quaternion)  # Nx3
     """
-    if not torch.is_tensor(quaternion):
-        raise TypeError(f"Input type is not a torch.Tensor. Got {type(quaternion)}")
-
-    if not quaternion.shape[-1] == 4:
-        raise ValueError(f"Input must be a tensor of shape Nx4 or 4. Got {quaternion.shape}")
     # unpack input and compute conversion
     q1: torch.Tensor = quaternion[..., 1]
     q2: torch.Tensor = quaternion[..., 2]
@@ -223,11 +203,6 @@ def rotation_matrix_to_quaternion(rotation_matrix, eps=1e-6):
         >>> input = torch.rand(4, 3, 4)  # Nx3x4
         >>> output = tgm.rotation_matrix_to_quaternion(input)  # Nx4
     """
-    if not torch.is_tensor(rotation_matrix):
-        raise TypeError(f"Input type is not a torch.Tensor. Got {type(rotation_matrix)}")
-
-    if len(rotation_matrix.shape) > 3:
-        raise ValueError(f"Input size must be a three dimensional tensor. Got {rotation_matrix.shape}")
     if rotation_matrix.shape[-2:] != (3, 4):
         hom = torch.tensor([0, 0, 1], dtype=rotation_matrix.dtype, device=rotation_matrix.device).reshape(1, 3, 1).expand(rotation_matrix.shape[0], -1, -1)
         rotation_matrix = torch.cat([rotation_matrix, hom], dim=-1)
@@ -319,11 +294,6 @@ def rotation_matrix_to_angle_axis(rotation_matrix):
 def quaternion_fix_continuity(q: Tensor) -> Tensor:
     """Force quaternion continuity across the time dimension by selecting the representation (q or -q) with minimal
     distance (or, equivalently, maximal dot product) between two consecutive frames."""
-    assert q.ndim in (
-        2,
-        3,
-    ), f"Expected 3D tensor (L, J, 4), or 2D tensor (L, 4), but got shape {q.shape}"
-    assert q.shape[-1] == 4, f"Last dimension should be 4 for quaternions, got {q.shape[-1]}"
     if q.shape[0] <= 1:
         return q.clone()  # single frame or empty sequence, no need to process
 
@@ -340,36 +310,11 @@ def quaternion_fix_continuity(q: Tensor) -> Tensor:
     return result
 
 
-def gaussian_kernel1d(sigma: float, order: int, radius: int) -> np.ndarray:
-    """Computes a 1D Gaussian convolution kernel.
-
-    (from scipy)
-    """
-    if order < 0:
-        raise ValueError("order must be non-negative")
-    exponent_range = np.arange(order + 1)
-    sigma2 = sigma * sigma
+def gaussian_kernel1d(sigma: float, radius: int) -> np.ndarray:
+    """Normalized Gaussian weights for the motion smoothing window."""
     x = np.arange(-radius, radius + 1)
-    phi_x = np.exp(-0.5 / sigma2 * x**2)
-    phi_x = phi_x / phi_x.sum()
-
-    if order == 0:
-        return phi_x
-    else:
-        # f(x) = q(x) * phi(x) = q(x) * exp(p(x))
-        # f'(x) = (q'(x) + q(x) * p'(x)) * phi(x)
-        # p'(x) = -1 / sigma ** 2
-        # Implement q'(x) + q(x) * p'(x) as a matrix operator and apply to the
-        # coefficients of q(x)
-        q = np.zeros(order + 1)
-        q[0] = 1
-        D = np.diag(exponent_range[1:], 1)  # D @ q(x) = q'(x)
-        P = np.diag(np.ones(order) / -sigma2, -1)  # P @ q(x) = q(x) * p'(x)
-        Q_deriv = D + P
-        for _ in range(order):
-            q = Q_deriv.dot(q)
-        q = (x[:, None] ** exponent_range).dot(q)
-        return q * phi_x
+    kernel = np.exp(-0.5 / (sigma * sigma) * x**2)
+    return kernel / kernel.sum()
 
 
 def slice_seq_with_padding(whole_seq: np.ndarray, middle_idx: int, length: int) -> np.ndarray:
@@ -385,10 +330,7 @@ def slice_seq_with_padding(whole_seq: np.ndarray, middle_idx: int, length: int) 
         whole_seq_padded = np.concatenate([whole_seq_padded, np.stack([whole_seq_padded[-1]] * r_pad_len)], axis=0)
     else:
         r_pad_len = 0
-    assert len(whole_seq_padded) == len(whole_seq) + l_pad_len + r_pad_len
     middle_idx_padded = middle_idx + l_pad_len
-    assert middle_idx_padded - length // 2 >= 0
-    assert middle_idx_padded + length - length // 2 <= len(whole_seq_padded)
     return whole_seq_padded[middle_idx_padded - length // 2 : middle_idx_padded - length // 2 + length]
 
 
@@ -418,7 +360,6 @@ def wavg_quaternion_markley(Q: np.ndarray, weights: np.ndarray) -> np.ndarray:
     """
 
     # Form the symmetric accumulator matrix
-    # pdb.set_trace()
     A = np.zeros((4, 4))
     M = Q.shape[0]
     wSum = 0

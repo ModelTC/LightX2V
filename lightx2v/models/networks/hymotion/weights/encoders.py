@@ -2,20 +2,7 @@
 
 from torch import nn
 
-from lightx2v.models.networks.worldmirror.models.layers.mlp import Mlp
-
 from .bricks import get_activation_layer
-from .modulate_layers import ModulateDiT
-
-
-class MLP(nn.Module):
-    """Map released checkpoint dimensions to the existing two-layer MLP."""
-
-    def __init__(self, in_dim: int, feat_dim: int, out_dim: int | None = None, act_type: str = "gelu", bias: bool = True, drop: float = 0.0):
-        super().__init__()
-        layers = Mlp(in_features=in_dim, hidden_features=feat_dim, out_features=out_dim, act_layer=get_activation_layer(act_type), bias=bias, drop=drop)
-        for name, layer in layers.named_children():
-            self.add_module(name, layer)
 
 
 class MLPEncoder(nn.Module):
@@ -50,3 +37,12 @@ class TimestepEmbeddingEncoder(nn.Module):
         self.time_factor = time_factor
         blocks = [nn.Linear(embedding_dim, self.feat_dim), get_activation_layer(act_type)(), nn.Linear(self.feat_dim, self.feat_dim)]
         self.blocks = nn.ModuleList(blocks)
+
+
+class ModulateDiT(nn.Module):
+    def __init__(self, feat_dim: int, factor: int, act_type: str = "silu"):
+        super().__init__()
+        self.act = get_activation_layer(act_type)()
+        self.linear = nn.Linear(feat_dim, factor * feat_dim, bias=True)
+        nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)

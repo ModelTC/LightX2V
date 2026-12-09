@@ -5,20 +5,23 @@ import torch
 from einops import rearrange
 from torch import Tensor
 
-from .attention import attention
-from .encoders import apply_gate, apply_layers, apply_mlp, modulation, timestep_embedding
+from lightx2v.common.ops.attn.torch_sdpa import TorchSDPAWeight
+
+from .encoders import apply_layers, apply_mlp, timestep_embedding
+
+attention = TorchSDPAWeight()
 
 
 def infer_token_refiner_block(weights, x: Tensor, c: Tensor, attn_mask: Tensor | None = None) -> Tensor:
-    gate_msa, gate_mlp = modulation(weights.adaLN_modulation, c).chunk(2, dim=-1)
+    gate_msa, gate_mlp = (weights.adaLN_modulation.linear(weights.adaLN_modulation.act(c))).chunk(2, dim=-1)
     norm_x = weights.norm1(x)
     qkv = weights.self_attn_qkv(norm_x)
     q, k, v = rearrange(qkv, "B L (K H D) -> K B L H D", K=3, H=weights.num_heads)
     q = weights.self_attn_q_norm(q).to(v)
     k = weights.self_attn_k_norm(k).to(v)
-    attn = attention(q, k, v, attn_mask=attn_mask)
-    x = x + apply_gate(weights.self_attn_proj(attn), gate_msa)
-    x = x + apply_gate(apply_mlp(weights.mlp, weights.norm2(x)), gate_mlp)
+    attn = attention.apply(q, k, v, attn_mask=attn_mask).reshape(q.shape[0], q.shape[1], -1)
+    x = x + (weights.self_attn_proj(attn) * gate_msa)
+    x = x + (apply_mlp(weights.mlp, weights.norm2(x)) * gate_mlp)
     return x
 
 

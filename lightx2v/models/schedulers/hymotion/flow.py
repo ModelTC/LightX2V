@@ -6,15 +6,13 @@ import torch
 from torch import Tensor
 
 
-def odeint(function, initial, timesteps, method="euler"):
+def euler_sample(function, initial, timesteps, method="euler"):
     if method != "euler":
         raise ValueError("The HY-Motion adapter supports the released Euler sampler")
     current = initial
-    trajectory = [current]
     for start, end in itertools.pairwise(timesteps):
         current = current + (end - start) * function(start, current)
-        trajectory.append(current)
-    return torch.stack(trajectory)
+    return current
 
 
 def noise_from_seeds(latent: Tensor, seeds: int | list[int], seed_start: int = 0, random_generator_on_gpu: bool = True) -> Tensor:
