@@ -284,7 +284,6 @@ LightX2V 支持多种图像、视频与世界模型，并提供量化权重、�
 | [Motus](https://huggingface.co/motus-robotics/Motus) | [推理脚本](scripts/motus) |
 | [Fast-WAM](https://github.com/yuantianyuan01/FastWAM) | [推理脚本](scripts/fastwam) |
 | [RealtimeWAM](https://huggingface.co/lightx2v/RealtimeWAM)（基于 Fast-WAM / Faster-WAM） | [使用指南](scripts/realtimewam/README.md) |
-| [HY-Motion-1.0](https://huggingface.co/tencent/HY-Motion-1.0)（文本生成动作） | [使用指南](scripts/hymotion/README_zh.md) |
 | [Hunyuan3D-2.1](https://huggingface.co/tencent/Hunyuan3D-2.1)（图生三维形状） | [推理脚本](scripts/hunyuan3d) |
 
 </details>

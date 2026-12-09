@@ -284,7 +284,6 @@ LightX2V supports image, video, and world models and provides quantized weights,
 | [Motus](https://huggingface.co/motus-robotics/Motus) | [Scripts](scripts/motus) |
 | [Fast-WAM](https://github.com/yuantianyuan01/FastWAM) | [Scripts](scripts/fastwam) |
 | [RealtimeWAM](https://huggingface.co/lightx2v/RealtimeWAM) (based on Fast-WAM / Faster-WAM) | [Guide](scripts/realtimewam/README.md) |
-| [HY-Motion-1.0](https://huggingface.co/tencent/HY-Motion-1.0) (text-to-motion) | [Guide](scripts/hymotion/README.md) |
 | [Hunyuan3D-2.1](https://huggingface.co/tencent/Hunyuan3D-2.1) (image-to-3D shape generation) | [Scripts](scripts/hunyuan3d) |
 
 </details>
