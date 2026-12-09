@@ -1,3 +1,6 @@
+import math
+import time
+from collections import deque
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -5,10 +8,10 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
-from lightx2v.models.audio_encoders.hf.minimax_h3_causal.driving import MiniMaxH3DrivingAudio
+from lightx2v.models.audio_encoders.hf.minimax_h3_causal.driving import MiniMaxH3DrivingAudio, MiniMaxH3StreamingDrivingAudio
 from lightx2v.models.audio_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3StreamingAudioDecoder
 from lightx2v.models.audio_encoders.hf.minimax_h3_causal.vae_graph import MiniMaxH3AudioDecoderGraph
-from lightx2v.models.networks.minimax_h3.packing import unpatchify_video_tokens, video_latent_num_frames
+from lightx2v.models.networks.minimax_h3.packing import AUDIO_LATENTS_PER_SECOND, FPS, FRAMES_PER_CHUNK, unpatchify_video_tokens, video_latent_num_frames
 from lightx2v.models.networks.minimax_h3_causal.clean.model import MiniMaxH3CleanModel
 from lightx2v.models.networks.minimax_h3_causal.clean.streaming import GLOBAL_KEY, REFERENCE_KEY, prompt_key
 from lightx2v.models.runners.h3.autoregressive_runner import H3AutoregressiveRunnerMixin
@@ -17,13 +20,14 @@ from lightx2v.models.runners.minimax_h3_causal.motion import prepare_motions
 from lightx2v.models.runners.minimax_h3_causal.reference_cache import MiniMaxH3ReferenceCache
 from lightx2v.models.schedulers.minimax_h3_causal.clean_scheduler import MiniMaxH3CleanScheduler
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
-from lightx2v.models.video_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3StreamingVideoDecoder
+from lightx2v.models.video_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3LiveVideoDecoder, MiniMaxH3StreamingVideoDecoder
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.vae_graph import MiniMaxH3VideoDecoderGraph
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.video_writer import MiniMaxH3StreamingVideoWriter
 from lightx2v.utils.profiler import ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
 from lightx2v.utils.utils import is_main_process
+from lightx2v.utils.va_controller import VAController
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -66,6 +70,11 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         # Called on rank 0 with (RGB [1,3,F,H,W], start_frame, is_final).
         # With streaming encoding, RGB is borrowed until the callback returns.
         self.stream_callback = None
+        self.va_controller = None
+
+    @property
+    def live_stream(self):
+        return self.input_info is not None and isinstance(self.input_info.audio_path, dict)
 
     def load_model(self):
         if self.reference_cache is not None:
@@ -88,10 +97,12 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         if self.reuse_input_audio and not audio_vae.cpu_offload:
             audio_vae.decoder.cpu()
             audio_vae.dec_in_proj.cpu()
-        if not self.reuse_input_audio and self.config.get("audio_vae_decode_overlap", False) and is_main_process():
-            self.audio_decode_graph = MiniMaxH3AudioDecoderGraph(audio_vae)
-            logger.info("MiniMax-H3 causal: FP32 audio CUDA Graph + clean commit overlap enabled")
         return video_vae, audio_vae
+
+    def _init_audio_decode_graph(self):
+        if self.audio_decode_graph is None and self.config.get("audio_vae_decode_overlap", False):
+            self.audio_decode_graph = MiniMaxH3AudioDecoderGraph(self.audio_vae)
+            logger.info("MiniMax-H3 causal: FP32 audio CUDA Graph + clean commit overlap enabled")
 
     def init_scheduler(self):
         self.scheduler = MiniMaxH3CleanScheduler(self.config)
@@ -144,26 +155,25 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         info = self.input_info
         if not info.image_path or not info.audio_path or not info.prompt.strip():
             raise ValueError("Causal H3 requires image_path, audio_path, and a global prompt")
-        self.motion_by_chunk = prepare_motions(info.motions, prompt=info.prompt, num_frames=self.request_num_frames)
-        reference_sources = {"image": info.image_path}
+        motions = info.motions
+        if self.live_stream and motions is None and (self.generate_audio or "idle_prompt" in info.stream_config):
+            idle = info.stream_config.get("idle_prompt", "<Subject 1> waits quietly, keeps their mouth closed, and looks naturally at the camera. No speech.")
+            motions = [{"frame": 0, "text": idle}]
+        self.motion_by_chunk = prepare_motions(motions, prompt=info.prompt, num_frames=self.request_num_frames)
+        image_paths = info.image_path if isinstance(info.image_path, (list, tuple)) else [info.image_path]
+        reference_sources = {"image": image_paths}
         if self.generate_audio:
-            reference_sources["audio"] = [info.audio_path]
+            audio_path = info.stream_config.get("reference_audio_path") if self.live_stream else info.audio_path
+            if not audio_path:
+                raise ValueError("RefA2AV live input requires stream_config.reference_audio_path for the voice reference")
+            reference_sources["audio"] = [audio_path]
         self.prepared_references = self._prepare_references(reference_sources)
         if self.generate_audio and sum(reference.kind == "audio" for reference in self.prepared_references) != 1:
             raise ValueError("RefA2AV requires exactly one voice reference")
-        encoder = self.text_encoders[0]
-        text, latents = self._get_cached_conditioning()
-        update_cache = text is None or latents is None
-        if text is None:
-            text = encoder.infer(info.prompt, references=self.prepared_references)
-        # Encode later motions only when their chunk begins.
-        motion = encoder.infer(self.motion_by_chunk[0])
-        if latents is None:
-            latents = self._encode_references(self.prepared_references)
-        if self.reference_cache is not None and update_cache:
-            self.reference_cache.store(self.prepared_references, text, latents, prompt=info.prompt)
-        self.condition_video_latents, self.condition_audio_latents = latents
-        if not self.generate_audio:
+        text = self._encode_reference_conditions()
+        # Motions are text-only conditions, independent of the reference cache.
+        motion = self.text_encoders[0].infer(self.motion_by_chunk[0])
+        if not self.generate_audio and not self.live_stream:
             self.driving_audio = MiniMaxH3DrivingAudio(
                 self.audio_vae,
                 info.audio_path,
@@ -172,6 +182,19 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                 loop=self.config.get("loop_audio", False),
             )
         return {"text_encoder_output": text, "motion_text_output": motion}
+
+    def _encode_reference_conditions(self):
+        encoder = self.text_encoders[0]
+        text, latents = self._get_cached_conditioning()
+        update_cache = text is None or latents is None
+        if text is None:
+            text = encoder.infer(self.input_info.prompt, references=self.prepared_references)
+        if latents is None:
+            latents = self._encode_references(self.prepared_references)
+        if self.reference_cache is not None and update_cache:
+            self.reference_cache.store(self.prepared_references, text, latents, prompt=self.input_info.prompt)
+        self.condition_video_latents, self.condition_audio_latents = latents
+        return text
 
     def clear_conditioning_state(self):
         super().clear_conditioning_state()
@@ -183,6 +206,8 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         return None
 
     def init_video_writer(self):
+        if self.live_stream:
+            return
         output_path = super().get_stream_output_path(self.input_info)
         if not output_path or not self.config.get("video_streaming_encode", False) or self.input_info.return_result_tensor:
             return
@@ -198,7 +223,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                 video_codec_options=self.config.get("video_codec_options"),
             )
 
-    def init_run(self):
+    def init_run(self, stream_start_idx=0):
         text_blocks = [self.inputs["text_encoder_output"], self.inputs["motion_text_output"]]
         self.scheduler.prepare(
             seed=self.input_info.seed,
@@ -210,17 +235,21 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             condition_audio_latents=self.condition_audio_latents,
             references=self.prepared_references,
             segment_starts=[0],
+            live_stream=self.live_stream,
+            stream_start_idx=stream_start_idx,
         )
-        logger.info(f"{self.config['task']}: {self.request_num_frames} frames, {self.scheduler.plan.num_chunks} DiT chunks, first motion encoded; later motions encode at chunk boundaries")
+        if is_main_process():
+            logger.info(f"{self.config['task']}: {self.request_num_frames} frames, {self.scheduler.plan.num_chunks} DiT chunks, first motion encoded; later motions encode at chunk boundaries")
         self.init_video_writer()
 
     def prefill_clean_condition(self, entry_key, text):
         self.scheduler.prepare_condition(entry_key)
         self.model.infer({"text_encoder_output": text})
 
-    def _denoise_chunk(self, index, media_inputs):
+    def _denoise_chunk(self, index, media_inputs, *, audio_latents=None):
         scheduler = self.scheduler
-        audio_latents = None if self.generate_audio else self.driving_audio.encode(scheduler.plan.chunk_slices(index)[1])
+        if not self.generate_audio and audio_latents is None:
+            audio_latents = self.driving_audio.encode(scheduler.plan.chunk_slices(index)[1])
         scheduler.prepare_chunk(index, audio_latents=audio_latents)
         for step in range(scheduler.infer_steps):
             scheduler.step_pre(step)
@@ -248,6 +277,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                 main_rank = is_main_process()
                 audio_decoder = None
                 if main_rank and not self.reuse_input_audio:
+                    self._init_audio_decode_graph()
                     audio_decoder = MiniMaxH3StreamingAudioDecoder(self.audio_vae, num_audio_latents=scheduler.num_audio_latents, decode_graph=self.audio_decode_graph)
                     decoders.callback(audio_decoder.close)
                 video_outputs, audio_outputs = [], []
@@ -305,6 +335,203 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                 return None, None
             finally:
                 # Drain all request streams before ExitStack releases decoder tensors.
+                torch.cuda.synchronize()
+
+    def _prefill_live_conditions(self):
+        text = self.inputs["text_encoder_output"]
+        empty = {"prompt_embeds": text["prompt_embeds"][:0]}
+        self.prefill_clean_condition(GLOBAL_KEY, text)
+        self.prefill_clean_condition(REFERENCE_KEY, empty)
+        self.scheduler.cache.finalize_condition()
+        self.prefill_clean_condition(prompt_key(0), self.inputs["motion_text_output"])
+        return {"text_encoder_output": empty}
+
+    def _prompt_valid_duration(self, prompt=None):
+        return FRAMES_PER_CHUNK / self.va_controller.record_fps if "<Audio 1>" in (prompt or self.motion_by_chunk[0]) else 0.0
+
+    def _commit_live_motion(self, text, local_index, *, prompt, command_id):
+        self.scheduler.append_motion(local_index, text["text_token_tags"])
+        self.scheduler.cache.retain_history_for(local_index)
+        self.inputs["motion_text_output"] = text
+        self.prefill_clean_condition(prompt_key(self.scheduler.plan.segment_index(local_index)), text)
+        recorder = self.va_controller.recorder
+        if self.va_controller.ws_output is not None and recorder is not None:
+            recorder.emit_prompt_update(prompt, command_id=command_id)
+
+    def _update_live_image_condition(self, image_path, command_id, global_prompt):
+        # Validate on every rank before any reference encoder enters collectives.
+        references, error = None, ""
+        try:
+            references = self._prepare_references({"image": [image_path]})
+            references.extend(ref for ref in self.prepared_references if ref.kind == "audio")
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        ready = torch.tensor([not error], dtype=torch.int32, device=AI_DEVICE)
+        if dist.is_initialized():
+            dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+        recorder = self.va_controller.recorder
+        if not ready.item():
+            error = error or "Reference image is unavailable on another rank"
+            logger.warning("H3 reference image switch rejected | command_id={} | {}", command_id, error)
+            if self.va_controller.ws_output is not None and recorder is not None:
+                recorder.emit_error("set_image_failed", "Reference image update failed", command_id=command_id)
+            return False
+        self.input_info.image_path = image_path
+        if global_prompt.strip():
+            self.input_info.prompt = global_prompt
+        self.prepared_references = references
+        self.inputs["text_encoder_output"] = self._encode_reference_conditions()
+        return True
+
+    def _switch_live_image(self, image_path, chunk_index, *, command_id, global_prompt=""):
+        if not image_path and global_prompt.strip():
+            if global_prompt != self.input_info.prompt:
+                self.inputs["text_encoder_output"] = self.text_encoders[0].infer(global_prompt, references=self.prepared_references)
+                self.input_info.prompt = global_prompt
+        elif not self._update_live_image_condition(image_path, command_id, global_prompt):
+            return False
+
+        self.model.reset_autoregressive_state()
+        # Only conditioning/KV restart. Motion, audio VAE context, video history
+        # and absolute action deadlines remain on the original live timeline.
+        self.init_run(stream_start_idx=chunk_index)
+        self._prefill_live_conditions()
+        if is_main_process():
+            change = "reference image" if image_path else "global prompt"
+            logger.info("H3 {} switched at live chunk {} | command_id={} | global_prompt={}", change, chunk_index, command_id, self.input_info.prompt)
+        recorder = self.va_controller.recorder
+        if self.va_controller.ws_output is not None and recorder is not None:
+            message = "Reference image updated" if image_path else "Global prompt updated"
+            recorder.emit_image_update(command_id=command_id, message=message)
+        return True
+
+    def _publish_live_frames(self, chunk_index, frames, audio, valid_duration):
+        if self.va_controller.recorder is None:
+            return
+        video = frames[0].permute(1, 2, 3, 0).contiguous().cpu()
+        tags = torch.full((1, 1, video.shape[0]), chunk_index, dtype=torch.int64, device=AI_DEVICE)
+        self.va_controller.pub_livestream(video, torch.as_tensor(audio, dtype=torch.float32), tags, valid_duration=valid_duration)
+
+    def run_main(self):
+        if not self.live_stream:
+            return super().run_main()
+        try:
+            self.init_run()
+            self.va_controller = VAController(self)
+            self.va_controller.start()
+            self.va_controller.before_control()
+            self._run_live()
+        finally:
+            try:
+                self.end_run()
+            finally:
+                if self.va_controller is not None:
+                    self.va_controller.clear()
+                    self.va_controller = None
+
+    def _run_live(self):
+        media_inputs = self._prefill_live_conditions()
+        self.set_vae_decode_tile_shape()
+        origin_motion = (self.inputs["motion_text_output"], self.motion_by_chunk[0], "")
+        valid_duration = self._prompt_valid_duration()
+        speech_valid_durations = deque()
+        text_input = self.generate_audio and self.input_info.audio_path.get("type") == "ws"
+        restore_at = -1
+        chunk_index = stream_start_idx = 0
+        output_rank = self.va_controller.target_recorder_rank
+        is_recorder_rank = self.va_controller.rank == output_rank
+
+        if not self.generate_audio:
+            self.driving_audio = MiniMaxH3StreamingDrivingAudio(self.audio_vae, mono=self.config.get("audio_mono", False))
+        if is_recorder_rank and not self.reuse_input_audio:
+            self._init_audio_decode_graph()
+
+        with no_sync_profiling(self.video_decode_graph is not None), ExitStack() as decoders:
+            decoder = MiniMaxH3LiveVideoDecoder(
+                self.video_vae,
+                output_uint8=True,
+                pinned_memory=self.config.get("vae_rgb_pinned_memory", False),
+                decode_graph=self.video_decode_graph,
+                output_rank=output_rank,
+                audio_vae=None if self.reuse_input_audio else self.audio_vae,
+                audio_decode_graph=self.audio_decode_graph,
+                input_sample_rate=self.va_controller.audio_sr,
+                output_sample_rate=self.va_controller.record_audio_sr,
+                record_fps=self.va_controller.record_fps,
+                publish=self._publish_live_frames if is_recorder_rank else None,
+            )
+            decoders.callback(decoder.close)
+
+            try:
+                while True:
+                    self.check_stop()
+                    control = self.va_controller.next_control(chunk_index) if text_input else self.va_controller.next_control()
+                    local_index = chunk_index - stream_start_idx
+
+                    if control.action == "switch_image":
+                        if self._switch_live_image(control.data["image_path"], chunk_index, command_id=control.data["command_id"], global_prompt=control.data["global_prompt"]):
+                            stream_start_idx = chunk_index
+                            # Empty embeddings carry dtype/device only; recreate
+                            # after global reference conditioning changes.
+                            media_inputs = {"text_encoder_output": {"prompt_embeds": self.inputs["text_encoder_output"]["prompt_embeds"][:0]}}
+                        continue
+
+                    if control.action == "perform_action":
+                        prompt, duration, command_id = control.data["prompt"], control.data["duration"], control.data["command_id"]
+                        speech_valid_durations = deque(control.data.get("valid_durations", ()))
+                        text = self.text_encoders[0].infer(prompt)
+                        self._commit_live_motion(text, local_index, prompt=prompt, command_id=command_id)
+                        valid_duration = self._prompt_valid_duration(prompt)
+                        if duration == -1:
+                            origin_motion = text, prompt, command_id
+                        elif duration > 0 and control.data.get("superseded_prompt"):
+                            origin_motion = None, control.data["superseded_prompt"], control.data["superseded_command_id"]
+                        restore_at = chunk_index + math.ceil(duration * FPS / FRAMES_PER_CHUNK) if duration > 0 else -1
+                        if is_main_process():
+                            logger.info("H3 live motion switched at chunk {} for {}s | command_id={}", chunk_index, duration, command_id)
+                        continue
+
+                    # 换 motion prompt 时带 duration，到期后自动恢复之前的 motion prompt
+                    if restore_at >= 0 and chunk_index >= restore_at:
+                        text, prompt, origin_command_id = origin_motion
+                        pending = text is None
+                        if pending:
+                            text = self.text_encoders[0].infer(prompt)
+                            origin_motion = text, prompt, origin_command_id
+                        self._commit_live_motion(text, local_index, prompt=prompt, command_id=origin_command_id)
+                        valid_duration = self._prompt_valid_duration(prompt)
+                        speech_valid_durations.clear()
+                        restore_at = -1
+
+                    if control.action == "wait":
+                        time.sleep(0.01)
+                        continue
+
+                    audio_latents = None
+                    if not self.generate_audio:
+                        audio_slice = self.scheduler.plan.chunk_slices(local_index)[1]
+                        duration = (audio_slice.stop - audio_slice.start) / AUDIO_LATENTS_PER_SECOND
+                        waveform, valid_duration = self.va_controller.reader.get_audio_segment(duration)
+                        if waveform is None:
+                            time.sleep(0.01)
+                            continue
+                        audio_latents = self.driving_audio.encode(audio_slice, waveform, sample_rate=self.va_controller.audio_sr)
+                    elif speech_valid_durations:
+                        valid_duration = speech_valid_durations.popleft()
+
+                    self.scheduler.cache.retain_history_for(local_index)
+                    self._denoise_chunk(local_index, media_inputs, audio_latents=audio_latents)
+                    spec = self.scheduler.plan.chunk_spec(local_index)
+                    video = unpatchify_video_tokens(self.scheduler.video_latents, spec[1] - spec[0], self.scheduler.latent_height, self.scheduler.latent_width)
+                    audio = waveform if self.reuse_input_audio else self.scheduler.audio_latents
+                    decoder.submit_chunk(video, audio, chunk_index=chunk_index, valid_duration=valid_duration)
+
+                    self.scheduler.prepare_chunk(local_index, clean=True)
+                    self.model.infer(media_inputs)
+                    decoder.collect_and_publish()
+                    chunk_index += 1
+            finally:
+                # Decoders hold tensors used by the VAE streams.
                 torch.cuda.synchronize()
 
     def run_vae_decoder(self, video, audio_rows):
