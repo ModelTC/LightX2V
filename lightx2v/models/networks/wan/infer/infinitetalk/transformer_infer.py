@@ -307,8 +307,10 @@ class WanInfiniteTalkTransformerInfer(WanOffloadTransformerInfer):
             max_seqlen_q=spatial_tokens,
             max_seqlen_kv=audio_tokens,
         )
+        # Attention backends may retain frame/head axes; every projection
+        # consumes the same flat token-by-feature matrix, including single GPU.
+        attn_out = attn_out.reshape(-1, self.num_heads * self.head_dim)
         if sharded:
-            attn_out = attn_out.reshape(-1, self.num_heads * self.head_dim)
             output = phase.proj.apply(attn_out[query_padding : query_padding + valid_length].contiguous())
             return F.pad(output, (0, 0, 0, output_padding)) if output_padding else output
         return phase.proj.apply(attn_out).view_as(x)

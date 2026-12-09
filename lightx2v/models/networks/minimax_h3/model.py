@@ -587,6 +587,11 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
             self.pre_weight.to_cuda()
             self.post_weight.to_cuda()
         output = self._infer_cond_uncond(inputs, infer_condition=True)
+        for kind, prediction in (("video", output.video), ("audio", output.audio)):
+            if not bool(torch.isfinite(prediction).all()):
+                raise FloatingPointError(
+                    f"MiniMax-H3 produced non-finite {kind} predictions at step {self.scheduler.step_index}"
+                )
         self.scheduler.video_noise_pred = output.video
         self.scheduler.audio_noise_pred = output.audio
         if prepost_offload and self.scheduler.step_index == self.scheduler.infer_steps - 1:

@@ -189,7 +189,12 @@ class SwiftVRRunner(DefaultRunner):
         if copy_stream is None:
             return frames.cpu(), None
 
-        cpu_frames = torch.empty(frames.shape, dtype=frames.dtype, device="cpu", pin_memory=True)
+        try:
+            cpu_frames = torch.empty(frames.shape, dtype=frames.dtype, device="cpu", pin_memory=True)
+        except RuntimeError as exc:
+            # Pinned host allocation is optional and may reject large 4K buffers.
+            logger.warning(f"Pinned output allocation unavailable; using synchronous copy: {exc}")
+            return frames.cpu(), None
         copy_stream.wait_stream(torch.cuda.current_stream(frames.device))
         with torch.cuda.stream(copy_stream):
             cpu_frames.copy_(frames, non_blocking=True)
