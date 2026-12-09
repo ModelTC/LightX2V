@@ -4,13 +4,12 @@ from dataclasses import replace
 from functools import partial
 
 import torch
-import torch.nn.functional as F
 
 from lightx2v.common.kvcache.attn.sage import SageRingAttention
-from lightx2v.common.ops.attn.utils.all2all import all2all_head2seq, all2all_seq2head, all2all_seq2head_qkv
+from lightx2v.common.ops.attn.utils.all2all import all2all_seq2head, all2all_seq2head_qkv
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.minimax_h3.infer.autoregressive.streamrender.prefix_cache import streamrender_prefix_attention
-from lightx2v.models.networks.minimax_h3.infer.autoregressive.transformer_infer import H3AutoregressiveTransformerInferMixin
+from lightx2v.models.networks.minimax_h3.infer.autoregressive.transformer_infer import H3AutoregressiveTransformerInferMixin, shard_attention_output
 from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
 
@@ -95,9 +94,8 @@ class StreamRenderH3TransformerInfer(H3AutoregressiveTransformerInferMixin, Mini
                 q, k, v = all2all_seq2head_qkv(q, k, v, self.seq_p_group)
             else:
                 q, k, v = (all2all_seq2head(tensor, self.seq_p_group) for tensor in (q, k, v))
-        padded_length = q.shape[0]
-        valid_length = getattr(pre_infer_out, "valid_sequence_length", padded_length)
-        q, k, v = q[:valid_length], k[:valid_length], v[:valid_length]
+            length = pre_infer_out.valid_sequence_length
+            q, k, v = q[:length], k[:length], v[:length]
         output = streamrender_prefix_attention(
             weights.calculate,
             q,
@@ -113,8 +111,7 @@ class StreamRenderH3TransformerInfer(H3AutoregressiveTransformerInferMixin, Mini
         )
         if self.seq_p_group is not None:
             output = output.unflatten(-1, (q.shape[1], q.shape[2]))
-            output = F.pad(output, (0, 0, 0, 0, 0, padded_length - valid_length))
-            output = all2all_head2seq(output, self.seq_p_group).flatten(1)
+            output = shard_attention_output(output, self.seq_p_group).flatten(1)
         return weights.to_out.apply(output.to(self.infer_dtype))
 
 

@@ -6,7 +6,6 @@ from ..infer.autoregressive.solarrenderer.pre_infer import SolarPreInfer
 from ..infer.autoregressive.solarrenderer.rope import SolarRope  # noqa: F401 - registers upstream-precision RoPE
 from ..infer.autoregressive.solarrenderer.transformer_infer import SolarCausalOffloadTransformerInfer, SolarCausalTransformerInfer
 from ..model import MiniMaxH3Model
-from ..parallel import shard_full_packed_sequence
 from .lora import merge_solar_loras
 
 
@@ -29,9 +28,6 @@ class SolarModel(MiniMaxH3Model):
         super()._init_infer_class()
         self.pre_infer_class = SolarPreInfer
         self.transformer_infer_class = SolarCausalOffloadTransformerInfer if self.cpu_offload else SolarCausalTransformerInfer
-
-    def _seq_parallel_pre_process(self, pre):
-        return shard_full_packed_sequence(pre, self.seq_p_group)
 
     @torch.no_grad()
     def infer(self, inputs):

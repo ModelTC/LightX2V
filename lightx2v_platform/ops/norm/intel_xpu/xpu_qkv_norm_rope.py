@@ -8,15 +8,12 @@ class XpuQKVNormRope:
     @staticmethod
     def apply(q, k, v, norm_q, norm_k, rope, freqs):
         # Import lazily to avoid a platform/model import cycle during registry setup.
-        from lightx2v.models.networks.minimax_h3.infer.fused_qkv import (
-            prepare_qkv_norm_rope,
-            run_triton_qkv_norm_rope,
-        )
+        from lightx2v.models.networks.minimax_h3.infer import fused_qkv
 
-        prepared = prepare_qkv_norm_rope(q, k, v, norm_q, norm_k, rope, freqs)
-        if prepared is None:
+        args = fused_qkv.prepare_qkv_norm_rope(q, k, v, norm_q, norm_k, rope, freqs)
+        if args is None:
             return None
-        cos, sin = prepared
+        cos, sin = freqs
         low_precision = False
         if (type(rope).__module__, type(rope).__name__) == _XPU_ROPE_CLASS:
             shaped_q = q.unflatten(-1, (-1, norm_q.weight.numel()))
@@ -27,16 +24,7 @@ class XpuQKVNormRope:
             except ImportError:
                 sycl_kernels = None
             if sycl_kernels is not None and getattr(sycl_kernels, "has_minimax_h3_qkv_norm_rope", lambda: False)():
-                return sycl_kernels.minimax_h3_qkv_norm_rope(
-                    q,
-                    k,
-                    v,
-                    norm_q.weight,
-                    norm_k.weight,
-                    cos,
-                    sin,
-                    norm_q.eps,
-                    norm_k.eps,
-                    low_precision,
-                )
-        return run_triton_qkv_norm_rope(q, k, v, norm_q, norm_k, cos, sin)
+                return sycl_kernels.minimax_h3_qkv_norm_rope(*args, low_precision)
+        if fused_qkv.triton is None:
+            return None
+        return fused_qkv.split_qkv_norm_rope(*args)

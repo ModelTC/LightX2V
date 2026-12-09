@@ -34,6 +34,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -90,9 +91,8 @@ class _SpatialTileLayout(NamedTuple):
     height_overlaps: list[int]
     width_overlaps: list[int]
 
-    @property
-    def num_tiles(self) -> int:
-        return len(self.height_slices) * len(self.width_slices)
+    def tiles(self, clip: torch.Tensor) -> list[torch.Tensor]:
+        return [clip[..., height, width] for height in self.height_slices for width in self.width_slices]
 
 
 def _empty_device_cache(device: torch.device) -> None:
@@ -1274,23 +1274,6 @@ class MiniMaxH3VideoVAE(nn.Module):
             if self.cpu_offload:
                 self.offload()
 
-    def _get_all_tiles(
-        self,
-        latents: torch.Tensor,
-        num_clips: int,
-        spatial_layout: _SpatialTileLayout,
-    ) -> list[torch.Tensor]:
-        """Get latent tile views ordered by temporal clip, row, and column."""
-        all_tiles = []
-        for clip_index in range(num_clips):
-            clip_start = clip_index * self.tokens_chunk_size
-            clip_end = clip_start + self.tokens_chunk_size + self.token_overlap
-            clip = latents[:, :, clip_start:clip_end]
-            for height_slice in spatial_layout.height_slices:
-                for width_slice in spatial_layout.width_slices:
-                    all_tiles.append(clip[..., height_slice, width_slice])
-        return all_tiles
-
     @staticmethod
     def _balanced_task_counts(num_tasks: int, world_size: int) -> list[int]:
         """Return balanced contiguous task counts for all ranks."""
@@ -1333,96 +1316,67 @@ class MiniMaxH3VideoVAE(nn.Module):
                 local_tiles.append(tile)
         return local_tiles
 
-    def _decode_parallel(
-        self,
-        all_tiles: list[torch.Tensor],
-    ) -> list[torch.Tensor] | None:
-        """Decode balanced tiles and gather them on rank 0 in global order."""
-        rank = dist.get_rank()
-        world_size = dist.get_world_size()
-
-        num_tiles = len(all_tiles)
-        task_counts = self._balanced_task_counts(num_tiles, world_size)
-        local_start = sum(task_counts[:rank])
-        local_end = local_start + task_counts[rank]
-        local_tiles = all_tiles[local_start:local_end]
-        local_tiles = [self.decoder(self.post_quant_conv(tile)) for tile in local_tiles]
-
-        return self._gather_tiles(local_tiles, task_counts, self.decode_group)
-
-    def _decode(self, latents: torch.Tensor) -> torch.Tensor | None:
-        """Decode tiled latents and assemble the full video on rank 0.
-
-        Tiles are ordered by temporal clip, spatial row, and spatial column.
-        Parallel mode balances them across ranks and gathers decoded tiles back
-        in that order. Rank 0 and serial mode then share the same spatial
-        stitching, temporal blending, and tail-cropping path. Nonzero ranks
-        return ``None`` after sending their decoded tiles.
-        """
-        tokens_chunk_size = self.tokens_chunk_size
-        temporal_ratio = self.temporal_compression_ratio
-        chunk_num_frames = tokens_chunk_size * temporal_ratio
-
-        num_tokens = latents.shape[2] + self.token_drop
-        pad_tokens = (-num_tokens) % tokens_chunk_size
-        num_clips = (num_tokens + pad_tokens) // tokens_chunk_size - int(self.token_drop > 0)
-        if num_clips <= 0:
-            raise ValueError(f"Video latent sequence is too short for clip_length={self.clip_length}, token_drop={self.token_drop}: got {latents.shape[2]} frames")
-        if pad_tokens > 0:
-            latents = torch.cat(
-                [latents, latents[:, :, -1:].repeat(1, 1, pad_tokens, 1, 1)],
-                dim=2,
-            )
-
-        spatial_layout = self._spatial_tile_layout(latents)
-        tiles_per_clip = spatial_layout.num_tiles
-        all_tiles = self._get_all_tiles(latents, num_clips, spatial_layout)
-
+    def decode_spatial_tiles(self, clip: torch.Tensor, layout: _SpatialTileLayout) -> torch.Tensor | None:
+        """Decode one temporal window and stitch its tiles on the output rank."""
+        tiles = layout.tiles(clip)
         if self.decode_parallel:
-            all_tiles = self._decode_parallel(all_tiles)
-            if dist.get_rank() != 0:
+            rank = dist.get_rank()
+            counts = self._balanced_task_counts(len(tiles), dist.get_world_size())
+            start = sum(counts[:rank])
+            tiles = tiles[start : start + counts[rank]]
+
+        decoded = [self.decoder(self.post_quant_conv(tile)) for tile in tiles]
+        if self.decode_parallel:
+            decoded = self._gather_tiles(decoded, counts, self.decode_group)
+            if decoded is None:
                 return None
+        return self._stitch_clip(decoded, layout.height_overlaps, layout.width_overlaps)
 
-        decoded_chunks: list[torch.Tensor] = []
+    def _decode_windows(self, latents: torch.Tensor) -> Iterator[torch.Tensor]:
+        """Gather one time window at a time. Only the output rank yields frames."""
+        stride = self.tokens_chunk_size
+        ratio = self.temporal_compression_ratio
+        latent_frames = latents.shape[2]
+        pad_tokens = (-(latent_frames + self.token_drop)) % stride
+        num_clips = (latent_frames + self.token_drop + pad_tokens) // stride - int(self.token_drop > 0)
+        if num_clips <= 0:
+            raise ValueError(f"Video latent sequence is too short for clip_length={self.clip_length}, token_drop={self.token_drop}: got {latent_frames} frames")
+        if pad_tokens:
+            latents = torch.cat((latents, latents[:, :, -1:].expand(-1, -1, pad_tokens, -1, -1)), dim=2)
+
+        # Account for partial tokens at clip boundaries when trimming padded frames.
+        intra_tail = self.clip_length % ratio
+        pad_frames = sum(intra_tail if intra_tail and index % stride == 0 else ratio for index in range(latent_frames, latent_frames + pad_tokens))
+        remaining = num_clips * self.clip_length + self.frame_overlap - pad_frames
+        layout = self._spatial_tile_layout(latents)
         overlap = None
-        for clip_index in range(num_clips):
-            clip_start = clip_index * tiles_per_clip
-            clip_end = clip_start + tiles_per_clip
-            clip_tiles = all_tiles[clip_start:clip_end]
-            if not self.decode_parallel:
-                clip_tiles = [self.decoder(self.post_quant_conv(tile)) for tile in clip_tiles]
-
-            clip = self._stitch_clip(
-                clip_tiles,
-                spatial_layout.height_overlaps,
-                spatial_layout.width_overlaps,
-            )
-
-            for overlap_index in range(int(self.token_drop > 0) + 1):
-                frame_start = overlap_index * chunk_num_frames
-                chunk = clip[:, :, frame_start : frame_start + chunk_num_frames]
-                chunk = chunk[:, :, self.frame_pre_padding :]
-                if overlap_index == 0:
-                    if overlap is not None:
-                        chunk = self._blend(overlap, chunk, self.frame_overlap, dim=-3)
-                    decoded_chunks.append(chunk)
-                else:
-                    overlap = chunk
-        if overlap is not None:
-            decoded_chunks.append(overlap)
-
-        decoded = torch.cat(decoded_chunks, dim=2)
-        if pad_tokens > 0:
-            intra_tail = self.clip_length % temporal_ratio
-            num_tokens_before_pad = latents.shape[2] - pad_tokens
-            pad_frames = sum(intra_tail if intra_tail and (num_tokens_before_pad + offset) % tokens_chunk_size == 0 else temporal_ratio for offset in range(pad_tokens))
-            decoded = decoded[:, :, :-pad_frames]
-        return decoded
+        for start in range(0, num_clips * stride, stride):
+            clip = self.decode_spatial_tiles(latents[:, :, start : start + stride + self.token_overlap], layout)
+            if clip is None:
+                continue
+            chunk = clip[:, :, self.frame_pre_padding : stride * ratio]
+            if overlap is not None:
+                chunk = self._blend(overlap, chunk, self.frame_overlap, dim=-3)
+            # Keep only the overlap while decoding the next window.
+            overlap = clip[:, :, stride * ratio + self.frame_pre_padding :].contiguous() if self.frame_overlap else None
+            chunk = chunk[:, :, :remaining]
+            yield chunk
+            remaining -= chunk.shape[2]
+            del clip, chunk
+        if overlap is not None and remaining:
+            yield overlap[:, :, :remaining]
 
     def denormalize_latents(self, latents: torch.Tensor) -> torch.Tensor:
         mean = self.latents_mean.to(device=latents.device).view(1, -1, 1, 1, 1)
         std = self.latents_std.to(device=latents.device).view(1, -1, 1, 1, 1)
         return latents.to(self.sensitive_layer_dtype) * std + mean
+
+    @staticmethod
+    def rgb_to_uint8(video: torch.Tensor) -> torch.Tensor:
+        if video.dtype == torch.uint8:
+            return video
+        # Interleave RGB on the source device before copying into the writer's host buffers.
+        return (video.float() * 255).round_().to(dtype=torch.uint8, memory_format=torch.channels_last_3d)
 
     def postprocess(self, video: torch.Tensor) -> torch.Tensor:
         mean = self.pixel_mean.to(device=video.device).view(1, -1, 1, 1, 1)
@@ -1475,34 +1429,31 @@ class MiniMaxH3VideoVAE(nn.Module):
         self,
         latents: torch.Tensor,
         *,
-        denormalize: bool,
-        postprocess: bool,
+        raw: bool,
         return_cpu: bool | None,
+        output_writer=None,
     ) -> torch.Tensor | None:
         try:
             if latents.ndim != 5 or latents.shape[1] != self.post_quant_conv.in_channels:
                 raise ValueError(f"video latents must have shape [batch, {self.post_quant_conv.in_channels}, frames, height, width], got {tuple(latents.shape)}")
             device = self._activate()
             latents = latents.to(device=device, dtype=self.sensitive_layer_dtype)
-            if denormalize:
+            if not raw:
                 latents = self.denormalize_latents(latents)
             if self.sensitive_layer_dtype != self.infer_dtype:
                 latents = latents.to(self.infer_dtype)
-            with torch.no_grad():
-                video = self._decode(latents)
-            if video is None:
-                return None
-            if self.sensitive_layer_dtype != self.infer_dtype:
-                video = video.to(self.sensitive_layer_dtype)
-            if postprocess:
-                video = self.postprocess(video)
-            video = video.float()
-
             if return_cpu is None:
                 return_cpu = self.cpu_offload
-            if return_cpu:
-                video = video.cpu()
-            return video
+            chunks = []
+            with torch.no_grad():
+                for chunk in self._decode_windows(latents):
+                    chunk = chunk.to(self.sensitive_layer_dtype) if raw else self.postprocess(chunk)
+                    if output_writer is None:
+                        chunk = chunk.float()
+                        chunks.append(chunk.cpu() if return_cpu else chunk)
+                    else:
+                        output_writer.write(self.rgb_to_uint8(chunk))
+            return torch.cat(chunks, dim=2) if chunks else None
         finally:
             if self.cpu_offload:
                 self.offload()
@@ -1510,27 +1461,18 @@ class MiniMaxH3VideoVAE(nn.Module):
     def decode_raw(self, denormalized_latents: torch.Tensor, *, return_cpu: bool | None = None) -> torch.Tensor | None:
         """Decode VAE-space latents to ImageNet-normalized RGB."""
 
-        return self._run_decode(
-            denormalized_latents,
-            denormalize=False,
-            postprocess=False,
-            return_cpu=return_cpu,
-        )
+        return self._run_decode(denormalized_latents, raw=True, return_cpu=return_cpu)
 
-    def decode(self, latents: torch.Tensor, *, return_cpu: bool | None = None) -> torch.Tensor | None:
+    def decode(self, latents: torch.Tensor, *, return_cpu: bool | None = None, output_writer=None) -> torch.Tensor | None:
         """Decode normalized diffusion latents to RGB in ``[0, 1]``.
 
         Args:
             latents: ``[B, 24, T, H, W]`` diffusion-space video latents.
             return_cpu: Move the result to CPU. Defaults to ``cpu_offload``.
+            output_writer: Consume uint8 windows as they are decoded and return None.
         """
 
-        return self._run_decode(
-            latents,
-            denormalize=True,
-            postprocess=True,
-            return_cpu=return_cpu,
-        )
+        return self._run_decode(latents, raw=False, return_cpu=return_cpu, output_writer=output_writer)
 
 
 # Explicit alias for callers that prefer the upstream autoencoder naming.

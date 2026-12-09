@@ -22,6 +22,7 @@ from torchvision.transforms.functional import resize
 from lightx2v.utils.image_io import save_image
 from lightx2v.utils.model_paths import find_torch_model_path  # noqa: F401
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
+from lightx2v.utils.video_io import write_rgb_video, x264_ffmpeg_args
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -41,6 +42,11 @@ def seed_all(seed):
         torch_device_module.manual_seed_all(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
+
+
+def _save_video_imageio(path, frames, fps):
+    options = {"quality": None, "output_params": x264_ffmpeg_args()} if os.path.splitext(path)[1].lower() == ".mp4" else {}
+    imageio.mimsave(path, frames, fps=fps, **options)
 
 
 def save_videos_grid(videos: torch.Tensor, path: str, rescale=False, n_rows=1, fps=24):
@@ -66,7 +72,7 @@ def save_videos_grid(videos: torch.Tensor, path: str, rescale=False, n_rows=1, f
         outputs.append(x)
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    imageio.mimsave(path, outputs, fps=fps)
+    _save_video_imageio(path, outputs, fps)
 
 
 def cache_video(
@@ -250,43 +256,11 @@ def save_to_video(
         if audio_path is not None:
             raise ValueError("Muxing audio requires the ffmpeg method")
         frames = (images if images.dtype == torch.uint8 else (images * 255).to(torch.uint8)).cpu().numpy()
-        imageio.mimsave(output_path, frames, fps=fps)  # type: ignore
+        _save_video_imageio(output_path, frames, fps)
 
     elif method == "ffmpeg":
         pixels = images if images.dtype == torch.uint8 else (images * 255).clamp(0, 255).to(torch.uint8)
-        frames = pixels.contiguous().cpu().numpy()
-
-        N, height, width, _ = frames.shape
-
-        # Get ffmpeg executable from imageio_ffmpeg
-        ffmpeg_exe = ffmpeg.get_ffmpeg_exe()
-        out_pix = output_pix_fmt or "yuv420p"
-        if out_pix == "yuv420p" and (width % 2 or height % 2):
-            # yuv420p requires even dimensions.  Keep the actual raw-frame
-            # geometry (changing only ``-s`` corrupts frame boundaries) and
-            # use the same unsampled fallback MoviePy selects for odd output.
-            logger.warning(
-                "Video size {}x{} is odd; using yuv444p instead of yuv420p to preserve the exact crop.",
-                width,
-                height,
-            )
-            out_pix = "yuv444p"
-
-        command = [ffmpeg_exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-s", f"{width}x{height}", "-pix_fmt", "rgb24", "-r", str(fps), "-threads", "4", "-i", "-"]
-        if audio_path is not None:
-            command.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"])
-        command.extend(["-vcodec", "libx264rgb", "-crf", "0"] if lossless else ["-vcodec", "libx264", "-pix_fmt", out_pix])
-        if audio_path is not None:
-            command.extend(["-c:a", "aac", "-b:a", "192k", "-t", str(N / fps), "-movflags", "+faststart"])
-        else:
-            command.append("-an")
-        command.append(output_path)
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
-            with process.stdin as pipe:
-                for frame in frames:
-                    pipe.write(memoryview(frame))
-        if process.returncode:
-            raise RuntimeError(f"FFmpeg exited with status {process.returncode}")
+        write_rgb_video(pixels.cpu().numpy(), output_path, fps, ffmpeg_exe=ffmpeg.get_ffmpeg_exe(), lossless=lossless, output_pix_fmt=output_pix_fmt or "yuv420p", audio_path=audio_path)
 
     else:
         raise ValueError(f"Unknown save method: {method}")
