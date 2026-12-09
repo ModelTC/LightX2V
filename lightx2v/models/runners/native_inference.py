@@ -21,7 +21,7 @@ def validate_a100_config(config):
         raise NotImplementedError("Feature caching is not implemented")
     if config.get("dit_quant_scheme", "Default") != "Default":
         raise NotImplementedError("Only unquantized checkpoints are supported")
-    for key, backend in {"attn_type": "torch_sdpa", "ln_norm_type": "torch", "conv_type": "Default"}.items():
+    for key, backend in {"attn_type": "torch_sdpa", "ln_norm_type": "torch"}.items():
         if config.get(key, backend) != backend:
             raise NotImplementedError(f"{key}={config[key]!r} has not been implemented or validated")
     if "infer_steps" in config and (not isinstance(config["infer_steps"], int) or config["infer_steps"] < 1):

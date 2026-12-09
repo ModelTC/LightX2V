@@ -13,7 +13,6 @@ def load_config(deployment_config):
             "feature_caching": "NoCaching",
             "attn_type": "torch_sdpa",
             "ln_norm_type": "torch",
-            "conv_type": "Default",
             "dit_quant_scheme": "Default",
             "request_defaults": {"seed": 42, "num_frames": 120},
             "clip_text_cleanup": "basic",
