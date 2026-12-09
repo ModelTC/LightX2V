@@ -43,12 +43,12 @@ class _TextStream:
                 text = text.rstrip()
                 if not text.endswith(_CUTOFF):
                     text += _CUTOFF
-            # Keep the integer chunk deadline separate from the fractional last chunk.
+            # The prompt spans whole chunks; its final chunk may contain only partial speech.
             budget = _CHUNKS_PER_SEGMENT * self.units
             chunks = (budget + rate - 1) // rate
             durations = [min(rate, budget - j * rate) * FRAMES_PER_CHUNK / (rate * FPS) for j in range(chunks)]
             prompt = _DIALOGUE_END.sub(lambda _: text, template, count=1) if text.endswith(_CUTOFF) else template.replace("{text}", text)
-            action = {"prompt": prompt, "command_id": self.command_id, "duration_chunks": chunks, "valid_durations": durations}
+            action = {"prompt": prompt, "command_id": self.command_id, "duration": chunks * FRAMES_PER_CHUNK / FPS, "valid_durations": durations}
             ready.append(action)
             if self.sentence_ended:
                 self.last_sentence = (action, template, text)
@@ -184,7 +184,7 @@ class RefA2AVWsTextSource(WsAudioSource):
                 return ""
             if self._speech:
                 action = self._speech.popleft()
-                self._next_speech_chunk = chunk_index + action["duration_chunks"]
+                self._next_speech_chunk = chunk_index + len(action["valid_durations"])
                 return action
             if self._text_stream is not None:
                 return ""

@@ -4,10 +4,8 @@ from collections import deque
 from contextlib import ExitStack
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.distributed as dist
-import torchaudio
 from loguru import logger
 
 from lightx2v.models.audio_encoders.hf.minimax_h3_causal.driving import MiniMaxH3DrivingAudio, MiniMaxH3StreamingDrivingAudio
@@ -348,6 +346,9 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         self.prefill_clean_condition(prompt_key(0), self.inputs["motion_text_output"])
         return {"text_encoder_output": empty}
 
+    def _prompt_valid_duration(self, prompt=None):
+        return FRAMES_PER_CHUNK / self.va_controller.record_fps if "<Audio 1>" in (prompt or self.motion_by_chunk[0]) else 0.0
+
     def _commit_live_motion(self, text, local_index, *, prompt, command_id):
         self.scheduler.append_motion(local_index, text["text_token_tags"])
         self.scheduler.cache.retain_history_for(local_index)
@@ -404,14 +405,6 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             recorder.emit_image_update(command_id=command_id, message=message)
         return True
 
-    def _resample_live_audio(self, audio, *, sample_rate=None):
-        audio = torch.as_tensor(audio, dtype=torch.float32).reshape(-1, audio.shape[-1]).mean(dim=0)
-        source_rate = self.audio_vae.sampling_rate if sample_rate is None else sample_rate
-        target_rate = self.va_controller.record_audio_sr
-        if source_rate != target_rate:
-            audio = torchaudio.functional.resample(audio, source_rate, target_rate)
-        return audio.cpu().contiguous().numpy()
-
     def _publish_live_frames(self, chunk_index, frames, audio, valid_duration):
         if self.va_controller.recorder is None:
             return
@@ -440,40 +433,35 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         media_inputs = self._prefill_live_conditions()
         self.set_vae_decode_tile_shape()
         origin_motion = (self.inputs["motion_text_output"], self.motion_by_chunk[0], "")
-        active_prompt = None
+        valid_duration = self._prompt_valid_duration()
         speech_valid_durations = deque()
         text_input = self.generate_audio and self.input_info.audio_path.get("type") == "ws"
         restore_at = -1
         chunk_index = stream_start_idx = 0
         output_rank = self.va_controller.target_recorder_rank
         is_recorder_rank = self.va_controller.rank == output_rank
-        # VAE audio and video have different lookahead. Publish only paired
-        # samples/frames, preserving both decoder states across image switches.
-        pending_video = deque()
-        pending_valid_duration = deque()
-        audio_buffer = np.empty(0, dtype=np.float32)
+
         if not self.generate_audio:
             self.driving_audio = MiniMaxH3StreamingDrivingAudio(self.audio_vae, mono=self.config.get("audio_mono", False))
-        emitted_chunk = 0
-        with ExitStack() as decoders:
-            video_decoder = MiniMaxH3LiveVideoDecoder(
+        if is_recorder_rank and not self.reuse_input_audio:
+            self._init_audio_decode_graph()
+
+        with no_sync_profiling(self.video_decode_graph is not None), ExitStack() as decoders:
+            decoder = MiniMaxH3LiveVideoDecoder(
                 self.video_vae,
                 output_uint8=True,
                 pinned_memory=self.config.get("vae_rgb_pinned_memory", False),
                 decode_graph=self.video_decode_graph,
                 output_rank=output_rank,
+                audio_vae=None if self.reuse_input_audio else self.audio_vae,
+                audio_decode_graph=self.audio_decode_graph,
+                input_sample_rate=self.va_controller.audio_sr,
+                output_sample_rate=self.va_controller.record_audio_sr,
+                record_fps=self.va_controller.record_fps,
+                publish=self._publish_live_frames if is_recorder_rank else None,
             )
-            decoders.callback(video_decoder.close)
-            audio_decoder = None
-            if is_recorder_rank and not self.reuse_input_audio:
-                self._init_audio_decode_graph()
-                audio_decoder = MiniMaxH3StreamingAudioDecoder(
-                    self.audio_vae,
-                    num_audio_latents=None,
-                    decode_graph=self.audio_decode_graph,
-                    low_latency=self.generate_audio and self.config.get("live_audio_decode_low_latency", False),
-                )
-                decoders.callback(audio_decoder.close)
+            decoders.callback(decoder.close)
+
             try:
                 while True:
                     self.check_stop()
@@ -489,26 +477,21 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                         continue
 
                     if control.action == "perform_action":
-                        prompt, command_id = control.data["prompt"], control.data["command_id"]
+                        prompt, duration, command_id = control.data["prompt"], control.data["duration"], control.data["command_id"]
                         speech_valid_durations = deque(control.data.get("valid_durations", ()))
-                        if speech_valid_durations:
-                            duration_chunks = control.data["duration_chunks"]
-                            duration = duration_chunks * FRAMES_PER_CHUNK / FPS
-                        else:
-                            duration = control.data["duration"]
-                            duration_chunks = max(1, math.ceil(duration * FPS / FRAMES_PER_CHUNK)) if duration > 0 else 0
                         text = self.text_encoders[0].infer(prompt)
                         self._commit_live_motion(text, local_index, prompt=prompt, command_id=command_id)
-                        active_prompt = prompt
+                        valid_duration = self._prompt_valid_duration(prompt)
                         if duration == -1:
                             origin_motion = text, prompt, command_id
                         elif duration > 0 and control.data.get("superseded_prompt"):
                             origin_motion = None, control.data["superseded_prompt"], control.data["superseded_command_id"]
-                        restore_at = chunk_index + duration_chunks if duration_chunks else -1
+                        restore_at = chunk_index + math.ceil(duration * FPS / FRAMES_PER_CHUNK) if duration > 0 else -1
                         if is_main_process():
                             logger.info("H3 live motion switched at chunk {} for {}s | command_id={}", chunk_index, duration, command_id)
                         continue
 
+                    # 换 motion prompt 时带 duration，到期后自动恢复之前的 motion prompt
                     if restore_at >= 0 and chunk_index >= restore_at:
                         text, prompt, origin_command_id = origin_motion
                         pending = text is None
@@ -516,7 +499,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                             text = self.text_encoders[0].infer(prompt)
                             origin_motion = text, prompt, origin_command_id
                         self._commit_live_motion(text, local_index, prompt=prompt, command_id=origin_command_id)
-                        active_prompt = prompt
+                        valid_duration = self._prompt_valid_duration(prompt)
                         speech_valid_durations.clear()
                         restore_at = -1
 
@@ -533,42 +516,19 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                             time.sleep(0.01)
                             continue
                         audio_latents = self.driving_audio.encode(audio_slice, waveform, sample_rate=self.va_controller.audio_sr)
-                        if is_recorder_rank and self.reuse_input_audio:
-                            audio_buffer = np.concatenate((audio_buffer, self._resample_live_audio(waveform, sample_rate=self.va_controller.audio_sr)))
+                    elif speech_valid_durations:
+                        valid_duration = speech_valid_durations.popleft()
 
                     self.scheduler.cache.retain_history_for(local_index)
                     self._denoise_chunk(local_index, media_inputs, audio_latents=audio_latents)
-                    if audio_decoder is not None and self.audio_decode_graph is not None:
-                        audio_decoder.submit(self.scheduler.audio_latents)
-                    self.scheduler.prepare_chunk(local_index, clean=True)
-                    self.model.infer(media_inputs)
                     spec = self.scheduler.plan.chunk_spec(local_index)
                     video = unpatchify_video_tokens(self.scheduler.video_latents, spec[1] - spec[0], self.scheduler.latent_height, self.scheduler.latent_width)
-                    if is_recorder_rank:
-                        if speech_valid_durations:
-                            valid_duration = speech_valid_durations.popleft()
-                        elif self.generate_audio:
-                            valid_duration = FRAMES_PER_CHUNK / self.va_controller.record_fps if "<Audio 1>" in (active_prompt or self.motion_by_chunk[0]) else 0.0
-                        pending_valid_duration.append(valid_duration)
-                    frames = video_decoder.push(video)
-                    if is_recorder_rank:
-                        if audio_decoder is not None:
-                            outputs = audio_decoder.push(self.scheduler.audio_latents) if self.audio_decode_graph is None else audio_decoder.flush()
-                            for _, waveform in outputs:
-                                audio_buffer = np.concatenate((audio_buffer, self._resample_live_audio(waveform)))
-                        # VAE lookahead can delay output across motion switches.
-                        # Keep the source duration with its original chunk; do
-                        # not recalculate RefA2V validity when RGB becomes ready.
-                        pending_video.extend((frame, pending_valid_duration.popleft()) for frame in frames)
-                        while pending_video:
-                            frame, valid_duration = pending_video[0]
-                            samples = round(frame.shape[2] * self.va_controller.record_audio_sr / self.va_controller.record_fps)
-                            if audio_buffer.size < samples:
-                                break
-                            pending_video.popleft()
-                            self._publish_live_frames(emitted_chunk, frame, audio_buffer[:samples], valid_duration)
-                            audio_buffer = audio_buffer[samples:]
-                            emitted_chunk += 1
+                    audio = waveform if self.reuse_input_audio else self.scheduler.audio_latents
+                    decoder.submit_chunk(video, audio, chunk_index=chunk_index, valid_duration=valid_duration)
+
+                    self.scheduler.prepare_chunk(local_index, clean=True)
+                    self.model.infer(media_inputs)
+                    decoder.collect_and_publish()
                     chunk_index += 1
             finally:
                 # Decoders hold tensors used by the VAE streams.

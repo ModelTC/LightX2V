@@ -1,7 +1,11 @@
+from collections import deque
+
+import numpy as np
 import torch
 import torch.distributed as dist
 
-from lightx2v.models.networks.minimax_h3.packing import FRAMES_PER_CHUNK, LATENTS_PER_CHUNK
+from lightx2v.models.audio_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3StreamingAudioDecoder
+from lightx2v.models.networks.minimax_h3.packing import FPS, FRAMES_PER_CHUNK, LATENTS_PER_CHUNK
 
 
 class MiniMaxH3VideoWindowDecoder:
@@ -180,44 +184,128 @@ class MiniMaxH3StreamingVideoDecoder(MiniMaxH3VideoWindowDecoder):
 
 
 class MiniMaxH3LiveVideoDecoder(MiniMaxH3VideoWindowDecoder):
-    """Decode current five-latent chunks using two history latents.
+    """Decode live video windows and publish paired audio on the recorder rank.
 
     The second push emits both the first and current chunks; subsequent pushes
     emit the current chunk immediately without waiting for future latents.
     """
 
-    def __init__(self, vae, *, output_uint8=False, pinned_memory=False, decode_graph=None, output_rank=0):
+    # The current chunk starts two latents later than in the trained 5+2 window.
+    _CURRENT_WINDOW_OFFSET = -4.0 / 7
+
+    def __init__(
+        self,
+        vae,
+        *,
+        output_uint8=False,
+        pinned_memory=False,
+        decode_graph=None,
+        output_rank=0,
+        audio_vae=None,
+        audio_decode_graph=None,
+        input_sample_rate=None,
+        output_sample_rate=None,
+        record_fps=FPS,
+        publish=None,
+    ):
         super().__init__(vae, output_uint8=output_uint8, pinned_memory=pinned_memory, decode_graph=decode_graph, output_rank=output_rank)
         self.latents = None
         self.output_frame_indices = torch.arange(11, 28, device=decode_graph.device) if decode_graph is not None else None
 
-    def push(self, latents):
+        self._publish = publish
+        self._audio_decoder = None
+        if publish is not None and audio_vae is not None:
+            self._audio_decoder = MiniMaxH3StreamingAudioDecoder(audio_vae, num_audio_latents=None, decode_graph=audio_decode_graph, low_latency=True)
+        self._source_rate = audio_vae.sampling_rate if audio_vae is not None else input_sample_rate
+        self._output_rate = output_sample_rate
+        self._samples_per_chunk = FRAMES_PER_CHUNK * output_sample_rate / record_fps if publish is not None else None
+        self._pending_video = None
+        self._pending_audio = None
+        self._chunk_metadata = deque()
+        self._pcm = np.empty(0, dtype=np.float32)
+
+    def submit(self, latents):
+        """Prepare this chunk's windows and launch any asynchronous tile decode."""
         if self.latents is None:
             self.latents = latents.clone()
             return []
         windows = []
         if self.latents.shape[2] == LATENTS_PER_CHUNK:
+            # Keep the one-off 5+2 window eager so it cannot evict the shifted graph.
             windows.append((torch.cat((self.latents, latents[:, :, :2]), dim=2), True))
-        windows.append((torch.cat((self.latents[:, :, -2:], latents), dim=2), False))
+        current = torch.cat((self.latents[:, :, -2:], latents), dim=2)
         self.latents = latents[:, :, -2:].clone()
+        if self.decode_graph is not None:
+            current = self._submit_graph_window(current, temporal_position_offset=self._CURRENT_WINDOW_OFFSET)
+        windows.append((current, False))
+        return windows
+
+    def collect(self, windows):
+        """Gather on all ranks after clean KV and return this chunk's CPU frames."""
         outputs = []
         for window, is_startup in windows:
-            # Current latents start two slots later than the trained 5+2 window.
-            temporal_position_offset = 0.0 if is_startup else -4.0 / 7
-            # Keep the one-off startup window eager so it cannot evict the shifted graph.
             if self.decode_graph is None or is_startup:
-                decoded = self._decode_window(window, temporal_position_offset=temporal_position_offset)
+                decoded = self._decode_window(window, temporal_position_offset=0.0 if is_startup else self._CURRENT_WINDOW_OFFSET)
                 frame_start = 3 if is_startup else 11
                 if decoded is not None:
                     decoded = decoded[:, :, frame_start : frame_start + FRAMES_PER_CHUNK]
             else:
-                pending = self._submit_graph_window(window, temporal_position_offset=temporal_position_offset)
-                decoded = self._gather_graph_window(pending)
+                decoded = self._gather_graph_window(window)
             ready = self.postprocess(decoded) if decoded is not None else None
             if ready is not None:
                 outputs.append(ready)
         return outputs
 
+    def push(self, latents):
+        return self.collect(self.submit(latents))
+
+    def submit_chunk(self, video, audio, *, chunk_index, valid_duration):
+        """Submit one denoised chunk. Audio is driving PCM or the DiT's audio latents."""
+        if self._pending_video is not None:
+            raise RuntimeError("Collect the previous H3 live chunk before submitting another")
+        if self._publish is not None:
+            self._chunk_metadata.append((chunk_index, valid_duration))
+            if self._audio_decoder is not None and self._audio_decoder.decode_graph is not None:
+                self._audio_decoder.submit(audio)
+            else:
+                self._pending_audio = audio
+        self._pending_video = self.submit(video)
+
+    def _append_audio(self, waveform):
+        audio = torch.as_tensor(waveform, dtype=torch.float32).reshape(-1, waveform.shape[-1]).mean(dim=0)
+        if self._source_rate != self._output_rate:
+            from torchaudio.functional import resample
+
+            audio = resample(audio, self._source_rate, self._output_rate)
+        self._pcm = np.concatenate((self._pcm, audio.cpu().contiguous().numpy()))
+
+    def collect_and_publish(self):
+        """Collect video on every rank after clean KV; pair and publish on the recorder rank."""
+        frames = self.collect(self._pending_video)
+        self._pending_video = None
+        if self._publish is None:
+            return
+        if self._audio_decoder is None:
+            self._append_audio(self._pending_audio)
+        else:
+            outputs = self._audio_decoder.flush() if self._audio_decoder.decode_graph is not None else self._audio_decoder.push(self._pending_audio)
+            for _, waveform in outputs:
+                self._append_audio(waveform)
+        self._pending_audio = None
+
+        # Startup emits two chunks together. Preserve each chunk's ID and its audio validity.
+        for frame in frames:
+            chunk_index, valid_duration = self._chunk_metadata.popleft()
+            samples = round((chunk_index + 1) * self._samples_per_chunk) - round(chunk_index * self._samples_per_chunk)
+            if self._pcm.size < samples:
+                raise RuntimeError(f"H3 live chunk {chunk_index} needs {samples} PCM samples, got {self._pcm.size}")
+            self._publish(chunk_index, frame, self._pcm[:samples], valid_duration)
+            self._pcm = self._pcm[samples:]
+
     def close(self):
         """Release request tensors after the runner has synchronized the device."""
-        self.latents = None
+        self.latents = self._pending_video = self._pending_audio = None
+        self._chunk_metadata.clear()
+        self._pcm = np.empty(0, dtype=np.float32)
+        if self._audio_decoder is not None:
+            self._audio_decoder.close()
