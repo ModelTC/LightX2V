@@ -1,27 +1,52 @@
-from lightx2v.models.networks.native_components.ascend import preserve_native_precision
-
 from pathlib import Path
 
 import torch
 from transformers import CLIPTokenizerFast
 
-from lightx2v.models.networks.native_components.clip import CLIPTextInfer
-from lightx2v.models.schedulers.sdxl import SDXLEulerScheduler
+from lightx2v.models.networks.base_model import BaseTransformerModel
+from lightx2v.models.schedulers.sdxl.euler import SDXLEulerScheduler
 
-from .infer import SDXLUNetInfer, SDXLVAEInfer
-from .weights import SDXLWeights
+from .infer.text import CLIPTextInfer
+from .infer.unet import SDXLUNetInfer
+from .infer.vae import SDXLVAEInfer
+from .weights.loader import SDXLWeights
 
 
-class SDXLModel:
-    def __init__(self, config):
-        self.config = config
-        self.device = torch.device(config.get("device", "cuda"))
-        self.weights = SDXLWeights(config["model_path"])
-        root = Path(config["model_path"])
+class SDXLModel(BaseTransformerModel):
+    def __init__(self, config, device):
+        super().__init__(config["model_path"], config, device, model_type="sdxl")
+        self._init_infer_class()
+        self._init_weights()
+        self._init_infer()
+
+    def _init_infer_class(self):
+        self.pre_infer_class = CLIPTextInfer
+        self.transformer_infer_class = SDXLUNetInfer
+        self.post_infer_class = SDXLVAEInfer
+
+    def _init_weights_impl(self, weight_dict=None):
+        if weight_dict is not None:
+            raise NotImplementedError("SDXL loads its native checkpoint through model_path")
+        self.weights = SDXLWeights(self.model_path, self.device)
+
+    def _init_infer(self):
+        root = Path(self.model_path)
         self.tokenizers = [CLIPTokenizerFast.from_pretrained(root / name, local_files_only=True) for name in ("tokenizer", "tokenizer_2")]
-        self.text_infers = [CLIPTextInfer(self.weights.configs[name]) for name in ("text_encoder", "text_encoder_2")]
-        self.unet_infer = SDXLUNetInfer(self.weights.configs["unet"])
-        self.vae_infer = SDXLVAEInfer()
+        self.text_infers = [self.pre_infer_class(self.weights.configs[name]) for name in ("text_encoder", "text_encoder_2")]
+        self.transformer_infer = self.transformer_infer_class(self.weights.configs["unet"])
+        self.post_infer = self.post_infer_class()
+
+    @torch.no_grad()
+    def infer(self, inputs):
+        return self.transformer_infer.infer(self.weights.unet, **inputs)
+
+    _infer_cond_uncond = infer
+
+    def _seq_parallel_pre_process(self, pre_infer_out):
+        raise NotImplementedError("SDXL supports single-device inference only")
+
+    def _seq_parallel_post_process(self, x):
+        raise NotImplementedError("SDXL supports single-device inference only")
 
     def encode(self, text):
         hidden, pooled = [], None
@@ -31,8 +56,8 @@ class SDXLModel:
             hidden.append(feature)
         return torch.cat(hidden, dim=-1), pooled
 
-    @preserve_native_precision
-    def generate(self, prompt, negative_prompt, seed, size, steps, cfg_scale, return_latents=False):
+    @torch.no_grad()
+    def generate(self, prompt, negative_prompt, seed, size, steps, cfg_scale):
         height, width = size
         if height % 64 or width % 64 or min(height, width) < 128:
             raise ValueError("SDXL height and width must be >=128 and divisible by 64")
@@ -51,12 +76,10 @@ class SDXLModel:
         latents = latents * schedule.init_noise_sigma
         for i, t in enumerate(schedule.timesteps):
             model_input = schedule.scale_model_input(torch.cat((latents, latents)) if do_cfg else latents, i)
-            noise = self.unet_infer.infer(self.weights.unet, model_input.to(torch.bfloat16), t, context, pooled, time_ids).float()
+            noise = self.infer(dict(sample=model_input.to(torch.bfloat16), timestep=t, context=context, pooled=pooled, time_ids=time_ids)).float()
             if do_cfg:
                 base, conditioned = noise.chunk(2)
                 noise = base + cfg_scale * (conditioned - base)
             latents = schedule.step(noise, i, latents)
-        if return_latents:
-            return latents
-        decoded = self.vae_infer.infer(self.weights.vae, latents.float() / self.weights.configs["vae"]["scaling_factor"])
+        decoded = self.post_infer.infer(self.weights.vae, latents.float() / self.weights.configs["vae"]["scaling_factor"])
         return (decoded / 2 + 0.5).clamp(0, 1)

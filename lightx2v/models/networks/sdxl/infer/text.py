@@ -6,18 +6,20 @@ Tokenization is handled by the runner. No transformers model is instantiated.
 import torch
 import torch.nn.functional as F
 
-from .ops import Attention
+from lightx2v.common.ops.attn.torch_sdpa import TorchSDPAWeight
 
 
 class CLIPTextInfer:
     def __init__(self, config):
+        if config["hidden_act"] not in ("quick_gelu", "gelu"):
+            raise ValueError(f"Unsupported CLIP activation: {config['hidden_act']}")
         self.config = config
-        self.attention = Attention()
+        self.attention = TorchSDPAWeight()
 
     def infer(self, w, ids):
         cfg = self.config
         x = w.embedding("text_model.embeddings.token_embedding").apply(ids)
-        x = x + w.tensor("text_model.embeddings.position_embedding.weight")[: ids.shape[1]]
+        x = x + w.tensors["text_model.embeddings.position_embedding.weight"][: ids.shape[1]]
         penultimate = None
         heads = cfg["num_attention_heads"]
         b, n, c = x.shape
@@ -26,8 +28,8 @@ class CLIPTextInfer:
                 penultimate = x
             p = f"text_model.encoder.layers.{i}"
             y = w.norm(p + ".layer_norm1", cfg["layer_norm_eps"])(x)
-            q, k, v = [w.linear(p + ".self_attn." + t + "_proj")(y).reshape(b, n, heads, c // heads).transpose(1, 2) for t in ("q", "k", "v")]
-            y = self.attention(q, k, v, causal=True).transpose(1, 2).reshape(b, n, c)
+            q, k, v = [w.linear(p + ".self_attn." + t + "_proj")(y).reshape(b, n, heads, c // heads) for t in ("q", "k", "v")]
+            y = self.attention.apply(q, k, v, causal=True).reshape(b, n, c)
             x = x + w.linear(p + ".self_attn.out_proj")(y)
             y = w.linear(p + ".mlp.fc1")(w.norm(p + ".layer_norm2", cfg["layer_norm_eps"])(x))
             y = y * torch.sigmoid(1.702 * y) if cfg["hidden_act"] == "quick_gelu" else F.gelu(y)
