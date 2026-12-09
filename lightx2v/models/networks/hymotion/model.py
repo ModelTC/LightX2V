@@ -49,8 +49,6 @@ class HYMotionModel(BaseTransformerModel):
     def generate(self, prompt, seed, num_frames, steps=None, cfg_scale=None):
         if not isinstance(num_frames, int) or not 0 < num_frames < 5000:
             raise ValueError("HY-Motion requires an integer frame count in [1,4999]")
-        # The released pipeline clamps short/long requests to 20–360 frames.
-        # Keep that behavior instead of rejecting valid native inputs here.
         vtxt, ctxt, length = self.pre_infer.infer(self.text_weights, [prompt])
         steps = self.weights.validation_steps if steps is None else steps
         hidden = {"text_vec_raw": vtxt, "text_ctxt_raw": ctxt, "text_ctxt_raw_length": length}

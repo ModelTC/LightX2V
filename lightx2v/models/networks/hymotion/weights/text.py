@@ -15,7 +15,7 @@ def load_tensors(directory, *, device, dtype=None):
     directory = Path(directory)
     index = sorted(directory.glob("*.safetensors.index.json"))
     if index:
-        files = sorted(set(json.loads(index[0].read_text())["weight_map"].values()))
+        files = [directory / name for name in sorted(set(json.loads(index[0].read_text())["weight_map"].values()))]
     else:
         files = sorted(p for p in directory.glob("*.safetensors") if ".fp16." not in p.name)
         if not files:
@@ -24,8 +24,7 @@ def load_tensors(directory, *, device, dtype=None):
                 raise FileNotFoundError(f"No unambiguous local checkpoint in {directory}")
             return {k: v.to(device=device, dtype=dtype) for k, v in torch.load(bins[0], map_location="cpu", weights_only=True).items()}
     result = {}
-    for file in files:
-        path = directory / file if isinstance(file, str) else file
+    for path in files:
         tensors = load_safetensors_from_path(str(path))
         for k, v in tensors.items():
             if k in result:
@@ -54,7 +53,7 @@ class TensorWeights:
 
     def norm(self, name, eps=1e-5):
         if name not in self.operators:
-            self.operators[name] = Norm(self.tensors.get(name + ".weight"), self.tensors.get(name + ".bias"), eps)
+            self.operators[name] = Norm(self.tensors[name + ".weight"], self.tensors[name + ".bias"], eps)
         return self.operators[name]
 
     def rms(self, name, eps=1e-6):

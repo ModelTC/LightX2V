@@ -66,7 +66,7 @@ def infer_single_stream_block(weights, x: Tensor, split_len: int, adapter: Tenso
     return x + (output * gate_msa)
 
 
-def infer_transformer(weights, x: Tensor, ctxt_input: Tensor, vtxt_input: Tensor, timesteps: Tensor, x_mask_temporal: Tensor, ctxt_mask_temporal: Tensor, **kwargs) -> Tensor:
+def infer_transformer(weights, x: Tensor, ctxt_input: Tensor, vtxt_input: Tensor, timesteps: Tensor, x_mask_temporal: Tensor, ctxt_mask_temporal: Tensor) -> Tensor:
     device = x.device
     motion_feat = weights.input_encoder(x)
     if weights.with_long_skip_connection:

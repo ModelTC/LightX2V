@@ -113,7 +113,6 @@ def rot6d_to_rotation_matrix(rot6d):
     Returns:
         rotation_matrix: torch tensor of shape (batch_size, 3, 3) of corresponding rotation matrices.
     """
-    # x = rot6d.view(-1, 3, 2)
     x = rot6d.view(*rot6d.shape[:-1], 3, 2)
     a1 = x[..., 0]
     a2 = x[..., 1]
@@ -159,7 +158,6 @@ def quaternion_to_angle_axis(quaternion: Tensor) -> Tensor:
         >>> quaternion = torch.rand(2, 4)  # Nx4
         >>> angle_axis = tgm.quaternion_to_angle_axis(quaternion)  # Nx3
     """
-    # unpack input and compute conversion
     q1: torch.Tensor = quaternion[..., 1]
     q2: torch.Tensor = quaternion[..., 2]
     q3: torch.Tensor = quaternion[..., 3]
@@ -298,14 +296,10 @@ def quaternion_fix_continuity(q: Tensor) -> Tensor:
         return q.clone()  # single frame or empty sequence, no need to process
 
     result = q.clone()
-    # compute the dot product between consecutive frames (L-1, J) or (L-1)
     dot_products = torch.sum(q[1:] * q[:-1], dim=-1)
-    # find the negative dot product (indicates need to flip sign)
     flip_mask = dot_products < 0
-    # accumulate the flip mask, ensure consistency
-    # if a frame needs to be flipped, all subsequent frames need to be flipped the same number of times
+    # Accumulate sign flips to preserve continuity across the whole sequence.
     flip_mask = (torch.cumsum(flip_mask.int(), dim=0) % 2).bool()
-    # flip the sign of the frames that need to be flipped
     result[1:][flip_mask] *= -1
     return result
 
@@ -320,7 +314,6 @@ def gaussian_kernel1d(sigma: float, radius: int) -> np.ndarray:
 def slice_seq_with_padding(whole_seq: np.ndarray, middle_idx: int, length: int) -> np.ndarray:
     whole_seq_padded = whole_seq.copy()
     if middle_idx - length // 2 < 0:
-        # need padding
         l_pad_len = length // 2 - middle_idx
         whole_seq_padded = np.concatenate([np.stack([whole_seq_padded[0]] * l_pad_len), whole_seq_padded], axis=0)
     else:
@@ -359,7 +352,6 @@ def wavg_quaternion_markley(Q: np.ndarray, weights: np.ndarray) -> np.ndarray:
     no. 4 (2007): 1193-1197.
     """
 
-    # Form the symmetric accumulator matrix
     A = np.zeros((4, 4))
     M = Q.shape[0]
     wSum = 0
@@ -373,7 +365,6 @@ def wavg_quaternion_markley(Q: np.ndarray, weights: np.ndarray) -> np.ndarray:
         A += w_i * (np.outer(q, q))  # rank 1 update
         wSum += w_i
 
-    # scale
     A /= wSum
 
     # Get the eigenvector corresponding to largest eigen value

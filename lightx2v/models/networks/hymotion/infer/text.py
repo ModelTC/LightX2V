@@ -11,6 +11,8 @@ from lightx2v.utils.registry_factory import ROPE_REGISTER
 
 class CLIPTextInfer:
     def __init__(self, config):
+        if config["hidden_act"] not in ("quick_gelu", "gelu"):
+            raise ValueError(f"Unsupported CLIP activation: {config['hidden_act']}")
         self.config = config
         self.attention = TorchSDPAWeight()
 

@@ -67,15 +67,11 @@ class SkeletonWeights(torch.nn.Module):
     Uses simple LBS without shape blending (fixed skeleton).
     """
 
-    def __init__(self, model_path=None):
-        torch.nn.Module.__init__(self)
+    def __init__(self, model_path):
+        super().__init__()
 
-        # Load model data from .bin files
-        if model_path is None:
-            raise ValueError("HY-Motion requires an external wooden skeleton directory; provide body_model_path through the model configuration")
         model = load_model_data(model_path)
 
-        # Register buffers like original SMPLMesh
         v_template = torch.tensor(model["v_template"], dtype=torch.float32)
         self.register_buffer("v_template", v_template)
 
@@ -91,6 +87,5 @@ class SkeletonWeights(torch.nn.Module):
         parents = torch.tensor(model["parents"], dtype=torch.long)
         self.register_buffer("parents", parents)
 
-        # Store non-buffer attributes
         self.num_joints = model["num_joints"]
         self.num_verts = model["num_verts"]

@@ -26,15 +26,9 @@ def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_s
         length = max(length, min(weights.train_frames, 20))
     repeat = len(seeds)
     if not weights.uncondition_mode:
-        if hidden_state_dict is None:
-            raise ValueError("Use HYMotionModel.generate to construct native text conditioning")
         vtxt_input = hidden_state_dict["text_vec_raw"]
         ctxt_input = hidden_state_dict["text_ctxt_raw"]
         ctxt_length = hidden_state_dict["text_ctxt_raw_length"]
-        if len(vtxt_input.shape) == 2 and len(ctxt_input.shape) == 2:
-            vtxt_input = vtxt_input[None].repeat(repeat, 1, 1)
-            ctxt_input = ctxt_input[None].repeat(repeat, 1, 1)
-            ctxt_length = ctxt_length.repeat(repeat)
     else:
         vtxt_input = weights.null_vtxt_feat.expand(repeat, 1, -1)
         ctxt_input = weights.null_ctxt_input.expand(repeat, 1, -1)

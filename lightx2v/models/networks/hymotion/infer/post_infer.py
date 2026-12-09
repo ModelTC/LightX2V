@@ -148,7 +148,6 @@ def simple_lbs(v_template, rot_mats, joints, parents, skin_weights, skin_indices
 
     transforms = torch.stack(transform_chain, dim=1)  # (B, J, 4, 4)
 
-    # Get posed joint positions
     posed_joints = transforms[..., :3, 3].clone()  # (B, J, 3)
 
     # Compute relative transforms (for skinning)
@@ -165,13 +164,11 @@ def simple_lbs(v_template, rot_mats, joints, parents, skin_weights, skin_indices
         bone_idx = skin_indices[:, k].long()  # (V,)
         vertex_transforms[:, :, k] = rel_transforms[:, bone_idx]  # (B, V, 4, 4)
 
-    # Weight the transforms
     skin_weights_expanded = skin_weights.unsqueeze(0).unsqueeze(-1).unsqueeze(-1)  # (1, V, 4, 1, 1)
     skin_weights_expanded = skin_weights_expanded.expand(batch_size, -1, -1, 4, 4)  # (B, V, 4, 4, 4)
 
     weighted_transforms = (vertex_transforms * skin_weights_expanded).sum(dim=2)  # (B, V, 4, 4)
 
-    # Apply to vertices
     v_homo = F.pad(v_template, [0, 1], value=1.0)  # (V, 4)
     vertices = torch.einsum("bvcd,vd->bvc", weighted_transforms[..., :3, :], v_homo)  # (B, V, 3)
 
@@ -217,20 +214,14 @@ def smooth_rotation(
     quats: np.ndarray,
     sigma: float = 1.0,
 ) -> np.ndarray:
+    """Smooth batched quaternion sequences shaped [B, F, J, 4]."""
     from .geometry import quaternion_fix_continuity
 
-    if quats.ndim == 4:
-        is_batch = True
-    else:
-        is_batch = False
-        quats = quats[None, ...]
     for b in range(quats.shape[0]):
         for j_idx in range(quats.shape[2]):
             cur_quats = quats[b, :, j_idx].copy()
             cur_quats_t = quaternion_fix_continuity(torch.from_numpy(cur_quats)).numpy()
             quats[b, :, j_idx] = smooth_quats(cur_quats_t, sigma=sigma)
-    if not is_batch:
-        quats = quats.squeeze(0)
     return quats
 
 
@@ -271,19 +262,13 @@ def decode_motion(weights, latent_denorm: Tensor) -> dict[str, Tensor]:
 
 
 def smooth_with_savgol(input: torch.Tensor, window_length: int = 9, polyorder: int = 5) -> torch.Tensor:
-    if len(input.shape) == 2:
-        is_batch = False
-        input = input.unsqueeze(0)
-    else:
-        is_batch = True
+    """Smooth batched translations shaped [B, F, 3]."""
     input_np = input.cpu().numpy()
     input_smooth_np = np.empty_like(input_np, dtype=np.float32)
     for b in range(input_np.shape[0]):
         for j in range(input_np.shape[2]):
             input_smooth_np[b, :, j] = savgol_filter(input_np[b, :, j], window_length, polyorder)
     input_smooth = torch.from_numpy(input_smooth_np).to(input)
-    if not is_batch:
-        input_smooth = input_smooth.squeeze(0)
     return input_smooth
 
 
