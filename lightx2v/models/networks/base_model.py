@@ -153,7 +153,6 @@ class BaseTransformerModel(ABC):
             "int8-torchao",
             "fp8-torchao",
             "nvfp4",
-            "nvfp4-dynamic-scale",
             "mxfp4",
             "mxfp6-mxfp8",
             "mxfp8",
@@ -336,6 +335,16 @@ class BaseTransformerModel(ABC):
             self.transformer_weights = self.transformer_weight_class(self.config)
         if self.post_weight_class is not None:
             self.post_weight = self.post_weight_class(self.config)
+
+        if self.config.get("nvfp4_dynamic_activation_scale", False):
+            from lightx2v.common.ops.mm.mm_weight import MMWeightWnvfp4Anvfp4dynamic, unwrap_tp_weight
+
+            for weights in (self.pre_weight, self.transformer_weights, getattr(self, "post_weight", None)):
+                if weights is not None:
+                    for _, leaf in weights.named_weight_leaves():
+                        linear = unwrap_tp_weight(leaf)
+                        if isinstance(linear, MMWeightWnvfp4Anvfp4dynamic):
+                            linear.dynamic_activation_scale = True
 
         if not self._should_init_empty_model():
             self._apply_weights()
@@ -716,7 +725,7 @@ class BaseTransformerModel(ABC):
                     weight_dict[k] = tensor.to(dtype).to(self.device)
 
         # Load calibration data for nvfp4
-        if self.config.get("dit_quant_scheme") == "nvfp4":
+        if self.config.get("dit_quant_scheme") == "nvfp4" and not self.config.get("nvfp4_dynamic_activation_scale", False):
             calib_path = os.path.join(safetensors_path, "calib.pt")
             if os.path.exists(calib_path):
                 logger.info(f"[CALIB] Loaded calibration data from: {calib_path}")

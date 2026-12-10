@@ -157,11 +157,7 @@ def quantize_model(
                 weights[key.replace(".weight", ".scale_weight")] = scales
             else:
                 weights[key + "_scale"] = scales
-            if linear_type == "nvfp4-dynamic-scale":
-                prefix = key.removesuffix(".weight")
-                weights[prefix + ".input_global_scale"] = torch.ones_like(weight_global_scale)
-                weights[prefix + ".alpha"] = weight_global_scale.reciprocal()
-            elif weight_global_scale:
+            if weight_global_scale:
                 weights[key + "_global_scale"] = weight_global_scale
             if convrot_groupsize is not None:
                 weights[key.removesuffix(".weight") + ".convrot_groupsize"] = convrot_groupsize
@@ -851,7 +847,7 @@ def main():
     parser.add_argument(
         "--linear_type",
         type=str,
-        choices=["int8", "int8-convrot", "fp8", "nvfp4", "nvfp4-dynamic-scale", "mxfp4", "mxfp6", "mxfp8"],
+        choices=["int8", "int8-convrot", "fp8", "nvfp4", "mxfp4", "mxfp6", "mxfp8"],
         help="Quant type for linear",
     )
     parser.add_argument(

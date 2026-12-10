@@ -46,9 +46,11 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/edenlive/run_5090.sh
 ```bash
 python tools/convert/converter.py --source "$MODEL_PATH/dit-5b/diffusion_pytorch_model.safetensors" \
   --output "$MODEL_PATH/quantized" --output_name dit-5b-nvfp4-dynamic \
-  --model_type wan_dit --quantized --linear_type nvfp4-dynamic-scale \
+  --model_type wan_dit --quantized --linear_type nvfp4 \
   --ignore-keys none --non_linear_dtype torch.bfloat16 --single_file --device cuda
 ```
+
+该配置复用标准 `nvfp4` Linear，通过 `nvfp4_dynamic_activation_scale: true` 按输入计算全局激活缩放因子。已有的 EdenLive 动态缩放权重可以直接使用。
 
 环形缓存的查询长度和 KV 长度可以不同。使用项目固定版本的 Sana SM120 后端时，在含 `sol_attn/` 的后端目录用 `patch -p1` 应用 `scripts/edenlive/sol_sm120_rectangular.patch`。此配置开启 SOL 严格模式，LightVAE 解码器需提供 `optimize_inference`。
 

@@ -46,9 +46,11 @@ Select `wan22_5b_ar_sol_nvfp4_lightvae_5090.json` from the realtime configs with
 ```bash
 python tools/convert/converter.py --source "$MODEL_PATH/dit-5b/diffusion_pytorch_model.safetensors" \
   --output "$MODEL_PATH/quantized" --output_name dit-5b-nvfp4-dynamic \
-  --model_type wan_dit --quantized --linear_type nvfp4-dynamic-scale \
+  --model_type wan_dit --quantized --linear_type nvfp4 \
   --ignore-keys none --non_linear_dtype torch.bfloat16 --single_file --device cuda
 ```
+
+The preset uses the standard `nvfp4` linear with `nvfp4_dynamic_activation_scale: true` to compute the global activation scale per input. Existing EdenLive dynamic checkpoints can be reused directly.
 
 The SM120 SOL kernel needs separate query and KV lengths for ring attention. For the pinned Sana backend, apply `scripts/edenlive/sol_sm120_rectangular.patch` with `patch -p1` at the sparse backend root containing `sol_attn/`. The preset selects strict SOL dispatch and requires a LightVAE decoder with `optimize_inference`.
 
