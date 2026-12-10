@@ -2,10 +2,10 @@
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 
-from lightx2v.common.ops.attn.utils.all2all import all2all_head2seq, all2all_seq2head_qkv
+from lightx2v.common.ops.attn.utils.all2all import all2all_seq2head_qkv
 from lightx2v.models.networks.minimax_h3.autoregressive_model import H3AutoregressiveModel
+from lightx2v.models.networks.minimax_h3.infer.autoregressive.transformer_infer import shard_attention_output
 from lightx2v.models.networks.minimax_h3.infer.module_io import MiniMaxH3VelocityOutput
 from lightx2v.models.networks.minimax_h3.infer.post_infer import MiniMaxH3PostInfer
 from lightx2v.models.networks.minimax_h3.infer.pre_infer import MiniMaxH3PreInfer
@@ -74,7 +74,6 @@ class MiniMaxH3CleanTransformerInfer(MiniMaxH3TransformerInfer):
             q, k, v = (value.unflatten(-1, (self.num_heads, self.head_dim)) for value in self.project_qkv(weights, hidden_states))
             group = self.seq_p_group
             size = dist.get_world_size(group)
-            padded_length = q.shape[0] * size
             shape = (length, q.shape[1] // size, q.shape[2])
             packed = exchange_qkv_fp8(
                 q,
@@ -91,14 +90,14 @@ class MiniMaxH3CleanTransformerInfer(MiniMaxH3TransformerInfer):
             q, k, v = self._prepare_qkv(weights, hidden_states, None)
             if self.seq_p_group is not None:
                 q, k, v = all2all_seq2head_qkv(q, k, v, self.seq_p_group)
-            padded_length = q.shape[0]
             qkv = (q[:length], k[:length], v[:length])
         # Commit normalized, unrotated K before applying the current history RoPE.
-        q, k, v = self.scheduler.cache.get_attention_qkv(qkv, self.block_idx, attention=weights.calculate, rope=weights.rope, query_freqs=pre.rotary_emb, key_freqs=pre.key_rotary_emb)
-        return q, k, v, padded_length
+        state = pre.sequence_parallel_state
+        query_freqs = state.rotary_emb if state is not None else pre.rotary_emb
+        return self.scheduler.cache.get_attention_qkv(qkv, self.block_idx, attention=weights.calculate, rope=weights.rope, query_freqs=query_freqs, key_freqs=pre.key_rotary_emb)
 
     def _attention(self, weights, hidden_states, pre):
-        q, k, v, padded_length = self._prepare_attention_qkv(weights, hidden_states, pre)
+        q, k, v = self._prepare_attention_qkv(weights, hidden_states, pre)
         length = pre.valid_sequence_length
         output = weights.calculate.apply(q=q, k=k, v=v, causal=False).reshape(length, q.shape[1], q.shape[2])
         if self.seq_p_group is not None:
@@ -106,8 +105,7 @@ class MiniMaxH3CleanTransformerInfer(MiniMaxH3TransformerInfer):
                 group = self.seq_p_group
                 output = exchange_output_fp8(output.contiguous(), group.group_name, dist.get_world_size(group))
             else:
-                output = F.pad(output, (0, 0, 0, 0, 0, padded_length - length))
-                output = all2all_head2seq(output, self.seq_p_group)
+                output = shard_attention_output(output, self.seq_p_group)
         return weights.to_out.apply(output.flatten(1).to(self.infer_dtype))
 
 

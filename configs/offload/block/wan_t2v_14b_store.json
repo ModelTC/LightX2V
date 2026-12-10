@@ -1,0 +1,21 @@
+{
+    "cpu_offload": true,
+    "offload_granularity": "block",
+    "cpu_weight_store": "wan21-14b",
+    "offload_resident_blocks": 4,
+    "t5_cpu_offload": true,
+    "vae_cpu_offload": true,
+    "use_tiling_vae": true,
+    "infer_steps": 4,
+    "self_attn_1_type": "torch_sdpa",
+    "cross_attn_1_type": "torch_sdpa",
+    "t5_rms_norm_type": "torch",
+    "enable_cfg": true,
+    "sample_guide_scale": 6,
+    "sample_shift": 8,
+    "request_defaults": {
+        "negative_prompt": "blurry, low quality",
+        "size": [480, 832],
+        "num_frames": 17
+    }
+}

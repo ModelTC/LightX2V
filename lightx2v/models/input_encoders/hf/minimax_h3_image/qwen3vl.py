@@ -17,7 +17,7 @@ class MiniMaxH3ImageTextEncoder(MiniMaxH3Qwen3VLTextEncoder):
             vision_config = dict(self._read_model_config(text_encoder_path)["vision_config"])
             logger.info("Building MiniMax-H3-Image Qwen3-VL vision tower from {}", text_encoder_path)
             self.vision_encoder = MiniMaxH3ImageQwen3VLVisionTower.from_pretrained(text_encoder_path, vision_config)
-            if not self.cpu_offload:
+            if not self.vision_cpu_offload:
                 self.vision_encoder.to(AI_DEVICE)
         return self.vision_encoder
 

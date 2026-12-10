@@ -111,3 +111,28 @@ Ref2AV accepts space-separated paths for multiple references of the same type. A
 The shared configuration covers the DiT, text backbone, and video VAE, with block offload enabled for each. Sharing requires Linux SysV shared memory and CUDA pinned memory. GPU activations and work buffers remain private to each process. The current shared path does not support TP, quantization, LoRA, compile, or lazy loading.
 
 The shared video VAE uses `vae_encoder_conv_mode="torch"`. Channels-last and FP8 Conv3D layouts are not represented in its shared manifest and cannot be used with this shared loading path.
+
+## Reusing weights across worker restarts
+
+For the original unquantized H3 on a single GPU, use `configs/minimax_h3/minimax_h3_block_store.json`. The default store name is `h3`. Prepare the AdaLN cache for this configuration and the selected variant as described above.
+
+Activate the LightX2V environment in the repository root. Run the following script in terminal A. It defaults to `fl2av`. For Ref2AV, set `model_variant=ref2av` at the top of the script.
+
+```bash
+bash scripts/minimax_h3/preload_h3.sh
+```
+
+[preload_h3.sh](../../preload_h3.sh) defaults to `/data/phd/hf_models/MiniMax-H3`. It selects `transformer` or `transformer_ref` for the variant, resolves the matching AdaLN path from the deployment config, and preloads Qwen text/vision and both VAEs. Workers bind directly to shared CPU tensors for the DiT, Qwen text and vision encoders, video and audio VAEs, and AdaLN tables. GPU offload reuses the same CPU sources. Preload converts the video VAE to its inference dtypes and convolution layout once. With `use_fused_qkv=true`, it places Q, K and V consecutively even across DiT shard files. Restart preload after changing the weights or these settings. The source checkpoints for one variant total about 134 GiB. Budget additional memory for AdaLN, preload temporaries and the worker.
+
+For custom paths, edit `model_path` and `config_json` at the top of the script. Start inference in terminal B with the same model path, variant and JSON. If preload has yet to start or finish, the worker retries the connection every second for up to 20 minutes, then raises a timeout error if the named store is still unavailable. For example, run text-to-audio-video inference with the `fl2av` variant.
+
+```bash
+python -m lightx2v.infer --model_cls minimax_h3 --model-variant fl2av --task t2av \
+  --model_path /data/phd/hf_models/MiniMax-H3 \
+  --config_json configs/minimax_h3/minimax_h3_block_store.json \
+  --prompt "A fox walks through a snowy forest." --save_result_path /tmp/h3.mp4
+```
+
+For an eight-GPU Ulysses job, add `"parallel": {"seq_p_size": 8, "seq_p_attn_type": "ulysses"}` to the store config and run the same inference arguments with `torchrun --standalone --nproc_per_node=8 -m lightx2v.infer`. Start one preload process on the host for all eight ranks. Keep `text_encoder_tensor_parallel` disabled. Leave `cpu_offload_block_contiguous` disabled for multi-rank inference.
+
+Repeat the inference command to reuse the weights. Press Ctrl-C in terminal A when finished or before switching variants with the same store name.
