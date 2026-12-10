@@ -439,9 +439,6 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
                 gpu_bytes += nbytes
         total_bytes = gpu_bytes + cpu_bytes
         if gpu_bytes and cpu_bytes:
-            logger.info(
-                f"[magi2] loaded {name}: {total_bytes / (1024**3):.2f} GiB "
-                f"(gpu={gpu_bytes / (1024**3):.2f} GiB, cpu={cpu_bytes / (1024**3):.2f} GiB)"
-            )
+            logger.info(f"[magi2] loaded {name}: {total_bytes / (1024**3):.2f} GiB (gpu={gpu_bytes / (1024**3):.2f} GiB, cpu={cpu_bytes / (1024**3):.2f} GiB)")
         else:
             logger.info(f"[magi2] loaded {name}: {total_bytes / (1024**3):.2f} GiB")

@@ -132,14 +132,9 @@ def load_config(deployment_config: dict) -> dict:
 
     ep_size = int(config.get("ep_size", seq_p_size))
     if ep_size < 1 or seq_p_size % ep_size != 0 or preview_arch.moe_num_heads % ep_size != 0:
-        raise ValueError(
-            f"MAGI-2 ep_size ({ep_size}) must divide seq_p_size ({seq_p_size}) and moe_num_heads ({preview_arch.moe_num_heads})"
-        )
+        raise ValueError(f"MAGI-2 ep_size ({ep_size}) must divide seq_p_size ({seq_p_size}) and moe_num_heads ({preview_arch.moe_num_heads})")
     if preview_arch.num_attention_heads % seq_p_size != 0 or preview_arch.num_query_groups % seq_p_size != 0:
-        raise ValueError(
-            f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({preview_arch.num_attention_heads}) "
-            f"and num_query_groups ({preview_arch.num_query_groups})"
-        )
+        raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({preview_arch.num_attention_heads}) and num_query_groups ({preview_arch.num_query_groups})")
     config["ep_size"] = ep_size
 
     if dist.is_initialized():

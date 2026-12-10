@@ -10,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.weak import WeakTensorKeyDictionary
 
+from .arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
 from .kernels import (
     magi2_ep_moe_overlapped_op,
     magi2_fa3_sink_attn_qkv_op,
@@ -21,7 +22,6 @@ from .kernels import (
     register_process_group,
     swiglu7_interleaved,
 )
-from .arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
 from .packing import Magi2SegmentLayout
 
 _LOCAL_ROWS_CACHE = WeakTensorKeyDictionary()

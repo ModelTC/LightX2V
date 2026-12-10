@@ -429,10 +429,7 @@ def load_dit_weights_from_dir(
                 loaded.add(name)
             del unit_state
             if is_rank0 and (unit_idx % 10 == 0 or unit_idx == total_units):
-                logger.info(
-                    f"[magi2] loaded {unit_idx}/{total_units} units ({unit_name}) "
-                    f"from {checkpoint_dir} in {time.perf_counter() - t_load_start:.1f}s"
-                )
+                logger.info(f"[magi2] loaded {unit_idx}/{total_units} units ({unit_name}) from {checkpoint_dir} in {time.perf_counter() - t_load_start:.1f}s")
 
     _assert_full_coverage(model, loaded)
     assert_magi2_fp32_params(model)

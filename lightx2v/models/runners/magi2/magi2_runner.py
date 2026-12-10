@@ -173,10 +173,7 @@ class Magi2Runner(BaseRunner):
                 if self.global_rank in ep_ranks:
                     self.ep_group = pg_ep
 
-        logger.info(
-            f"[magi2 rank={self.global_rank}] topology: world={self.world_size}, "
-            f"cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}"
-        )
+        logger.info(f"[magi2 rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
 
     def init_scheduler(self) -> None:
         self.scheduler = Magi2Scheduler(self.config)
