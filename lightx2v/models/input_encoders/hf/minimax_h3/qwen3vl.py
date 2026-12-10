@@ -1239,7 +1239,7 @@ class MiniMaxH3Qwen3VLTextEncoder:
         token_ids, token_tags = build_ref2av_presentation(self.tokenizer, prompt, references, image_counts, video_counts)
         return token_ids, token_tags, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw
 
-    def _encode_vision(self, input_ids, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw):
+    def _encode_vision(self, input_ids, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw, *, collect_garbage=True):
         if pixel_values is None and pixel_values_videos is None:
             return None, None, None
         vision_encoder = self.load_vision_encoder().to(AI_DEVICE)
@@ -1280,10 +1280,11 @@ class MiniMaxH3Qwen3VLTextEncoder:
                 else:
                     vision_encoder.to("cpu")
                 _empty_device_cache()
-                gc.collect()
+                if collect_garbage:
+                    gc.collect()
 
     @torch.inference_mode()
-    def infer(self, prompt, image_list=None, references=None):
+    def infer(self, prompt, image_list=None, references=None, *, collect_garbage=True):
         """Return unbatched ``[tokens, 5120]`` conditioning and text tags."""
         self._ensure_loaded()
         try:
@@ -1313,7 +1314,9 @@ class MiniMaxH3Qwen3VLTextEncoder:
                     image_grid_thw,
                     video_grid_thw,
                 )
-                vision_mask, vision_embeds, deepstack = self._encode_vision(input_ids, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw)
+                vision_mask, vision_embeds, deepstack = self._encode_vision(
+                    input_ids, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw, collect_garbage=collect_garbage
+                )
             if self.cpu_offload and not self.block_offload:
                 self.text_encoder.to_cuda()
             elif self.block_offload:
@@ -1349,7 +1352,8 @@ class MiniMaxH3Qwen3VLTextEncoder:
                 except Exception as error:
                     logger.warning(f"Best-effort MiniMax-H3 text-encoder offload failed: {error}")
                 _empty_device_cache()
-                gc.collect()
+                if collect_garbage:
+                    gc.collect()
 
 
 MiniMaxH3TextEncoder = MiniMaxH3Qwen3VLTextEncoder

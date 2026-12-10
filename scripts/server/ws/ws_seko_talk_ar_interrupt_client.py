@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import wave
+from datetime import datetime
 
 from lightx2v.server.ws.protocol import (
     AudioChunk,
@@ -49,8 +50,11 @@ def read_wav_pcm16_mono(path: str, target_sr: int = 16000) -> bytes:
 
 
 def _try_recv(ws, chunks, size, timeout=0.01):
+    start_ns = time.monotonic_ns()
     try:
         raw = ws.recv(timeout=timeout)
+        recv_ns = time.monotonic_ns()
+        received_at = datetime.now().isoformat(timespec="milliseconds")
     except TimeoutError:
         return ""
     except Exception as e:
@@ -78,7 +82,10 @@ def _try_recv(ws, chunks, size, timeout=0.01):
             return "stop_speaking"
     elif which == "video":
         chunks.append(msg.video)
-        print(f"video seq={msg.video.sequence} audio={len(msg.video.audio_data)} video={len(msg.video.video_data)}")
+        print(
+            f"video seq={msg.video.sequence} audio={len(msg.video.audio_data)} video={len(msg.video.video_data)} "
+            f"{received_at} wait_ms={(recv_ns - start_ns) / 1e6:.2f}"
+        )
         if msg.video.video_data and msg.video.audio_data:
             return "media"
     return ""

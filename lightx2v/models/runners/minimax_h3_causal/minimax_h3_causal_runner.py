@@ -183,12 +183,12 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             )
         return {"text_encoder_output": text, "motion_text_output": motion}
 
-    def _encode_reference_conditions(self):
+    def _encode_reference_conditions(self, **encoder_kwargs):
         encoder = self.text_encoders[0]
         text, latents = self._get_cached_conditioning()
         update_cache = text is None or latents is None
         if text is None:
-            text = encoder.infer(self.input_info.prompt, references=self.prepared_references)
+            text = encoder.infer(self.input_info.prompt, references=self.prepared_references, **encoder_kwargs)
         if latents is None:
             latents = self._encode_references(self.prepared_references)
         if self.reference_cache is not None and update_cache:
@@ -380,13 +380,13 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         if global_prompt.strip():
             self.input_info.prompt = global_prompt
         self.prepared_references = references
-        self.inputs["text_encoder_output"] = self._encode_reference_conditions()
+        self.inputs["text_encoder_output"] = self._encode_reference_conditions(collect_garbage=False)
         return True
 
     def _switch_live_image(self, image_path, chunk_index, *, command_id, global_prompt=""):
         if not image_path and global_prompt.strip():
             if global_prompt != self.input_info.prompt:
-                self.inputs["text_encoder_output"] = self.text_encoders[0].infer(global_prompt, references=self.prepared_references)
+                self.inputs["text_encoder_output"] = self.text_encoders[0].infer(global_prompt, references=self.prepared_references, collect_garbage=False)
                 self.input_info.prompt = global_prompt
         elif not self._update_live_image_condition(image_path, command_id, global_prompt):
             return False
