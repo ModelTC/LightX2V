@@ -210,3 +210,45 @@ step 5        : active  — 采集并导出 trace
 |------|------|
 | `lightx2v/utils/torch_trace_profiler.py` | 核心模块 |
 | `lightx2v/models/runners/qwen_image/qwen_image_runner.py` | Qwen Image 接入位置 |
+
+## 统计单次 CLI 请求的运算量
+
+运行 `python -m lightx2v.infer` 时通过环境变量开启。默认关闭，各个 profiling 日志级别均可使用。
+
+```bash
+export LIGHTX2V_PROFILE_OPS=1
+```
+
+请求成功后，每个 rank 输出一行，汇总当前设备、当前调用线程在编码、去噪和解码过程中可观测的逻辑运算量。
+
+```text
+[Pipeline] ops=40000000000000
+```
+
+计数从 Runner 初始化和启动预热结束后开始，只执行原有请求，不引入额外的设备同步。计算 Wan 吞吐时，用 ops 除以相同输入和配置下已有的稳态 `RUN pipeline cost`（秒）。CLI 的 `Total Cost` 包含启动耗时。
+
+## 按 tag 统计算子
+
+用 `profile_ops` 包住要测的同步 Python 代码。每个启用的范围结束时打印一张表，也可以通过 `stats.result` 读取结构化结果。
+
+```python
+from lightx2v.utils.profiler import profile_ops
+
+with profile_ops("wan21.t2v.pipeline") as stats:
+    pipe.generate(**inputs)
+```
+
+只测完整的第 2 个 DiT 步时，在去噪循环的现有计时范围内使用同一个接口：
+
+```python
+with profile_ops("wan21.dit.step2", enabled=(step_index == 1)):
+    self.model.scheduler.step_pre(step_index=step_index)
+    self.model.infer(self.inputs)
+    self.model.scheduler.step_post()
+```
+
+两个 tag 可以嵌套。外层包含内层工作，每次运算只计一次。关闭的范围直接执行，`result` 为 `None`。每个 tag 记录 UTC 起止时刻和设备完成耗时，边界会同步当前加速器，可能影响异步重叠。统计当前 Python 线程、当前设备的 eager 推理，跟踪 GEMM、Attention 的 QK/PV、卷积和专家矩阵乘。
+
+一次乘加计两个逻辑运算。表中每行按算子类别、两个乘法操作数的 dtype 和已知的累加 dtype 聚合，吞吐使用该行运算量除以整个 tag 的耗时。原生算子使用传入张量的 dtype，量化内核可以按内核契约记录内部乘法精度。未证实的精度显示 `unknown`。浮点、整数和未知类型各自汇总。
+
+`stats.result["gaps"]` 记录已识别但未计数的调用。逐元素运算、softmax 和数据搬运不计入 ops，但其耗时包含在 tag 内。编译图、图重放和其他工作线程中的运算可能不可见。

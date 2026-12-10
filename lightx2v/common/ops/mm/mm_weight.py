@@ -21,7 +21,7 @@ from lightx2v.common.ops.mm.fp8_f16_accum import (
 )
 from lightx2v.common.ops.mm.sgl_kernel import sgl_fp8_per_token_quant, sgl_fp8_scaled_mm, sgl_scaled_mm_meta
 from lightx2v.common.ops.utils import *
-from lightx2v.utils.core_op_stats import CoreOpStatistics
+from lightx2v.utils.core_op_stats import CoreOpStatistics, auxiliary_gemm
 from lightx2v.utils.envs import *
 from lightx2v.utils.ggml_tensor import GGMLTensor
 from lightx2v.utils.ggml_tensor import dequantize_tensor as gguf_dequantize_tensor
@@ -251,6 +251,7 @@ class MMWeightTemplate(CoreOpStatistics, metaclass=ABCMeta):
                 return self.bias
             return (self.bias + self.bias_diff).to(self.bias.dtype)
 
+    @auxiliary_gemm
     def apply_lora(self, input_tensor):
         with torch.autocast(device_type=input_tensor.device.type, enabled=False):
             h = torch.mm(input_tensor.to(self.lora_down.dtype), self.lora_down.t())

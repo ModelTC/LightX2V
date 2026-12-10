@@ -1,9 +1,10 @@
 #!/bin/bash
 
-lightx2v_path=/path/to/LightX2V
-model_path=/path/to/Wan2.1-T2V-1.3B
+lightx2v_path=/data/wangshankun/LightX2V
+model_path=/data/models/Wan-AI/Wan2.1-T2V-14B
 
 export CUDA_VISIBLE_DEVICES=0
+export LIGHTX2V_PROFILE_OPS=1
 source ${lightx2v_path}/scripts/base/base.sh
 
 python -m lightx2v.infer \

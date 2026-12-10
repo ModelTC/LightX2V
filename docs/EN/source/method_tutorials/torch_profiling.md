@@ -210,3 +210,45 @@ Use a different `--port` in each TensorBoard launch command, such as `16006` or 
 | --- | --- |
 | `lightx2v/utils/torch_trace_profiler.py` | Profiling implementation |
 | `lightx2v/models/runners/qwen_image/qwen_image_runner.py` | Qwen Image integration point |
+
+## Count operations in one CLI request
+
+Set the switch when running `python -m lightx2v.infer`. It defaults to off and works at any profiling debug level.
+
+```bash
+export LIGHTX2V_PROFILE_OPS=1
+```
+
+After a successful request, each rank logs the logical ops observed on its current device and calling thread across encoders, denoising and decoding.
+
+```text
+[Pipeline] ops=40000000000000
+```
+
+Counting starts after runner initialization and startup warmup. It adds no device synchronization or extra inference pass. For Wan throughput, divide the ops by an existing steady-state `RUN pipeline cost` in seconds with matching inputs and settings. CLI `Total Cost` includes startup.
+
+## Count operations in a tagged scope
+
+Wrap synchronous inference code in `profile_ops`. Each enabled scope logs one summary on exit and exposes the same data in `stats.result`.
+
+```python
+from lightx2v.utils.profiler import profile_ops
+
+with profile_ops("wan21.t2v.pipeline") as stats:
+    pipe.generate(**inputs)
+```
+
+For just the second denoising step, put the scope inside the existing step timer:
+
+```python
+with profile_ops("wan21.dit.step2", enabled=(step_index == 1)):
+    self.model.scheduler.step_pre(step_index=step_index)
+    self.model.infer(self.inputs)
+    self.model.scheduler.step_post()
+```
+
+Scopes can nest. The outer tag includes the inner work exactly once. A disabled scope runs the code directly and has `result=None`. Each tag reports UTC start and end timestamps and completion time. Boundaries synchronize the current accelerator, which can affect overlap. Counting covers eager GEMM, attention QK/PV, convolutions and expert matrix multiplies on the calling Python thread and current device.
+
+One multiply-add counts as two logical operations. Rows group work by operator family, both multiplicand dtypes and the known accumulator dtype. Each row's throughput uses the entire tag's elapsed time. Native operators report operand tensor dtypes. Quantized kernels can report their internal multiplication precision from their kernel contract. Unestablished precision is reported as `unknown`. Totals are separate for floating-point, integer and unknown arithmetic.
+
+`stats.result["gaps"]` lists calls the profiler identified but could not count. Elementwise operations, softmax and transfers contribute to elapsed time only. Compiled graphs, graph replays and work on other threads may be invisible.

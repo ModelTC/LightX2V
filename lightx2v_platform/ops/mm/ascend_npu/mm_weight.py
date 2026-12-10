@@ -2,6 +2,7 @@ from collections.abc import MutableMapping
 
 import torch
 
+from lightx2v.utils.core_op_stats import quantized_linear_stats
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.mm.template import MMWeightPerChannelQuantTemplate, MMWeightQuantTemplate
 from lightx2v_platform.registry_factory import PLATFORM_MM_WEIGHT_REGISTER
@@ -46,6 +47,7 @@ class MMWeightWint8channelAint8channeldynamicNpu(MMWeightPerChannelQuantTemplate
         input_tensor_quant, input_tensor_scale = torch_npu.npu_dynamic_quant(x)
         return input_tensor_quant, input_tensor_scale
 
+    @quantized_linear_stats
     def apply(self, input_tensor):
         dtype = input_tensor.dtype
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
@@ -97,6 +99,7 @@ class MMWeightWmxfp8Amxfp8dynamicNpu(MMWeightQuantTemplate):
         if self.bias_name is not None:
             del weight_dict[self.bias_name]
 
+    @quantized_linear_stats
     def apply(self, input_tensor):
         if input_tensor.dtype not in (torch.bfloat16, torch.float16):
             raise TypeError(f"mxfp8-npu expects BF16/FP16 activations, got {input_tensor.dtype}")

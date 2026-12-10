@@ -1,5 +1,6 @@
 import torch
 
+from lightx2v.utils.core_op_stats import quantized_linear_stats
 from lightx2v_platform.ops.mm.template import MMWeightPerChannelQuantTemplate
 from lightx2v_platform.registry_factory import PLATFORM_MM_WEIGHT_REGISTER
 
@@ -12,6 +13,7 @@ class MMWeightWint8channelAint8channeldynamicMetax(MMWeightPerChannelQuantTempla
 
     checkpoint_dtype = torch.int8
 
+    @quantized_linear_stats
     def apply(self, input_tensor):
         return metax_int8_linear(input_tensor, self.weight, self.weight_scale, self.bias)
 

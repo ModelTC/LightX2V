@@ -1,5 +1,6 @@
 import torch
 
+from lightx2v.utils.core_op_stats import quantized_linear_stats
 from lightx2v_platform.ops.mm.template import MMWeightPerChannelQuantTemplate
 from lightx2v_platform.registry_factory import PLATFORM_MM_WEIGHT_REGISTER
 
@@ -32,6 +33,7 @@ class MMWeightWint8channelAint8channeldynamicMlu(MMWeightPerChannelQuantTemplate
         input_tensor_quant, input_tensor_scale = tmo.scaled_quantize(x)
         return input_tensor_quant, input_tensor_scale
 
+    @quantized_linear_stats
     def apply(self, input_tensor):
         dtype = input_tensor.dtype
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
