@@ -44,8 +44,13 @@ def supports_mlu_complex_rope(query, key, frequencies):
     )
 
 
+def mlu_interleaved_rope(query, key, sin, cos):
+    """Rotate a pair of activation tensors using precomputed real tables."""
+    return _ComplexRotary.apply(query, key, sin, cos)
+
+
 def mlu_complex_rope(query, key, frequencies):
     parts = torch.view_as_real(frequencies.resolve_conj())
     cos = parts[..., 0].repeat_interleave(2, dim=-1)
     sin = parts[..., 1].repeat_interleave(2, dim=-1)
-    return _ComplexRotary.apply(query, key, sin, cos)
+    return mlu_interleaved_rope(query, key, sin, cos)

@@ -9,11 +9,13 @@ SUPPORTED = {
         "qwen_image": {"complex_rope", "adaptive_layer_norm"},
         "longcat_image": {"adaptive_layer_norm"},
         "z_image": {"rms_norm"},
+        "wan_t2v": {"rotary_qk", "flash_attention"},
     },
     "metax": {
         "qwen_image": {"joint_rope", "qk_rms_norm", "shared_qkv_input", "modulated_layer_norm"},
         "longcat_image": {"joint_rope", "shared_qkv_input", "modulated_layer_norm", "text_rms_norm_fp32_grad"},
         "z_image": {"qk_rope"},
+        "wan_t2v": {"video_qk_rope"},
     },
 }
 
@@ -32,6 +34,12 @@ def resolve_features(config, backend, model):
     option = f"fusion.{backend}"
     if backend in fusion:
         requested = fusion[backend]
+    elif backend == "metax" and model == "wan_t2v":
+        option = "fused_video_qk_rope"
+        enabled = ops.get(option, False)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"runtime.ops.{option} must be a boolean.")
+        requested = ["video_qk_rope"] if enabled else []
     elif backend == "mlu":
         option = "mlu_fusions"
         requested = ops.get(option, [])

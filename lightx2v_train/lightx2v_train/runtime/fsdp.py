@@ -58,10 +58,7 @@ def build_block_shard_plan(root, blocks, fsdp_config):
     keep = validate_block_indices(reshard.get("keep_unsharded_blocks", []), len(blocks), "keep_unsharded_blocks")
     if keep:
         logger.info("[train] fsdp2 keep_unsharded_blocks={}", sorted(keep))
-    plan = [
-        {"module": block, "reshard_after_forward": False if index in keep else reshard["block_reshard"]}
-        for index, block in enumerate(blocks)
-    ]
+    plan = [{"module": block, "reshard_after_forward": False if index in keep else reshard["block_reshard"]} for index, block in enumerate(blocks)]
     plan.append({"module": root, "reshard_after_forward": reshard["root_reshard"]})
     return plan
 
