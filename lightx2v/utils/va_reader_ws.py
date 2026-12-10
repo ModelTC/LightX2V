@@ -340,8 +340,8 @@ class MinimaxH3CausalWSReader(SekoARWSReader):
         if samples <= 0:
             raise ValueError(f"samples must be positive, got {samples}")
         if samples != self.all_seg_sample_count:
-            if self.rank == self.target_rank:
-                logger.debug(f"MinimaxH3CausalWSReader reset audio samples {self.all_seg_sample_count} -> {samples}")
+            # if self.rank == self.target_rank:
+            #    logger.debug(f"MinimaxH3CausalWSReader reset audio samples {self.all_seg_sample_count} -> {samples}")
             self.origin_audio_tensor = torch.zeros(samples * 2, dtype=torch.uint8, device="cuda")
             self.all_seg_sample_count = samples
 

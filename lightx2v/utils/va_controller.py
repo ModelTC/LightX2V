@@ -94,7 +94,7 @@ class VAController:
             self._queue_target = max(0, self.est_switch_action_end_idx)
             self.min_stay_queue_num = max(1, 2 * self.est_infer_end_idx + 1, self._queue_target)
             self._max_queue_threshold = self.min_stay_queue_num + self._queue_target
-            self._queue_residuals = deque(maxlen=5)
+            self._queue_residuals = deque(maxlen=3)
             self.switch_image_max_wait_secs = config.get("switch_image_max_wait_secs", 0.0)
             if not math.isfinite(self.switch_image_max_wait_secs) or self.switch_image_max_wait_secs < 0:
                 raise ValueError("switch_image_max_wait_secs must be finite and nonnegative")
@@ -385,7 +385,7 @@ class VAController:
     def observe_queue_residual(self, origin_size):
         """根据输出入队前剩余的切片数，调整下一轮推理的启动阈值。
 
-        换图蓄水期间跳过采样。最近 5 次余量的极差不超过 2 个切片，且中位数偏离目标超过 1 个切片时，
+        换图蓄水期间跳过采样。最近 3 次余量的极差不超过 2 个切片，且中位数偏离目标超过 1 个切片时，
         余量偏少就上调阈值以提前推理，偏多就下调。每次最多调 1 个切片，调整后保留滑动窗口。
         """
         if not self.enable_dynamic_watermark or origin_size is None or self._image_wait_started is not None:
