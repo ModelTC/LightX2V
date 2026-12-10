@@ -119,6 +119,8 @@ class MiniMaxH3Runner(DefaultRunner):
 
     def close(self):
         super().close()
+        for encoder in getattr(self, "text_encoders", None) or ():
+            encoder.unload_text_encoder()
         if self.config.get("cpu_weight_store"):
             self.model = self.text_encoders = self.video_vae = self.audio_vae = None
 

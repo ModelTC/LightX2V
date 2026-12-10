@@ -154,6 +154,8 @@ class WanDreamZeroRunner(WanStreamingVAERunnerMixin, WanRunner):
             tokenizer_path=tokenizer_path,
             shard_fn=None,
             cpu_offload=t5_offload,
+            resident_blocks=self.config.get("text_encoder_resident_blocks", 0),
+            release_resident_after_infer=self.config.get("text_encoder_release_block_offload_buffers", False),
             rms_norm_type=self.config.get("t5_rms_norm_type", "sgl-kernel"),
             t5_quantized=False,
             t5_quantized_ckpt=None,

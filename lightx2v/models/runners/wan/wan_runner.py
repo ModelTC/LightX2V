@@ -87,6 +87,10 @@ class WanRunner(DisaggMixin, DefaultRunner):
         self.tiny_vae_name = "taew2_1.pth"
 
     def close(self):
+        if self.config.get("text_encoder_resident_blocks", 0):
+            for encoder in getattr(self, "text_encoders", None) or ():
+                if isinstance(encoder, T5EncoderModel):
+                    encoder.release_resident_blocks()
         super().close()
         if self.config.get("cpu_weight_store"):
             self.model = self.text_encoders = self.vae_encoder = self.vae_decoder = None
@@ -375,6 +379,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
             tokenizer_path=tokenizer_path,
             shard_fn=None,
             cpu_offload=t5_offload,
+            resident_blocks=self.config.get("text_encoder_resident_blocks", 0),
+            release_resident_after_infer=self.config.get("text_encoder_release_block_offload_buffers", False),
             rms_norm_type=self.config.get("t5_rms_norm_type", "sgl-kernel"),
             t5_quantized=t5_quantized,
             t5_quantized_ckpt=t5_quantized_ckpt,
