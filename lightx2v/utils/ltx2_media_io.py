@@ -3,6 +3,7 @@ import math
 from collections.abc import Generator, Iterator, Mapping
 from fractions import Fraction
 from io import BytesIO
+from itertools import chain
 from pathlib import Path
 
 import av
@@ -14,6 +15,7 @@ from torch._prims_common import DeviceLikeType
 from tqdm import tqdm
 
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS
 
 DEFAULT_IMAGE_CRF = 33
 
@@ -224,13 +226,17 @@ def _resample_audio(container: av.container.Container, audio_stream: av.audio.Au
         container.mux(packet)
 
 
+def add_x264_stream(container, fps, width, height, options):
+    return container.add_stream("libx264", rate=int(fps), width=width, height=height, pix_fmt="yuv420p", options=dict(options or {}))
+
+
 def encode_video(
     video: torch.Tensor | Iterator[torch.Tensor],
     fps: int,
     audio: Audio | None,
     output_path: str,
     video_chunks_number: int,
-    video_codec_options: Mapping[str, str] | None = None,
+    video_codec_options: Mapping[str, str] | None = DEFAULT_X264_OPTIONS,
     *,
     show_progress: bool = True,
 ) -> None:
@@ -243,21 +249,12 @@ def encode_video(
 
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     with av.open(output_path, mode="w") as container:
-        stream = container.add_stream("libx264", rate=int(fps))
-        stream.width = width
-        stream.height = height
-        stream.pix_fmt = "yuv420p"
-        if video_codec_options:
-            stream.options = dict(video_codec_options)
+        stream = add_x264_stream(container, fps, width, height, video_codec_options)
 
         if audio is not None:
             audio_stream = _prepare_audio_stream(container, audio.sampling_rate)
 
-        def all_tiles(first_chunk: torch.Tensor, tiles_generator: Generator[tuple[torch.Tensor, int], None, None]) -> Generator[tuple[torch.Tensor, int], None, None]:
-            yield first_chunk
-            yield from tiles_generator
-
-        for video_chunk in tqdm(all_tiles(first_chunk, video), total=video_chunks_number, disable=not show_progress):
+        for video_chunk in tqdm(chain((first_chunk,), video), total=video_chunks_number, disable=not show_progress):
             video_chunk_cpu = video_chunk.to("cpu").numpy()
             for frame_array in video_chunk_cpu:
                 frame = av.VideoFrame.from_ndarray(frame_array, format="rgb24")

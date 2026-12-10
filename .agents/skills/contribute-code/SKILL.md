@@ -13,7 +13,7 @@ English | [简体中文](SKILL_ZH.md)
 
 ## Before Delivery
 
-Delete all temporary test files you wrote for intermediate verification during the task.
+You may write and run temporary tests under `tests/` and its subdirectories during development. However, before delivery, you must delete the temporary test files you added to the repository solely for intermediate verification. Use `git status --short` to confirm that none of those files are staged or untracked.
 
 Before delivering the changes, run `pre-commit run --all-files` from the repository root. If the tools are missing, install them with `pip install ruff pre-commit`.
 

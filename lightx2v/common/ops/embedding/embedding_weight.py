@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from lightx2v.common.offload.shared_weight_map import consume_weight
+from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
 from lightx2v.utils.envs import *
 from lightx2v.utils.registry_factory import EMBEDDING_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -77,7 +77,9 @@ class EmbeddingWeightTemplate(metaclass=ABCMeta):
             self.weight = self.weight.to(AI_DEVICE, non_blocking=non_blocking)
 
     def to_cpu(self, non_blocking=False):
-        if hasattr(self, "pin_weight"):
+        if is_store_tensor(getattr(self, "pin_weight", None)):
+            self.weight = self.pin_weight
+        elif hasattr(self, "pin_weight"):
             self.weight = self.pin_weight.copy_(self.weight, non_blocking=non_blocking).cpu()
         else:
             self.weight = self.weight.to("cpu", non_blocking=non_blocking)

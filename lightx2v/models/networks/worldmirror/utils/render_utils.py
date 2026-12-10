@@ -12,6 +12,8 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+from lightx2v.utils.video_io import x264_ffmpeg_args
+
 from ..models.models.rasterization import GaussianSplatRenderer
 
 
@@ -359,7 +361,7 @@ def render_interpolated_video(
         if loop_reverse and video.shape[0] > 1:
             video = np.concatenate([video, video[::-1][1:-1]], axis=0)
         clip = mpy.ImageSequenceClip(list(video), fps=30)
-        clip.write_videofile(str(path), logger=None)
+        clip.write_videofile(str(path), ffmpeg_params=x264_ffmpeg_args(), logger=None)
 
     out_path = Path(out_path)
     out_path.mkdir(parents=True, exist_ok=True)

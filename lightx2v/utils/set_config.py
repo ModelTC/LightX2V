@@ -26,6 +26,10 @@ def build_startup_config(config_data, *, configure_runtime=True):
         raise FileNotFoundError(f"Model path not found: {deployment_config['model_path']}")
     load_config = get_model_config_loader(deployment_config["model_cls"])
     config = load_config(deployment_config)
+    if config.get("cpu_weight_store") is not None:
+        from lightx2v.common.offload.cpu_weight_store import validate_cpu_weight_store
+
+        validate_cpu_weight_store(config)
     if configure_runtime:
         from lightx2v.utils.parallel import configure_nccl_graph
 

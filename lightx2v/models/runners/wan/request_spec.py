@@ -179,6 +179,7 @@ SPECS = {
         {
             "animate": dict(
                 COMMON | PROMPT,
+                video_path=Argument(input_info_default="", help="Original driving video path for audio muxing."),
                 face_video_path=Argument(input_info_default="", help="Face input path."),
                 pose_video_path=Argument(input_info_default="", help="Pose driving video path."),
                 ref_image_paths=Argument(input_info_default=[], type=list[str], help="Reference image paths."),

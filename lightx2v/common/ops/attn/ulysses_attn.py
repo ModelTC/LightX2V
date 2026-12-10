@@ -172,6 +172,7 @@ class UlyssesAttnWeight(AttnWeightTemplate):
             rank,
             world_size,
             aux_first,
+            allow_strided=getattr(attention_module, "supports_strided_qkv", False),
         )
         attn = UlyssesAttnWeight._run_attention(attention_module, attn_q, attn_k, attn_v, attention_kwargs, valid_seq_len, global_len, aux_len, aux_first)
         output, local_aux_attn = split_main_aux_output(attn, global_len, aux_len, aux_first)
@@ -282,6 +283,7 @@ class UlyssesAttnWeight(AttnWeightTemplate):
                 world_size,
                 aux_first,
                 head_index=record.head_index,
+                allow_strided=getattr(attention_module, "supports_strided_qkv", False),
             )
             group_attn = UlyssesAttnWeight._run_attention(attention_module, attn_q, attn_k, attn_v, attention_kwargs, valid_seq_len, global_len, aux_len, aux_first)
             expected_width = group_size * hidden_dims
@@ -342,13 +344,14 @@ class UlyssesAttnWeight(AttnWeightTemplate):
 
     @staticmethod
     def _run_attention(attention_module, q, k, v, attention_kwargs, valid_seq_len, global_len, aux_len, aux_first):
-        if valid_seq_len is not None:
+        padding = global_len - valid_seq_len if valid_seq_len is not None else 0
+        if padding:
             kv_aux_len = k.shape[0] - global_len
             q = UlyssesAttnWeight._drop_padding(q, global_len, valid_seq_len, aux_len, aux_first)
             k, v = (UlyssesAttnWeight._drop_padding(t, global_len, valid_seq_len, kv_aux_len, aux_first) for t in (k, v))
         kwargs = UlyssesAttnWeight._dense_attention_kwargs(attention_kwargs, q, k)
         output = attention_module.apply(q=q, k=k, v=v, **kwargs).reshape(q.shape[0], -1)
-        if valid_seq_len is not None:
+        if padding:
             output = UlyssesAttnWeight._restore_padding(output, global_len, valid_seq_len, aux_len, aux_first)
         return output
 

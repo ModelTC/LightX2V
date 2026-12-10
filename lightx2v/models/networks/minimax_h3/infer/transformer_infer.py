@@ -5,6 +5,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from loguru import logger
 
+from lightx2v.common.ops.indexed_modulation import indexed_affine
 from lightx2v.common.ops.mm.lora_consumer import ProjectionParts, base_projection, gated_residual_consumer, project_parts, swiglu_consumer
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.minimax_h3.adaln_cache import load_persistent_adaln_cache
@@ -60,6 +61,7 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
                 raise ValueError(f"Unknown seq_p_quant_scheme={self.seq_p_quant_scheme!r}; expected None, 'fp8', or 'fp4'.")
             self.seq_p_tensor_fusion = parallel.get("seq_p_tensor_fusion", False)
             self.seq_p_head_parallel = parallel.get("seq_p_head_parallel", False)
+            self.seq_p_head_parallel_group_size = parallel.get("seq_p_head_parallel_group_size", 1)
         else:
             self.seq_p_group = None
         self.infer_func = self.infer_without_offload
@@ -139,15 +141,10 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
                 **attention_kwargs,
             )
         else:
-            aux_length = sp_state.aux_length
-            parallel_kwargs = {} if sp_state.valid_seq_len is None else {"valid_seq_len": sp_state.valid_seq_len}
-            out, aux_out = weights.calculate_parallel.apply(
-                q=q[aux_length:].contiguous(),
-                k=k[aux_length:].contiguous(),
-                v=v[aux_length:].contiguous(),
-                aux_q=q[:aux_length].contiguous() if aux_length else None,
-                aux_k=k[:aux_length].contiguous() if aux_length else None,
-                aux_v=v[:aux_length].contiguous() if aux_length else None,
+            out, _ = weights.calculate_parallel.apply(
+                q=q.contiguous(),
+                k=k.contiguous(),
+                v=v.contiguous(),
                 attention_module=weights.calculate,
                 seq_p_group=self.seq_p_group,
                 prepost_backend=self.seq_p_prepost_backend,
@@ -155,12 +152,10 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
                 quant_scheme=self.seq_p_quant_scheme,
                 tensor_fusion=self.seq_p_tensor_fusion,
                 head_parallel=self.seq_p_head_parallel,
-                aux_first=True,
+                head_parallel_group_size=self.seq_p_head_parallel_group_size,
+                valid_seq_len=sp_state.valid_seq_len,
                 attention_kwargs=attention_kwargs,
-                **parallel_kwargs,
             )
-            if aux_out is not None:
-                out = torch.cat((aux_out, out), dim=0)
         out = out.to(self.infer_dtype)
         return project_parts(weights.to_out, out, base_out) if self.use_lora_consumer else weights.to_out.apply(out)
 
@@ -178,9 +173,7 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
 
     @staticmethod
     def _modulated_norm(norm, hidden_states, shift, scale, indices):
-        normed = norm.apply(hidden_states)
-        normed = normed * (1.0 + scale.index_select(0, indices))
-        return normed + shift.index_select(0, indices)
+        return indexed_affine(norm.apply(hidden_states), scale, shift, indices, modulate=True)
 
     def infer_block(self, weights, hidden_states, pre_infer_out, modulation=None, base_projections=None):
         # Keep the Python cache lookup outside the compiled block.
@@ -189,16 +182,13 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation.chunk(6, dim=-1)
         indices = pre_infer_out.adaln_indices
 
-        residual = hidden_states
         normed = self._modulated_norm(weights.norm1, hidden_states, shift_msa, scale_msa, indices)
         attention = self._attention(weights.attn, normed, pre_infer_out, base_projections[0]) if self.use_lora_consumer else self._attention(weights.attn, normed, pre_infer_out)
-        hidden_states = gated_residual_consumer(attention, residual, gate_msa, indices) if self.use_lora_consumer else residual + gate_msa.index_select(0, indices) * attention
+        hidden_states = gated_residual_consumer(attention, hidden_states, gate_msa, indices)
 
-        residual = hidden_states
         normed = self._modulated_norm(weights.norm2, hidden_states, shift_mlp, scale_mlp, indices)
         feed_forward = self._ff(weights.ff, normed, *base_projections[1:]) if self.use_lora_consumer else self._ff(weights.ff, normed)
-        hidden_states = gated_residual_consumer(feed_forward, residual, gate_mlp, indices) if self.use_lora_consumer else residual + gate_mlp.index_select(0, indices) * feed_forward
-        return hidden_states
+        return gated_residual_consumer(feed_forward, hidden_states, gate_mlp, indices)
 
     def _compute_adaln_table(self, weights, pre_infer_out):
         # ADALN CACHE SYNC: This projection is reproduced by the offline builder.

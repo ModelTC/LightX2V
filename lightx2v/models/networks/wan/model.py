@@ -30,7 +30,9 @@ from lightx2v.models.networks.wan.infer.transformer_infer import (
     WanTransformerInfer,
 )
 from lightx2v.models.networks.wan.shared_block_weights import (
+    WAN_SENSITIVE_LAYERS,
     WanFp8VllmSharedBlockAdapter,
+    wan_dit_store_layout,
 )
 from lightx2v.models.networks.wan.weights.pre_weights import WanPreWeights
 from lightx2v.models.networks.wan.weights.transformer_weights import (
@@ -61,16 +63,7 @@ class WanModel(BaseTransformerModel):
         super().__init__(model_path, config, device, model_type, lora_path, lora_strength)
         if self.lazy_load:
             self.remove_keys.extend(["blocks."])
-        self.sensitive_layer = {
-            "norm",
-            "embedding",
-            "modulation",
-            "time",
-            "img_emb.proj.0",
-            "img_emb.proj.4",
-            "before_proj",  # vace
-            "after_proj",  # vace
-        }
+        self.sensitive_layer = set(WAN_SENSITIVE_LAYERS)
         self._init_infer_class()
         self._init_weights()
         try:
@@ -142,6 +135,27 @@ class WanModel(BaseTransformerModel):
             make_projection_group((cross_attn.cross_attn_k_img, cross_attn.cross_attn_v_img), offload_buffers=offload_buffers) if hasattr(cross_attn, "cross_attn_k_img") else None
         )
         ffn.ffn_gelu = make_gelu_linear(ffn.ffn_2, enabled=fuse_gelu, offload_buffers=offload_buffers)
+
+    def _attach_store_ckpt(self, path):
+        from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+        from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
+
+        layout, entry_dtype = wan_dit_store_layout(self.config)
+        checkpoint = attach_checkpoint(self.config["cpu_weight_store"], path, entry_dtype, register_cuda=True, layout=layout.name if layout else "native")
+        self._record_checkpoint_metadata(checkpoint.tensors)
+        return PinnedWeightViewMap(shared=checkpoint.tensors, owner=checkpoint)
+
+    def _load_ckpt(self, unified_dtype, sensitive_layer):
+        if not self.config.get("cpu_weight_store"):
+            return super()._load_ckpt(unified_dtype, sensitive_layer)
+        path = self.config.get("dit_original_ckpt") or self.config.get("transformer_model_path") or self.model_path
+        return self._attach_store_ckpt(path)
+
+    def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
+        if not self.config.get("cpu_weight_store"):
+            return super()._load_quant_ckpt(unified_dtype, sensitive_layer)
+        path = self.config.get("dit_quantized_ckpt") or self.model_path
+        return self._attach_store_ckpt(path)
 
     def _load_shared_cpu_weights(self, unified_dtype, sensitive_layer):
         """Load rank-private non-block tensors plus NUMA-shared DiT blocks."""

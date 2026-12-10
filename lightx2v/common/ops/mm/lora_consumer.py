@@ -4,7 +4,9 @@ from copy import copy
 from typing import NamedTuple
 
 import torch
-import torch.nn.functional as F
+
+from lightx2v.common.ops.indexed_modulation import indexed_affine
+from lightx2v.common.ops.silu_mul import silu_mul
 
 
 class ProjectionParts(NamedTuple):
@@ -32,15 +34,18 @@ def project_parts(module, hidden, base_module):
 def swiglu_consumer(parts):
     if parts.delta is None:
         value, gate = parts.base.chunk(2, dim=-1)
-        return value * F.silu(gate)
+        return silu_mul(gate, value)
     from .lora_consumer_kernels import swiglu
 
     return swiglu(parts.base, parts.delta)
 
 
-def gated_residual_consumer(parts, residual, gate, indices):
-    if parts.delta is None:
-        return residual + gate.index_select(0, indices) * parts.base
-    from .lora_consumer_kernels import gated_residual
+def gated_residual_consumer(projection, residual, gate, indices):
+    if isinstance(projection, ProjectionParts):
+        if projection.delta is not None:
+            from .lora_consumer_kernels import gated_residual
 
-    return gated_residual(parts.base, parts.delta, residual, gate, indices)
+            return gated_residual(projection.base, projection.delta, residual, gate, indices)
+        projection = projection.base
+
+    return indexed_affine(projection, gate, residual, indices, modulate=False)

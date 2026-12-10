@@ -1,5 +1,4 @@
 <div align="center" style="font-family: charter;">
-  <h1>⚡️ LightX2V:<br> Light Video Generation Inference Framework</h1>
 
 <img alt="logo" src="assets/img_lightx2v.png" width=75%></img>
 
@@ -7,6 +6,8 @@
 [![Doc](https://img.shields.io/badge/docs-English-99cc2)](https://lightx2v-en.readthedocs.io/en/latest)
 [![Doc](https://img.shields.io/badge/文档-中文-99cc2)](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest)
 [![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white)](https://hub.docker.com/r/lightx2v/lightx2v/tags)
+[![LightX2V Studio](https://img.shields.io/badge/LightX2V-Studio-8A2BE2)](https://x2v.light-ai.top/)
+[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-lightx2v-FFD21E?logo=huggingface)](https://huggingface.co/lightx2v)
 
 **\[ English | [中文](README_zh.md) \]**
 
@@ -14,7 +15,7 @@
 
 --------------------------------------------------------------------------------
 
-**LightX2V** is an advanced lightweight image/video generation inference framework engineered to deliver efficient, high-performance image/video synthesis solutions. This unified platform integrates multiple state-of-the-art image/video generation techniques, supporting diverse generation tasks including text-to-video (T2V), image-to-video (I2V), text-to-image (T2I), image-editing (I2I). **X2V represents the transformation of different input modalities (X, such as text or images) into vision output (Vision)**.
+**LightX2V** is a lightweight, high-performance inference framework for image, video, and multimodal models. It supports image and video generation, editing, restoration, and super-resolution, with support extending to audio-video generation, world models, robotics, and 3D tasks. Through few-step inference, quantization, caching, offloading, and parallel execution, it enables faster inference and more memory-efficient deployment across diverse hardware platforms. **X2V** stands for **X-to-Vision**: transforming diverse inputs, such as text and images, into visual content.
 
 [Quick Start](#-quick-start) · [Models](#-supported-model-ecosystem) · [Documentation & Deployment](#-documentation--deployment)
 
@@ -43,9 +44,11 @@ pre-commit run --all-files
 
 We thank the following community developers for their contributions to LightX2V:
 
-[zhtshr](https://github.com/zhtshr) · [triple-Mu](https://github.com/triple-Mu) · [vivienfanghuagood](https://github.com/vivienfanghuagood) · [yeahdongcn](https://github.com/yeahdongcn) · [kikidouloveme79](https://github.com/kikidouloveme79) · [ziyanxzy](https://github.com/ziyanxzy) · [Tyr0727](https://github.com/Tyr0727) · [hufangjian2017](https://github.com/hufangjian2017) · [Fatemanx](https://github.com/Fatemanx) · [qiuxin2012](https://github.com/qiuxin2012) · [ZhengXinwei-F](https://github.com/ZhengXinwei-F)
+[zhtshr](https://github.com/zhtshr) · [triple-Mu](https://github.com/triple-Mu) · [vivienfanghuagood](https://github.com/vivienfanghuagood) · [yeahdongcn](https://github.com/yeahdongcn) · [kikidouloveme79](https://github.com/kikidouloveme79) · [ziyanxzy](https://github.com/ziyanxzy) · [Tyr0727](https://github.com/Tyr0727) · [hufangjian2017](https://github.com/hufangjian2017) · [Fatemanx](https://github.com/Fatemanx) · [qiuxin2012](https://github.com/qiuxin2012) · [ZhengXinwei-F](https://github.com/ZhengXinwei-F) · [Lubenwei-nb123](https://github.com/Lubenwei-nb123)
 
 ## :fire: Latest News
+
+- **December 10, 2026:** 🚀 LightX2V now supports [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0). The model animates a reference image with speech generated in a reference voice or with an existing audio track. [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) and [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) weights are available. See the [SenseNova-Realita guide](scripts/minimax_h3_causal/README.md).
 
 - **November 11, 2026:** 🚀 We now support [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) for text-to-image generation and reference-image generation/editing with one or multiple reference images. We support TP/SP parallelism and CPU offload. See the [usage guide](scripts/minimax_h3_image/README.md) for CLI and serving examples.
 
@@ -61,10 +64,10 @@ We thank the following community developers for their contributions to LightX2V:
 
 - **August 27, 2026:** 🚀 We released the [MiniMax-H3 Turbo 8-step 768p distilled LoRA](https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/main/minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors) for generating 768p video with synchronized audio in 8 inference steps using MiniMax-H3. See the [MiniMax-H3 guide](scripts/minimax_h3/README.md).
 
-- **August 11, 2026:** 🚀 We released the [MiniMax-H3 Turbo 4-step 768p distilled LoRA](https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/main/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors) and added support for generating 768p video with synchronized audio in 4 inference steps without CFG. See the [MiniMax-H3 guide](scripts/minimax_h3/README.md).
-
 <details>
 <summary>Earlier updates</summary>
+
+- **August 11, 2026:** 🚀 We released the [MiniMax-H3 Turbo 4-step 768p distilled LoRA](https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/main/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors) and added support for generating 768p video with synchronized audio in 4 inference steps without CFG. See the [MiniMax-H3 guide](scripts/minimax_h3/README.md).
 
 - **August 7, 2026:** 🚀 We added support for synchronized video and audio generation with [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) and released a [Prompt Rewriter LoRA](https://huggingface.co/lightx2v/MiniMax-H3-Prompt-Rewriter-LoRA) that expands short prompts into structured descriptions of visuals, soundscapes, and music. See the [MiniMax-H3 guide](scripts/minimax_h3/README.md).
 
@@ -210,7 +213,8 @@ LightX2V supports image, video, and world models and provides quantized weights,
 
 | Models / Variants and Weights | Guides / Scripts |
 | --- | --- |
-| [MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) (causal RefA2V requires a separate checkpoint) | [Guide](scripts/minimax_h3/README.md) · [Causal](scripts/minimax_h3_causal) |
+| [MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) | [Guide](scripts/minimax_h3/README.md) |
+| [SenseNova-Realita-V1.0](https://huggingface.co/sensenova/SenseNova-Realita-V1.0) (RefA2AV and RefA2V) | [Inference and weights](scripts/minimax_h3_causal/README.md) |
 | TaoMate-H3 (autoregressive T2AV) | [Run script](scripts/taomate_h3/run_t2av_3step.sh) |
 | StreamRender-H3 (autoregressive RefV2V) | [Run script](scripts/streamrender_h3/run_refv2v_2step.sh) |
 | [LTX-2](https://huggingface.co/Lightricks/LTX-2) / [LTX-2.3](https://huggingface.co/Lightricks/LTX-2.3) / [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (distilled) | [Guide](scripts/ltx2/README.md) |

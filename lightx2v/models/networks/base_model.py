@@ -25,6 +25,7 @@ from lightx2v.common.offload.shared_weight_coordinator import coordinate_rank_lo
 from lightx2v.common.offload.shared_weight_map import validate_shared_operator_views
 from lightx2v.utils.envs import *
 from lightx2v.utils.ggml_tensor import load_gguf_sd_ckpt
+from lightx2v.utils.quantized_checkpoint import keep_fp32_weight_scale, load_nvfp4_calibration, quantized_checkpoint_dtype
 from lightx2v.utils.utils import *
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -335,6 +336,16 @@ class BaseTransformerModel(ABC):
         if self.post_weight_class is not None:
             self.post_weight = self.post_weight_class(self.config)
 
+        if self.config.get("nvfp4_dynamic_activation_scale", False):
+            from lightx2v.common.ops.mm.mm_weight import MMWeightWnvfp4Anvfp4dynamic, unwrap_tp_weight
+
+            for weights in (self.pre_weight, self.transformer_weights, getattr(self, "post_weight", None)):
+                if weights is not None:
+                    for _, leaf in weights.named_weight_leaves():
+                        linear = unwrap_tp_weight(leaf)
+                        if isinstance(linear, MMWeightWnvfp4Anvfp4dynamic):
+                            linear.dynamic_activation_scale = True
+
         if not self._should_init_empty_model():
             self._apply_weights()
 
@@ -470,7 +481,7 @@ class BaseTransformerModel(ABC):
             self._checkpoint_metadata.clear()
         device_module = getattr(torch, AI_DEVICE, None)
         if device_module is not None and hasattr(device_module, "empty_cache"):
-            device_module.empty_cache()
+            torch_device_module.empty_cache()
         gc.collect()
 
     def _load_lora_file(self, file_path, dtype=None):
@@ -639,6 +650,9 @@ class BaseTransformerModel(ABC):
             self.device = _saved_device
         return weight_dict
 
+    def _keep_fp32_weight_scale(self, key):
+        return keep_fp32_weight_scale(key, self.config.get("dit_quant_scheme"))
+
     def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
         """Load quantized checkpoint weights.
 
@@ -693,6 +707,8 @@ class BaseTransformerModel(ABC):
             safetensors_files = [safetensors_path]
             safetensors_path = os.path.dirname(safetensors_path)
 
+        infer_dtype = GET_DTYPE()
+        sensitive_dtype = infer_dtype if unified_dtype else GET_SENSITIVE_DTYPE()
         weight_dict = {}
         for safetensor_path in safetensors_files:
             adapter_model_path = self.config.get("adapter_model_path")
@@ -704,24 +720,16 @@ class BaseTransformerModel(ABC):
                 for k in f.keys():
                     if any(remove_key in k for remove_key in remove_keys):
                         continue
-                    if self.config.get("dit_quant_scheme") in ("int8-metal", "fp8-musa") and k.endswith("weight_scale"):
-                        weight_dict[k] = f.get_tensor(k).to(device=self.device, dtype=torch.float32)
-                    elif f.get_tensor(k).dtype in [torch.float16, torch.bfloat16, torch.float]:
-                        if unified_dtype or all(s not in k for s in sensitive_layer):
-                            weight_dict[k] = f.get_tensor(k).to(GET_DTYPE()).to(self.device)
-                        else:
-                            weight_dict[k] = f.get_tensor(k).to(GET_SENSITIVE_DTYPE()).to(self.device)
-                    else:
-                        weight_dict[k] = f.get_tensor(k).to(self.device)
+                    tensor = f.get_tensor(k)
+                    dtype = quantized_checkpoint_dtype(k, tensor.dtype, infer_dtype, sensitive_dtype, sensitive_layer, keep_fp32_scale=self._keep_fp32_weight_scale(k))
+                    weight_dict[k] = tensor.to(dtype).to(self.device)
 
         # Load calibration data for nvfp4
-        if self.config.get("dit_quant_scheme", "Default") == "nvfp4":
+        if self.config.get("dit_quant_scheme") == "nvfp4" and not self.config.get("nvfp4_dynamic_activation_scale", False):
             calib_path = os.path.join(safetensors_path, "calib.pt")
             if os.path.exists(calib_path):
                 logger.info(f"[CALIB] Loaded calibration data from: {calib_path}")
-                calib_data = torch.load(calib_path, map_location="cpu")
-                for k, v in calib_data["absmax"].items():
-                    weight_dict[k.replace(".weight", ".input_absmax")] = v.to(self.device)
+                weight_dict.update({k: v.to(self.device) for k, v in load_nvfp4_calibration(calib_path).items()})
 
         if _tp_dev:
             self.device = _saved_device
@@ -754,7 +762,7 @@ class BaseTransformerModel(ABC):
         """
         logger.info("Loading distributed weights")
         global_src_rank = 0
-        target_device = "cpu" if self.cpu_offload else "cuda"
+        target_device = "cpu" if self.cpu_offload else AI_DEVICE
 
         if is_weight_loader:
             meta_dict = {}
@@ -775,6 +783,8 @@ class BaseTransformerModel(ABC):
 
         if target_device == "cuda":
             dist.barrier(device_ids=[torch.cuda.current_device()])
+        elif target_device != "cpu":
+            dist.barrier()
 
         for key in sorted(synced_meta_dict.keys()):
             if is_weight_loader:
@@ -782,25 +792,25 @@ class BaseTransformerModel(ABC):
 
             if target_device == "cpu":
                 if is_weight_loader:
-                    gpu_tensor = distributed_weight_dict[key].cuda()
+                    gpu_tensor = distributed_weight_dict[key].to(AI_DEVICE)
                     dist.broadcast(gpu_tensor, src=global_src_rank)
                     distributed_weight_dict[key].copy_(gpu_tensor.cpu(), non_blocking=True)
                     del gpu_tensor
-                    torch.cuda.empty_cache()
+                    torch_device_module.empty_cache()
                 else:
-                    gpu_tensor = torch.empty_like(distributed_weight_dict[key], device="cuda")
+                    gpu_tensor = torch.empty_like(distributed_weight_dict[key], device=AI_DEVICE)
                     dist.broadcast(gpu_tensor, src=global_src_rank)
                     distributed_weight_dict[key].copy_(gpu_tensor.cpu(), non_blocking=True)
                     del gpu_tensor
-                    torch.cuda.empty_cache()
+                    torch_device_module.empty_cache()
 
                 if distributed_weight_dict[key].is_pinned():
                     distributed_weight_dict[key].copy_(distributed_weight_dict[key], non_blocking=True)
             else:
                 dist.broadcast(distributed_weight_dict[key], src=global_src_rank)
 
-        if target_device == "cuda":
-            torch.cuda.synchronize()
+        if target_device != "cpu":
+            torch_device_module.synchronize()
         else:
             for tensor in distributed_weight_dict.values():
                 if tensor.is_pinned():

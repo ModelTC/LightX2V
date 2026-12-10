@@ -1,5 +1,4 @@
 from contextlib import ExitStack
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -16,11 +15,9 @@ from lightx2v.models.runners.minimax_h3.minimax_h3_runner import MiniMaxH3Runner
 from lightx2v.models.runners.minimax_h3_causal.motion import prepare_motions
 from lightx2v.models.runners.minimax_h3_causal.reference_cache import MiniMaxH3ReferenceCache
 from lightx2v.models.schedulers.minimax_h3_causal.clean_scheduler import MiniMaxH3CleanScheduler
-from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3StreamingVideoDecoder
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.vae_graph import MiniMaxH3VideoDecoderGraph
-from lightx2v.models.video_encoders.hf.minimax_h3_causal.video_writer import MiniMaxH3StreamingVideoWriter
-from lightx2v.utils.profiler import ProfilingContext4DebugL2, no_sync_profiling
+from lightx2v.utils.profiler import no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
 from lightx2v.utils.utils import is_main_process
@@ -59,7 +56,6 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
 
         self.reference_cache = MiniMaxH3ReferenceCache() if config.get("reference_condition_cache", False) else None
         self.driving_audio = None
-        self.video_writer = None
         self.audio_decode_graph = None
         self.video_decode_graph = None
         super().__init__(config)
@@ -182,22 +178,6 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         # This runner owns joint AV output, including generated audio.
         return None
 
-    def init_video_writer(self):
-        output_path = super().get_stream_output_path(self.input_info)
-        if not output_path or not self.config.get("video_streaming_encode", False) or self.input_info.return_result_tensor:
-            return
-        if Path(output_path).suffix.lower() != ".mp4":
-            raise ValueError("MiniMax-H3 AV output uses H.264/AAC; save_result_path must end in .mp4")
-        if is_main_process():
-            self.video_writer = MiniMaxH3StreamingVideoWriter(
-                output_path,
-                self.request_num_frames,
-                int(self.config.get("fps", 24)),
-                audio_sampling_rate=self.audio_vae.sampling_rate,
-                pinned_memory=self.config.get("vae_rgb_pinned_memory", False),
-                video_codec_options=self.config.get("video_codec_options"),
-            )
-
     def init_run(self):
         text_blocks = [self.inputs["text_encoder_output"], self.inputs["motion_text_output"]]
         self.scheduler.prepare(
@@ -212,13 +192,14 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             segment_starts=[0],
         )
         logger.info(f"{self.config['task']}: {self.request_num_frames} frames, {self.scheduler.plan.num_chunks} DiT chunks, first motion encoded; later motions encode at chunk boundaries")
-        self.init_video_writer()
+        if self.config.get("video_streaming_encode", False):
+            self.init_video_writer(super().get_stream_output_path(self.input_info))
 
     def prefill_clean_condition(self, entry_key, text):
         self.scheduler.prepare_condition(entry_key)
         self.model.infer({"text_encoder_output": text})
 
-    def _run_dit_chunk(self, index, media_inputs, audio_decoder):
+    def _denoise_chunk(self, index, media_inputs):
         scheduler = self.scheduler
         audio_latents = None if self.generate_audio else self.driving_audio.encode(scheduler.plan.chunk_slices(index)[1])
         scheduler.prepare_chunk(index, audio_latents=audio_latents)
@@ -226,14 +207,6 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             scheduler.step_pre(step)
             self.model.infer(media_inputs)
             scheduler.step_post()
-        # Submit audio before the clean forward so decoding can overlap it.
-        if audio_decoder is not None and self.audio_decode_graph is not None:
-            audio_decoder.submit(scheduler.audio_latents)
-        # The final chunk has no successor that could read its clean KV.
-        if index + 1 < scheduler.plan.num_chunks:
-            scheduler.prepare_chunk(index, clean=True)
-            self.model.infer(media_inputs)
-        scheduler.cache.finish_chunk(index)
 
     def run_segment(self, segment_idx=0):
         with no_sync_profiling(self.video_decode_graph is not None), ExitStack() as decoders:
@@ -276,17 +249,25 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
 
                 for index in range(scheduler.plan.num_chunks):
                     self.check_stop()
-                    if index == 0:
-                        self.prefill_clean_condition(prompt_key(0), self.inputs["motion_text_output"])
-                    elif index in self.motion_by_chunk:
-                        text = self.text_encoders[0].infer(self.motion_by_chunk[index])
-                        scheduler.append_motion(index, text["text_token_tags"])
-                        self.prefill_clean_condition(prompt_key(scheduler.plan.segment_index(index)), text)
-                    self._run_dit_chunk(index, media_inputs, audio_decoder)
+                    motion_text = self.inputs["motion_text_output"] if index == 0 else None
+                    if index > 0 and index in self.motion_by_chunk:
+                        motion_text = self.text_encoders[0].infer(self.motion_by_chunk[index])
+                        scheduler.append_motion(index, motion_text["text_token_tags"])
+                    scheduler.cache.retain_history_for(index)
+                    if motion_text is not None:
+                        self.prefill_clean_condition(prompt_key(scheduler.plan.segment_index(index)), motion_text)
+                    self._denoise_chunk(index, media_inputs)
+                    # Denoised latents are final. Both VAEs can run while DiT commits clean KV.
+                    if audio_decoder is not None and self.audio_decode_graph is not None:
+                        audio_decoder.submit(scheduler.audio_latents)
                     num_latent_frames = int(scheduler.plan.chunk_specs[index, 1] - scheduler.plan.chunk_specs[index, 0])
                     latents = unpatchify_video_tokens(scheduler.video_latents, num_latent_frames, scheduler.latent_height, scheduler.latent_width)
                     for frames in video_decoder.push(latents):
                         emit_video(frames)
+                    if index + 1 < scheduler.plan.num_chunks:
+                        scheduler.prepare_chunk(index, clean=True)
+                        self.model.infer(media_inputs)
+                    emit_video(video_decoder.flush())
                     if audio_decoder is not None:
                         ready_audio = audio_decoder.push(scheduler.audio_latents) if self.audio_decode_graph is None else audio_decoder.flush()
                         audio_outputs.extend(audio.cpu() for _, audio in ready_audio)
@@ -294,9 +275,6 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                         logger.info(f"{self.config['task']} chunk {index + 1}/{scheduler.plan.num_chunks}")
                     if self.progress_callback:
                         self.progress_callback(100 * (index + 1) / scheduler.plan.num_chunks, 100)
-                # Emit the pending 17 frames before the final 5, retaining CPU-ready
-                # batch boundaries for the stream callback.
-                emit_video(video_decoder.flush())
                 emit_video(video_decoder.finish(), final=True)
                 if main_rank:
                     if audio_decoder is not None:
@@ -316,18 +294,6 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             dist.barrier()
         return video, audio_rows
 
-    def process_images_after_vae_decoder(self):
-        if not is_main_process():
-            return {"video": None, "audio": None}
-        if self.video_writer is None:
-            return super().process_images_after_vae_decoder()
-        audio = Audio(waveform=self.gen_audio[0].float().cpu(), sampling_rate=self.audio_vae.sampling_rate)
-        # Only residual encoding remains here; earlier chunks overlapped DiT.
-        with ProfilingContext4DebugL2("Finish Audio-Video Output"):
-            self.video_writer.finish(audio=audio)
-        logger.info("Video saved to {}", self.video_writer.output_path)
-        return {"video": None, "audio": None}
-
     def run_request(self, input_info):
         try:
             return super().run_request(input_info)
@@ -336,14 +302,6 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             # fail before entering that scope.
             if self.input_info is not None:
                 self.end_run()
-
-    def end_run(self):
-        try:
-            if self.video_writer is not None:
-                self.video_writer.close()
-        finally:
-            self.video_writer = None
-            super().end_run()
 
     def close(self):
         if self.audio_decode_graph is not None:

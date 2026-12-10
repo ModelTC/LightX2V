@@ -86,6 +86,15 @@ class WanRunner(DisaggMixin, DefaultRunner):
         self.vae_name = config.get("vae_name", "Wan2.1_VAE.pth")
         self.tiny_vae_name = "taew2_1.pth"
 
+    def close(self):
+        if self.config.get("text_encoder_resident_blocks", 0):
+            for encoder in getattr(self, "text_encoders", None) or ():
+                if isinstance(encoder, T5EncoderModel):
+                    encoder.release_resident_blocks()
+        super().close()
+        if self.config.get("cpu_weight_store"):
+            self.model = self.text_encoders = self.vae_encoder = self.vae_decoder = None
+
     def check_num_frames_override(self, request_data):
         attention_type = self.config.get("self_attn_1_type")
         if attention_type in self.FIXED_FRAME_ATTENTION_TYPES and request_data.get("num_frames") is not None:
@@ -333,7 +342,13 @@ class WanRunner(DisaggMixin, DefaultRunner):
 
         return image_encoder
 
+    def _t5_rank0_only(self):
+        return self.config.get("t5_rank0_only", False) and dist.is_initialized() and dist.get_world_size() > 1
+
     def load_text_encoder(self):
+        if self._t5_rank0_only() and dist.get_rank() != 0:
+            # Only global rank 0 holds T5; contexts are broadcast in run_text_encoder_batch.
+            return [None]
         # offload config
         t5_offload = self.config.get("t5_cpu_offload", self.config.get("cpu_offload", False))
         if t5_offload:
@@ -364,6 +379,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
             tokenizer_path=tokenizer_path,
             shard_fn=None,
             cpu_offload=t5_offload,
+            resident_blocks=self.config.get("text_encoder_resident_blocks", 0),
+            release_resident_after_infer=self.config.get("text_encoder_release_block_offload_buffers", False),
             rms_norm_type=self.config.get("t5_rms_norm_type", "sgl-kernel"),
             t5_quantized=t5_quantized,
             t5_quantized_ckpt=t5_quantized_ckpt,
@@ -371,6 +388,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
             load_from_rank0=False,
             lazy_load=self.config.get("t5_lazy_load", False),
             dummy_model=self.config.get("dummy_model", False),
+            cpu_weight_store=self.config.get("cpu_weight_store"),
         )
 
         text_encoders = [text_encoder]
@@ -421,8 +439,9 @@ class WanRunner(DisaggMixin, DefaultRunner):
         eden_video = self.config["task"] == "v2v" and "edenlive" in self.config.get("model_cls", "")
         if not eden_video and self.config["task"] not in ["i2v", "flf2v", "animate", "vace", "s2v", "rs2v"]:
             return None
-        else:
-            return self.vae_cls(**vae_config)
+        if self.config.get("cpu_weight_store"):
+            vae_config["cpu_weight_store"] = self.config["cpu_weight_store"]
+        return self.vae_cls(**vae_config)
 
     def load_vae_decoder(self):
         # offload config
@@ -448,6 +467,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
         if self.config.get("use_tae", False):
             vae_decoder = self.load_tiny_vae_decoder()
         else:
+            if self.config.get("cpu_weight_store"):
+                vae_config["cpu_weight_store"] = self.config["cpu_weight_store"]
             vae_decoder = self.vae_cls(**vae_config)
         return self._configure_vae_compile(vae_decoder, components=("decoder",))
 
@@ -679,6 +700,30 @@ class WanRunner(DisaggMixin, DefaultRunner):
         embeddings = self.text_encoders[0].infer(prompts)
         return torch.stack([torch.cat([value, value.new_zeros(self.config["text_len"] - value.size(0), value.size(1))]) for value in embeddings])
 
+    def _encode_text_contexts_on_rank0(self, prompts, negative_prompts):
+        enable_cfg = self.config.get("enable_cfg", False)
+        names = ["context", "context_null"] if enable_cfg else ["context"]
+        if dist.get_rank() == 0:
+            tensors = [self._encode_text_contexts(prompts)]
+            if enable_cfg:
+                tensors.append(self._encode_text_contexts(negative_prompts))
+            meta = [[(t.shape, t.dtype) for t in tensors]]
+        else:
+            tensors, meta = None, [None]
+        dist.broadcast_object_list(meta, src=0)
+        if tensors is None:
+            tensors = [torch.empty(shape, dtype=dtype, device=AI_DEVICE) for shape, dtype in meta[0]]
+        for tensor in tensors:
+            dist.broadcast(tensor, src=0)
+        output = dict(zip(names, tensors))
+        if not enable_cfg:
+            output["context_null"] = None
+        elif self.config.get("cfg_parallel", False):
+            # Keep the same per-rank keys as the regular CFG-parallel path.
+            cfg_p_rank = dist.get_rank(self.config["device_mesh"].get_group(mesh_dim="cfg_p"))
+            output.pop("context_null" if cfg_p_rank == 0 else "context")
+        return output
+
     def run_text_encoder_batch(self, prompts, negative_prompts=None):
         """Encode a caller-selected prompt batch with the usual Wan padding."""
         if self.config.get("lazy_load", False) or self.config.get("unload_modules", False):
@@ -688,7 +733,9 @@ class WanRunner(DisaggMixin, DefaultRunner):
             for prompt in prompts:
                 monitor_cli.lightx2v_input_prompt_len.observe(len(prompt))
 
-        if self.config.get("enable_cfg", False) and self.config.get("cfg_parallel", False):
+        if self._t5_rank0_only():
+            text_encoder_output = self._encode_text_contexts_on_rank0(prompts, negative_prompts)
+        elif self.config.get("enable_cfg", False) and self.config.get("cfg_parallel", False):
             cfg_p_group = self.config["device_mesh"].get_group(mesh_dim="cfg_p")
             cfg_p_rank = dist.get_rank(cfg_p_group)
             if cfg_p_rank == 0:
@@ -899,8 +946,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
         # Calculate initial latent dimensions
         ori_latent_h, ori_latent_w = image_latent_size((h, w), (target_height, target_width), self.config["vae_stride"], self.config["patch_size"])
 
-        # Adjust latent dimensions for optimal 2D grid splitting when using distributed processing
-        if dist.is_initialized() and dist.get_world_size() > 1:
+        # Only the parallel VAE needs spatial dimensions divisible by its grid.
+        if self.get_vae_parallel() and dist.is_initialized() and dist.get_world_size() > 1:
             latent_h, latent_w, world_size_h, world_size_w = self._adjust_latent_for_grid_splitting(ori_latent_h, ori_latent_w, dist.get_world_size())
             logger.info(f"ori latent: {ori_latent_h}x{ori_latent_w}, adjust_latent: {latent_h}x{latent_w}, grid: {world_size_h}x{world_size_w}")
         else:
