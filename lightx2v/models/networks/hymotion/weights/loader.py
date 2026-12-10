@@ -35,9 +35,6 @@ def load_hymotion(config, device):
         raise FileNotFoundError("Missing HY-Motion inference inputs: " + ", ".join(missing_assets) + ". Place them under MODEL_PATH/assets or set HYMOTION_ASSETS_PATH/motion_assets_path.")
     state = torch.load(checkpoint_root / "latest.ckpt", map_location="cpu", weights_only=False)["model_state_dict"]
     weights = HYMotionWeights(spec["network_module"], spec["network_module_args"], (state["mean"], state["std"]), body_model, args)
-    # Source-specific conditioning is not exposed by text-to-motion inference.
-    for name in ("special_game_vtxt_feat", "special_game_ctxt_feat"):
-        state.pop(name)
     missing, unexpected = weights.load_state_dict(state, strict=False)
     # Native checkpoint saves mean/std and all inference parameters. Reject any
     # mismatch instead of silently continuing with random initial weights.

@@ -46,10 +46,16 @@ class HYMotionModel(BaseTransformerModel):
     # Native sampling batches conditional and null-text inputs in one call.
     _infer_cond_uncond = infer
 
-    def generate(self, prompt, seed, num_frames, steps=None, cfg_scale=None):
+    def generate(self, prompt, seeds, num_frames, steps=None, cfg_scale=None, use_special_game_feat=False, hidden_state_dict=None):
         if not isinstance(num_frames, int) or not 0 < num_frames < 5000:
             raise ValueError("HY-Motion requires an integer frame count in [1,4999]")
-        vtxt, ctxt, length = self.pre_infer.infer(self.text_weights, [prompt])
+        if isinstance(seeds, int):
+            seeds = [seeds]
+        texts = [prompt] * len(seeds) if isinstance(prompt, str) else prompt
+        if len(texts) != len(seeds) or not seeds:
+            raise ValueError("Provide one prompt per seed, or one prompt shared by a nonempty seed list")
+        if hidden_state_dict is None:
+            vtxt, ctxt, length = self.pre_infer.infer(self.text_weights, texts)
+            hidden_state_dict = {"text_vec_raw": vtxt, "text_ctxt_raw": ctxt, "text_ctxt_raw_length": length}
         steps = self.weights.validation_steps if steps is None else steps
-        hidden = {"text_vec_raw": vtxt, "text_ctxt_raw": ctxt, "text_ctxt_raw_length": length}
-        return generate_motion(self.weights, prompt, [seed], num_frames, steps, cfg_scale, hidden, self.infer, self.post_infer)
+        return generate_motion(self.weights, prompt, seeds, num_frames, steps, cfg_scale, hidden_state_dict, self.infer, self.post_infer, use_special_game_feat)

@@ -289,6 +289,21 @@ def rotation_matrix_to_angle_axis(rotation_matrix):
     return aa
 
 
+def angle_axis_to_rotation_matrix(theta: Tensor) -> Tensor:
+    """Preserve the released FBX exporter's quaternion normalization order."""
+    flat = theta.reshape(-1, 3)
+    angle = (flat + 1e-8).norm(p=2, dim=1, keepdim=True)
+    normalized = flat / angle
+    half = angle * 0.5
+    quat = torch.cat((half.cos(), half.sin() * normalized), dim=1)
+    quat = quat / quat.norm(p=2, dim=1, keepdim=True)
+    w, x, y, z = quat.unbind(-1)
+    w2, x2, y2, z2 = w.pow(2), x.pow(2), y.pow(2), z.pow(2)
+    wx, wy, wz, xy, xz, yz = w * x, w * y, w * z, x * y, x * z, y * z
+    matrix = torch.stack((w2 + x2 - y2 - z2, 2 * xy - 2 * wz, 2 * wy + 2 * xz, 2 * wz + 2 * xy, w2 - x2 + y2 - z2, 2 * yz - 2 * wx, 2 * xz - 2 * wy, 2 * wx + 2 * yz, w2 - x2 - y2 + z2), dim=1)
+    return matrix.reshape(*theta.shape[:-1], 3, 3)
+
+
 def quaternion_fix_continuity(q: Tensor) -> Tensor:
     """Force quaternion continuity across the time dimension by selecting the representation (q or -q) with minimal
     distance (or, equivalently, maximal dot product) between two consecutive frames."""

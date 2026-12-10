@@ -18,7 +18,7 @@ def length_to_mask(lengths: Tensor, max_len: int) -> Tensor:
 
 
 @torch.no_grad()
-def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_state_dict, infer_fn, post_infer):
+def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_state_dict, infer_fn, post_infer, use_special_game_feat=False):
     device = weights.null_vtxt_feat.device
     length = num_frames
     if length > weights.train_frames or length < min(weights.train_frames, 20):
@@ -34,6 +34,20 @@ def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_s
         ctxt_input = weights.null_ctxt_input.expand(repeat, 1, -1)
         ctxt_length = torch.tensor([1]).expand(repeat)
     ctxt_mask_temporal = length_to_mask(ctxt_length, ctxt_input.shape[1])
+    if use_special_game_feat and weights.enable_special_game_feat and not weights.uncondition_mode:
+        vtxt_input = vtxt_input + weights.special_game_vtxt_feat.to(vtxt_input).expand(repeat, 1, -1)
+        ctxt_input = ctxt_input.clone()
+        lengths = ctxt_mask_temporal.sum(dim=1).long()
+        in_place = lengths < ctxt_input.shape[1]
+        indices = torch.nonzero(in_place, as_tuple=False).squeeze(1)
+        ctxt_input[indices, lengths[indices]] = weights.special_game_ctxt_feat.to(ctxt_input).reshape(-1)
+        full = ~in_place
+        if full.any():
+            suffix = torch.zeros_like(ctxt_input[:, :1])
+            suffix[full] = weights.special_game_ctxt_feat.to(ctxt_input).expand(int(full.sum()), 1, -1)
+            ctxt_input = torch.cat((ctxt_input, suffix), dim=1)
+        # The native pipeline rebuilds the mask from the original lengths after injection.
+        ctxt_mask_temporal = length_to_mask(ctxt_length, ctxt_input.shape[1])
     x_length = torch.LongTensor([length] * repeat).to(device)
     x_mask_temporal = length_to_mask(x_length, weights.train_frames)
     text_guidance_scale = cfg_scale if cfg_scale is not None else weights.text_guidance_scale
