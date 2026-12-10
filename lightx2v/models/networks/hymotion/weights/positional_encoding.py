@@ -1,0 +1,30 @@
+# Modified for LightX2V inference from Tencent HY-Motion-1.0; see LICENSE.txt.
+
+import torch
+from torch import Tensor, nn
+
+
+class RotaryEmbedding(nn.Module):
+    def __init__(self, num_feats: int, max_seq_len: Tensor | int, temperature: int = 10000, use_real: bool = False, theta_rescale_factor: float = 1.0, interpolation_factor: float = 1.0) -> None:
+        super().__init__()
+        assert num_feats % 2 == 0, "num_feats (head_dim) must be even for RoPE."
+        self.num_feats = num_feats
+        self.max_seq_len = max_seq_len
+        self.temperature = temperature
+        self.use_real = use_real
+        self.theta_rescale_factor = theta_rescale_factor
+        self.interpolation_factor = interpolation_factor
+        if isinstance(max_seq_len, int):
+            max_seq_len = torch.arange(max_seq_len).float()
+        if theta_rescale_factor != 1.0:
+            temperature *= theta_rescale_factor ** (self.num_feats / (self.num_feats - 2))
+        dim_t = torch.arange(0, self.num_feats, 2, dtype=torch.float32)
+        freqs = 1.0 / temperature ** (2 * torch.div(dim_t, 2, rounding_mode="trunc") / self.num_feats)
+        freqs = torch.outer(max_seq_len.float() * interpolation_factor, freqs)
+        if use_real:
+            freqs_cos = freqs.cos().repeat_interleave(2, dim=1)
+            freqs_sin = freqs.sin().repeat_interleave(2, dim=1)
+            self.freqs_cis = (freqs_cos, freqs_sin)
+        else:
+            freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
+            self.freqs_cis = freqs_cis

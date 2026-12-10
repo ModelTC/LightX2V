@@ -1,0 +1,29 @@
+"""Fixed-grid Euler integration used by the pinned HY-Motion checkpoint."""
+
+import itertools
+
+import torch
+from torch import Tensor
+
+
+def euler_sample(function, initial, timesteps, method="euler"):
+    if method != "euler":
+        raise ValueError("The HY-Motion adapter supports the released Euler sampler")
+    current = initial
+    for start, end in itertools.pairwise(timesteps):
+        current = current + (end - start) * function(start, current)
+    return current
+
+
+def noise_from_seeds(latent: Tensor, seeds: list[int], random_generator_on_gpu: bool = True) -> Tensor:
+    noise_list = []
+    shape = latent.shape
+    for seed in seeds:
+        if random_generator_on_gpu:
+            generator = torch.Generator(device=latent.device).manual_seed(seed)
+            noise_sample = torch.randn(shape, generator=generator, device=latent.device, dtype=latent.dtype)
+        else:
+            generator = torch.Generator().manual_seed(seed)
+            noise_sample = torch.randn(shape, generator=generator, device="cpu", dtype=latent.dtype).to(latent.device)
+        noise_list.append(noise_sample)
+    return torch.cat(noise_list, dim=0)
