@@ -95,7 +95,12 @@ class BiliLiveChatAdapter(WsAudioSource):
     async def _run(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._stop_event = asyncio.Event()
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), trust_env=True) as session:
+        # Some deployment images advertise br but cannot decode it with aiohttp.
+        async with aiohttp.ClientSession(
+            headers={"Accept-Encoding": "gzip, deflate"},
+            timeout=aiohttp.ClientTimeout(total=30),
+            trust_env=True,
+        ) as session:
             self._llm = create_llm_client(session, self.config)
             self._tts = VolcTTSClient(session, self.config)
             self._images = ImageTaskClient(session, self.config, str(Path(self.work_dir) / "images"))

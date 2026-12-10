@@ -1,4 +1,4 @@
-"""Bilibili RTMP output with text padding or a translucent in-frame panel."""
+"""Bilibili RTMP or WHIP output with text padding or a translucent in-frame panel."""
 
 import subprocess
 import threading
@@ -131,13 +131,17 @@ class BiliLiveVARecorder(VARecorder):
         items = [padding, frames] if self.padding_direction in {"left", "top"} else [frames, padding]
         return torch.cat(items, dim=dimension)
 
-    def start_ffmpeg_process_rtmp(self) -> None:
+    @property
+    def ffmpeg_input_size(self) -> str:
         width, height = self.width, self.height
         if self.text_mode == "padding" and self.padding_tensor is not None:
             if self.padding_direction in {"left", "right"}:
                 width += self.padding_width
             else:
                 height += self.padding_height
+        return f"{width}x{height}"
+
+    def start_ffmpeg_process_rtmp(self) -> None:
         command = [
             "ffmpeg",
             "-re",
@@ -157,7 +161,7 @@ class BiliLiveVARecorder(VARecorder):
             "-r",
             str(self.fps),
             "-s",
-            "%sx%s" % (width, height),
+            self.ffmpeg_input_size,
             "-i",
             "tcp://127.0.0.1:%s" % self.video_port,
         ]
@@ -193,3 +197,68 @@ class BiliLiveVARecorder(VARecorder):
         )
         self.ffmpeg_process = subprocess.Popen(command)
         logger.info("Bilibili RTMP encoder started, PID={}, input_audio_sr={}, fps={}", self.ffmpeg_process.pid, self.sample_rate, self.fps)
+
+    def start_ffmpeg_process_whip(self) -> None:
+        command = [
+            "ffmpeg",
+            "-re",
+            "-fflags",
+            "nobuffer",
+            "-analyzeduration",
+            "0",
+            "-probesize",
+            "32",
+            "-flush_packets",
+            "1",
+            "-f",
+            "s16le",
+            "-ar",
+            str(self.sample_rate),
+            "-ac",
+            "1",
+            "-ch_layout",
+            "mono",
+            "-i",
+            f"tcp://127.0.0.1:{self.audio_port}",
+            "-f",
+            "rawvideo",
+            "-re",
+            "-pix_fmt",
+            "rgb24",
+            "-r",
+            str(self.fps),
+            "-s",
+            self.ffmpeg_input_size,
+            "-i",
+            f"tcp://127.0.0.1:{self.video_port}",
+            "-ar",
+            "48000",
+            "-c:a",
+            "libopus",
+            "-ac",
+            "2",
+            "-b:v",
+            "2M",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-g",
+            f"{self.fps}",
+            "-pix_fmt",
+            "yuv420p",
+            "-threads",
+            "1",
+            "-bf",
+            "0",
+            "-f",
+            "whip",
+            self.livestream_url,
+            "-y",
+            "-loglevel",
+            self.ffmpeg_log_level,
+        ]
+        self.ffmpeg_process = subprocess.Popen(command)
+        logger.info("Bilibili WHIP encoder started, PID={}, input_audio_sr={}, fps={}", self.ffmpeg_process.pid, self.sample_rate, self.fps)

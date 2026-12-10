@@ -134,8 +134,8 @@ def parse_stream_config(config_json, runner, task) -> dict:
         config.setdefault("idle_prompt", DEFAULT_IDLE_PROMPT)
         if runner.config.get("model_cls") != "minimax_h3_causal":
             raise ValueError("Bilibili input requires model_cls=minimax_h3_causal")
-        if not output_url or not output_url.startswith("rtmp://"):
-            raise ValueError("Bilibili input requires config_json.output_url=rtmp://...")
+        if not output_url:
+            raise ValueError("Bilibili input requires config_json.output_url (RTMP or HTTP(S) WHIP)")
     if config["video_input"]:
         if not config.get("input_url"):
             raise ValueError("config_json.input_url is required")

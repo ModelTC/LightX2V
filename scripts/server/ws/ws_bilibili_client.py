@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 
 from websockets.sync.client import connect
@@ -15,7 +14,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="ws://127.0.0.1:8765/v1/live")
     parser.add_argument("--image", required=True)
-    parser.add_argument("--output_url", default=os.getenv("BILIBILI_RTMP_URL", ""))
+    parser.add_argument("--output_url", required=True, help="RTMP 推流地址或 HTTP(S) WHIP 推流地址")
     parser.add_argument("--resolution", default="720p")
     parser.add_argument("--aspect_ratio", default="9:16")
     parser.add_argument("--prompt", default="A person speaks naturally to the camera, with occasional clear gestures.")
@@ -23,8 +22,8 @@ def main() -> None:
     parser.add_argument("--reference_audio", help="RefA2AV 的客户端本地 PCM WAV 声音参考，通过 Start.audio_data 上传一次；RefA2V 不传此项")
     parser.add_argument("--config_json", help="Optional JSON file with additional Start.config_json settings")
     args = parser.parse_args()
-    if not args.output_url.startswith("rtmp://"):
-        parser.error("--output_url or BILIBILI_RTMP_URL must be a full rtmp:// URL")
+    if not args.output_url.startswith(("rtmp://", "http://", "https://")):
+        parser.error("--output_url 必须是 rtmp://、http:// 或 https:// 推流地址")
     # 此 config 通过 Start.config_json 下发，服务端将其作为 stream_config 使用。
     # 本客户端不选择模型 task；连接前请用服务端启动参数选择 RefA2V 或 RefA2AV。
     # LLM/TTS 的 API Key 在服务端配置，不通过客户端传递。
@@ -34,7 +33,7 @@ def main() -> None:
     config = {
         # 主播对话模型在这里改；当前示例通过 SenseNova 调用 DeepSeek。
         # 优先于服务端 SENSENOVA_MODEL；删除此项则使用服务端设置。
-        "llm_model": "sensenova-6.8-flash-lite",
+        # "llm_model": "sensenova-6.8-flash-lite",
         "silence_duration": 30,
         "chat_history_max_length": 256,
         "event_batch_seconds": 0,
