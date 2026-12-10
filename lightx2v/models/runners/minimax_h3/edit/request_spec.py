@@ -1,3 +1,4 @@
+from lightx2v.models.runners.minimax_h3.edit.config import REFERENCE_EDIT_MODES
 from lightx2v.models.runners.request_args import COMMON, VIDEO, VIDEO_OUTPUT
 from lightx2v.utils.request_spec import Argument, MultiTaskSpec
 
@@ -21,6 +22,13 @@ _GUIDE_ARGUMENTS = {
 }
 
 
+_REFERENCE_EDIT_ARGUMENTS = {
+    "image_path": Argument(input_info_default=[], type=list[str], help="Reference images, in the prompt's Picture order."),
+    "video_path": Argument(input_info_default=[], type=list[str], help="One unprocessed source video."),
+    "audio_path": Argument(input_info_default=[], type=list[str], help="Optional reference audio paths."),
+}
+
+
 class MiniMaxH3EditSpec(MultiTaskSpec):
     def get_tasks(self, config):
         return ("i2av", "fl2av") if config["edit_mode"] == "remake" else ("ref2av",)
@@ -28,7 +36,8 @@ class MiniMaxH3EditSpec(MultiTaskSpec):
     def get_arguments(self, config, task):
         arguments = super().get_arguments(config, task)
         if task == "ref2av":
-            arguments.update(_GUIDE_ARGUMENTS[config["edit_mode"]])
+            mode = config["edit_mode"]
+            arguments.update(_REFERENCE_EDIT_ARGUMENTS if mode in REFERENCE_EDIT_MODES else _GUIDE_ARGUMENTS[mode])
         return arguments
 
 

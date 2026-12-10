@@ -1,0 +1,54 @@
+{
+  "edit_mode": "character_swap",
+  "lora_mode": "merge",
+  "model_variant": "ref2av",
+  "infer_steps": 6,
+  "fps": 24,
+  "enable_cfg": false,
+  "cpu_offload": false,
+  "use_adaln_cache": true,
+  "adaln_cache_dir": "adaln",
+  "text_encoder_cpu_offload": true,
+  "text_encoder_offload_granularity": "block",
+  "vae_cpu_offload": true,
+  "reference_image_resize_mode": "match",
+  "attn_type": "flash_attn3",
+  "rms_type": "torch_native",
+  "rope_type": "torch_real_rope",
+  "feature_caching": "NoCaching",
+  "use_compile": false,
+  "video_flow_shift": 12.0,
+  "audio_flow_shift": 3.0,
+  "scheduler_type": "lcm",
+  "distilled_sigma_values": [
+    1.0,
+    0.75,
+    0.5,
+    0.25,
+    0.1,
+    0.04,
+    0.0
+  ],
+  "request_defaults": {
+    "num_frames": 124,
+    "size": [
+      960,
+      544
+    ],
+    "prompt": "Replace the original subject in <Video 1> with the subject from <Picture 1>. Preserve the original scene, camera, actions and timing."
+  },
+  "text_encoder_load_on_init": false,
+  "text_encoder_release_block_offload_buffers": true,
+  "hybrid_checkpoint": "editing/minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+  "dit_original_ckpt": "editing/character_swap_pika6_bf16.safetensors",
+  "premerged_loras": [
+    {
+      "path": "loras/pika_h3_flex_ref2va_v1_bf16.safetensors",
+      "strength": 1.0
+    },
+    {
+      "path": "loras/h3_character_swap_v1.5.safetensors",
+      "strength": 0.5
+    }
+  ]
+}

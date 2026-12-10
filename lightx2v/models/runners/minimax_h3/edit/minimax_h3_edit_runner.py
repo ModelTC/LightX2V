@@ -9,6 +9,7 @@ from loguru import logger
 
 from lightx2v.models.networks.minimax_h3.packing import CANVAS_MULTIPLE, FPS, FRAMES_PER_CHUNK, LATENTS_PER_CHUNK, MAX_PIXELS, audio_latent_num_frames, validate_t2av_geometry
 from lightx2v.models.networks.minimax_h3.packing_ref2av import MiniMaxH3PreparedReference, decode_reference_audio, decode_reference_video, prepare_reference_waveform, resample_reference_frames
+from lightx2v.models.runners.minimax_h3.edit.config import REFERENCE_EDIT_MODES
 from lightx2v.models.runners.minimax_h3.edit.request_spec import MAX_GUIDE_FRAMES
 from lightx2v.models.runners.minimax_h3.minimax_h3_runner import MiniMaxH3Runner
 from lightx2v.models.schedulers.minimax_h3.edit.scheduler import WINDOW_FRAMES, H3HeadSwapScheduler, H3PersonRemovalScheduler
@@ -21,7 +22,7 @@ from lightx2v_platform.base.global_var import AI_DEVICE
 
 @RUNNER_REGISTER("minimax_h3_edit")
 class MiniMaxH3EditRunner(MiniMaxH3Runner):
-    """Run the FL2AV remake adapter or the Ref2AV swap and removal adapters."""
+    """Run FL2AV remake or the configured Ref2AV video edit."""
 
     supported_lora_modes = ("merge",)
     _REMOVAL_PROMPT = "Remove the green-masked person and reconstruct the background. Preserve the rest of the video, including its camera motion and frame timing."
@@ -29,6 +30,12 @@ class MiniMaxH3EditRunner(MiniMaxH3Runner):
     def __init__(self, config):
         self.edit_mode = config["edit_mode"]
         super().__init__(config)
+
+    def prepare_request(self, request_data):
+        request = super().prepare_request(request_data)
+        if self.edit_mode in REFERENCE_EDIT_MODES and (len(request.video_path or ()) != 1 or not request.image_path):
+            raise ValueError(f"{self.edit_mode} requires one source video and at least one reference image")
+        return request
 
     def init_scheduler(self):
         if self.edit_mode == "swap":
@@ -44,11 +51,12 @@ class MiniMaxH3EditRunner(MiniMaxH3Runner):
         if self.edit_mode == "removal":
             return self._prepare_removal_inputs()
         inputs = super()._run_input_encoder_local_h3()
-        inputs.update(self._prepare_remake_audio())
+        if self.edit_mode == "remake":
+            inputs.update(self._prepare_remake_audio())
         return inputs
 
     def run_warmup(self):
-        if self.edit_mode == "remake":
+        if self.edit_mode not in ("swap", "removal"):
             return super().run_warmup()
         height, width = get_input_value(self.config, "size", (480, 480))
         self.input_info = self.prepare_request({"seed": 0, "return_result_tensor": True})

@@ -20,13 +20,15 @@
 
 ## 视频编辑
 
-视频编辑使用 `--model_cls minimax_h3_edit`，在推理 JSON 中用必填字段 `edit_mode` 选择模式。普通生成使用 `--model_cls minimax_h3`。每份配置将编辑 LoRA 和 LightX2V 加速 LoRA 合并到 BF16 Transformer，强度均为 1.0，使用 Euler 采样 8 步，视频和音频的 flow shift 分别为 12 和 3。[编辑配置](../../configs/minimax_h3/editing)
+视频编辑使用 `--model_cls minimax_h3_edit`，在推理 JSON 中用必填字段 `edit_mode` 选择模式。普通生成使用 `--model_cls minimax_h3`。Remake、换头和人物移除使用 Euler 8 步。动作迁移和角色替换使用 Pika Flex LCM 6 步。两组视频和音频的 flow shift 都是 12 和 3。[编辑配置](../../configs/minimax_h3/editing)
 
 | `edit_mode` | JSON 配置 | 请求任务 | 输入与输出 |
 | --- | --- | --- | --- |
 | `remake` | `remake_swap.json` 或 `remake_edit.json` | `i2av` 或 `fl2av` | 输入改好的首帧和提示词，可提供尾帧控制结尾。角色替换用 swap LoRA，场景或物体编辑用 edit LoRA，两者都搭配 FL2V Turbo v1.2。 |
 | `swap` | `head_swap.json` | `ref2av` | 输入驱动视频和目标人像，替换头部，保留对应时长的驱动视频原声。使用 Ref2V Turbo Fusion v1.0。 |
 | `removal` | `person_removal.json` | `ref2av` | 输入用纯绿色遮住待移除人物的 24 fps 视频，以及一张已去人、补好背景的干净首帧。输出补全遮挡区域，音轨静音。使用 Ref2V Turbo Fusion v1.0。 |
+| `motion_transfer` | `motion_transfer.json` | `ref2av` | 输入原始驱动视频和目标图，保留目标图的人物和场景。Pika Flex 1.0。 |
+| `character_swap` | `character_swap.json` | `ref2av` | 输入原始驱动视频和一张或多张角色图，替换整个人物，保留原视频场景和运镜。Pika Flex 1.0 + Character Swap v1.5 0.5。 |
 
 人物移除要求引导视频与干净首帧尺寸一致，宽、高均为 32 的倍数。长视频按 22 帧的重叠窗口处理，拼接后还原输入时长，也可用 `--num_frames` 限制长度。
 
@@ -62,6 +64,28 @@ bash scripts/minimax_h3/run_minimax_h3_person_removal.sh
 
 Remake 示例默认用 `remake_swap.json` 和 `--task i2av`。编辑场景或物体时，将配置改成 `remake_edit.json`。两个配置都支持首末帧，将任务改成 `--task fl2av` 并补上 `--last_frame_path` 即可。动作和运镜写入提示词。可选的 `--video_path` 提供音轨，`--audio_path` 可指定替代音轨。两者都省略时由 H3 生成音频，传入无音轨的视频时输出静音。
 
+**Pika 6 步编辑**
+
+保留原生 `transformer_ref` 分片及其索引，并下载下面的混合底模和 LoRA。Character Swap LoRA 仅供 `character_swap.json` 使用。配置的 `premerged_loras` 记录准备权重时的 LoRA 和强度。每种模式首次运行前，准备命令会将所选 LoRA 合并到 BF16 Transformer 并生成 AdaLN 缓存。切换动作迁移时，将 `preset` 改成 `motion_transfer.json` 的路径。
+
+```bash
+hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
+  --local-dir "$H3_MODEL_PATH/editing"
+hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH"
+hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+
+preset=configs/minimax_h3/editing/character_swap.json
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$preset"
+python -m lightx2v.infer --model_cls minimax_h3_edit --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "$preset" \
+  --video_path driving.mp4 --image_path character.png --save_result_path edit.mp4 --seed 42
+```
+
+多人换人可传 `--image_path first.png second.png`，并通过 `--prompt` 指定 `<Picture 1>`、`<Picture 2>` 各自对应的角色。HTTP 请求使用图片路径数组和包含一个源视频的 `video_path` 数组。
+
 **HTTP 服务**
 
 启动服务时选定编辑配置。下面用单卡启动换头服务，在仓库根目录执行，`H3_MODEL_PATH` 指向上面下载好的权重目录。
@@ -91,7 +115,7 @@ curl -sS http://127.0.0.1:8000/v1/tasks/video/ -H 'Content-Type: application/jso
 
 ## AdaLN 缓存
 
-AdaLN 缓存会预先保存推理中可复用的计算结果，减少重复计算。使用启用了 `use_adaln_cache` 的配置时，请在首次推理或启动服务前生成缓存。视频编辑配置默认在线计算 AdaLN。
+AdaLN 缓存会预先保存推理中可复用的计算结果，减少重复计算。使用启用了 `use_adaln_cache` 的配置时，请在首次推理或启动服务前生成缓存。Remake、换头和人物移除默认在线计算 AdaLN。Pika 6 步编辑的准备命令同时生成缓存。
 
 1. **确认缓存配置。** 推理 JSON 中保留以下字段（示例配置已包含）：
 

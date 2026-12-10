@@ -20,13 +20,15 @@ Set `--model-variant` at startup: `fl2av` supports the first four tasks in the t
 
 ## Video editing
 
-Use `--model_cls minimax_h3_edit` for editing and select the required `edit_mode` in the inference JSON. For ordinary generation, use `--model_cls minimax_h3`. Each preset merges its editing LoRA and a LightX2V accelerator into the BF16 transformer at strength 1.0. All four use eight Euler steps with video and audio flow shifts of 12 and 3. [Editing configs](../../configs/minimax_h3/editing)
+Use `--model_cls minimax_h3_edit` for editing and select the required `edit_mode` in the inference JSON. For ordinary generation, use `--model_cls minimax_h3`. Remake, head swap, and person removal use eight Euler steps. Motion transfer and character swap use six Pika Flex LCM steps. Both use video and audio flow shifts of 12 and 3. [Editing configs](../../configs/minimax_h3/editing)
 
 | `edit_mode` | JSON preset | Request task | Inputs and output |
 | --- | --- | --- | --- |
 | `remake` | `remake_swap.json` or `remake_edit.json` | `i2av` or `fl2av` | Supply an edited first frame and a prompt. The swap adapter changes the character, and the edit adapter changes the scene or object. Add an edited last frame to control the ending. Both use FL2V Turbo v1.2. |
 | `swap` | `head_swap.json` | `ref2av` | Supply the driving video and a portrait of the replacement head. The output retains the driving clip's soundtrack for the rendered duration. Uses Ref2V Turbo Fusion v1.0. |
 | `removal` | `person_removal.json` | `ref2av` | Supply a 24 fps guide with the person covered in solid green and a clean first frame. The output reconstructs the masked area and has a silent audio track. Uses Ref2V Turbo Fusion v1.0. |
+| `motion_transfer` | `motion_transfer.json` | `ref2av` | Supply the original driving video and a target image. Keep the character and scene from the image. Uses Pika Flex at strength 1.0. |
+| `character_swap` | `character_swap.json` | `ref2av` | Supply the original driving video and one or more character images. Replace the full character while keeping the source scene and camera. Uses Pika Flex at 1.0 and Character Swap v1.5 at 0.5. |
 
 For person removal, the guide and clean first frame must have the same dimensions, both divisible by 32. The runner processes longer guides in overlapping 22-frame windows and trims the result to the input length. Set `--num_frames` to limit the output length.
 
@@ -62,6 +64,28 @@ bash scripts/minimax_h3/run_minimax_h3_person_removal.sh
 
 The Remake script defaults to `remake_swap.json` and `--task i2av`. Select `remake_edit.json` for a scene or object edit. With either preset, set `--task fl2av` and add `--last_frame_path` to use both keyframes. Describe movement and camera work in the prompt. Optional `--video_path` supplies the soundtrack, and `--audio_path` overrides it. H3 generates audio when both are omitted. A source video with no audio track yields silence.
 
+**Pika 6-step editing**
+
+Keep the original `transformer_ref` shards and index, and download the hybrid base and adapters below. The Character Swap adapter is used by `character_swap.json` only. The config lists the adapters and strengths in `premerged_loras`. For each preset, run the preparation command once to merge these adapters into a BF16 transformer and generate the AdaLN cache. To run motion transfer, set `preset` to the path of `motion_transfer.json`.
+
+```bash
+hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
+  --local-dir "$H3_MODEL_PATH/editing"
+hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH"
+hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+
+preset=configs/minimax_h3/editing/character_swap.json
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$preset"
+python -m lightx2v.infer --model_cls minimax_h3_edit --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "$preset" \
+  --video_path driving.mp4 --image_path character.png --save_result_path edit.mp4 --seed 42
+```
+
+For multiple characters, pass `--image_path first.png second.png` and use `--prompt` to map each `<Picture N>` to a character. HTTP requests use an array of image paths and a `video_path` array containing one source clip.
+
 **HTTP service**
 
 Start the server with the preset you want to serve. This example loads head swap on one GPU. Run it from the repository root using the checkpoint directory from the download step.
@@ -91,7 +115,7 @@ Poll `GET /v1/tasks/{task_id}/status` and download the MP4 from `GET /v1/tasks/{
 
 ## AdaLN cache
 
-The AdaLN cache stores reusable computation results to avoid repeating work during inference. For configs with `use_adaln_cache: true`, generate the cache before first inference or server startup. The video editing presets compute AdaLN online.
+The AdaLN cache stores reusable computation results to avoid repeating work during inference. For configs with `use_adaln_cache: true`, generate the cache before first inference or server startup. Remake, head swap, and person removal compute AdaLN online by default. The Pika 6-step preparation command builds the cache.
 
 1. **Check the cache settings.** Keep these fields in your inference JSON (already included in the example configs):
 
