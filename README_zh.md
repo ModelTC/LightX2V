@@ -48,7 +48,7 @@ pre-commit run --all-files
 
 ## :fire: 最新动态
 
-- **2026年12月10日：** 🚀 LightX2V 现已支持 [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0)。给定一张参考图，`refa2av` 可根据参考音频生成视频和语音，`refa2v` 可用输入音频驱动图像生成视频。详见[推理指南](scripts/minimax_h3_causal/README_zh.md)，量化权重提供 [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) 和 [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) 两种格式。
+- **2026年12月10日：** 🚀 LightX2V 现已支持 [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0)。支持让参考图中的人物用参考音色说出台词，也可用已有音频驱动人物说话。提供 [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) 和 [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) 量化权重。详见 [SenseNova-Realita 使用说明](scripts/minimax_h3_causal/README_zh.md)。
 
 - **2026年11月11日：** 🚀 我们现已支持 [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)，支持文生图和单张／多张参考图生成与编辑，支持 TP／SP 并行和 CPU offload。离线推理和服务化示例详见 [使用说明](scripts/minimax_h3_image/README_zh.md)。
 
