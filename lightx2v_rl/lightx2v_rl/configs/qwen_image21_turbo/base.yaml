@@ -72,7 +72,8 @@ algorithm:
   reward_advantage:
     weights:
       unifiedreward_normalized: ${reward.custom_reward_function.reward_kwargs.unifiedreward_weight}
-      hpsv3_general_calibrated: ${reward.custom_reward_function.reward_kwargs.hps_weight}
+      hps_calibrated: ${reward.custom_reward_function.reward_kwargs.hps_weight}
+      pickscore_raw: ${reward.custom_reward_function.reward_kwargs.pickscore_weight}
 data:
   train_files:
   - lightx2v_rl/data/opengpt4o/train.jsonl
@@ -110,6 +111,8 @@ reward:
       hps_endpoint: http://127.0.0.1:8791
       unifiedreward_weight: 1.0
       hps_weight: 0.5
+      pickscore_weight: 0.0
+      pickscore_endpoint: http://127.0.0.1:8791
       hps_offset: 0.0
       hps_scale: 1.0
       image_layout: CHW

@@ -1,0 +1,19 @@
+inherits: base
+algorithm: longcat_geo
+reward:
+  unifiedreward_weight: 0.0
+  hps_weight: 0.0
+  pickscore_weight: 1.0
+  pickscore_only: true
+  max_concurrent_samples: 4
+sampling:
+  sde_steps_range: [0, 2]
+fewstep:
+  bridge: geo
+  loss_reweighting: matched
+  geo_reweight_multiplier: 0.5
+training:
+  gpu_headroom_gib: 8.0
+  rollouts: 1000
+  reference_kl_beta: 0.0003
+  output_dir: lightx2v_rl/outputs/qwen_image_2512_longcat_geo_pickscore_only_sde0_2

@@ -1,0 +1,4 @@
+inherits: base
+algorithm: diffusionnft_ema
+training:
+  nft_beta: 0.1

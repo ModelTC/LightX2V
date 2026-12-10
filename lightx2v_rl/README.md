@@ -1,16 +1,17 @@
 # LightX2V RL
 
-LightX2V 的少步图像与视频强化学习模块，与 `lightx2v_train` 并列。提供 CPS、Flow-GRPO、Geo-FSRL（简称 Geo）算法、模型适配、数据处理及 reward 接口，复用固定版本的 verl-omni 完成分布式调度、worker 管理、训练引擎和权重同步。
+LightX2V 的图像与视频强化学习模块，与 `lightx2v_train` 并列。图像训练支持 DiffusionART、LongCat-Geo、Flow-GRPO 等配方，可通过 Diffusers 和 DDP 独立运行。视频和蒸馏模型配方复用固定版本的 verl-omni 完成分布式调度、训练和权重同步。
 
 | 能力 | 支持范围 |
 | --- | --- |
 | 算法 | CPS、Flow-GRPO、Geo-FSRL；Geo 对应 FewStepRL 中的 IMMB |
-| 图像模型 | Qwen-Image-2.1-Turbo：T2I、单参考图 I2I |
+| 图像模型 | Qwen-Image-2.1-Turbo（T2I、单参考图 I2I），Qwen-Image-2512（多步 T2I LoRA），Z-Image-Turbo（少步 T2I LoRA），SDXL Base 1.0（DiffusionART T2I LoRA） |
 | 视频模型 | Wan2.1 单 transformer T2V，使用完整 Diffusers 格式权重 |
-| Reward | HPSv3、VideoAlign、UnifiedReward-Edit-qwen35-9b |
-| 训练后端 | verl-omni / FSDP2；支持独立 HTTP reward 服务 |
+| Reward | HPSv2.1、HPSv3、HPSv3++、VideoAlign、UnifiedReward-Edit-qwen35-9b、T2I Responses API、PickScore |
+| 可选评测 | 官方 GenEval（T2I） |
+| 训练后端 | verl-omni / FSDP2，Qwen-Image-2512 和 Z-Image-Turbo 使用 Diffusers / DDP。均支持独立 HTTP reward 服务 |
 
-Qwen 使用官方 Diffusers pipeline，Wan rollout 复用 vLLM-Omni。LightX2V 原生加速推理后端、Wan2.2 双专家和 H3 尚需适配。
+Qwen 使用官方 Diffusers pipeline，Wan rollout 复用 vLLM-Omni。原版 Qwen-Image-2512 的多步 T2I LoRA 训练另见 [Qwen-Image-2512 多步训练](#qwen-image-2512-多步训练)。LightX2V 原生加速推理后端、Wan2.2 双专家和 H3 尚需适配。
 
 本文所有命令均在 **LightX2V 仓库根目录**执行，即包含 `lightx2v_rl/` 与 `third_party/` 的目录；仓库目录可以任意命名。配置中的本地资源路径相对仓库根目录解析。安装与启动命令使用 Bash。
 
@@ -190,7 +191,9 @@ lightx2v_rl/.venv-rl/bin/python -m lightx2v_rl.train \
 | 资源 | 默认入口，相对仓库根目录 |
 | --- | --- |
 | 生成模型 | `lightx2v_rl/models/<模型名>/` |
+| HPSv2.1 | `lightx2v_rl/models/rewards/hpsv2.1/HPS_v2.1_compressed.pt` |
 | HPSv3 | `lightx2v_rl/models/rewards/hpsv3/` |
+| HPSv3++ | `lightx2v_rl/models/rewards/hpsv3_plus_plus/` |
 | VideoAlign | `lightx2v_rl/models/rewards/videoalign/` |
 | UnifiedReward-Edit | `lightx2v_rl/models/rewards/unifiedreward/` |
 | 原始数据 / 适配后数据 | `lightx2v_rl/data/<数据集名>/` |
@@ -217,7 +220,13 @@ fi
 
 也可设置 `LIGHTX2V_UNIFIEDREWARD_MODEL` 指向另一个已校验的本地快照。Wan 权重需另行准备完整 Diffusers 目录，包含模型配置、文本编码器和 VAE；训练时用 `actor_rollout_ref.model.path` 指定。
 
-### HPSv3 / VideoAlign 资产
+### HPS / VideoAlign 资产
+
+HPSv2.1 使用 [xswu/HPSv2](https://huggingface.co/xswu/HPSv2) 发布的完整 ViT-H/14 checkpoint。单独部署原版 HPSv3 时，可直接使用 `hpsv3/HPSv3.safetensors` 和 `hpsv3/base_model/` 下的 Qwen2-VL-7B-Instruct 配置与 tokenizer。原版 HPSv3 checkpoint 已包含完整基座权重。
+
+HPSv3++ 使用 [Junjun2333/HPSv3-PlusPlus](https://huggingface.co/Junjun2333/HPSv3-PlusPlus) 的 `hpsv3++.pth`，基座 Qwen3-VL-8B-Instruct 放在 `hpsv3_plus_plus/base_model/`。将 [官方推理源码](https://github.com/PlantPotatoOnMoon/HPSv3-PlusPlus/tree/b8e6372f4782f61d0137072833e2ad25836bda8f) 解压或检出到 `hpsv3_plus_plus/source/`，使 `source/hpsv3/model/qwen3vl_rm.py` 可读。
+
+#### HPSv3 / VideoAlign 联合资产
 
 服务读取包含 checkpoint、基座、tokenizer 和 `reward-assets.json` 的自包含 bundle。已有 bundle 可以直接复制或通过目录软链接接入，运行时不依赖 FewStepRL 仓库。
 
@@ -251,7 +260,15 @@ python3 lightx2v_rl/scripts/assets/prepare_reward_assets.py --check
 
 数据清单通过 `data.train_files`、`data.val_files` 配置，适配器通过 `data.custom_cls` 选择。自定义数据集应明确 prompt、任务类型、参考图/视频和 reward 所需元数据。
 
-Qwen 配方提供 OpenGPT-4o-Image 适配器。以下示例假设原始数据保存在仓库同级目录：
+SDXL Base 1.0、Z-Image-Turbo 和 Qwen-Image-2512 的 T2I 配方统一使用 DiffusionART 固定版本的 GenEval 数据。运行以下命令下载、校验并生成清单。多节点训练时，两台机器都需要能读取生成的文件。
+
+```bash
+python3 lightx2v_rl/scripts/assets/prepare_diffusionart_geneval.py
+```
+
+训练集 `lightx2v_rl/data/diffusionart_geneval/train.jsonl` 有 50,000 条记录。验证集 `val.jsonl` 有 2,212 条记录，对应 553 个不同提示词，每个提示词出现 4 次。评测使用原始顺序和标注，可视化按提示词去重。训练和评测使用的 reward 由所选配方决定。[DiffusionART 数据版本](https://huggingface.co/datasets/vanzl/DiffusionART-Prompts/tree/9d947fb510d67a8e5334ec1d8c7d8927f7658c08)
+
+Qwen-Image-2.1-Turbo 的 T2I / I2I 配方提供 OpenGPT-4o-Image 适配器。以下示例假设原始数据保存在仓库同级目录：
 
 ```bash
 test -d ../OpenGPT-4o-Image
@@ -271,11 +288,23 @@ lightx2v_rl/.venv-rl/bin/python lightx2v_rl/scripts/assets/prepare_opengpt4o.py 
 
 | Reward | 输入 | 可用指标 / 能力 |
 | --- | --- | --- |
+| HPSv2.1 | 图像或视频帧 + 文本 | `hpsv2_1`，ViT-H/14 余弦分数 |
 | HPSv3 | 图像或视频帧 + 文本 | `hpsv3_standard`、`hpsv3_general`、`hpsv3_percentile` |
+| HPSv3++ | 图像或视频帧 + 文本 | `hpsv3_plus_plus`，FiLM 条件化后的 μ |
 | VideoAlign | 视频 + 文本 | `videoalign_mq` 运动质量、`videoalign_ta` 文本对齐、`videoalign_vq` 视觉质量 |
 | UnifiedReward-Edit-qwen35-9b | prompt + 生成图；编辑时附一张参考图 | T2I 对齐/一致性/风格；I2I 编辑成功/内容保留 |
 
-HPSv3 基于单帧评分，不直接衡量跨帧运动。UnifiedReward 当前适配不包含视频或多参考图编辑。安装相应环境并准备好权重后，在独立终端启动需要的服务。
+HPS 的视频用法是逐帧评分。HPSv3 `standard` 用原始 prompt，`general` 用固定文本 `A high-quality image`，两者取所有帧的均值。`percentile` 用原始 prompt，取最高的 30% 帧分数做均值，至少取一帧。HPSv2.1 和 HPSv3++ 都使用原始 prompt 并取帧均值。HPSv3++ 的归一化迭代条件 `hps_iteration` 可显式设为 `[0,1]` 内的值，默认 `0.0`。
+
+训练时可选 `--reward-config hpsv2_1`、`hpsv3` 或 `hpsv3_plus_plus`，选中的 HPS 模型作为单项 reward。`hpsv3` 对图像默认选 `standard`，对视频默认选 `general`。也可以用对应指标名显式选择 HPSv3 的模式。图像组合配方可通过 `hps_metric` 覆盖版本或模式。
+
+HPSv2.1 和原版 HPSv3 使用 `setup_reward_env.sh` 建立的环境。HPSv3++ 使用独立环境。以下命令启动 HPSv3++ 服务，另外两个版本使用 `--models hpsv2_1` 或 `--models hpsv3`。
+
+```bash
+bash lightx2v_rl/scripts/setup/setup_reward_env.sh hpsv3_plus_plus
+CUDA_VISIBLE_DEVICES=0 bash lightx2v_rl/scripts/rewards/start_reward_server.sh \
+  --models hpsv3_plus_plus --hps-device cuda:0 --port 8791
+```
 
 HPSv3 / VideoAlign 服务示例：
 
@@ -302,11 +331,11 @@ CUDA_VISIBLE_DEVICES=2 LIGHTX2V_UNIFIEDREWARD_HOST=0.0.0.0 \
 
 默认端口 8792、TP=1、服务模型名 `UnifiedReward`，通过 `LIGHTX2V_UNIFIEDREWARD_PORT`、`LIGHTX2V_UNIFIEDREWARD_TP` 等变量调整。可用 `curl --fail http://127.0.0.1:8792/health` 检查服务。
 
-手工部署时，训练与 reward 选择不同 GPU；脚本不会自动为 Ray 预留评分卡。远端客户端使用服务节点的实际地址，`0.0.0.0` 仅用于监听。一个 HPSv3 / VideoAlign 实例串行处理评分，可增加独立实例扩容。
+这个 HPSv3 / VideoAlign 部署示例将训练与评分放在不同 GPU。脚本不会自动为 Ray 预留评分卡。远端客户端使用服务节点的实际地址，`0.0.0.0` 仅用于监听。一个 HPSv3 / VideoAlign 实例串行处理评分，可增加独立实例扩容。
 
 评分组合由配方控制：
 
-- Qwen 默认 `UnifiedReward_normalized + 0.5 × HPSv3_general_raw`，同一图像的两项评分并发请求。0.5 是乘数，不代表固定贡献比例。T2I 的三个 1–5 分维度归一化为 `(均值 - 1) / 4`，I2I 的两个 0–25 分维度归一化为 `均值 / 25`。
+- Qwen 默认 `UnifiedReward_normalized + 0.5 × HPSv3_standard_raw`，同一图像的两项评分并发请求。0.5 是乘数，不代表固定贡献比例。T2I 的三个 1–5 分维度归一化为 `(均值 - 1) / 4`，I2I 的两个 0–25 分维度归一化为 `均值 / 25`。
 - Wan 可选 `--reward-config hpsv3`、`videoalign`、`hpsv3_videoalign`。默认聚合为 `sum(weight_i × reward_i) / 指标数量`，VideoAlign 保留 checkpoint 的 z-score 标准化。
 
 以上组合分数用于 reward 日志和 eval，训练默认采用 FewStepRL 的逐 reward advantage：每项未乘权重的分数先减去当前输入候选组的均值，再除以该项在本轮所有候选组中的最大标准差加 `epsilon`，最后按权重求和。这样先处理各项 reward 的尺度差异，再表达权重偏好；合并后不再次标准化，进入 policy loss 时仍按 `adv_clip_max` 裁剪。
@@ -321,7 +350,7 @@ algorithm:
 
 `normalization` 也可设为 `group`（各组自己的标准差）或 `global`（该项在本轮所有样本的标准差），三者都减去当前组的均值。`algorithm.norm_adv_by_std_in_grpo=false` 时仅做组内中心化。启动命令追加 `algorithm.weight_advantages=false` 可恢复先合成 scalar reward、再计算 GRPO advantage 的路径；该路径继续使用原有 `algorithm.global_std` 设置。
 
-Qwen 的训练分量为 `unifiedreward_normalized` 和 `hpsv3_general_calibrated`：UR 保持 `[0,1]` 归一化，HPS 使用 `(raw - hps_offset) / hps_scale`，默认即原始分数。两个分量各自计算 advantage 后，以 `1.0` 和 `0.5` 合并，HPS 权重仅应用一次。Wan 使用各指标的 `*_raw` 分量；这里的 raw 指未乘组合权重，VideoAlign 已有的 checkpoint 标准化仍然保留。内置配方中的 advantage 权重引用 reward 权重，修改 `reward.custom_reward_function.reward_kwargs` 下的对应权重即可同步调整；权重为零的项不参与 advantage，激活项缺失或分数非有限时直接报错。自定义 reward 需在 `algorithm.reward_advantage.weights` 中显式配置未加权分量名称及权重。
+Qwen 的训练分量为 `unifiedreward_normalized` 和 `hps_calibrated`：UR 保持 `[0,1]` 归一化，HPS 使用 `(raw - hps_offset) / hps_scale`，默认即原始分数。两个分量各自计算 advantage 后，以 `1.0` 和 `0.5` 合并，HPS 权重仅应用一次。Wan 使用各指标的 `*_raw` 分量；这里的 raw 指未乘组合权重，VideoAlign 已有的 checkpoint 标准化仍然保留。内置配方中的 advantage 权重引用 reward 权重，修改 `reward.custom_reward_function.reward_kwargs` 下的对应权重即可同步调整；权重为零的项不参与 advantage，激活项缺失或分数非有限时直接报错。自定义 reward 需在 `algorithm.reward_advantage.weights` 中显式配置未加权分量名称及权重。
 
 切换 advantage 策略不会改变原始 reward 日志、组合总分或 eval 的评分口径。评分失败或非有限结果会报错；UnifiedReward 有限的越界分数会先按量表裁剪，并保留原始值和裁剪指标。具体权重、指标与 endpoint 见 [Qwen 配置](lightx2v_rl/configs/qwen_image21_turbo/base.yaml) 和 [视频 reward 配置](lightx2v_rl/configs/rewards/)。
 
@@ -344,6 +373,247 @@ lightx2v_rl/.venv-rl/bin/python -m lightx2v_rl.train \
 默认训练 5000 iter，每 20 iter 验证一次，分别通过 `trainer.total_training_steps` 和 `trainer.test_freq` 调整。Qwen 默认训练前也验证，T2I / I2I 按 batch 1:1 交替；一个 iter 只处理一种任务。训练使用所选随机 bridge，验证使用确定性生成路径。
 
 Qwen 训练默认开启 `actor_rollout_ref.rollout.pipeline.init_same_noise=true`：同一输入（prompt 与参考图）的候选共享初始噪声，各候选的 bridge 转移噪声保持独立，适用于 Geo、CPS 和 Flow-GRPO。开启时需配置 `actor_rollout_ref.rollout.seed`（默认 42），初始 seed 由它与训练步、任务、样本标识派生，不依赖 worker 分配；初始 latent 仍由官方 pipeline 生成。使用随机训练步选择时，同组也共享该步的位置。验证继续使用原有固定 seed 和官方确定性生成路径。设为 `false` 可恢复各候选独立初始噪声的行为。
+
+### Qwen-Image-2512 多步训练
+
+通过 `python -m lightx2v_rl.train --config qwen_image_2512_<算法>` 启动。配方覆盖 [DiffusionART 论文第 5.1 节](https://arxiv.org/html/2610.12572v1#S5.SS1) 的图像算法。
+
+| 算法后缀 | 采样与训练目标 |
+| --- | --- |
+| `flow_grpo` | Flow-GRPO SDE，按 prompt 归一化的 advantage 和裁剪策略比率 |
+| `flow_grpo_fast` | 连续窗口使用 CPS 随机转移，窗口外用 ODE |
+| `dancegrpo` | DanceGRPO 随机转移，同 prompt 共享初始噪声，各轨迹独立选择重放步 |
+| `flow_dppo` | Flow-GRPO SDE，按转移 KL 掩码过滤继续扩大漂移的更新 |
+| `diffusionnft_on_policy` | DPM-Solver++ 生成终点，对前向加噪状态执行一次 NFT 更新 |
+| `diffusionnft_ema` | EMA LoRA 生成和缓存旧预测，执行两次 NFT 更新后刷新 EMA |
+| `diffusionart` | ODE 采样，按 prompt 聚合奖励协方差，做两次互斥的信赖域更新 |
+
+DanceGRPO 有多项启用的 reward 时，先在 prompt 组内逐项中心化和标准化，再用各 reward 的配置权重融合。默认 `reward.multireward_normalization=group`，每项使用本组的总体标准差；也可设 `reward.multireward_normalization=max_group_std`，每项使用本轮所有 rank 的 prompt 组中最大的组内标准差。只启用一项 reward 时沿用标量训练路径。
+
+这组配方使用 2512 原版权重、标量图像奖励和 BF16 LoRA。默认分辨率 512×512，每组 4 个候选、20 个去噪步。请准备完整的 `lightx2v_rl/models/Qwen-Image-2512`、上述 GenEval 清单和启用的图像评分服务。单个训练副本默认跨两张 GPU 放置 transformer，各副本通过 torchrun 做数据并行。该后端直接调用 Diffusers。
+
+LongCat-Geo 使用 GenEval 数据集，训练和评测只算 PickScore。两台节点先将 `MASTER_ADDR` 设为 rank 0 节点的地址，再运行 `bash lightx2v_rl/scripts/train/train_qwen_image_2512_longcat_geo.sh 0 --swanlab`，第二节点传 `1`。默认每副本两卡，完整 rollout 20 步，从 `[0,2]` 选一步做 Geo 分叉和 matched 加权。SwanLab 默认项目为 `qwen-image-2512-rl`。两节点可统一设置 `QWEN_GPUS_PER_REPLICA=4`，让每副本可在四张卡上分片。
+
+使用已有的 CUDA PyTorch ≥2.8 环境。若缺少其余依赖，在同一个环境中安装：
+
+```bash
+python -m pip install -e lightx2v_rl -r lightx2v_rl/requirements/qwen_image_2512.txt
+```
+
+在同一环境中先检查配置，再训练：
+
+```bash
+python -m lightx2v_rl.train --config qwen_image_2512_diffusionart --check-config
+CUDA_VISIBLE_DEVICES=0,1 python -m lightx2v_rl.train \
+  --config qwen_image_2512_diffusionart
+```
+
+也可用 `torchrun --standalone --nproc-per-node=4 -m lightx2v_rl.train` 启动 4 个副本。每个节点的进程数乘以 `training.gpus_per_replica` 须小于或等于可见 GPU 数。每个 checkpoint 包含可由 Diffusers 加载的 LoRA 和用于恢复训练的 `training_state.pt`。恢复时设置 `training.resume`，保持原模型、训练参数、数据和总进程数，并将 `training.rollouts` 设置为大于已完成的 rollout 数。
+
+#### 使用 Responses API 做 T2I reward
+
+Qwen-Image-2512 默认使用本地 UnifiedReward。设置 `reward.unifiedreward_backend=responses` 后，训练进程会把生成图和原始提示词发送到指定的 HTTPS Responses API。评分沿用原版 T2I 模板，归一化分数为 `(三项均分 - 1) / 4`。在此配方中设置 `reward.hps_weight=0` 即可只使用 API 分数。
+
+在每个训练节点用 `TOKENHUB_BASE_URL` 提供服务的 HTTPS 基础地址，用 `TOKENHUB_MODEL` 提供支持图像输入的模型标识。客户端会在基础地址后追加 `/responses`。也可以在配方或启动命令中指定 `reward.unifiedreward_api_base_url` 和 `reward.unifiedreward_api_model`，每个显式配置项优先于对应的环境变量。
+
+在训练环境中设置 `TOKENHUB_API_KEY` 或 `TOKENHUB_API_KEY_FILE`。两者都存在时优先使用前者。通过 SSH SOCKS5 出网的训练节点需启动各自可访问的隧道，安装 `lightx2v_rl[tokenhub-proxy]` 可选依赖，并把 `TOKENHUB_PROXY` 指向隧道入口，例如 `socks5h://127.0.0.1:18880`。SOCKS5 由代理侧解析目标域名。
+
+```bash
+# 将示例地址、模型标识和密钥文件路径替换为本次部署的实际值。
+export TOKENHUB_BASE_URL='https://api.example.com/v1'
+export TOKENHUB_MODEL='your-vision-model'
+export TOKENHUB_API_KEY_FILE=/path/to/api-key.txt
+# 使用 SOCKS5 时，在训练环境中安装可选依赖并设置隧道入口。
+# python -m pip install -e 'lightx2v_rl[tokenhub-proxy]'
+# export TOKENHUB_PROXY=socks5h://127.0.0.1:18880
+
+CUDA_VISIBLE_DEVICES=0,1 python -m lightx2v_rl.train \
+  --config qwen_image_2512_diffusionart \
+  reward.unifiedreward_backend=responses reward.hps_weight=0 \
+  reward.timeout_seconds=120 reward.max_concurrent_samples=4
+```
+
+并发限制按训练进程计算。连接错误和服务端临时错误会有限重试，默认最多额外尝试两次，可用 `reward.unifiedreward_api_max_retries` 调整。鉴权失败或缺少评分时，当前训练迭代报错。
+
+### Z-Image-Turbo 少步训练
+
+`z_image_turbo_geo` 默认使用 Geo-FSRL、512×512、每条 GenEval 提示词 4 张图。采样沿用官方 Turbo 固定 sigma 调度，关闭 CFG，执行 8 次有效去噪。其中一个非终点转移使用随机桥并做策略更新，其余转移使用 Euler。也可以选择 `z_image_turbo_cps` 或 `z_image_turbo_flow_grpo`。默认使用 Responses API 和原版 T2I 评分模板。[Z-Image-Turbo 官方模型卡](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo#-quick-start)
+
+在已有 CUDA PyTorch 的环境中安装依赖。启动前按上一节配置 API 基础地址、模型标识和凭据。需要 SOCKS5 时也使用上一节的代理配置。
+
+```bash
+python -m pip install -e lightx2v_rl -r lightx2v_rl/requirements/z_image_turbo.txt
+CUDA_VISIBLE_DEVICES=0 python -m lightx2v_rl.train --config z_image_turbo_geo
+```
+
+每个训练进程使用一张 GPU。多卡可用 `torchrun` 启动，每个进程各处理一组图，并发上限 `reward.max_concurrent_samples` 按进程生效。检查点同时保存 Diffusers LoRA 和 `training_state.pt`。续跑时用 `training.resume` 指向该状态文件，并将 `training.rollouts` 调到已完成次数之上。
+
+#### Z-Image-Turbo · DiffusionART-Flash
+
+两台节点先将 `MASTER_ADDR` 设为 rank 0 节点的地址，再从仓库根目录分别运行 `bash lightx2v_rl/scripts/train/train_z_image_turbo.sh 0` 和同一命令的 rank `1`。默认两节点各八卡，使用 `.venv-rl`，可覆盖 `LIGHTX2V_RL_PYTHON` 和 `MASTER_PORT`。单节点运行在命令前设置 `NNODES=1` 并使用 rank 0。
+
+这套配置使用 GenEval 训练集、512×512、每 prompt 4 张、8 次有效 ODE 去噪，关闭 CFG。每个 rank 用同卡 PickScore 给自己生成的图片打分。每轮从前三个高噪声位置随机选两个做回放，所有 rank 共用这两个位置。用完整组的四张图计算协方差方向，再把候选对半分作两次更新。LoRA 和续跑检查点写入 `lightx2v_rl/outputs/z_image_turbo_diffusionart_flash_pickscore`。
+
+两节点各八卡时，在 Z-Image Flash 启动命令的节点 rank 后加 `--multi-reward`。各 GPU 上的 reward 服务计算 GenEval、PickScore、CLIPScore 和 HPSv2.1，四项分数按跨 rank 的 `max_group_std` 归一化后等权融合。检查点写入 `lightx2v_rl/outputs/z_image_turbo_diffusionart_flash_multireward_geneval`。
+
+两节点都加 `--multi-reward --swanlab` 可同步训练指标。默认项目为 `z-image-turbo-rl`，由全局 rank 0 记录四项 reward、loss、梯度范数和更新次数。
+
+多 reward 配方在训练开始前及每 50 次成功的 optimizer update 后评测 GenEval 验证集。每条提示词按固定 seed 生成一张图，使用 CFG 1 和 8 步。SwanLab 的 `eval/validation/reward/raw/*` 按 optimizer update 记录四项分数。
+
+每次 Z-Image eval 复用打分时生成的图片，将固定 32 条不同 prompt 的 PNG 和 `samples.json` 写入输出目录下的 `evaluation/update-*/`。图片和 prompt 保存在本地。用 `evaluation.num_visualizations=0` 关闭保存。
+
+把启动器的节点 rank 后加上 `--algorithm longcat-geo --multi-reward --swanlab` 可跑 Z-Image LongCat-Geo。每个 prompt 组在 `[0,3]` 随机选一个 Geo 分叉步，其余去噪步走 Euler。8 步完整出图，只回放分叉步并做一次 optimizer update。所有候选位置都用 Geo 的 matched 权重，policy 使用几何因子乘 `0.5`，参考 KL 使用其平方。输出目录默认为 `lightx2v_rl/outputs/z_image_turbo_longcat_geo_matched_multireward_geneval`。
+
+### SDXL Base 1.0 · 十六卡 RL
+
+共用启动脚本 `train_image_16gpu.sh` 默认运行 SDXL DiffusionART 和 PickScore。Z-Image-Turbo 的多 reward 启动器和 Qwen-Image-2512 的 LongCat-Geo 启动器也会调用这个脚本。每个节点的运行日志保存在 `lightx2v_rl/outputs/<配方名>_node<rank>_<随机后缀>/`。
+
+在两台八卡节点分别运行同一脚本。两边都将 `MASTER_ADDR` 设为 rank 0 节点的可达地址。默认端口为 `29651`，可在两边统一设置 `MASTER_PORT`。脚本优先使用 `.venv-rl/bin/python`，可通过 `LIGHTX2V_RL_PYTHON` 指定其他 CUDA Python。两台节点需要能读取仓库中的 SDXL、PickScore 和同一份 GenEval 数据清单。
+
+```bash
+export MASTER_ADDR=trainer-node-0
+# rank 0
+bash lightx2v_rl/scripts/train/train_image_16gpu.sh 0
+# rank 1
+bash lightx2v_rl/scripts/train/train_image_16gpu.sh 1
+```
+
+每个 rank 使用一张 GPU。每台节点在八张训练卡上各启动一个评分进程，节点内八个 rank 轮询本机的八个服务。所有 rank 先完成采样，再评分，再做 DDP 更新。脚本结束时关闭它启动的评分服务。训练检查点默认保存在 `lightx2v_rl/outputs/sdxl_diffusionart_pickscore`，可用 `training.output_dir=...` 改路径。脚本可追加 `--check-config` 做离线参数检查，或给两台节点传相同的 dotted overrides。
+
+配置参照官方 SD3.5 Medium + PickScore 的公开训练候选。每轮用 64 条提示词、每条 18 张、512×512、10 步、CFG 1；在完整提示词组上做奖励协方差聚合，每组分到两个互不重叠的更新窗口。使用 FP16 AMP、LoRA rank 32 / alpha 64、AdamW LR 3e-4、参考噪声 0.8、KL 掩码阈值 1e-5 和 PickScore 原始 logit / 26，目标为 1000 次成功更新。默认每跨过 50 次更新，在 GenEval 的 2,212 条验证记录上以 40 步生成并打分；每跨过 200 次更新保存检查点。SDXL 沿用自身官方 Euler 调度，回放时把噪声预测换算到 ART 的线性速度坐标。原始训练候选的模型和提示词清单均为不同资产。[官方 DiffusionART 代码与训练候选](https://github.com/vanzll/DiffusionART/blob/f9cf46c2fb89f80a760a7f929b98c02e8363c252/configs/paper/image/sd3_pickscore_art.yaml)
+
+要用 DiffusionART-Flash，在两台节点的命令后都加 `--flash`。默认仍生成完整 10 步，每轮从前 4 个去噪位置随机选 2 个用于两次更新。所有 rank 根据相同的训练 seed 和 rollout 序号选出同一对位置，续跑时可复现。训练日志的 `replay_positions` 从 0 编号。Flash 默认输出到 `lightx2v_rl/outputs/sdxl_diffusionart_flash_pickscore`。[官方 Flash 指南](https://github.com/vanzll/DiffusionART/blob/f9cf46c2fb89f80a760a7f929b98c02e8363c252/docs/art-flash.md)
+
+旧启动命令可以继续传 `--geneval-data`，单 reward 运行会沿用该参数对应的输出目录。要单独生成 128 张 SDXL 官方推理样图，可在两台机器分别运行 `python lightx2v_rl/scripts/infer/run_sdxl_val128.py --node-rank 0` 和同一命令的 `--node-rank 1`。脚本从 GenEval 验证集按顺序取前 128 个不同提示词，每个生成一张 1024×1024 图像。
+
+#### DiffusionART 四 reward
+
+在两台节点都加 `--multi-reward` 可启用 GenEval、PickScore、CLIPScore、HPSv2.1。每轮从 GenEval 训练集采样 48 组、每组 24 张图。GenEval 使用训练的 dense score，准确率单独记录。四项按 `1, 26, 30, 1` 除法缩放，再按同一 prompt 分别用总体标准差加 `1e-4` 标准化，等权平均后计算协方差方向。训练与验证日志的 `reward` 是四项缩放分数之和。[官方四 reward 配方](https://github.com/vanzll/DiffusionART/blob/f9cf46c2fb89f80a760a7f929b98c02e8363c252/configs/paper/image/sd3_multireward_art.yaml)
+
+默认使用 `reward.multireward_normalization=group`。做 LongCat-Video 风格的分母对照时，两台节点均追加 `reward.multireward_normalization=max_group_std`。每项 reward 仍减去各自的 prompt 组均值，分母改为该项 reward 在本轮所有 rank 的 prompt 组中的最大总体标准差加 `1e-4`。该选项也适用于 `--flash`。
+
+```bash
+# 主节点用 0，第二个节点用 1。
+bash lightx2v_rl/scripts/train/train_image_16gpu.sh 0 --multi-reward
+```
+
+评分服务加载 `models/rewards/diffusionart-src/` 下固定版本的 DiffusionART 源码，也支持 `LIGHTX2V_DIFFUSIONART_SOURCE`。在 reward Python 中安装该 checkout 的 `third_party/hpsv2/hpsv2-1.2.0-2-py3-none-any.whl`。评分目录中需准备 PickScore、HPSv2.1 和固定版本 `32bd64288804d66eefd0ccbe215aa642df71cc41` 的 `openai/clip-vit-large-patch14`。GenEval 检测器通过独立 Python worker 运行，环境由 `GENEVAL_PYTHON` 指定，启动器默认使用 `.venv-geneval/bin/python`。本地 detector bundle 默认读取 `models/rewards/geneval/manifest.json`，可以用 `GENEVAL_MANIFEST` 和 `GENEVAL_MANIFEST_SHA256` 指定自备 bundle。[官方 GenEval 评分环境和检测器资产](https://github.com/vanzll/DiffusionART/blob/f9cf46c2fb89f80a760a7f929b98c02e8363c252/docs/geneval.md)
+
+两台节点都可以用 `--cfg5` 选择 DiffusionART-Flash 的 CFG 5 配方。训练 rollout 和 GenEval 验证都使用 CFG 5。训练更新时用当前权重分别计算 cond 和 uncond，只有 cond 保留梯度。配置和输出目录独立，评测指标仍按数据集命名。
+
+用 `--cfg5-full-grad` 选择同一套 CFG 5 配方的双分支回传版本。更新时 cond 和 uncond 都参与反传，输出保存到独立的 `sdxl_diffusionart_flash_cfg5_full_grad_*` 目录。如果显存不够，可以在两节点的命令末尾都加 `training.microbatch=4`，单独缩小反传批大小。
+
+#### SwanLab 监控
+
+两台节点的启动命令都加 `--swanlab`。全局 rank 0 使用 SwanLab SDK 的登录凭据，也可通过 `SWANLAB_API_KEY` 或 `LIGHTX2V_SWANLAB_KEY_FILE` 提供密钥。自托管实例可设置 `LIGHTX2V_SWANLAB_HOST`。SDXL 默认项目为 `lightx2v-rl`，可通过 `SWANLAB_PROJECT`、`SWANLAB_WORKSPACE` 和 `SWANLAB_EXPERIMENT_NAME` 覆盖。SDXL 的横轴使用 rollout 序号，同时记录实际优化器更新次数。
+
+每次评测使用配置的 CFG，默认是 1。GenEval 验证集的分数写入 `eval/validation/`。评测去噪默认每卡每批 4 张，可用 `evaluation.batch_size` 调整。每次默认保存固定 32 个不同提示词的样图，用 `evaluation.num_visualizations` 调整数量，设为 0 可关闭。图片和记录 prompt、seed 的 `samples.json` 保存在训练输出目录的 `evaluation/update-*/`。SwanLab 和控制台的 `time/*_s` 包含出图、打分和可视化用时。
+
+```bash
+bash lightx2v_rl/scripts/train/train_image_16gpu.sh 0 --multi-reward --swanlab
+```
+
+#### SDXL 随机策略更新
+
+两台节点用相同的 `--algorithm NAME` 配方，主节点传 rank 0，第二节点传 rank 1。可选 `flow_grpo`、`dancegrpo`、`flow_grpo_fast`（CPS）和 `flow_dppo`。例如：
+
+```bash
+bash lightx2v_rl/scripts/train/train_image_16gpu.sh 0 --algorithm flow_grpo --multi-reward --swanlab
+```
+
+四套配方都完整 rollout 10 步，默认 CFG 1、512×512，学习率 `1e-4`。训练在 SDXL 的线性噪声坐标里复用仓库的随机转移和策略比率实现，eval 继续使用 SDXL Euler。Flow-GRPO 和 Flow-DPPO 回放前 9 步，后者增加方向性 KL 掩码。DanceGRPO 同 prompt 共享初始噪声，每张图独立选 9 步回放。Flow-GRPO-Fast 每组只回放连续的 3 步 CPS 窗口，窗口外走 Euler，可调整 `sampling.cps_window`。各算法均使用独立输出目录；加 `--multi-reward` 后可通过 `reward.multireward_normalization=group` 或 `max_group_std` 选择逐项归一化方式。
+
+DanceGRPO 的 `max_group_std` 对照可直接用 `--algorithm dancegrpo_max_group_std --multi-reward`，默认保存到独立的 `sdxl_dancegrpo_max_group_std_multireward_geneval` 输出目录。
+
+#### SDXL · LongCat-Video 风格 GRPO
+
+两台节点分别使用 rank 0 和 rank 1，均加 `--algorithm longcat --multi-reward --swanlab`。同 prompt 的候选共享初始 latent 和分叉前的 ODE 前缀。在 `sampling.sde_steps_range=[0,6]`（从 0 开始，两端都包含）随机选一步，只有该步对每张图独立注入噪声并回放。注入噪声的标准差上限为 `sampling.noise_cap=0.45`，截断后同步修正漂移。一轮做一次 optimizer update。
+
+四项 reward 默认逐项使用 `max_group_std` 再等权融合。Policy 和参考 KL 分别按技术报告式 (7) 和 (8) 重加权。参考预测来自关闭 LoRA 的 SDXL Base 1.0，`training.reference_kl_beta=0.0003`。训练 rollout 使用 16 步，eval 使用 40 步，两者均为 CFG 1。训练与评测使用 SDXL 原生 Euler 调度。默认输出到 `lightx2v_rl/outputs/sdxl_longcat_multireward_geneval`。[LongCat-Video 技术报告](https://arxiv.org/html/2510.22200#S3.SS3)
+
+用 `--algorithm longcat-geo --multi-reward --swanlab` 选择 Geo 混合噪声和 matched 加权。Rollout、policy replay 和参考 KL 在单步分叉处使用同一个 Geo 转移。Policy 使用 Geo 几何因子乘 `0.5`，参考 KL 使用其平方。默认输出到 `lightx2v_rl/outputs/sdxl_longcat_geo_matched_multireward_geneval`。
+
+### PickScore reward
+
+所有已接入 RL 的模型可用 `--reward-config pickscore`，包括 Qwen-Image-2.1-Turbo 的 T2I/I2I、Qwen-Image-2512、Z-Image-Turbo 和 Wan2.1 T2V。图像使用输出图和提示词，编辑任务使用原始编辑指令。此指标衡量文本与输出图的偏好匹配，源图保真度可同时用 UnifiedReward 评估。视频默认均匀抽取最多 8 帧并对 PickScore logits 取平均，每次评分返回 `pickscore_raw` 和加权分数。[PickScore 官方实现](https://github.com/yuvalkirstain/PickScore)
+
+评分服务使用已有的 CUDA Python 和 Transformers 4 环境。可用 `LIGHTX2V_REWARD_PYTHON` 指定解释器，默认使用 `lightx2v_rl/.venv-reward/bin/python`。准备官方权重和处理器后启动服务。
+
+```bash
+hf download yuvalkirstain/PickScore_v1 config.json model.safetensors \
+  --local-dir lightx2v_rl/models/rewards/PickScore_v1
+hf download laion/CLIP-ViT-H-14-laion2B-s32B-b79K \
+  config.json preprocessor_config.json tokenizer.json tokenizer_config.json special_tokens_map.json vocab.json merges.txt \
+  --local-dir lightx2v_rl/models/rewards/PickScore-processor
+
+CUDA_VISIBLE_DEVICES=0 bash lightx2v_rl/scripts/rewards/start_reward_server.sh \
+  --models pickscore --pickscore-device cuda:0 --port 8791
+```
+
+在训练终端启动。Wan 仍需指定模型和训练/验证数据。多节点训练时，reward URL 应指向所有训练进程可达的服务。
+
+```bash
+python -m lightx2v_rl.train --config z_image_turbo_geo --reward-config pickscore \
+  reward.pickscore_endpoint=http://127.0.0.1:8791
+# Qwen-Image-2.1-Turbo 的地址覆盖键
+# reward.custom_reward_function.reward_kwargs.pickscore_endpoint=http://reward-host:8791
+# Wan 的地址覆盖键
+# reward.custom_reward_function.reward_kwargs.endpoint=http://reward-host:8791
+```
+
+单独设置图像后端的 `pickscore_weight` 可保留其他评分项。Wan 可在同一个服务启用多个指标，并显式配置 `reward.custom_reward_function.reward_kwargs.weights` 和对应的 `algorithm.reward_advantage.weights`。
+
+### 本地 reward 的 GPU 共置
+
+PickScore、三个版本的 HPS、VideoAlign 与本地 UnifiedReward 支持独立 HTTP 服务和训练 GPU 共置。默认 `reward.placement=http`，沿用各配方的评分地址。TokenHub 等 Responses API 始终通过网络调用。
+
+**Wan2.1 和 Qwen-Image-2.1-Turbo（verl-omni）** 使用 `reward.placement=colocate` 后，框架将现有评分配方交给 ActorRollout 资源池中的原生 reward workers。顺序为整批 rollout、rollout 休眠、共享 worker 池评分、reward 权重卸载到 CPU、actor 更新。每个空闲 worker 可以领取任意样本。`reward.colocate_devices` 可指定 ActorRollout 池内的 GPU bundle 索引，默认全部使用。`reward.colocate_dispatch_batch_size` 默认每次派发 1 条样本。
+
+```bash
+python -m lightx2v_rl.train --config qwen_image21_turbo_geo \
+  --reward-config pickscore reward.placement=colocate 'reward.colocate_devices=[0,1]'
+# Wan2.1 示例在原训练命令上加以下参数，同时保留模型路径和数据配置。
+# --reward-config hpsv3_videoalign reward.placement=colocate
+```
+
+每个选中的 worker 都加载一份评分模型，空闲阶段的权重放在主机内存。可用 `reward.reward_python` 指定 HPSv2.1 / HPSv3 / VideoAlign 环境，用 `reward.hpsv3_plus_plus_python` 指定 HPSv3++ 环境，用 `reward.unifiedreward_python` 指定 UnifiedReward 的 Transformers 5 环境。也可使用 `LIGHTX2V_REWARD_PYTHON` 和 `LIGHTX2V_UNIFIEDREWARD_PYTHON`。混用多个评分模型时，应按每个 worker 的合计 CPU 和 GPU 内存选卡。独立服务模式下，UnifiedReward 继续使用现有 vLLM 启动脚本。
+
+**Z-Image-Turbo 和 Qwen-Image-2512（独立 torchrun）** 复用现有 HTTP 服务，可将服务部署到部分训练卡上，让全部 rank 共用。设 `reward.placement=colocate` 后，所有 rank 完成 rollout 才开始打分，所有 rank 评分结束才开始更新。HTTP 服务权重常驻 GPU，单卡示例中的 `cuda:0` 指服务进程可见的第一张物理卡。
+
+```bash
+# 终端 1，在第一张训练卡上启动共享评分服务。
+CUDA_VISIBLE_DEVICES=0 bash lightx2v_rl/scripts/rewards/start_reward_server.sh \
+  --models pickscore --pickscore-device cuda:0 --port 8791
+
+# 终端 2，两个训练 rank 使用同一评分池。
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
+  -m lightx2v_rl.train --config z_image_turbo_geo --reward-config pickscore \
+  reward.placement=colocate reward.pickscore_endpoint=http://127.0.0.1:8791
+```
+
+图像评分地址参数也接受 URL 列表，可用多个服务组成池。跨节点使用所有训练进程可访问的地址。
+
+### 官方 GenEval
+
+GenEval 是可选的离线 T2I 评测。生成使用官方提示词，检测与汇总由上游的 `evaluate_images.py` 和 `summary_scores.py` 执行。官方完整集包含 553 条提示词，默认每条生成 4 张。评分环境与生成环境可分开，已有官方格式的图像目录可直接执行 `evaluate`。[GenEval 官方仓库和环境说明](https://github.com/djghosh13/geneval)
+
+```bash
+git clone https://github.com/djghosh13/geneval.git lightx2v_rl/models/rewards/geneval-src
+git -C lightx2v_rl/models/rewards/geneval-src checkout af4902f24d3ca90ebbb446dd9891a59e0f82725f
+bash lightx2v_rl/models/rewards/geneval-src/evaluation/download_models.sh \
+  lightx2v_rl/models/rewards/geneval-detector
+
+python -m lightx2v_rl.evaluation.geneval generate \
+  --model lightx2v_rl/models/Z-Image-Turbo --images lightx2v_rl/outputs/geneval_z_image_turbo \
+  --pipeline-kwargs '{"height":1024,"width":1024,"num_inference_steps":9,"guidance_scale":0.0}'
+
+python -m lightx2v_rl.evaluation.geneval evaluate \
+  --python /path/to/geneval/bin/python --images lightx2v_rl/outputs/geneval_z_image_turbo \
+  --detector lightx2v_rl/models/rewards/geneval-detector \
+  --output lightx2v_rl/outputs/geneval_z_image_turbo/results.jsonl
+```
+
+可用 `--lora` 指定训练导出的 Diffusers 适配器。生成可按互不重叠的 `--start` / `--stop` 范围分卡运行。评测可用 `--clip-cache` 指向已有的 OpenCLIP 权重缓存，默认检查所有官方提示词及出图数量。调试子集时加 `--allow-partial`。输出包括逐图 `results.jsonl` 和官方汇总 `results.summary.txt`。
 
 ### Qwen：单机示例
 

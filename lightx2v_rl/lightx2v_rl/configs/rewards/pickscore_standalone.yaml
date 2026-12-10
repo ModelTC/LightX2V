@@ -1,0 +1,4 @@
+reward:
+  unifiedreward_weight: 0.0
+  hps_weight: 0.0
+  pickscore_weight: 1.0
