@@ -54,6 +54,7 @@ class BaseTrainer:
         self.optimizer_adam_beta2 = float(optimizer_config.get("adam_beta2", 0.999))
         self.optimizer_weight_decay = float(optimizer_config.get("weight_decay", 0.01))
         self.optimizer_adam_epsilon = float(optimizer_config.get("adam_epsilon", 1e-8))
+        self.optimizer_fused = optimizer_config.get("fused")
 
         self.lr_scheduler_name = self.training_config.get("lr_scheduler", "constant")
         self.lr_warmup_iters = self.training_config["lr_warmup_iters"]
@@ -141,13 +142,19 @@ class BaseTrainer:
                 "adam_beta2": self.optimizer_adam_beta2,
                 "weight_decay": self.optimizer_weight_decay,
                 "adam_epsilon": self.optimizer_adam_epsilon,
+                "fused": self.optimizer_fused,
             }
+        fused = optimizer_config.get("fused")
+        if fused is not None and not isinstance(fused, bool):
+            raise ValueError("optimizer.fused must be a boolean")
+        extra = {} if fused is None else {"fused": fused}
         return torch.optim.AdamW(
             params,
             lr=float(optimizer_config.get("learning_rate", 1e-4)),
             betas=(float(optimizer_config.get("adam_beta1", 0.9)), float(optimizer_config.get("adam_beta2", 0.999))),
             weight_decay=float(optimizer_config.get("weight_decay", 0.01)),
             eps=float(optimizer_config.get("adam_epsilon", 1e-8)),
+            **extra,
         )
 
     def _build_lr_scheduler(self, optimizer, num_training_steps=None, num_warmup_steps=None):
