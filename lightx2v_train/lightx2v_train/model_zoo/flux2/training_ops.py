@@ -8,10 +8,28 @@ from triton.language.extra.cuda import libdevice
 
 @triton.jit
 def _rotate_pair(
-    IQ, IK, TQ, TK, Q, K, Cos, Sin, total_tokens, text_tokens,
-    iq_token_stride, iq_head_stride, ik_token_stride, ik_head_stride,
-    q_token_stride, q_head_stride, k_token_stride, k_head_stride,
-    HEADS: tl.constexpr, WIDTH: tl.constexpr, BACKWARD: tl.constexpr, TILE: tl.constexpr,
+    IQ,
+    IK,
+    TQ,
+    TK,
+    Q,
+    K,
+    Cos,
+    Sin,
+    total_tokens,
+    text_tokens,
+    iq_token_stride,
+    iq_head_stride,
+    ik_token_stride,
+    ik_head_stride,
+    q_token_stride,
+    q_head_stride,
+    k_token_stride,
+    k_head_stride,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BACKWARD: tl.constexpr,
+    TILE: tl.constexpr,
 ):
     offset = tl.program_id(0) * TILE + tl.arange(0, TILE)
     token = offset // (HEADS * WIDTH)
@@ -52,11 +70,29 @@ def _launch_rope(image_q, image_k, text_q, text_k, q, k, cos, sin, backward):
     total_tokens = q.size(1)
     text_tokens = 0 if text_q is None else text_q.size(1)
     _rotate_pair[(triton.cdiv(total_tokens * heads * width, 512), 2)](
-        image_q, image_k, image_q if text_q is None else text_q, image_k if text_k is None else text_k,
-        q, k, cos, sin, total_tokens, text_tokens,
-        image_q.stride(1), image_q.stride(2), image_k.stride(1), image_k.stride(2),
-        q.stride(1), q.stride(2), k.stride(1), k.stride(2),
-        heads, width, backward, 512, enable_fp_fusion=False,
+        image_q,
+        image_k,
+        image_q if text_q is None else text_q,
+        image_k if text_k is None else text_k,
+        q,
+        k,
+        cos,
+        sin,
+        total_tokens,
+        text_tokens,
+        image_q.stride(1),
+        image_q.stride(2),
+        image_k.stride(1),
+        image_k.stride(2),
+        q.stride(1),
+        q.stride(2),
+        k.stride(1),
+        k.stride(2),
+        heads,
+        width,
+        backward,
+        512,
+        enable_fp_fusion=False,
     )
 
 
@@ -91,17 +127,13 @@ def can_rotate(image_q, image_k, text_q, text_k, frequencies):
     if text_q is not None and (text_q.shape != text_k.shape or text_q.size(1) == 0):
         return False
     tensors = (image_q, image_k) if text_q is None else (image_q, image_k, text_q, text_k)
-    if not all(
-        t.ndim == 4 and t.size(0) == 1 and t.shape[-2:] == image_q.shape[-2:]
-        and t.dtype == torch.bfloat16 and t.stride(-1) == 1 and t.device == image_q.device
-        for t in tensors
-    ):
+    if not all(t.ndim == 4 and t.size(0) == 1 and t.shape[-2:] == image_q.shape[-2:] and t.dtype == torch.bfloat16 and t.stride(-1) == 1 and t.device == image_q.device for t in tensors):
         return False
     if text_q is not None and not (text_q.is_contiguous() and text_k.is_contiguous()):
         return False
     tokens = image_q.size(1) + (0 if text_q is None else text_q.size(1))
-    return tokens > 0 and image_q.size(-1) == 128 and all(
-        freq.shape == (tokens, image_q.size(-1)) and freq.dtype == torch.float32
-        and freq.device == image_q.device and freq.is_contiguous() and not freq.requires_grad
-        for freq in frequencies
+    return (
+        tokens > 0
+        and image_q.size(-1) == 128
+        and all(freq.shape == (tokens, image_q.size(-1)) and freq.dtype == torch.float32 and freq.device == image_q.device and freq.is_contiguous() and not freq.requires_grad for freq in frequencies)
     )
