@@ -370,10 +370,10 @@ class BiliLiveChatAdapter(WsAudioSource):
             if not prompt:
                 raise ValueError("Image editing needs a non-empty prompt")
             path = await self._images.edit(prompt, self.requested_image_path)
-            message = "形象更新成功。"
+            message = "新形象已提交，直播画面稍后切换。"
         elif name == "change_origin_host_avatar":
             path = self.original_image_path
-            message = "初始形象恢复成功。"
+            message = "已提交恢复初始形象的请求，直播画面稍后切回。"
         else:
             raise ValueError("Unknown tool: " + name)
         self.on_image_switch(path)
