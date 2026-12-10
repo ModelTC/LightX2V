@@ -13,9 +13,12 @@ from .config import SUPPORTED, resolve_features
 def apply_training_fusions(transformer, config):
     backend = {"cambricon_mlu": "mlu", "metax_cuda": "metax"}.get(get_backend().name)
     model = config["model"]["name"]
-    # LongCat-Edit inherits the base transformer's training fusions.
-    if model == "longcat_image_edit":
-        model = "longcat_image"
+    # These models share their native trainable backbone.
+    model = {
+        "longcat_image_edit": "longcat_image",
+        "wan22_t2v_a14b": "wan_t2v",
+        "wan_t2v_14b": "wan_t2v",
+    }.get(model, model)
     if backend is None or model not in SUPPORTED[backend]:
         return
     features = resolve_features(config, backend, model)
