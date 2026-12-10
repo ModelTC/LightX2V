@@ -48,6 +48,8 @@ pre-commit run --all-files
 
 ## :fire: 最新动态
 
+- **2026年12月10日：** 🚀 LightX2V 现已支持 [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0)。给定一张参考图，`refa2av` 可根据参考音频生成视频和语音，`refa2v` 可用输入音频驱动图像生成视频。详见[推理指南](scripts/minimax_h3_causal/README_zh.md)，量化权重提供 [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) 和 [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) 两种格式。
+
 - **2026年11月11日：** 🚀 我们现已支持 [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)，支持文生图和单张／多张参考图生成与编辑，支持 TP／SP 并行和 CPU offload。离线推理和服务化示例详见 [使用说明](scripts/minimax_h3_image/README_zh.md)。
 
 - **2026年10月26日：** 🚀 新增 [TaoMate-H3](scripts/taomate_h3/run_t2av_3step.sh)、[StreamRender-H3](scripts/streamrender_h3/run_refv2v_2step.sh)、[Matrix-Game-4](scripts/matrix_game4/run_matrix_game4.sh)、[LingBot-Fast](scripts/lingbot_fast/run_5090.sh) 和 [Realtime-Video](scripts/realtime_video/run_5090.sh) 的自回归推理支持。对应目录提供运行脚本及 BF16/FP8 配置。
@@ -62,10 +64,10 @@ pre-commit run --all-files
 
 - **2026年8月27日：** 🚀 我们发布了 [MiniMax-H3 Turbo 8 步 768p 蒸馏 LoRA](https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/main/minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors)，支持 MiniMax-H3 以 8 步推理生成 768p 同步音视频。详见 [MiniMax-H3 使用说明](scripts/minimax_h3/README_zh.md)。
 
-- **2026年8月11日：** 🚀 我们发布并支持了 [MiniMax-H3 Turbo 4 步 768p 蒸馏 LoRA](https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/main/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors)，支持通过 4 步无 CFG 推理生成 768p 同步音视频。详见 [MiniMax-H3 使用说明](scripts/minimax_h3/README_zh.md)。
-
 <details>
 <summary>历史动态</summary>
+
+- **2026年8月11日：** 🚀 我们发布并支持了 [MiniMax-H3 Turbo 4 步 768p 蒸馏 LoRA](https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/main/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors)，支持通过 4 步无 CFG 推理生成 768p 同步音视频。详见 [MiniMax-H3 使用说明](scripts/minimax_h3/README_zh.md)。
 
 - **2026年8月7日：** 🚀 我们正式支持了 [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) 的同步音视频生成，并发布了 [提示词改写 LoRA](https://huggingface.co/lightx2v/MiniMax-H3-Prompt-Rewriter-LoRA)，可将简短提示词扩展为包含画面、音景和音乐的结构化描述。详见 [MiniMax-H3 使用说明](scripts/minimax_h3/README_zh.md)。
 
