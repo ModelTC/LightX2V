@@ -8,7 +8,7 @@ from loguru import logger
 
 from lightx2v_train.runtime.ops.fusion.metax.shared_qkv_input import project_image_qkv
 
-FUSIONS = {"joint_rope", "modulated_layer_norm", "shared_qkv_input"}
+FUSIONS = {"joint_rope", "modulated_layer_norm", "shared_qkv_input", "text_rms_norm_fp32_grad"}
 
 
 def _bf16_training(module, states):
@@ -144,14 +144,18 @@ def configure_training_fusions(transformer, fusions, deterministic):
     if not isinstance(fusions, list) or any(not isinstance(name, str) or name not in FUSIONS for name in fusions):
         raise ValueError(f"flux2_fusions must be a list of names from {sorted(FUSIONS)}.")
     features = frozenset(fusions)
-    shared_features = features - {"shared_qkv_input", "modulated_layer_norm"}
+    if "text_rms_norm_fp32_grad" in features:
+        from lightx2v_train.runtime.ops.fusion.metax.rms_norm_weight_grad import enable_text_qk_fp32_weight_grad
+
+        enable_text_qk_fp32_weight_grad(transformer.transformer_blocks)
+    joint_rope = "joint_rope" in features
     for block in transformer.transformer_blocks:
-        if (shared_features or "shared_qkv_input" in features or deterministic) and type(block.attn.processor) is flux_layers.Flux2AttnProcessor:
+        if (joint_rope or "shared_qkv_input" in features or deterministic) and type(block.attn.processor) is flux_layers.Flux2AttnProcessor:
             block.attn.set_processor(DoubleStreamTrainingAttention(block.attn.processor, features, deterministic))
         if "modulated_layer_norm" in features and type(block) is flux_layers.Flux2TransformerBlock and "forward" not in vars(block):
             block.forward = partial(_double_modulated, block.forward, block)
     for block in transformer.single_transformer_blocks:
-        if (shared_features or deterministic) and type(block.attn.processor) is flux_layers.Flux2ParallelSelfAttnProcessor:
+        if (joint_rope or deterministic) and type(block.attn.processor) is flux_layers.Flux2ParallelSelfAttnProcessor:
             block.attn.set_processor(SingleStreamTrainingAttention(block.attn.processor, features, deterministic))
         if "modulated_layer_norm" in features and type(block) is flux_layers.Flux2SingleTransformerBlock and "forward" not in vars(block):
             block.forward = partial(_single_modulated, block.forward, block)
