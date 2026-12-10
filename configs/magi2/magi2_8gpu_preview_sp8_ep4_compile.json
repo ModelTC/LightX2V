@@ -1,0 +1,40 @@
+{
+  "load_refiner": false,
+  "use_turbo_vae": true,
+  "stage_offload": false,
+  "vae_decode_parallel": true,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": false,
+  "cpu_offload": false,
+  "enable_cfg": true,
+  "use_compile": true,
+  "warmup": true,
+  "ep_size": 4,
+  "magi2_overlap_ep": true,
+  "magi2_batched_cfg": true,
+  "parallel": {
+    "cfg_p_size": 1,
+    "seq_p_size": 8,
+    "seq_p_attn_type": "ulysses"
+  },
+  "request_defaults": {
+    "size": [
+      512,
+      896
+    ],
+    "preview_size": [
+      512,
+      896
+    ],
+    "infer_steps": 100,
+    "refiner_steps": 5,
+    "guidance_scale": 5.0,
+    "audio_guidance_scale": 7.0,
+    "skimmed_guidance_scale": 3.0,
+    "use_skimmed_guidance": false,
+    "refiner_guidance_scale": 2.0,
+    "generate_audio": true,
+    "enable_refiner": false,
+    "seed": 42
+  }
+}

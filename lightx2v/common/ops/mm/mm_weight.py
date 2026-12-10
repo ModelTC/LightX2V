@@ -68,9 +68,9 @@ except ImportError:
 
 
 try:
-    from sglang.srt.layers.quantization.int8_kernel import per_token_quant_int8 as sglang_int8_act_quant
+    from lightx2v.common.ops.mm.triton_kernels import per_token_quant_int8
 except ImportError:
-    sglang_int8_act_quant = None
+    per_token_quant_int8 = None
 
 try:
     import sgl_kernel
@@ -2238,9 +2238,9 @@ class MMWeightWint8channelAint8channeldynamicSglActVllm(MMWeightQuantTemplate):
             lora_path,
         )
         self.load_func = self.load_int8_perchannel_sym
-        # Priority sglang > vllm > toarchao > triton
-        if sglang_int8_act_quant:
-            self.act_quant_func = sglang_int8_act_quant
+        # Priority: local triton per_token_quant_int8 > vllm > torchao > int8_quantize_triton
+        if per_token_quant_int8:
+            self.act_quant_func = per_token_quant_int8
         elif vllm_ops:
             self.act_quant_func = self.act_quant_int8_perchannel_sym_vllm
         elif torchao_int8_quant:
