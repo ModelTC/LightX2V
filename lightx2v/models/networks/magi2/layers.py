@@ -10,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.weak import WeakTensorKeyDictionary
 
+from .arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
 from .kernels import (
     magi2_ep_moe_overlapped_op,
     magi2_fa3_sink_attn_qkv_op,
@@ -21,11 +22,7 @@ from .kernels import (
     register_process_group,
     swiglu7_interleaved,
 )
-from .packing import (
-    Magi2PreviewArchConfig,
-    Magi2RefinerArchConfig,
-    Magi2SegmentLayout,
-)
+from .packing import Magi2SegmentLayout
 
 _LOCAL_ROWS_CACHE = WeakTensorKeyDictionary()
 
@@ -321,7 +318,6 @@ class Magi2MultiHeadMoE(nn.Module):
         super().__init__()
         if hidden_size % num_heads:
             raise ValueError(f"hidden_size {hidden_size} must be divisible by num_heads {num_heads}")
-        self.ep_group = ep_group
         self.ep_group_key = register_process_group(ep_group)
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
         self.ep_rank = 0 if ep_group is None else dist.get_rank(ep_group)
@@ -369,17 +365,19 @@ class Magi2MoEMLP(nn.Module):
         shared = config.moe_shared_expert_intermediate_size
         modality_shared = config.moe_modality_expert_intermediate_size
 
+        moe_hidden = config.split_merge_dim
+
         self.num_modality = modality
         self.modality_inter = modality_shared
         self.overlap_ep = overlap_ep
 
         self.pre_norm = Magi2ModalityRMSNorm(hidden, num_modality=modality)
-        self.split_linear = Magi2ModalityLinear(hidden, hidden)
-        self.merge_linear = Magi2ModalityLinear(hidden, hidden)
+        self.split_linear = Magi2ModalityLinear(hidden, moe_hidden)
+        self.merge_linear = Magi2ModalityLinear(moe_hidden, hidden)
         self.moe_mlp = Magi2MultiHeadMoE(
             num_heads=config.moe_num_heads,
             num_experts=config.moe_num_experts,
-            hidden_size=hidden,
+            hidden_size=moe_hidden,
             intermediate_size=config.moe_expert_intermediate_size,
             top_k=config.moe_top_k,
             route_scale=config.moe_route_scale,
@@ -455,20 +453,19 @@ class Magi2SinkAttentionModule(nn.Module):
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.softmax_scale = head_dim**-0.5
-        self.sp_group = sp_group
         self.sp_group_key = register_process_group(sp_group)
+        self.sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
+        self.sp_rank = 0 if sp_group is None else dist.get_rank(sp_group)
         self.sinks = nn.Parameter(torch.zeros(sink_token_num, num_heads, dtype=torch.float32)) if sink_token_num else None
 
     def local_sinks(self) -> torch.Tensor:
         if self.sinks is None:
             return torch.empty(0, dtype=torch.float32, device="cuda" if torch.cuda.is_available() else "cpu")
         sinks = self.sinks[0]
-        if self.sp_group is None or dist.get_world_size(self.sp_group) <= 1:
+        if self.sp_size <= 1:
             return sinks
-        sp_size = dist.get_world_size(self.sp_group)
-        sp_rank = dist.get_rank(self.sp_group)
-        h_local = self.num_heads // sp_size
-        return sinks[sp_rank * h_local : (sp_rank + 1) * h_local]
+        h_local = self.num_heads // self.sp_size
+        return sinks[self.sp_rank * h_local : (self.sp_rank + 1) * h_local]
 
 
 class Magi2PreviewAttention(nn.Module):
@@ -476,17 +473,22 @@ class Magi2PreviewAttention(nn.Module):
         super().__init__()
         hidden = config.hidden_size
         heads = config.num_attention_heads
+        kv_heads = config.num_query_groups
         self.head_dim = config.head_dim
         self.num_heads = heads
+        self.num_kv_heads = kv_heads
+        self.q_size = heads * self.head_dim
+        self.kv_size = kv_heads * self.head_dim
+        self.qkv_out = self.q_size + 2 * self.kv_size
         self.num_modality = num_modality
         self.hidden_size = hidden
 
         self.pre_norm = Magi2ModalityRMSNorm(hidden, num_modality=num_modality)
-        self.linear_qkv = Magi2ModalityLinear(hidden, 3 * hidden, num_modality=num_modality)
+        self.linear_qkv = Magi2ModalityLinear(hidden, self.qkv_out, num_modality=num_modality)
         self.q_norm = Magi2ModalityRMSNorm(self.head_dim, num_modality=num_modality)
         self.k_norm = Magi2ModalityRMSNorm(self.head_dim, num_modality=num_modality)
         self.linear_g = Magi2ModalityLinear(hidden, heads, num_modality=num_modality)
-        self.linear_proj = Magi2ModalityLinear(hidden, hidden, num_modality=num_modality)
+        self.linear_proj = Magi2ModalityLinear(self.q_size, hidden, num_modality=num_modality)
         self.attn = Magi2SinkAttentionModule(num_heads=heads, head_dim=self.head_dim, sink_token_num=config.sink_token_num, sp_group=sp_group)
 
     def forward(
@@ -495,16 +497,13 @@ class Magi2PreviewAttention(nn.Module):
         *,
         rope: torch.Tensor,
         modality_ids: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        max_seqlen: int,
         used_tokens: int,
-        is_single_seq: bool = True,
         pre_normed: bool = False,
     ) -> torch.Tensor:
         normed = x if pre_normed else self.pre_norm(x, modality_ids)
         if self.num_modality == 1:
             qkv, gate = magi2_qkvg_linear_op(normed, self.linear_qkv.weight, self.linear_g.weight).split(
-                [3 * self.hidden_size, self.num_heads],
+                [self.qkv_out, self.num_heads],
                 dim=-1,
             )
         else:
@@ -519,13 +518,10 @@ class Magi2PreviewAttention(nn.Module):
             rope,
             modality_ids,
             self.attn.local_sinks(),
-            cu_seqlens,
-            max_seqlen,
             used_tokens,
-            is_single_seq,
             self.num_modality,
             self.num_heads,
-            self.num_heads,
+            self.num_kv_heads,
             self.head_dim,
             self.q_norm.eps,
             self.attn.softmax_scale,
@@ -562,10 +558,7 @@ class Magi2PreviewBlock(nn.Module):
         *,
         rope: torch.Tensor,
         modality_ids: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        max_seqlen: int,
         used_tokens: int,
-        is_single_seq: bool = True,
     ) -> torch.Tensor:
         attn_in, h_post, h_res = magi2_mhc_pre_norm_fused_op(
             streams,
@@ -585,10 +578,7 @@ class Magi2PreviewBlock(nn.Module):
             attn_in,
             rope=rope,
             modality_ids=modality_ids,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
             used_tokens=used_tokens,
-            is_single_seq=is_single_seq,
             pre_normed=True,
         )
         streams = magi2_mhc_sinkhorn_mix_output_op(

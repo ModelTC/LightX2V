@@ -64,15 +64,18 @@ class _TwoFamilyBlockRunner:
         blocks: nn.ModuleList,
         mm_indices: set[int],
         device: torch.device,
+        resident_indices: frozenset[int] = frozenset(),
     ) -> None:
+        self.blocks = blocks
         self.num_blocks = len(blocks)
+        self.resident_indices = frozenset(resident_indices)
         self.load_stream = torch_device_module.Stream(device=device)
         self.compute_stream = torch_device_module.default_stream(device=device)
         self.block_to_pool: dict[int, _FamilyBlockPool] = {}
         self.pools: list[_FamilyBlockPool] = []
 
-        mm_list = sorted(i for i in range(self.num_blocks) if i in mm_indices)
-        main_list = sorted(i for i in range(self.num_blocks) if i not in mm_indices)
+        mm_list = sorted(i for i in range(self.num_blocks) if i in mm_indices and i not in self.resident_indices)
+        main_list = sorted(i for i in range(self.num_blocks) if i not in mm_indices and i not in self.resident_indices)
 
         if mm_list:
             pool_mm = _FamilyBlockPool(
@@ -107,6 +110,11 @@ class _TwoFamilyBlockRunner:
             pool.reset()
 
     def run(self, state: torch.Tensor, step_fn) -> torch.Tensor:
+        if not self.pools:
+            for block_idx in range(self.num_blocks):
+                state = step_fn(block_idx, self.blocks[block_idx], state)
+            return state
+
         caller = torch_device_module.current_stream(self.load_stream.device)
         self.load_stream.wait_stream(caller)
 
@@ -122,6 +130,9 @@ class _TwoFamilyBlockRunner:
 
         try:
             for block_idx in range(self.num_blocks):
+                if block_idx in self.resident_indices:
+                    state = step_fn(block_idx, self.blocks[block_idx], state)
+                    continue
                 pool, slot_idx = assigned.pop(block_idx)
                 slot = pool.manager.wait_ready(slot_idx, stream=caller)
                 state = step_fn(block_idx, slot.module, state)
@@ -225,6 +236,8 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
         sp_group: dist.ProcessGroup | None,
         initially_on_cpu: bool,
         stage_offload_names: tuple[str, ...] | list[str] | None = None,
+        resident_block_indices: frozenset[int] = frozenset(),
+        adapters_on_device: bool = False,
     ) -> None:
         self.config = config
         self.arch_config = arch_config
@@ -244,17 +257,30 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
         self._stage_offload_names = tuple(stage_offload_names) if stage_offload_names is not None else None
         self._block_runner: _TwoFamilyBlockRunner | None = None
         self._adapter_prefixes = ("pre_adapter", "post_adapter")
+        self._resident_block_indices = frozenset(resident_block_indices)
+        self._adapters_on_device = adapters_on_device
         self._on_gpu = not initially_on_cpu
 
         if initially_on_cpu:
             if self.cpu_offload:
-                self._cpu_weights = ModuleCPUWeights(self)
-                if self.offload_granularity == "block":
-                    self._block_runner = _TwoFamilyBlockRunner(
-                        blocks=self.blocks,
-                        mm_indices=set(arch_config.mm_layers),
-                        device=device,
-                    )
+                if self.offload_granularity == "block" and (self._adapters_on_device or self._resident_block_indices):
+                    if not self._adapters_on_device:
+                        raise ValueError("Hybrid block residency requires adapters_on_device=True")
+                    if len(self._resident_block_indices) < len(self.blocks):
+                        self._block_runner = _TwoFamilyBlockRunner(
+                            blocks=self.blocks,
+                            mm_indices=set(arch_config.mm_layers),
+                            device=device,
+                            resident_indices=self._resident_block_indices,
+                        )
+                else:
+                    self._cpu_weights = ModuleCPUWeights(self)
+                    if self.offload_granularity == "block":
+                        self._block_runner = _TwoFamilyBlockRunner(
+                            blocks=self.blocks,
+                            mm_indices=set(arch_config.mm_layers),
+                            device=device,
+                        )
             else:
                 self._stage_slab = _PinnedStageSlab(
                     self,
@@ -378,6 +404,8 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
 
     def _run_with_residency(self, fn):
         if self.cpu_offload and self.offload_granularity == "block":
+            if self._adapters_on_device:
+                return fn()
             assert self._cpu_weights is not None
             self._cpu_weights.activate(self._adapter_prefixes, self.device)
             try:
@@ -401,5 +429,16 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
 
     @staticmethod
     def _log_param_summary(name: str, model: nn.Module) -> None:
-        total_bytes = sum(t.numel() * t.element_size() for t in module_tensors(model).values())
-        logger.info(f"[magi2] loaded {name}: {total_bytes / (1024**3):.2f} GiB")
+        gpu_bytes = 0
+        cpu_bytes = 0
+        for t in module_tensors(model).values():
+            nbytes = t.numel() * t.element_size()
+            if t.device.type == "cpu":
+                cpu_bytes += nbytes
+            else:
+                gpu_bytes += nbytes
+        total_bytes = gpu_bytes + cpu_bytes
+        if gpu_bytes and cpu_bytes:
+            logger.info(f"[magi2] loaded {name}: {total_bytes / (1024**3):.2f} GiB (gpu={gpu_bytes / (1024**3):.2f} GiB, cpu={cpu_bytes / (1024**3):.2f} GiB)")
+        else:
+            logger.info(f"[magi2] loaded {name}: {total_bytes / (1024**3):.2f} GiB")

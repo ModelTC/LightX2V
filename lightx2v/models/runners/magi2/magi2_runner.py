@@ -129,6 +129,9 @@ class Magi2Runner(BaseRunner):
 
         self.sp_group: dist.ProcessGroup | None = None
         self.ep_group: dist.ProcessGroup | None = None
+        self.cfg_group: dist.ProcessGroup | None = None
+        self.cfg_p_size: int = 1
+        self.cfg_rank: int = 0
 
         self.preview_model: Magi2PreviewModel | None = None
         self.refiner_model: Magi2RefinerModel | None = None
@@ -148,6 +151,15 @@ class Magi2Runner(BaseRunner):
         elif self.world_size > 1:
             self.sp_group = dist.group.WORLD
 
+        if mesh is not None and self.config.get("cfg_parallel", False):
+            self.cfg_group = mesh.get_group("cfg_p")
+            self.cfg_p_size = dist.get_world_size(self.cfg_group)
+            self.cfg_rank = dist.get_rank(self.cfg_group)
+        else:
+            self.cfg_group = None
+            self.cfg_p_size = 1
+            self.cfg_rank = 0
+
         sp_size = 1 if self.sp_group is None else dist.get_world_size(self.sp_group)
         ep_size = int(self.config.get("ep_size", sp_size))
         if ep_size == 1:
@@ -161,7 +173,7 @@ class Magi2Runner(BaseRunner):
                 if self.global_rank in ep_ranks:
                     self.ep_group = pg_ep
 
-        logger.info(f"[magi2 rank={self.global_rank}] topology: world={self.world_size}, sp={sp_size}, ep={ep_size}")
+        logger.info(f"[magi2 rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
 
     def init_scheduler(self) -> None:
         self.scheduler = Magi2Scheduler(self.config)
@@ -316,23 +328,39 @@ class Magi2Runner(BaseRunner):
                     timestep=t_cond,
                     **extra_ref,
                 )
-            elif hasattr(model, "forward_cfg_pair") and bool(self.config.get("magi2_batched_cfg", True)):
+            elif self.cfg_group is not None and self.cfg_p_size == 2:
                 assert layout_uncond is not None and coords_uncond is not None and neg_embeds is not None
-                t_c = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
-                t_u = build_timesteps(layout=layout_uncond, video_t=step_t, audio_t=step_t)
-                cond_v, cond_a, uncond_v, uncond_a = model.forward_cfg_pair(
-                    video_latents=video,
-                    audio_latents=audio,
-                    prompt_embeds=prompt_embeds,
-                    neg_embeds=neg_embeds,
-                    layout_cond=layout_cond,
-                    coords_cond=coords_cond,
-                    timestep_cond=t_c,
-                    layout_uncond=layout_uncond,
-                    coords_uncond=coords_uncond,
-                    timestep_uncond=t_u,
-                    **extra_ref,
-                )
+                if self.cfg_rank == 0:
+                    t_local = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
+                    local_v, local_a = model(
+                        video_latents=video,
+                        audio_latents=audio,
+                        text_embeds=prompt_embeds,
+                        layout=layout_cond,
+                        coords=coords_cond,
+                        timestep=t_local,
+                        **extra_ref,
+                    )
+                else:
+                    t_local = build_timesteps(layout=layout_uncond, video_t=step_t, audio_t=step_t)
+                    local_v, local_a = model(
+                        video_latents=video,
+                        audio_latents=audio,
+                        text_embeds=neg_embeds,
+                        layout=layout_uncond,
+                        coords=coords_uncond,
+                        timestep=t_local,
+                        **extra_ref,
+                    )
+                v_pair = torch.empty((2, *local_v.shape), dtype=local_v.dtype, device=local_v.device)
+                dist.all_gather_into_tensor(v_pair, local_v.contiguous(), group=self.cfg_group)
+                cond_v, uncond_v = v_pair[0], v_pair[1]
+                if local_a is not None:
+                    a_pair = torch.empty((2, *local_a.shape), dtype=local_a.dtype, device=local_a.device)
+                    dist.all_gather_into_tensor(a_pair, local_a.contiguous(), group=self.cfg_group)
+                    cond_a, uncond_a = a_pair[0], a_pair[1]
+                else:
+                    cond_a, uncond_a = None, None
                 pred_v = apply_guidance(latent=video, cond=cond_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
                 pred_a = (
                     apply_guidance(latent=audio, cond=cond_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale) if (cond_a is not None and uncond_a is not None) else cond_a
@@ -427,7 +455,8 @@ class Magi2Runner(BaseRunner):
         preview_arch = self.preview_model.arch_config
         preview_thw = _latent_grid(height=preview_h, width=preview_w, frames=_MAGI2_BASE_FRAMES, vae_stride=preview_arch.vae_stride)
         generate_audio = bool(getattr(input_info, "generate_audio", True))
-        audio_tokens = round(MAGI2_CLIP_SECONDS * AUDIO_LATENT_FPS) if generate_audio else 0
+        audio_latent_fps = float(self.config.get("audio_latent_fps", AUDIO_LATENT_FPS))
+        audio_tokens = round(MAGI2_CLIP_SECONDS * audio_latent_fps) if generate_audio else 0
 
         preview_steps = int(override_preview_steps if override_preview_steps is not None else getattr(input_info, "infer_steps", 100))
         self.scheduler.init_preview(
@@ -530,9 +559,8 @@ class Magi2Runner(BaseRunner):
             t0 = _mark("stage2_refiner", t0)
 
         use_turbo = bool(self.config.get("use_turbo_vae", True))
-        if req_enable_refiner and use_turbo:
-            clear_magi2_runtime_caches()
-            torch_device_module.empty_cache()
+        clear_magi2_runtime_caches()
+        torch_device_module.empty_cache()
 
         # Decode Video + Audio
         active_grid = self.scheduler.active_grid
