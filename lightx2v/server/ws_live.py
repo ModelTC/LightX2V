@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from loguru import logger
 
 from lightx2v.server.ws import session as ws_session
@@ -126,7 +127,7 @@ async def run_websocket_server(args, runner, input_info):
     @app.websocket("/v1/live")
     async def live_ws(websocket: WebSocket):
         if state.websocket is not None or state.session is not None:
-            await websocket.close(code=1008, reason="another websocket connection is active")
+            await websocket.send_denial_response(JSONResponse({"code": "busy", "message": "another live connection is active"}, status_code=503))
             return
         # Reserve before awaiting the handshake so concurrent connections cannot both enter.
         state.websocket = websocket

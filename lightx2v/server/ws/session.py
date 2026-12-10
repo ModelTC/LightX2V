@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import io
 import json
 import math
@@ -219,12 +220,14 @@ class RunnerThread(threading.Thread):
         try:
             if torch.cuda.is_available():
                 torch.cuda.set_device(self.rank if torch.cuda.device_count() > 1 else torch.cuda.current_device())
+            gc.collect()
             with torch.inference_mode():
                 self.run_func(*self.args, **self.kwargs)
             status = True
         except Exception:
             logger.error(f"Rank {self.rank} pipeline failed: {traceback.format_exc()}")
         finally:
+            gc.collect()
 
             async def set_future_result():
                 if not self.future.done():
