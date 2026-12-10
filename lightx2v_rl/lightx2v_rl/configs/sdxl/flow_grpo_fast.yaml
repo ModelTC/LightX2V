@@ -1,0 +1,4 @@
+inherits: flow_grpo
+algorithm: flow_grpo_fast
+sampling:
+  cps_window: 3

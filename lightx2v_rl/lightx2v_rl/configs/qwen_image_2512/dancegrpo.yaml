@@ -1,0 +1,4 @@
+inherits: base
+algorithm: dancegrpo
+reward:
+  multireward_normalization: group

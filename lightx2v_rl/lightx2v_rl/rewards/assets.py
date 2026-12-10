@@ -14,6 +14,13 @@ EXPECTED_ASSETS = {
 }
 
 
+def reward_assets_root(root: str | Path | None = None) -> Path:
+    root = Path(root or os.environ.get("LIGHTX2V_RL_REWARD_ASSETS") or DEFAULT_ASSETS_ROOT).expanduser()
+    if not root.is_absolute():
+        root = Path(__file__).resolve().parents[3] / root
+    return root.resolve()
+
+
 def resolve_reward_assets(root: str | Path | None = None, *, verify_hashes: bool = False) -> dict[str, dict[str, Path]]:
     """Return absolute local model paths; relocating the whole bundle is supported.
 
@@ -23,10 +30,7 @@ def resolve_reward_assets(root: str | Path | None = None, *, verify_hashes: bool
     require rewriting it. Relative overrides are resolved from the repository
     root. Hash verification is optional because it reads ~40 GiB.
     """
-    root = Path(root or os.environ.get("LIGHTX2V_RL_REWARD_ASSETS") or DEFAULT_ASSETS_ROOT).expanduser()
-    if not root.is_absolute():
-        root = Path(__file__).resolve().parents[3] / root
-    root = root.resolve()
+    root = reward_assets_root(root)
     manifest_path = root / "reward-assets.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(
@@ -70,3 +74,13 @@ def resolve_reward_assets(root: str | Path | None = None, *, verify_hashes: bool
     if missing := set(required) - listed:
         raise ValueError(f"Reward asset manifest omits required dependencies: {sorted(missing)}")
     return {name: {key: root / relative for key, relative in paths.items()} for name, paths in EXPECTED_ASSETS.items()}
+
+
+def resolve_hpsv3_assets(root: str | Path | None = None) -> dict[str, Path]:
+    root = reward_assets_root(root)
+    if (root / "reward-assets.json").is_file():
+        return resolve_reward_assets(root)["hpsv3"]
+    paths = {name: root / relative for name, relative in EXPECTED_ASSETS["hpsv3"].items()}
+    if not paths["checkpoint"].is_file() or not paths["base_model"].is_dir():
+        raise FileNotFoundError(f"HPSv3 requires {paths['checkpoint']} and {paths['base_model']}")
+    return paths

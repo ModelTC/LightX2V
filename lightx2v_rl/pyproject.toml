@@ -11,8 +11,16 @@ requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
 dependencies = ["torch>=2.6", "omegaconf>=2.3", "numpy>=1.26", "aiohttp>=3.9,<4", "Pillow"]
 
+[project.optional-dependencies]
+tokenhub-proxy = ["aiohttp-socks>=0.9,<1"]
+monitoring = ["swanlab>=0.10.6,<0.11"]
+
 [project.scripts]
 lightx2v-rl = "lightx2v_rl.train:main"
+
+[tool.setuptools]
+# Put the inner package on sys.path in editable installs from the repo root.
+package-dir = {"" = "."}
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -22,7 +30,7 @@ include = ["lightx2v_rl*"]
 lightx2v_rl = ["configs/**/*.yaml", "rewards/_vendor/*/PROVENANCE*"]
 
 [tool.ruff]
-line-length = 120
+extend = "../pyproject.toml"
 target-version = "py310"
 
 [tool.ruff.lint]

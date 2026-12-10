@@ -1,0 +1,5 @@
+inherits: dancegrpo
+reward:
+  multireward_normalization: max_group_std
+training:
+  output_dir: lightx2v_rl/outputs/sdxl_dancegrpo_max_group_std_pickscore

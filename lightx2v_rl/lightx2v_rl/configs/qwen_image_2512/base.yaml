@@ -1,0 +1,35 @@
+inherits: data/diffusionart_geneval
+backend: qwen_image_2512
+model_path: lightx2v_rl/models/Qwen-Image-2512
+reward:
+  unifiedreward_endpoint: http://127.0.0.1:8792
+  hps_endpoint: http://127.0.0.1:8791
+  unifiedreward_weight: 1.0
+  hps_weight: 0.5
+sampling:
+  steps: 20
+  height: 512
+  width: 512
+  max_sequence_length: 512
+  group_size: 4
+  noise_level: 0.8
+  cps_window: 3
+training:
+  gpus_per_replica: 2
+  gpu_headroom_gib: 5.0
+  rollouts: 500
+  seed: 42
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  grad_clip: 1.0
+  lora_rank: 32
+  lora_alpha: 64
+  ratio_clip: 0.00001
+  kl_threshold: 0.00001
+  adv_clip: 5.0
+  nft_beta: 1.0
+  ema_rate: 0.0075
+  ema_max: 0.999
+  ema_delay: 75
+  checkpoint_every: 25
+  output_dir: lightx2v_rl/outputs/qwen_image_2512_${algorithm}

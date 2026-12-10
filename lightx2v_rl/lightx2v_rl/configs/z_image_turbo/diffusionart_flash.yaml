@@ -1,0 +1,13 @@
+inherits: base
+algorithm: diffusionart
+reward:
+  unifiedreward_weight: 0.0
+  pickscore_weight: 1.0
+  pickscore_placement: rank
+training:
+  timestep_selection: high_noise
+  high_noise_pool_size: 3
+  guidance_gain: 1.0
+  reference_noise: 0.8
+  kl_threshold: 0.00001
+  output_dir: lightx2v_rl/outputs/z_image_turbo_diffusionart_flash_pickscore

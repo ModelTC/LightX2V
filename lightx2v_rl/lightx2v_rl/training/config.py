@@ -5,20 +5,35 @@ from pathlib import Path
 from omegaconf import OmegaConf
 
 from lightx2v_rl.algorithms.fewstep import FewStepConfig
+from lightx2v_rl.algorithms.multistep.qwen_image_2512_config import SAMPLERS
 from lightx2v_rl.models.registry import get_model_spec, validate_model_recipe
+from lightx2v_rl.rewards.common import DEFAULT_IMAGE_HPS_METRIC, HPS_MODELS
 from lightx2v_rl.training.advantage import validate_advantage_config
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
-REWARD_RECIPES = ("hpsv3", "videoalign", "hpsv3_videoalign")
+REWARD_RECIPES = ("hpsv3", *HPS_MODELS, "videoalign", "hpsv3_videoalign", "pickscore", "diffusionart_multireward")
 RECIPE_ALIASES = {
     **{f"wan_{name}": f"wan/{name}" for name in ("base", "geo", "cps", "flow_grpo")},
     **{f"reward_{name}": f"rewards/{name}" for name in ("base", *REWARD_RECIPES)},
+    "reward_hpsv3_general": "rewards/hpsv3",
     **{
         f"qwen_image21_turbo_{bridge}{suffix}": f"qwen_image21_turbo/{bridge}{profile}"
         for bridge in ("geo", "cps", "flow_grpo")
         for suffix, profile in (("", ""), ("_32gpu", "_4nodes"), ("_40gpu", "_5nodes"))
     },
+    **{f"qwen_image_2512_{method}": f"qwen_image_2512/{method}" for method in SAMPLERS},
+    **{f"z_image_turbo_{bridge}": f"z_image_turbo/{bridge}" for bridge in ("geo", "cps", "flow_grpo")},
+    "z_image_turbo_diffusionart_flash": "z_image_turbo/diffusionart_flash",
+    "z_image_turbo_longcat_geo": "z_image_turbo/longcat_geo",
     "qwen_image21_agent": "qwen_image21_turbo/agent",
+    "sdxl_diffusionart": "sdxl/diffusionart",
+    "sdxl_diffusionart_flash": "sdxl/diffusionart_flash",
+    "sdxl_diffusionart_flash_cfg5": "sdxl/diffusionart_flash_cfg5",
+    "sdxl_diffusionart_flash_cfg5_full_grad": "sdxl/diffusionart_flash_cfg5_full_grad",
+    **{f"sdxl_{method}": f"sdxl/{method}" for method in ("flow_grpo", "dancegrpo", "flow_grpo_fast", "flow_dppo")},
+    "sdxl_dancegrpo_max_group_std": "sdxl/dancegrpo_max_group_std",
+    "sdxl_longcat": "sdxl/longcat",
+    "sdxl_longcat_geo": "sdxl/longcat_geo",
 }
 
 
@@ -48,7 +63,49 @@ def load_training_recipe(name: str, reward_config: str | None = None):
     if reward_config is not None:
         if reward_config not in REWARD_RECIPES:
             raise ValueError(f"Unknown reward recipe: {reward_config}; choose from {', '.join(REWARD_RECIPES)}")
-        recipe = OmegaConf.merge(recipe, load_recipe(f"reward_{reward_config}"))
+        standalone = recipe.get("backend") in {"qwen_image_2512", "z_image_turbo", "sdxl"}
+        image_hook = OmegaConf.select(recipe, "reward.custom_reward_function.path") == "pkg://lightx2v_rl.rewards.image_client"
+        if reward_config == "diffusionart_multireward":
+            backend = recipe.get("backend")
+            qwen_longcat = backend == "qwen_image_2512" and recipe.get("algorithm") == "longcat_geo"
+            if backend not in {"sdxl", "z_image_turbo"} and not qwen_longcat:
+                raise ValueError("This reward recipe supports SDXL, Z-Image-Turbo and Qwen-Image-2512 LongCat-Geo.")
+            reward_recipe = load_recipe("reward_diffusionart_multireward")
+            if backend == "z_image_turbo" or qwen_longcat:
+                reward_recipe.pop("sampling")
+                reward_recipe.reward.multireward_normalization = "max_group_std"
+                reward_recipe.reward.pickscore_placement = "http"
+                reward_recipe.reward.placement = "colocate"
+            result = OmegaConf.merge(recipe, reward_recipe)
+            if backend == "z_image_turbo" or qwen_longcat:
+                result.evaluation = {
+                    "every_updates": 50,
+                    "sampling_steps": 20 if qwen_longcat else 8,
+                    "guidance_scale": 1.0,
+                    "seed": 42,
+                    "num_visualizations": 32,
+                }
+            if not qwen_longcat:
+                result.training.output_dir = str(recipe.training.output_dir).replace("_pickscore", "_multireward_geneval")
+            return result
+        if standalone and reward_config in {"videoalign", "hpsv3_videoalign"}:
+            raise ValueError("VideoAlign reward recipes require a video training backend.")
+        if reward_config == "hpsv3" or reward_config in HPS_MODELS:
+            if standalone or image_hook:
+                settings = {"hps_metric": DEFAULT_IMAGE_HPS_METRIC if reward_config == "hpsv3" else reward_config}
+                settings.update(hps_weight=1.0, unifiedreward_weight=0.0, pickscore_weight=0.0)
+                if standalone:
+                    if recipe.get("backend") == "sdxl":
+                        settings["pickscore_scale"] = 1.0
+                    return OmegaConf.merge(recipe, {"reward": settings})
+                return OmegaConf.merge(recipe, {"reward": {"custom_reward_function": {"reward_kwargs": settings}}})
+        reward_recipe = f"reward_{reward_config}"
+        if reward_config == "pickscore":
+            if standalone:
+                reward_recipe = "rewards/pickscore_standalone"
+            elif image_hook:
+                reward_recipe = "rewards/pickscore_image"
+        recipe = OmegaConf.merge(recipe, load_recipe(reward_recipe))
     return recipe
 
 

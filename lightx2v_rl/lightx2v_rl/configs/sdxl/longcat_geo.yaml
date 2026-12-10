@@ -1,0 +1,8 @@
+inherits: longcat
+algorithm: longcat_geo
+sampling:
+  noise_level: null
+  noise_cap: null
+training:
+  geo_reweight_multiplier: 0.5
+  output_dir: lightx2v_rl/outputs/sdxl_longcat_geo_matched_pickscore

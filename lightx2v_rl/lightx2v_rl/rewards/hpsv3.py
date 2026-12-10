@@ -103,8 +103,9 @@ class HPSv3Scorer:
 
         if transformers.__version__ != "4.51.3":
             raise RuntimeError(f"HPSv3 requires transformers==4.51.3 in the isolated reward environment; found {transformers.__version__}. Start the reward server with .venv-reward.")
+        from accelerate import init_empty_weights
         from safetensors.torch import load_file
-        from transformers import AutoProcessor
+        from transformers import AutoConfig, AutoProcessor
 
         from ._vendor.hpsv3.model import Qwen2VLRewardModelBT
 
@@ -112,35 +113,38 @@ class HPSv3Scorer:
         processor.tokenizer.add_special_tokens({"additional_special_tokens": ["<|Reward|>"]})
         special_token_ids = processor.tokenizer.convert_tokens_to_ids(["<|Reward|>"])
         dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
-        model = Qwen2VLRewardModelBT.from_pretrained(
-            str(self.base_model_path),
-            output_dim=2,
-            reward_token="special",
-            special_token_ids=special_token_ids,
-            torch_dtype=dtype,
-            attn_implementation=self.attn_implementation,
-            rm_head_type="ranknet",
-            use_cache=False,
-            low_cpu_mem_usage=True,
-            local_files_only=True,
-            trust_remote_code=False,
-        )
-        model.resize_token_embeddings(len(processor.tokenizer))
-        model.to(dtype=dtype)
+        config = AutoConfig.from_pretrained(self.base_model_path, local_files_only=True, trust_remote_code=False)
+        config.vocab_size = len(processor.tokenizer)
+        config.use_cache = False
+        config._attn_implementation = self.attn_implementation
+        config.tokenizer_padding_side = processor.tokenizer.padding_side
+        config.pad_token_id = processor.tokenizer.pad_token_id
+        # The released checkpoint contains the complete base model and reward
+        # head. The base directory supplies the architecture and processor only.
+        with init_empty_weights():
+            model = Qwen2VLRewardModelBT(
+                config,
+                output_dim=2,
+                reward_token="special",
+                special_token_ids=special_token_ids,
+                rm_head_type="ranknet",
+            )
+        model.load_state_dict(load_file(str(self.checkpoint_path), device="cpu"), strict=True, assign=True)
+        model.requires_grad_(False).eval().to(device=self.device, dtype=dtype)
         model.rm_head.to(torch.float32)
-        model.config.tokenizer_padding_side = processor.tokenizer.padding_side
-        model.config.pad_token_id = processor.tokenizer.pad_token_id
-        model.load_state_dict(load_file(str(self.checkpoint_path), device="cpu"), strict=True)
-        model.requires_grad_(False).eval().to(self.device)
         self._processor = processor
         self._model = model
 
-    @torch.inference_mode()
-    def _score_frames(self, frames: list[Image.Image], prompt: str) -> list[float]:
+    def _instruction(self, prompt: str) -> str:
         from ._vendor.hpsv3.prompt import INSTRUCTION, PROMPT_WITH_SPECIAL_TOKEN
 
+        return INSTRUCTION.format(text_prompt=prompt) + PROMPT_WITH_SPECIAL_TOKEN
+
+    @torch.inference_mode()
+    def _score_frames(self, frames: list[Image.Image], prompt: str, *, iter_step=None) -> list[float]:
         self._load()
         chunk_size = self.frame_chunk_size or len(frames)
+        instruction = self._instruction(prompt)
         scores = []
         for start in range(0, len(frames), chunk_size):
             chunk = frames[start : start + chunk_size]
@@ -150,7 +154,7 @@ class HPSv3Scorer:
                         "role": "user",
                         "content": [
                             {"type": "image", "image": frame, "min_pixels": IMAGE_PIXELS, "max_pixels": IMAGE_PIXELS},
-                            {"type": "text", "text": INSTRUCTION.format(text_prompt=prompt) + PROMPT_WITH_SPECIAL_TOKEN},
+                            {"type": "text", "text": instruction},
                         ],
                     }
                 ]
@@ -164,6 +168,8 @@ class HPSv3Scorer:
                 videos_kwargs={"do_rescale": True},
             )
             batch = {key: value.to(self.device) if isinstance(value, torch.Tensor) else value for key, value in batch.items()}
+            if iter_step is not None:
+                batch["iter_values"] = torch.full((len(chunk),), iter_step, dtype=torch.float32, device=self.device)
             with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
                 logits = self._model(return_dict=True, **batch)["logits"]
             if logits.shape != (len(chunk), 2):
@@ -176,7 +182,7 @@ class HPSv3Scorer:
         video: torch.Tensor,
         prompt: str,
         *,
-        variants: Sequence[str] = ("hpsv3_general", "hpsv3_percentile"),
+        variants: Sequence[str] = ("hpsv3_general",),
     ) -> dict[str, float]:
         unknown = set(variants) - VARIANTS
         if unknown:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Default: Geo + the legacy HPSv3 general/percentile and VideoAlign MQ recipe.
+# Default: Geo + HPSv3 general and VideoAlign MQ.
 # All CLI arguments are forwarded; a later --config/--reward-config overrides defaults.
 set -euo pipefail
 
