@@ -1,0 +1,35 @@
+{
+  "load_refiner": true,
+  "use_turbo_vae": true,
+  "stage_offload": false,
+  "vae_decode_parallel": false,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": true,
+  "cpu_offload": true,
+  "offload_granularity": "block",
+  "enable_cfg": true,
+  "use_compile": false,
+  "warmup": false,
+  "ep_size": 1,
+  "magi2_overlap_ep": false,
+  "request_defaults": {
+    "size": [
+      1088,
+      1920
+    ],
+    "preview_size": [
+      512,
+      896
+    ],
+    "infer_steps": 100,
+    "refiner_steps": 5,
+    "guidance_scale": 5.0,
+    "audio_guidance_scale": 7.0,
+    "skimmed_guidance_scale": 3.0,
+    "use_skimmed_guidance": false,
+    "refiner_guidance_scale": 2.0,
+    "generate_audio": true,
+    "enable_refiner": true,
+    "seed": 42
+  }
+}

@@ -35,6 +35,7 @@ RUNNER_MODULES = {
     "longcat_video_avatar": ModelEntry("longcat_video_avatar.longcat_video_avatar_runner", config="longcat_video_avatar.config.load_config"),
     "ltx2": ModelEntry("ltx2.ltx2_runner", config="ltx2.config.load_config"),
     "ltx2_5": ModelEntry("ltx2.ltx25_runner", config="ltx2.config.load_config"),
+    "magi2": ModelEntry("magi2.magi2_runner", config="magi2.config.load_config"),
     "minimax_h3": ModelEntry("minimax_h3.minimax_h3_runner", config="minimax_h3.config.load_config"),
     "minimax_h3_image": ModelEntry("minimax_h3_image.minimax_h3_image_runner", config="minimax_h3_image.config.load_config"),
     "minimax_h3_causal": ModelEntry("minimax_h3_causal.minimax_h3_causal_runner", config="minimax_h3.config.load_config"),

@@ -1,6 +1,7 @@
 import torch
 from triton import Config, autotune, cdiv, heuristics, jit, next_power_of_2
 from triton import language as tl
+from triton.language.extra import libdevice
 
 _ordered_datatypes = [torch.int8, torch.float16, torch.bfloat16, torch.float32]
 
@@ -37,6 +38,86 @@ def int8_quantize_triton(x):
     grid = (x.shape[0],)
     int8_quantize_kernel[grid](x, out, scales, x_shape_orig[-1], BLOCK_SIZE, num_warps=8)
     return out.view(x_shape_orig), scales.view(x_shape_orig[:-1])
+
+
+@jit
+def _per_token_quant_int8(
+    x_ptr,
+    xq_ptr,
+    scale_ptr,
+    x_sum_ptr,
+    stride_x,
+    stride_xq,
+    N,
+    CAL_SUM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    GENERIC_LIBDEVICE: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr = False,
+):
+    # Adapted from https://github.com/InternLM/lmdeploy/blob/086481ed84b59bee3b8e4274e5fc69620040c048/lmdeploy/pytorch/kernels/cuda/w8a8_triton_kernels.py#L282
+    row_id = tl.program_id(0)
+    # int64 only when x has >= 2^31 elements; other shapes keep int32 offsets
+    if USE_INT64_OFFSETS:
+        row_id = row_id.to(tl.int64)
+
+    cols = tl.arange(0, BLOCK)
+    mask = cols < N
+
+    x = tl.load(x_ptr + row_id * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    absmax = tl.maximum(tl.max(tl.abs(x)), 1e-10)
+    scale_x = absmax / 127
+    x_q = x * (127 / absmax)
+    if GENERIC_LIBDEVICE:
+        # `tl.extra.cuda.libdevice.round` lowers to `__nv_roundf`, which ROCm
+        # Triton dropped and XPU cannot link; use the backend-agnostic libdevice.
+        x_q = libdevice.round(x_q).to(tl.int8)
+    else:
+        x_q = tl.extra.cuda.libdevice.round(x_q).to(tl.int8)
+    if CAL_SUM:
+        x_sum = tl.sum(x, axis=0)
+        tl.store(x_sum_ptr + row_id, x_sum.to(x_sum_ptr.dtype.element_ty))
+
+    tl.store(xq_ptr + row_id * stride_xq + cols, x_q, mask=mask)
+    tl.store(scale_ptr + row_id, scale_x.to(scale_ptr.dtype.element_ty))
+
+
+def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
+    if x.device.type == "cpu":
+        x_f = x.float()
+        absmax = x_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
+        x_q = torch.round(x_f * (127.0 / absmax)).to(torch.int8)
+        scales = (absmax / 127.0).to(scale_dtype)
+        if cal_sum:
+            return x_q, scales, x_f.sum(dim=-1).to(x.dtype)
+        return x_q, scales
+
+    x = x.contiguous()
+    M = x.numel() // x.shape[-1]
+    N = x.shape[-1]
+    x_q = torch.empty_like(x, device=x.device, dtype=torch.int8)
+    scales = torch.empty(x.shape[:-1] + (1,), device=x.device, dtype=scale_dtype)
+    x_sum = torch.empty(x.shape[:-1], device=x.device, dtype=x.dtype) if cal_sum else None
+    BLOCK = next_power_of_2(N)
+    num_warps = min(max(BLOCK // 256, 1), 8)
+
+    _per_token_quant_int8[(M,)](
+        x,
+        x_q,
+        scales,
+        x_sum,
+        stride_x=x.stride(-2),
+        stride_xq=x_q.stride(-2),
+        N=N,
+        CAL_SUM=cal_sum,
+        BLOCK=BLOCK,
+        GENERIC_LIBDEVICE=(torch.version.hip is not None or x.device.type == "xpu"),
+        USE_INT64_OFFSETS=x.numel() >= 2**31,
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    if cal_sum:
+        return x_q, scales, x_sum
+    return x_q, scales
 
 
 @jit
