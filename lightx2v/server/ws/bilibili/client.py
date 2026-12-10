@@ -92,6 +92,8 @@ class BilibiliClient:
         headers["Authorization"] = hmac.new(self.config.access_secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
         headers["Content-Type"] = "application/json"
         headers["Accept"] = "application/json"
+        # Older Brotli bindings cannot decode HTTP br responses through aiohttp.
+        headers["Accept-Encoding"] = "gzip, deflate"
         return headers
 
     async def _post(self, path: str, data: dict) -> dict:
