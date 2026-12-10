@@ -1,4 +1,5 @@
 import torch
+import torch.distributed as dist
 
 from lightx2v_platform.ops.norm.norm_template import RMSWeightTemplate
 from lightx2v_platform.registry_factory import PLATFORM_RMS_WEIGHT_REGISTER
@@ -50,3 +51,50 @@ class IntelXpuRMSWeight(RMSWeightTemplate):
             weight=compute_weight,
             eps=self.eps,
         ).to(input_tensor.dtype)
+
+
+_TENSOR_PARALLEL_RMS_CLASS = None
+
+
+def _get_tensor_parallel_rms_class():
+    """Build the subclass after the common TensorParallelFP32 class is registered."""
+    global _TENSOR_PARALLEL_RMS_CLASS
+    if _TENSOR_PARALLEL_RMS_CLASS is None:
+        # Imported lazily: platform ops register before the framework registry exists.
+        from lightx2v.utils.registry_factory import RMS_WEIGHT_REGISTER
+
+        tensor_parallel_rms_class = RMS_WEIGHT_REGISTER["TensorParallelFP32"]
+
+        class TensorParallelRMSWeight(tensor_parallel_rms_class):
+            """Tensor-parallel RMSNorm with a large-world oneCCL workaround."""
+
+            def apply(self, input_tensor):
+                input_fp32 = input_tensor.float()
+                local_sum = input_fp32.square().sum(dim=-1, keepdim=True)
+                if self.tp_size > 1 and self.tp_group is not None:
+                    if self.tp_size <= 2:
+                        dist.all_reduce(local_sum, op=dist.ReduceOp.SUM, group=self.tp_group)
+                    else:
+                        partials = [torch.empty_like(local_sum) for _ in range(self.tp_size)]
+                        dist.all_gather(partials, local_sum.contiguous(), group=self.tp_group)
+                        local_sum.copy_(partials[0])
+                        for partial in partials[1:]:
+                            local_sum.add_(partial)
+
+                global_hidden_dim = input_tensor.shape[-1] * self.tp_size
+                output = input_fp32 * torch.rsqrt(local_sum / global_hidden_dim + self.eps)
+                weight = self._get_actual_weight()
+                if weight is not None:
+                    output = output * weight.float()
+                return output.to(input_tensor.dtype)
+
+        _TENSOR_PARALLEL_RMS_CLASS = TensorParallelRMSWeight
+    return _TENSOR_PARALLEL_RMS_CLASS
+
+
+@PLATFORM_RMS_WEIGHT_REGISTER("IntelTensorParallelFP32")
+class IntelTensorParallelRMSWeight:
+    """Lazily construct the Intel XPU tensor-parallel RMSNorm wrapper."""
+
+    def __new__(cls, *args, **kwargs):
+        return _get_tensor_parallel_rms_class()(*args, **kwargs)
