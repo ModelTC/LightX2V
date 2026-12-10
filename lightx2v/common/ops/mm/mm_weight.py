@@ -1477,6 +1477,27 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
             del weight_scale_tensor
 
 
+@MM_WEIGHT_REGISTER("nvfp4-dynamic-scale")
+class MMWeightNVFP4DynamicScale(MMWeightWnvfp4Anvfp4dynamic):
+    """Select one global scale per input tensor, with standard NVFP4 block scales."""
+
+    @staticmethod
+    def quantize_input(x):
+        # E2M1 values times E4M3 block scales span 6 * 448.
+        scale = (6 * torch.finfo(torch.float8_e4m3fn).max) / x.abs().amax().float().clamp_min(1e-12)
+        packed, blocks = scaled_nvfp4_quant(x, scale)
+        return packed, blocks, scale
+
+    def project(self, packed, blocks, scale):
+        # alpha includes the checkpoint's reciprocal activation and weight scales.
+        alpha = (self.alpha * self.input_global_scale) / scale
+        return cutlass_scaled_nvfp4_mm(packed, self.weight, blocks, self.weight_scale, alpha=alpha, bias=self.bias)
+
+    def apply(self, input_tensor):
+        output = self.project(*self.quantize_input(input_tensor))
+        return self.add_lora(output, input_tensor) if self.has_lora_branch else output
+
+
 @MM_WEIGHT_REGISTER("nvfp4-split-n-workaround")
 class MMWeightWnvfp4Anvfp4dynamicSplitNWorkaround(MMWeightWnvfp4Anvfp4dynamic):
     """Temporary application-level two-way split-N workaround.

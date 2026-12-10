@@ -153,6 +153,7 @@ class BaseTransformerModel(ABC):
             "int8-torchao",
             "fp8-torchao",
             "nvfp4",
+            "nvfp4-dynamic-scale",
             "mxfp4",
             "mxfp6-mxfp8",
             "mxfp8",

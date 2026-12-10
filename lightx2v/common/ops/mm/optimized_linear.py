@@ -12,9 +12,27 @@ import torch.nn.functional as F
 from lightx2v.common.ops.mm.fp8_f16_accum import cutlass_scaled_fp8_mm_f16_accum
 from lightx2v.common.ops.mm.fused_gelu_linear import fused_gelu_int8_convrot_linear, fused_gelu_quant_fp8_f16_accum, fused_gelu_quant_fp8_sgl, prepare_convrot_gelu_fusion
 from lightx2v.common.ops.mm.fused_swiglu_linear import fused_swiglu_quant_fp8_f16_accum
-from lightx2v.common.ops.mm.mm_weight import MMWeightTP, MMWeightWfp8channelAfp8channelF16Accum, MMWeightWfp8channelAfp8channelF32Accum, MMWeightWfp8channelAfp8channeldynamicSgl, MMWeightWint8ConvRot
+from lightx2v.common.ops.mm.mm_weight import (
+    MMWeightNVFP4DynamicScale,
+    MMWeightTP,
+    MMWeightWfp8channelAfp8channelF16Accum,
+    MMWeightWfp8channelAfp8channelF32Accum,
+    MMWeightWfp8channelAfp8channeldynamicSgl,
+    MMWeightWint8ConvRot,
+)
 from lightx2v.common.ops.mm.projection_group import ConvRotProjectionGroup, FP8F16AccumProjectionGroup, FP8ProjectionGroup, _backend_apis_available
 from lightx2v.common.ops.mm.sgl_kernel import sgl_fp8_scaled_mm
+
+
+class NVFP4ProjectionGroup:
+    def __init__(self, modules):
+        self.modules = modules
+
+    def apply(self, x):
+        if any(not _plain_resident(module) for module in self.modules):
+            return tuple(module.apply(x) for module in self.modules)
+        quantized = MMWeightNVFP4DynamicScale.quantize_input(x)
+        return tuple(module.project(*quantized) for module in self.modules)
 
 
 def make_projection_group(modules, *, packed=False, offload_buffers=False):
@@ -39,6 +57,8 @@ def make_projection_group(modules, *, packed=False, offload_buffers=False):
         return FP8F16AccumProjectionGroup.from_modules(modules, packed=packed, offload_buffers=offload_buffers)
     if offload_buffers:
         return None
+    if all(type(module) is MMWeightNVFP4DynamicScale and _plain_resident(module) and module.weight is not None and module.weight.is_cuda for module in modules):
+        return NVFP4ProjectionGroup(modules)
     if type(modules[0]) is MMWeightWfp8channelAfp8channeldynamicSgl:
         return FP8ProjectionGroup.from_modules(modules, packed=packed)
     if type(modules[0]) is MMWeightWint8ConvRot:

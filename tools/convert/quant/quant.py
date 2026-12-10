@@ -171,12 +171,23 @@ class QuantWeightNVFP4(QuantTemplate):
         super().__init__(weight)
         self.weight_quant_func = self.load_fp4_weight
 
+    @staticmethod
+    def global_scale(w):
+        return (2688.0 / torch.max(torch.abs(w))).to(torch.float32)
+
     @torch.no_grad()
     def load_fp4_weight(self, w, comfyui_mode=False):
         device = w.device
         w = w.cuda().to(torch.bfloat16)
-        weight_global_scale = (2688.0 / torch.max(torch.abs(w))).to(torch.float32)
+        weight_global_scale = self.global_scale(w)
         w_q, scales = scaled_nvfp4_quant(w, weight_global_scale)
         w_q, scales = w_q.to(device), scales.to(device)
         self.extra["weight_global_scale"] = weight_global_scale.to(device)
         return w_q, scales, self.extra
+
+
+@CONVERT_WEIGHT_REGISTER("nvfp4-dynamic-scale")
+class QuantWeightNVFP4DynamicScale(QuantWeightNVFP4):
+    @staticmethod
+    def global_scale(w):
+        return 2688.0 / w.abs().amax().float().clamp_min(1e-12)
