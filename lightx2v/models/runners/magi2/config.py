@@ -7,6 +7,7 @@ import os
 
 import torch.distributed as dist
 
+from lightx2v.models.networks.magi2.loader import load_magi2_resized_meta, resolve_preview_arch_config
 from lightx2v.utils.set_config import merge_config
 
 MAGI2_NEGATIVE_PROMPT = (
@@ -58,11 +59,11 @@ def load_config(deployment_config: dict) -> dict:
         "refiner_renoise_index": 220,
         "audio_sampling_rate": 44100,
         "enable_cfg": True,
-        "use_compile": False,
-        "warmup": False,
+        "use_compile": True,
+        "warmup": True,
         "magi2_overlap_ep": True,
-        "magi2_batched_cfg": True,
-        "magi2_resident_budget_gb": 35.0,
+        "magi2_resident_budget_gb": 24.0,
+        "magi2_block_resident_gb": 0.0,
         "request_defaults": {
             "seed": 42,
             "negative_prompt": MAGI2_NEGATIVE_PROMPT,
@@ -109,6 +110,14 @@ def load_config(deployment_config: dict) -> dict:
             "turbo_vae checkpoint",
         )
 
+    preview_arch = resolve_preview_arch_config(config["preview_ckpt"], config)
+    if "audio_latent_fps" not in deployment_config:
+        resized_meta = load_magi2_resized_meta(config["preview_ckpt"], config)
+        eval_meta = resized_meta.get("evaluation_config") or {}
+        dp_meta = eval_meta.get("data_proxy_config") or {}
+        if "audio_latent_fps" in dp_meta:
+            config["audio_latent_fps"] = float(dp_meta["audio_latent_fps"])
+
     # Validate parallel geometry before constructing process groups / models.
     parallel = config.get("parallel") or {}
     cfg_p_size = int(parallel.get("cfg_p_size", 1))
@@ -116,12 +125,21 @@ def load_config(deployment_config: dict) -> dict:
     tensor_p_size = int(parallel.get("tensor_p_size", 1))
     if tensor_p_size != 1:
         raise ValueError(f"MAGI-2 uses Ulysses SP + MoE EP and requires tensor_p_size=1, got {tensor_p_size}")
-    if cfg_p_size != 1:
-        raise ValueError(f"MAGI-2 uses SP + EP and batched CFG instead of CFG parallelism (expected cfg_p_size=1, got {cfg_p_size})")
+    if cfg_p_size not in (1, 2):
+        raise ValueError(f"MAGI-2 supports cfg_p_size in (1, 2), got {cfg_p_size}")
+    if cfg_p_size == 2 and not config.get("enable_cfg", True):
+        raise ValueError("MAGI-2 cfg_p_size=2 requires enable_cfg=true")
 
     ep_size = int(config.get("ep_size", seq_p_size))
-    if ep_size < 1 or seq_p_size % ep_size != 0 or 12 % ep_size != 0:
-        raise ValueError(f"MAGI-2 ep_size ({ep_size}) must divide seq_p_size ({seq_p_size}) and moe_num_heads (12)")
+    if ep_size < 1 or seq_p_size % ep_size != 0 or preview_arch.moe_num_heads % ep_size != 0:
+        raise ValueError(
+            f"MAGI-2 ep_size ({ep_size}) must divide seq_p_size ({seq_p_size}) and moe_num_heads ({preview_arch.moe_num_heads})"
+        )
+    if preview_arch.num_attention_heads % seq_p_size != 0 or preview_arch.num_query_groups % seq_p_size != 0:
+        raise ValueError(
+            f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({preview_arch.num_attention_heads}) "
+            f"and num_query_groups ({preview_arch.num_query_groups})"
+        )
     config["ep_size"] = ep_size
 
     if dist.is_initialized():

@@ -11,6 +11,8 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from .arch_config import Magi2RefinerArchConfig
+
 MAGI2_MODALITY_VIDEO = 0
 MAGI2_MODALITY_AUDIO = 1
 MAGI2_MODALITY_TEXT = 2
@@ -31,84 +33,6 @@ BETA_START = 0.00085
 BETA_END = 0.0120
 NUM_TRAIN_TIMESTEPS = 1000
 SEQ_BUCKET = 1024
-
-
-@dataclass(frozen=True)
-class Magi2PreviewArchConfig:
-    num_layers: int = 40
-    hidden_size: int = 3072
-    head_dim: int = 128
-    num_attention_heads: int = 24
-    num_channels_latents: int = 48
-
-    num_stream: int = 4
-    mhc_alpha_init: float = 0.01
-    mhc_sinkhorn_iters: int = 20
-
-    mm_layers: tuple[int, ...] = (0, 1, 38, 39)
-    dense_intermediate_size: int = 8192
-
-    moe_num_heads: int = 12
-    moe_num_experts: int = 256
-    moe_top_k: int = 6
-    moe_expert_intermediate_size: int = 1280
-    moe_shared_expert_intermediate_size: int = 1280
-    moe_modality_expert_intermediate_size: int = 1280
-    moe_route_scale: float = 4.9
-    moe_score_func: str = "sigmoid"
-    moe_route_norm: bool = True
-
-    sink_token_num: int = 1
-    rope_bands: int = 16
-    rotary_dim: int = 96
-    time_channel_dim: int = 64
-    num_modality: int = 3
-
-    video_in_channels: int = 48
-    audio_in_channels: int = 64
-    text_in_channels: int = 5120
-    vae_stride: tuple[int, int, int] = (8, 16, 16)
-
-    @property
-    def residual_stream_dim(self) -> int:
-        return self.num_stream * self.hidden_size
-
-
-@dataclass(frozen=True)
-class Magi2RefinerArchConfig:
-    num_layers: int = 30
-    hidden_size: int = 4096
-    head_dim: int = 128
-    num_attention_heads: int = 32
-    num_query_groups: int = 8
-    num_channels_latents: int = 48
-
-    mm_layers: tuple[int, ...] = (0, 1, 28, 29)
-    ffn_hidden_size: int = 10920
-
-    block_t_size: int = 8
-    block_size: int = 4
-    block_t_radius: int = 2
-    block_h_radius: int = 2
-    block_w_radius: int = 2
-
-    rope_bands: int = 16
-    rotary_dim: int = 96
-    num_modality: int = 3
-    time_channel_dim: int = 0
-
-    video_in_channels: int = 48
-    audio_in_channels: int = 64
-    text_in_channels: int = 5120
-    vae_stride: tuple[int, int, int] = (4, 16, 16)
-
-    @property
-    def num_stream(self) -> int:
-        return 1
-
-    @property
-    def residual_stream_dim(self) -> int:
-        return self.hidden_size
 
 
 @dataclass(frozen=True)
@@ -177,14 +101,6 @@ def pad_local_rows(plan: SpShardPlan, *tensors: torch.Tensor) -> list[torch.Tens
     if plan.local_pad <= 0:
         return list(tensors)
     return [torch.cat([t, t[-1:].expand(plan.local_pad, *t.shape[1:])], dim=0) for t in tensors]
-
-
-def sharded_cu_seqlens(plan: SpShardPlan, device: torch.device) -> tuple[torch.Tensor, int, int]:
-    total = plan.sp_size * plan.local_len
-    if plan.num_pad == 0:
-        return torch.tensor([0, total], dtype=torch.int32, device=device), total, total
-    valid = plan.orig_len
-    return torch.tensor([0, valid, total], dtype=torch.int32, device=device), max(valid, plan.num_pad), valid
 
 
 def gather_packed_rows(local: torch.Tensor, plan: SpShardPlan, sp_group: dist.ProcessGroup | None) -> torch.Tensor:

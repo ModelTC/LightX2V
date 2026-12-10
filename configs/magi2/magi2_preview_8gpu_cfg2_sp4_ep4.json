@@ -1,7 +1,8 @@
 {
-  "load_refiner": false,
+  "load_refiner": true,
   "use_turbo_vae": true,
-  "stage_offload": false,
+  "stage_offload": true,
+  "magi2_resident_budget_gb": 24.0,
   "vae_decode_parallel": true,
   "text_encoder_cpu_offload": true,
   "vae_cpu_offload": false,
@@ -11,16 +12,15 @@
   "warmup": true,
   "ep_size": 4,
   "magi2_overlap_ep": true,
-  "magi2_batched_cfg": true,
   "parallel": {
-    "cfg_p_size": 1,
-    "seq_p_size": 8,
+    "cfg_p_size": 2,
+    "seq_p_size": 4,
     "seq_p_attn_type": "ulysses"
   },
   "request_defaults": {
     "size": [
-      512,
-      896
+      1088,
+      1920
     ],
     "preview_size": [
       512,
@@ -34,7 +34,7 @@
     "use_skimmed_guidance": false,
     "refiner_guidance_scale": 2.0,
     "generate_audio": true,
-    "enable_refiner": false,
+    "enable_refiner": true,
     "seed": 42
   }
 }

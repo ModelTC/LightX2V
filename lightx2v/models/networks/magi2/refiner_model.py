@@ -9,13 +9,13 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from lightx2v.models.networks.magi2.arch_config import Magi2RefinerArchConfig
 from lightx2v.models.networks.magi2.base_model import Magi2DiTBase
 from lightx2v.models.networks.magi2.layers import Magi2PostAdapter, Magi2PreAdapter, Magi2RefinerBlock
 from lightx2v.models.networks.magi2.loader import Magi2ExpertShard, check_magi2_arch, load_dit_weights_from_dir
 from lightx2v.models.networks.magi2.packing import (
     SEQ_BUCKET,
     Magi2BlockGrid,
-    Magi2RefinerArchConfig,
     Magi2SegmentLayout,
     cached_block_scan_order,
     cached_ffa_ranges,

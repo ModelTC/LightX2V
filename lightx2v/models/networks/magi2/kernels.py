@@ -35,12 +35,10 @@ except ImportError:
 
 try:
     from flash_attn_interface import flash_attn_func as _fa3_func_fallback
-    from flash_attn_interface import flash_attn_varlen_func as _fa3_varlen_fallback
 
     _HAS_FA3_INTERFACE = True
 except ImportError:
     _fa3_func_fallback = None
-    _fa3_varlen_fallback = None
     _HAS_FA3_INTERFACE = False
 
 try:
@@ -721,11 +719,12 @@ _GL_BN, _GL_BK, _GL_STAGES = 128, 64, 8
 
 def _gluon_up_ok(a: torch.Tensor, w13: torch.Tensor, bm: int) -> bool:
     k, n2 = a.shape[1], w13.shape[1]
-    return _HAS_GLUON and bm == 128 and a.is_cuda and torch.cuda.get_device_capability(a.device)[0] == 9 and k % _GL_BK == 0 and k <= 256 and n2 % (2 * _GL_BN) == 0
+    return _HAS_GLUON and bm == 128 and a.is_cuda and torch.cuda.get_device_capability(a.device)[0] == 9 and k % _GL_BK == 0 and k <= 512 and n2 % (2 * _GL_BN) == 0
 
 
 def _gluon_up(a, w13, blk_e, npp, h, alpha, limit, bm, num_sms):
     k, n2 = a.shape[1], w13.shape[1]
+    stages = 4 if k > 256 else _GL_STAGES
     lay = gl.NVMMASharedLayout.get_default_for
     ad = TensorDescriptor.from_tensor(a, [bm, _GL_BK], lay([bm, _GL_BK], gl.bfloat16))
     wd = TensorDescriptor.from_tensor(w13.view(-1, k), [_GL_BN, _GL_BK], lay([_GL_BN, _GL_BK], gl.bfloat16))
@@ -744,13 +743,13 @@ def _gluon_up(a, w13, blk_e, npp, h, alpha, limit, bm, num_sms):
         BN=_GL_BN,
         BK=_GL_BK,
         KT=k // _GL_BK,
-        S=_GL_STAGES,
+        S=stages,
         num_warps=4,
     )
 
 
 def magi2_moe_ranked_supported(device: torch.device, head_dim: int, intermediate_size: int) -> bool:
-    if device.type != "cuda" or torch.version.cuda is None or head_dim % 64 or head_dim > 256 or (2 * intermediate_size) % 256:
+    if device.type != "cuda" or torch.version.cuda is None or head_dim % 64 or head_dim > 512 or (2 * intermediate_size) % 256:
         return False
     major = torch.cuda.get_device_capability(device)[0]
     return (major == 9 and _HAS_GLUON) or major == 10
@@ -993,13 +992,14 @@ def magi2_ep_moe_overlapped_op(
 ) -> torch.Tensor:
     ep_group = _get_process_group(ep_group_key)
     ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
-    num_tokens, hidden_size = moe_in.shape
-    head_dim = hidden_size // num_heads
+    num_tokens, hidden_size = h_norm.shape
+    moe_hidden = moe_in.shape[1]
+    head_dim = moe_hidden // num_heads
     gate3 = get_gate_bf16x3(gate_fp32)
 
     if ep_size == 1:
         owned = moe_in.view(num_tokens, local_num_heads, head_dim)
-        routed = magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts).reshape(num_tokens, hidden_size)
+        routed = magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts).reshape(num_tokens, moe_hidden)
         routed = F.linear(routed.to(merge_weight.dtype), merge_weight)
         agnostic = F.linear(swiglu7_interleaved(F.linear(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
         per_mod = magi2_modality_linear_op(
@@ -1049,7 +1049,7 @@ def magi2_ep_moe_overlapped_op(
         dist.all_to_all_single(recv_undisp, send_undisp, group=ep_group)
         per_mod = _run_per_modality_shared()
 
-    routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, hidden_size)
+    routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
     routed = F.linear(routed_full.to(merge_weight.dtype), merge_weight)
     return routed + agnostic + per_mod
 
@@ -1080,7 +1080,7 @@ def _magi2_ep_moe_overlapped_fake(
     ep_group_key: int,
     overlap_ep: bool,
 ) -> torch.Tensor:
-    return torch.empty_like(moe_in)
+    return torch.empty_like(h_norm)
 
 
 # ---------------------------------------------------------------------------
@@ -1286,7 +1286,7 @@ def magi2_mhc_pre_norm_fused_op(
     k_dim = num_stream * hidden
     w_phi_pad = _get_mhc_w_phi_pad(mhc_norm_weight, phi_fused, mhc_num_modality)
     block_c = triton.next_power_of_2(hidden)
-    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 4096:
+    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
         rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
         n_cols = phi_fused.shape[1]
@@ -1604,14 +1604,15 @@ def _qknorm_rope_pack_kernel(
         tl.store(out_ptr + dst_base[:, None] + d_full[None, :], val, mask=tmask[:, None])
         return
 
+    PASS_D: tl.constexpr = D - ROT_D
     d64 = tl.arange(0, 64)
-    d32 = tl.arange(0, 32)
+    d_pass = tl.arange(0, 64)
     m_rot = tmask[:, None] & (d64[None, :] < HALF_ROT)
-    m_pass = tmask[:, None]
+    m_pass = tmask[:, None] & (d_pass[None, :] < PASS_D)
 
     a = tl.load(qkv_ptr + src_base[:, None] + d64[None, :], mask=m_rot, other=0.0).to(tl.float32)
     b = tl.load(qkv_ptr + src_base[:, None] + HALF_ROT + d64[None, :], mask=m_rot, other=0.0).to(tl.float32)
-    c = tl.load(qkv_ptr + src_base[:, None] + ROT_D + d32[None, :], mask=m_pass, other=0.0).to(tl.float32)
+    c = tl.load(qkv_ptr + src_base[:, None] + ROT_D + d_pass[None, :], mask=m_pass, other=0.0).to(tl.float32)
 
     sum_sq = tl.sum(a * a, axis=1) + tl.sum(b * b, axis=1) + tl.sum(c * c, axis=1)
     inv_rms = tl.rsqrt(sum_sq * (1.0 / D) + eps)
@@ -1620,13 +1621,13 @@ def _qknorm_rope_pack_kernel(
     if num_modality == 1:
         nw_a = tl.load(nw_ptr + d64, mask=d64 < HALF_ROT, other=0.0)[None, :]
         nw_b = tl.load(nw_ptr + HALF_ROT + d64, mask=d64 < HALF_ROT, other=0.0)[None, :]
-        nw_c = tl.load(nw_ptr + ROT_D + d32)[None, :]
+        nw_c = tl.load(nw_ptr + ROT_D + d_pass, mask=d_pass < PASS_D, other=0.0)[None, :]
     else:
         mod = tl.load(mod_ptr + t, mask=tmask, other=0)
         nw_base = mod[:, None] * D
         nw_a = tl.load(nw_ptr + nw_base + d64[None, :], mask=m_rot, other=0.0)
         nw_b = tl.load(nw_ptr + nw_base + HALF_ROT + d64[None, :], mask=m_rot, other=0.0)
-        nw_c = tl.load(nw_ptr + nw_base + ROT_D + d32[None, :], mask=m_pass, other=0.0)
+        nw_c = tl.load(nw_ptr + nw_base + ROT_D + d_pass[None, :], mask=m_pass, other=0.0)
 
     na = a * inv_rms[:, None] * nw_a
     nb = b * inv_rms[:, None] * nw_b
@@ -1639,7 +1640,7 @@ def _qknorm_rope_pack_kernel(
     out_b = nb * cos + na * sin
     tl.store(out_ptr + dst_base[:, None] + d64[None, :], out_a.to(out_ptr.dtype.element_ty), mask=m_rot)
     tl.store(out_ptr + dst_base[:, None] + HALF_ROT + d64[None, :], out_b.to(out_ptr.dtype.element_ty), mask=m_rot)
-    tl.store(out_ptr + dst_base[:, None] + ROT_D + d32[None, :], nc.to(out_ptr.dtype.element_ty), mask=m_pass)
+    tl.store(out_ptr + dst_base[:, None] + ROT_D + d_pass[None, :], nc.to(out_ptr.dtype.element_ty), mask=m_pass)
 
 
 @triton.jit
@@ -1752,7 +1753,8 @@ def _fused_qknorm_rope_sp_prep(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = qkv.shape[0]
-    if not qkv.is_cuda or head_dim != 128 or rope.shape[-1] != 96:
+    rot_d = rope.shape[-1]
+    if not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
         q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size > 1 and sp_group is not None:
             return _ulysses_packed_qkv_a2a(q, k, v, sp_group)
@@ -1782,7 +1784,7 @@ def _fused_qknorm_rope_sp_prep(
         local_kv=local_kv,
         num_modality=num_modality,
         D=head_dim,
-        ROT_D=96,
+        ROT_D=rot_d,
         BT=16,
         num_warps=4,
     )
@@ -1854,101 +1856,70 @@ def _run_fa_with_sinks(
     k: torch.Tensor,
     v: torch.Tensor,
     sinks_local: torch.Tensor | None,
-    cu_seqlens: torch.Tensor,
-    max_seqlen: int,
     used_tokens: int,
     softmax_scale: float,
-    is_single_seq: bool = True,
 ) -> torch.Tensor:
     total_tokens, num_heads, head_dim = q.shape
+    used = used_tokens if 0 < used_tokens <= total_tokens else total_tokens
+    if used <= 0:
+        return q.new_zeros(total_tokens, num_heads, head_dim)
+
     if _HAS_SGL_FA3:
         sinks_arg = None if sinks_local is None else sinks_local.to(q.dtype).contiguous()
-        if is_single_seq and 0 < used_tokens <= total_tokens:
-            out = q.new_empty(total_tokens, num_heads, head_dim)
-            if used_tokens < total_tokens:
-                out[used_tokens:].zero_()
-            live = _sgl_fa3_varlen_func(
-                q[None, :used_tokens],
-                k[None, :used_tokens],
-                v[None, :used_tokens],
-                cu_seqlens_q=None,
-                cu_seqlens_k=None,
-                max_seqlen_q=used_tokens,
-                max_seqlen_k=used_tokens,
-                softmax_scale=softmax_scale,
-                causal=False,
-                sinks=sinks_arg,
-                ver=3,
-                out=out[None, :used_tokens],
-            )
-            live = live[0] if isinstance(live, tuple) else live
-            if live.data_ptr() != out.data_ptr():
-                out[:used_tokens] = live[0]
-            return out
-        out = _sgl_fa3_varlen_func(
-            q,
-            k,
-            v,
-            cu_seqlens_q=cu_seqlens,
-            cu_seqlens_k=cu_seqlens,
-            max_seqlen_q=max_seqlen,
-            max_seqlen_k=max_seqlen,
+        out = q.new_empty(total_tokens, num_heads, head_dim)
+        if used < total_tokens:
+            out[used:].zero_()
+        live = _sgl_fa3_varlen_func(
+            q[None, :used],
+            k[None, :used],
+            v[None, :used],
+            cu_seqlens_q=None,
+            cu_seqlens_k=None,
+            max_seqlen_q=used,
+            max_seqlen_k=used,
             softmax_scale=softmax_scale,
             causal=False,
             sinks=sinks_arg,
             ver=3,
+            out=out[None, :used],
         )
-        return out[0] if isinstance(out, tuple) else out
+        live = live[0] if isinstance(live, tuple) else live
+        if live.data_ptr() != out.data_ptr():
+            out[:used] = live[0]
+        return out
 
     if _HAS_FA3_INTERFACE:
-        if is_single_seq and 0 < used_tokens <= total_tokens:
-            out_raw, lse = _fa3_func_fallback(
-                q[None, :used_tokens],
-                k[None, :used_tokens],
-                v[None, :used_tokens],
-                softmax_scale=softmax_scale,
-                causal=False,
-                return_attn_probs=True,
-            )
-            out_raw = out_raw[0]
-            lse_t = lse[0].transpose(0, 1)
-        else:
-            out_raw, lse = _fa3_varlen_fallback(
-                q,
-                k,
-                v,
-                cu_seqlens,
-                cu_seqlens,
-                max_seqlen,
-                max_seqlen,
-                softmax_scale=softmax_scale,
-                causal=False,
-                return_attn_probs=True,
-            )
-            lse_t = lse.transpose(0, 1)
+        out_raw, lse = _fa3_func_fallback(
+            q[None, :used],
+            k[None, :used],
+            v[None, :used],
+            softmax_scale=softmax_scale,
+            causal=False,
+            return_attn_probs=True,
+        )
+        out_raw = out_raw[0]
+        lse_t = lse[0].transpose(0, 1)
         if sinks_local is not None:
             scale = torch.sigmoid(lse_t.float() - sinks_local.float().unsqueeze(0)).unsqueeze(-1)
             out_raw = (out_raw.float() * scale).to(q.dtype)
-        if is_single_seq and 0 < used_tokens < total_tokens:
+        if used < total_tokens:
             full = q.new_zeros(total_tokens, num_heads, head_dim)
-            full[:used_tokens] = out_raw
+            full[:used] = out_raw
             return full
         return out_raw
 
     # PyTorch reference fallback (CPU / non-Hopper testing)
     out = q.new_zeros(total_tokens, num_heads, head_dim)
-    bounds = cu_seqlens.tolist()
-    for seg_idx in range(len(bounds) - 1):
-        s0, s1 = bounds[seg_idx], bounds[seg_idx + 1]
-        if s1 <= s0 or (0 < used_tokens <= s0):
-            continue
-        logits = torch.einsum("qhd,khd->hqk", q[s0:s1].float(), k[s0:s1].float()) * softmax_scale
-        if sinks_local is not None:
-            sink_col = sinks_local.float().view(num_heads, 1, 1).expand(num_heads, s1 - s0, 1)
-            probs = F.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
-        else:
-            probs = F.softmax(logits, dim=-1)
-        out[s0:s1] = torch.einsum("hqk,khd->qhd", probs, v[s0:s1].float()).to(q.dtype)
+    repeat = num_heads // k.shape[1]
+    k_seg = k[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used]
+    v_seg = v[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else v[:used]
+    logits = torch.einsum("qhd,khd->hqk", q[:used].float(), k_seg.float()) * softmax_scale
+    if sinks_local is not None:
+        sink_col = sinks_local.float().view(num_heads, 1, 1).expand(num_heads, used, 1)
+        probs = F.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
+    else:
+        probs = F.softmax(logits, dim=-1)
+    out[:used] = torch.einsum("hqk,khd->qhd", probs, v_seg.float()).to(q.dtype)
     return out
 
 
@@ -1961,10 +1932,7 @@ def magi2_fa3_sink_attn_qkv_op(
     rope: torch.Tensor,
     modality_ids: torch.Tensor,
     sinks_local: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    max_seqlen: int,
     used_tokens: int,
-    is_single_seq: bool,
     num_modality: int,
     num_q: int,
     num_kv: int,
@@ -1976,7 +1944,7 @@ def magi2_fa3_sink_attn_qkv_op(
     sp_group = _get_process_group(sp_group_key)
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group)
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
-    out = _run_fa_with_sinks(q, k, v, sinks_arg, cu_seqlens, max_seqlen, used_tokens, softmax_scale, is_single_seq=is_single_seq)
+    out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
     return _fused_sp_out_gate(out, gate, sp_group)
 
 
@@ -1989,10 +1957,7 @@ def _magi2_fa3_sink_attn_qkv_fake(
     rope: torch.Tensor,
     modality_ids: torch.Tensor,
     sinks_local: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    max_seqlen: int,
     used_tokens: int,
-    is_single_seq: bool,
     num_modality: int,
     num_q: int,
     num_kv: int,
