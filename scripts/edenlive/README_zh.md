@@ -39,6 +39,25 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/edenlive/run_5090.sh
 
 `run_5090.sh` 默认使用 FP8 配置。运行 BF16 时，在同一命令中将 `CONFIG_PATH` 设为 BF16 JSON。迁移模型时，需要修改复制后的 JSON 中模型、量化权重及 LightTAE 的路径。两份配置都开启 Sage、warmup、DiT compile/CUDA Graph、流式 LightTAE 和顶层异步解码；`vae_use_compile` 独立控制解码器编译。KV offload 关闭。
 
+## SOL 注意力、动态 NVFP4 和 LightVAE
+
+将 `CONFIG_PATH` 指向 realtime 目录中的 `wan22_5b_ar_sol_nvfp4_lightvae_5090.json`，填写权重路径，其中 `lightvae_path` 指向兼容的 Wan2.2 解码器。T5 和 Proxy 沿用上面的 FP8 配置所用权重。可从转换后的模型生成 DiT 权重。
+
+```bash
+python tools/convert/converter.py --source "$MODEL_PATH/dit-5b/diffusion_pytorch_model.safetensors" \
+  --output "$MODEL_PATH/quantized" --output_name dit-5b-nvfp4-dynamic \
+  --model_type wan_dit --quantized --linear_type nvfp4 \
+  --ignore-keys none --non_linear_dtype torch.bfloat16 --single_file --device cuda
+```
+
+该配置复用标准 `nvfp4` Linear，通过 `nvfp4_dynamic_activation_scale: true` 按输入计算全局激活缩放因子。已有的 EdenLive 动态缩放权重可以直接使用。
+
+环形缓存的查询长度和 KV 长度可以不同。使用项目固定版本的 Sana SM120 后端时，在含 `sol_attn/` 的后端目录用 `patch -p1` 应用 `scripts/edenlive/sol_sm120_rectangular.patch`。此配置开启 SOL 严格模式，LightVAE 解码器需提供 `optimize_inference`。
+
+启用 DiT CUDA Graph 且 KV 常驻设备时，`ar_config.merge_commit_graph` 可将最后一层的 KV 写入并入前面各层的提交图。启用异步 VAE 时，`ar_config.overlap_vae_commit` 可让后续块的解码与 KV 提交重叠。首块先完成条件帧更新，再解码。这两个开关默认关闭。
+
+在 RTX 5090 的 81 帧复测中，SOL 长短 Q/KV 配置使用相同种子重复请求时，从第二块开始出现 latent 差异，关闭以上两个调度开关也能复现。换用 SageAttention2 后，各调度配置的逐块 latent 和解码输出一致。
+
 ## RTX 5090 实测
 
 完整官方 cryo-crossing case：717 个实际视频帧、1280×704、24 FPS、七段定时 prompt、四步去噪、每块三个 latent 帧、窗口 18、sink 6。各行均为排除预热后的一次正式请求。

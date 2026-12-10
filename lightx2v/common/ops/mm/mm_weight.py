@@ -1142,6 +1142,7 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
             lora_prefix=lora_prefix,
             lora_path=lora_path,
         )
+        self.dynamic_activation_scale = False
         self.load_func = self.load_nvfp4
         self.input_absmax_name = self.weight_name.replace(".weight", ".input_absmax")
         self.weight_global_scale_name = self.weight_name + "_global_scale"
@@ -1185,31 +1186,22 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
             ) = self._get_cuda_tensor_pair(source, self.lazy_load)
             self.bias_cuda_buffer = self._get_cuda_bias_tensor(source, self.lazy_load)
 
-    def _get_cuda_tensor_pair(self, source, is_lazy):
-        if is_lazy:
-            if self.input_absmax_name in source.keys():
-                input_absmax = source.get_tensor(self.input_absmax_name)
-                input_global_scale = (2688.0 / input_absmax).to(torch.float32).to(AI_DEVICE)
-                weight_global_scale = source.get_tensor(self.weight_global_scale_name).to(AI_DEVICE)
-                alpha = 1.0 / (input_global_scale * weight_global_scale)
-            else:
-                input_global_scale = source.get_tensor(self.input_global_scale_name).to(torch.float32).to(AI_DEVICE)
-                alpha = source.get_tensor(self.alpha_name).to(torch.float32).to(AI_DEVICE)
-            weight = source.get_tensor(self.weight_name).to(AI_DEVICE)
-            scale = source.get_tensor(self.weight_scale_name).to(AI_DEVICE)
-        else:
-            if self.input_absmax_name in source:
-                input_absmax = source[self.input_absmax_name]
-                input_global_scale = (2688.0 / input_absmax).to(torch.float32).to(AI_DEVICE)
-                weight_global_scale = source[self.weight_global_scale_name].to(AI_DEVICE)
-                alpha = 1.0 / (input_global_scale * weight_global_scale)
-            else:
-                input_global_scale = source[self.input_global_scale_name].to(torch.float32).to(AI_DEVICE)
-                alpha = source[self.alpha_name].to(torch.float32).to(AI_DEVICE)
+    def _global_scales(self, source, is_lazy, device=None):
+        """Return the checkpoint input scale and GEMM multiplier for a weight."""
+        get = source.get_tensor if is_lazy else source.__getitem__
+        keys = source.keys()
+        if self.dynamic_activation_scale and self.weight_global_scale_name in keys:
+            # Standard NVFP4 conversion stores the weight scale. Dynamic inputs need no calibration.
+            weight_scale = get(self.weight_global_scale_name).to(device=device, dtype=torch.float32)
+            return torch.ones_like(weight_scale), weight_scale.reciprocal()
+        if self.input_absmax_name in keys and not self.dynamic_activation_scale:
+            input_scale = (2688.0 / get(self.input_absmax_name)).to(device=device, dtype=torch.float32)
+            return input_scale, 1.0 / (input_scale * get(self.weight_global_scale_name).to(device=device))
+        return get(self.input_global_scale_name).to(device=device, dtype=torch.float32), get(self.alpha_name).to(device=device, dtype=torch.float32)
 
-            weight = source[self.weight_name].to(AI_DEVICE)
-            scale = source[self.weight_scale_name].to(AI_DEVICE)
-        return weight, scale, input_global_scale, alpha
+    def _get_cuda_tensor_pair(self, source, is_lazy):
+        get = source.get_tensor if is_lazy else source.__getitem__
+        return get(self.weight_name).to(AI_DEVICE), get(self.weight_scale_name).to(AI_DEVICE), *self._global_scales(source, is_lazy, AI_DEVICE)
 
     def _get_cuda_bias_tensor(self, source, is_lazy):
         if self.bias_name is None:
@@ -1248,14 +1240,7 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
             with safe_open(lazy_load_file_path, framework="pt", device="cpu") as source:
                 weight_tensor = source.get_tensor(self.weight_name)
                 scale_tensor = source.get_tensor(self.weight_scale_name)
-                if self.input_absmax_name in source.keys():
-                    input_absmax = source.get_tensor(self.input_absmax_name)
-                    input_global_scale = (2688.0 / input_absmax).to(torch.float32)
-                    weight_global_scale = source.get_tensor(self.weight_global_scale_name)
-                    alpha = 1.0 / (input_global_scale * weight_global_scale)
-                else:
-                    input_global_scale = source.get_tensor(self.input_global_scale_name).to(torch.float32)
-                    alpha = source.get_tensor(self.alpha_name).to(torch.float32)
+                input_global_scale, alpha = self._global_scales(source, is_lazy=True)
                 pin_weight = self._create_pin_tensor(weight_tensor)
                 pin_scale = self._create_pin_tensor(scale_tensor)
                 pin_input_global_scale = self._create_pin_tensor(input_global_scale)
@@ -1263,14 +1248,7 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
         else:
             weight_tensor = source[self.weight_name]
             scale_tensor = source[self.weight_scale_name]
-            if self.input_absmax_name in source:
-                input_absmax = source[self.input_absmax_name]
-                input_global_scale = (2688.0 / input_absmax).to(torch.float32)
-                weight_global_scale = source[self.weight_global_scale_name]
-                alpha = 1.0 / (input_global_scale * weight_global_scale)
-            else:
-                input_global_scale = source[self.input_global_scale_name].to(torch.float32)
-                alpha = source[self.alpha_name].to(torch.float32)
+            input_global_scale, alpha = self._global_scales(source, is_lazy=False)
             pin_weight = self._create_pin_tensor(weight_tensor)
             pin_scale = self._create_pin_tensor(scale_tensor)
             pin_input_global_scale = self._create_pin_tensor(input_global_scale)
@@ -1341,14 +1319,7 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
                 pin_alpha,
             )
         else:
-            if self.input_absmax_name in source:
-                input_absmax = source[self.input_absmax_name]
-                input_global_scale = (2688.0 / input_absmax).to(torch.float32)
-                weight_global_scale = source[self.weight_global_scale_name]
-                alpha = 1.0 / (input_global_scale * weight_global_scale)
-            else:
-                input_global_scale = source[self.input_global_scale_name].to(torch.float32).to(AI_DEVICE)
-                alpha = source[self.alpha_name].to(torch.float32).to(AI_DEVICE)
+            input_global_scale, alpha = self._global_scales(source, is_lazy=False, device=device)
             return (
                 source[self.weight_name],
                 source[self.weight_scale_name],
@@ -1381,17 +1352,24 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
                 self.bias = bias_tensor
                 self.pin_bias = None
 
+    def quantize_input(self, x):
+        if self.dynamic_activation_scale:
+            # E2M1 values times E4M3 block scales span 6 * 448.
+            scale = (6 * torch.finfo(torch.float8_e4m3fn).max) / x.abs().amax().float().clamp_min(1e-12)
+            packed, blocks = scaled_nvfp4_quant(x, scale)
+            return packed, blocks, scale
+        packed, blocks = self.act_quant_func(x)
+        return packed, blocks, None
+
+    def gemm_alpha(self, input_scale):
+        return self.alpha if input_scale is None else (self.alpha * self.input_global_scale) / input_scale
+
+    def project(self, packed, blocks, input_scale):
+        return cutlass_scaled_nvfp4_mm(packed, self.weight, blocks, self.weight_scale, alpha=self.gemm_alpha(input_scale), bias=self.bias)
+
     def apply(self, input_tensor):
-        input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
-        output_tensor = cutlass_scaled_nvfp4_mm(
-            input_tensor_quant,
-            self.weight,
-            input_tensor_scale,
-            self.weight_scale,
-            alpha=self.alpha,
-            bias=self.bias,
-        )
-        return self.add_lora(output_tensor, input_tensor) if self.has_lora_branch else output_tensor
+        output = self.project(*self.quantize_input(input_tensor))
+        return self.add_lora(output, input_tensor) if self.has_lora_branch else output
 
     def to_cuda(self, non_blocking=False):
         self.weight = self.pin_weight.to(AI_DEVICE, non_blocking=non_blocking)
@@ -1462,6 +1440,8 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
         if self.bias_name is not None:
             self.bias_name = resolve_block_name(self.bias_name, block_index, adapter_block_index, self.is_post_adapter)
 
+        self.weight_global_scale_name = self.weight_name + "_global_scale"
+        self.input_absmax_name = self.weight_name.replace(".weight", ".input_absmax")
         lazy_load_file_path = get_lazy_load_file_path(self.lazy_load_file, self.weight_name)
         with safe_open(lazy_load_file_path, framework="pt", device="cpu") as lazy_load_file:
             if self.weight_need_transpose:
@@ -1475,6 +1455,9 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
             weight_scale_tensor = lazy_load_file.get_tensor(self.weight_scale_name)
             self.pin_weight_scale = self.pin_weight_scale.copy_(weight_scale_tensor)
             del weight_scale_tensor
+            input_scale, alpha = self._global_scales(lazy_load_file, is_lazy=True)
+            self.pin_input_global_scale.copy_(input_scale)
+            self.pin_alpha.copy_(alpha)
 
 
 @MM_WEIGHT_REGISTER("nvfp4-split-n-workaround")
@@ -1498,7 +1481,8 @@ class MMWeightWnvfp4Anvfp4dynamicSplitNWorkaround(MMWeightWnvfp4Anvfp4dynamic):
     split_n_alignment = 128
 
     def apply(self, input_tensor):
-        input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
+        input_tensor_quant, input_tensor_scale, global_scale = self.quantize_input(input_tensor)
+        alpha = self.gemm_alpha(global_scale)
 
         n = self.weight.shape[0]
         required_alignment = self.split_n_parts * self.split_n_alignment
@@ -1517,7 +1501,7 @@ class MMWeightWnvfp4Anvfp4dynamicSplitNWorkaround(MMWeightWnvfp4Anvfp4dynamic):
                     self.weight.narrow(0, start, shard_n),
                     input_tensor_scale,
                     self.weight_scale.narrow(0, start, shard_n),
-                    alpha=self.alpha,
+                    alpha=alpha,
                     bias=bias,
                 )
             )
