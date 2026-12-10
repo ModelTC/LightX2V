@@ -81,6 +81,29 @@ def test_metax_installs_processor_on_real_block(monkeypatch, model, feature):
     assert attn.processor is installed
 
 
+def test_flux2_text_rms_norm_fix_preserves_attention_processors():
+    import torch
+    from diffusers.models.transformers.transformer_flux2 import Flux2SingleTransformerBlock, Flux2TransformerBlock
+
+    from lightx2v_train.model_zoo.flux2.training_fusions import configure_training_fusions
+
+    block = Flux2TransformerBlock(128, 2, 64)
+    single = Flux2SingleTransformerBlock(128, 2, 64)
+    transformer = SimpleNamespace(transformer_blocks=[block], single_transformer_blocks=[single])
+    processors = block.attn.processor, single.attn.processor
+    norms = block.attn.norm_added_q, block.attn.norm_added_k
+    x = torch.linspace(0.1, 1.0, 64).reshape(1, 1, 1, 64)
+    expected = [norm(x) for norm in norms]
+
+    configure_training_fusions(transformer, ["text_rms_norm_fp32_grad"], deterministic=False)
+
+    assert block.attn.processor is processors[0]
+    assert single.attn.processor is processors[1]
+    for norm, output in zip(norms, expected, strict=True):
+        assert norm.forward.__module__.endswith("metax.rms_norm_weight_grad")
+        torch.testing.assert_close(norm(x), output)
+
+
 def test_qwen_determinism_independent_of_fusions(monkeypatch):
     monkeypatch.setattr(dispatch, "get_backend", lambda: SimpleNamespace(name="metax_cuda"))
     block = QwenImageTransformerBlock(128, 2, 64)
