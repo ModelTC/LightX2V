@@ -31,8 +31,11 @@ from lightx2v_train.model_zoo.wan.capability_adapters.wan_teacher_forcing_capabi
     WanTeacherForcingCapability,
 )
 from lightx2v_train.runtime.backend import get_backend
+from lightx2v_train.runtime.config import checkpoint_block_indices
+from lightx2v_train.runtime.ddp import unwrap_ddp_module
 from lightx2v_train.runtime.distributed import get_sequence_parallel_world_size
 from lightx2v_train.runtime.fsdp import fsdp2_enabled
+from lightx2v_train.runtime.ops.fusion import apply_training_fusions
 from lightx2v_train.utils.registry import MODEL_REGISTER
 from lightx2v_train.utils.utils import get_running_dtype
 
@@ -198,6 +201,8 @@ class WanT2VModel(BaseModel):
         for block in transformer.blocks:
             block.self_attn.attention = attention
             block.cross_attn.attention = attention
+        if not self.use_causal_transformer:
+            apply_training_fusions(transformer, self.config)
         if sharded_load:
             return transformer
         # FSDP2 moves and shards one block at a time; loading the complete
@@ -330,24 +335,38 @@ class WanT2VModel(BaseModel):
             self.transformer = self._load_transformer(self.transformer_path)
         self._infer_lora_adapter_name = None
 
+    def enable_gradient_checkpointing(self):
+        denoiser = unwrap_ddp_module(self.denoiser_module())
+        if not isinstance(denoiser, WanModel):
+            return super().enable_gradient_checkpointing()
+
+        training = self.config.get("training", {})
+        indices = training.get("gradient_checkpointing_blocks")
+        selected = checkpoint_block_indices(indices, len(denoiser.blocks))
+        save_attention = checkpoint_block_indices(training.get("gradient_checkpointing_save_attention_blocks", []), len(denoiser.blocks))
+        if not save_attention.issubset(selected):
+            raise ValueError("gradient_checkpointing_save_attention_blocks must be a subset of gradient_checkpointing_blocks.")
+        if selected:
+            denoiser.enable_gradient_checkpointing()
+            if indices is not None:
+                denoiser.gradient_checkpointing_blocks = frozenset(selected)
+            denoiser.gradient_checkpointing_save_attention_blocks = frozenset(save_attention)
+        else:
+            denoiser.disable_gradient_checkpointing()
+        logger.info("[train] gradient_checkpointing blocks={} count={} use_reentrant=false", sorted(selected), len(selected))
+        if save_attention:
+            logger.info("[train] gradient_checkpointing_save_attention_blocks={}", sorted(save_attention))
+
+    def _transformer_blocks(self):
+        return self.denoiser_module().blocks
+
     def fsdp2_shard_plan(self, fsdp_config):
-        reshard_config = fsdp_config.get(
-            "reshard_after_forward",
-            {
-                "root_reshard": False,
-                "block_reshard": True,
-            },
-        )
-        return [
-            {
-                "modules": self.transformer.blocks,
-                "reshard_after_forward": reshard_config.get("block_reshard", True),
-            },
-            {
-                "module": self.transformer,
-                "reshard_after_forward": reshard_config.get("root_reshard", False),
-            },
-        ]
+        reshard_config = {
+            "root_reshard": False,
+            "block_reshard": True,
+            **fsdp_config.get("reshard_after_forward", {}),
+        }
+        return super().fsdp2_shard_plan({**fsdp_config, "reshard_after_forward": reshard_config})
 
     def encode_to_latent(self, sample):
         inputs = sample["inputs"]
