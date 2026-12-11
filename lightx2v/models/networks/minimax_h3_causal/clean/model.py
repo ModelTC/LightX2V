@@ -14,6 +14,7 @@ from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH
 from lightx2v.models.networks.minimax_h3.model import MiniMaxH3Model
 from lightx2v.models.networks.minimax_h3_causal.clean.fp8_communication import FP8QKV, exchange_output_fp8, exchange_qkv_fp8
 from lightx2v.models.networks.minimax_h3_causal.clean.module_io import MiniMaxH3CleanPreInferOutput
+from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt, shard_gguf_columns
 
 
 class MiniMaxH3CleanPreInfer(MiniMaxH3PreInfer):
@@ -58,13 +59,11 @@ class MiniMaxH3CleanTransformerInfer(MiniMaxH3TransformerInfer):
         # Only KV is consumed from the final clean block. Compile its shortened
         # forward separately to preserve the ordinary block graphs.
         if block_idx == self.config["num_layers"] - 1 and self.scheduler.clean_phase:
-            modulation = self._get_cached_adaln(block_idx) if self.use_adaln_cache else None
+            modulation = self._get_cached_adaln(block_idx)
             return self._cache_block(block, hidden_states, pre_infer_out, modulation)
         return super().run_block(block_idx, block, hidden_states, pre_infer_out)
 
-    def _infer_cache_block(self, weights, hidden_states, pre, modulation=None):
-        if modulation is None:
-            modulation = self._compute_adaln_table(weights, pre)
+    def _infer_cache_block(self, weights, hidden_states, pre, modulation):
         shift, scale, *_ = modulation.chunk(6, dim=-1)
         normed = self._modulated_norm(weights.norm1, hidden_states, shift, scale, pre.adaln_indices)
         self._prepare_attention_qkv(weights.attn, normed, pre)
@@ -139,6 +138,25 @@ class MiniMaxH3CleanPostInfer(MiniMaxH3PostInfer):
 
 
 class MiniMaxH3CleanModel(H3AutoregressiveModel, MiniMaxH3Model):
+    quant_schemes = MiniMaxH3Model.quant_schemes | GGUF_BLOCK_TYPES.keys()
+
+    def _select_tensor_parallel_shard(self, key, tensor):
+        scheme = self.config.get("dit_quant_scheme")
+        if self.tp_size > 1 and scheme in GGUF_BLOCK_TYPES and tensor.dtype == torch.uint8 and self._tp_split_type(key) == "row":
+            return shard_gguf_columns(tensor, scheme, self.tp_rank, self.tp_size)
+        return super()._select_tensor_parallel_shard(key, tensor)
+
+    def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
+        scheme = self.config.get("dit_quant_scheme")
+        if scheme not in GGUF_BLOCK_TYPES:
+            return super()._load_quant_ckpt(unified_dtype, sensitive_layer)
+        tensors = load_gguf_sd_ckpt(self.config["dit_quantized_ckpt"], packed_type=GGUF_BLOCK_TYPES[scheme], remove_keys=self.remove_keys)
+        self._record_checkpoint_metadata(tensors)
+        # The SP broadcaster allocates the device copy on every rank, including rank 0.
+        broadcast = not self.use_tp and self.config.get("device_mesh") is not None and self.config.get("load_from_rank0", False)
+        device = "cpu" if broadcast else self.device
+        return {key: self._select_tensor_parallel_shard(key, tensor).to(device) for key, tensor in tensors.items()}
+
     def _init_infer_class(self):
         self.pre_infer_class = MiniMaxH3CleanPreInfer
         self.transformer_infer_class = MiniMaxH3CleanBlockOffloadInfer if self.block_offload else MiniMaxH3CleanTransformerInfer
