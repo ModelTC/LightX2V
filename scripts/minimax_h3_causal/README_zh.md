@@ -9,11 +9,12 @@ LightX2V 模型名为 `minimax_h3_causal`。两种任务都支持参考图和动
 | 权重 | 路径设置 |
 | --- | --- |
 | [官方模型](https://huggingface.co/sensenova/SenseNova-Realita-V1.0) | 将脚本中的 `model_path` 指向完整模型目录，例如 `/data/models/sensenova/SenseNova-Realita-V1.0`。 |
-| [LightX2V FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) | 在 FP8 配置中分别填写 `dit_quantized_ckpt`、`text_encoder_quantized_ckpt` 和 `video_vae_quantized_ckpt` 的绝对路径。预设目录为 `/data/models/lightx2v/SenseNova-Realita-V1.0-FP8/`。 |
+| [LightX2V FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8)（**强烈推荐使用**） | 在 FP8 配置中分别填写 `dit_quantized_ckpt`、`text_encoder_quantized_ckpt` 和 `video_vae_quantized_ckpt` 的绝对路径。 |
+| [LightX2V GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) | 任选 Q4_0、Q6_K 或 Q8_0，使用绝对路径加载 `dit/`、`text_encoder/` 和 `video_vae/` 下对应档位的三个权重文件。 |
 
 按任务下载推理示例素材：[refa2av](https://github.com/ModelTC/lightx2v_examples/tree/main/refa2av) 或 [refa2v](https://github.com/ModelTC/lightx2v_examples/tree/main/refa2v)。将 CLI 或 POST 脚本中的素材路径指向下载的文件。将 `lightx2v_path` 设为 LightX2V 仓库根目录，并在该目录运行命令。
 
-按硬件选择 [H100 配置（BF16 SP8、FP8 SP4）](../../configs/minimax_h3_causal/h100)或 [RTX 5090 配置（FP8 SP8）](../../configs/minimax_h3_causal/5090)。使用 SP4 时，在 `CUDA_VISIBLE_DEVICES` 中指定四张卡，并设置 `--nproc_per_node=4`。
+按硬件选择 [H100 配置（BF16 SP8、FP8 SP4）](../../configs/minimax_h3_causal/h100)或 RTX 5090 的 [FP8 配置](../../configs/minimax_h3_causal/5090)或 [GGUF 配置](../../configs/minimax_h3_causal/5090/gguf)。使用四卡 H100 的 SP4 配置时，在 `CUDA_VISIBLE_DEVICES` 中指定四张卡，并设置 `--nproc_per_node=4`。
 
 单张 RTX 5090（32 GB）可使用 FP8 [refa2av 配置](../../configs/minimax_h3_causal/5090/refa2av_fp8_1gpu.json)或 [refa2v 配置](../../configs/minimax_h3_causal/5090/refa2v_fp8_1gpu.json)。在启动脚本中设置 `CUDA_VISIBLE_DEVICES=0`，将 `--config_json` 指向所选配置。将分布式启动命令替换为 `python -m lightx2v.infer`（离线推理）或 `python -m lightx2v.server`（HTTP 服务），后面接脚本中对应的任务参数。两种配置均按 block 卸载 DiT 和文本编码器权重。
 

@@ -60,6 +60,7 @@ from lightx2v.models.video_encoders.hf.minimax_h3.weights import (
     load_safetensors_subset,
 )
 from lightx2v.utils.fp8_f16_accum_checkpoint import H3_QUANTIZATION_PROFILE, H3_VIDEO_VAE_ACTIVATION_QMAX, WEIGHT_QMAX, validate_checkpoint
+from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -364,20 +365,22 @@ class MiniMaxH3VideoAttention(nn.Module):
         self.to_qkv = None
         self.to_out = nn.ModuleList([nn.Linear(self.inner_dim, dim, bias=bias), nn.Dropout(0.0)])
 
-    def _pack_fp8_qkv(self) -> None:
+    def _pack_quantized_qkv(self) -> None:
         linears = (self.to_q, self.to_k, self.to_v)
         linear_cls = type(linears[0])
         if any(type(linear) is not linear_cls for linear in linears[1:]):
-            raise TypeError("MiniMax-H3 video VAE Q/K/V projections must use one FP8 linear class")
+            raise TypeError("MiniMax-H3 video VAE Q/K/V projections must use one quantized linear class")
         with torch.device("meta"):
             self.to_qkv = linear_cls(
                 linears[0].in_features,
                 sum(linear.out_features for linear in linears),
                 bias=linears[0].bias is not None,
                 dtype=linears[0].bias.dtype if linears[0].bias is not None else torch.float16,
+                **({"qtype": linears[0].qtype} if hasattr(linears[0], "qtype") else {}),
             )
         self.to_qkv.weight = torch.cat([linear.weight for linear in linears], dim=0)
-        self.to_qkv.weight_scale = torch.cat([linear.weight_scale for linear in linears], dim=0)
+        if hasattr(linears[0], "weight_scale"):
+            self.to_qkv.weight_scale = torch.cat([linear.weight_scale for linear in linears], dim=0)
         if linears[0].bias is not None:
             self.to_qkv.bias = torch.cat([linear.bias for linear in linears], dim=0)
         self.to_q = None
@@ -625,7 +628,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         attn_type: str = "torch_sdpa",
     ) -> None:
         super().__init__()
-        if quant_scheme not in {None, "fp8-f16-accum", "fp8-f32-accum", "fp8-musa", "fp8-sgl"}:
+        if quant_scheme not in {None, *GGUF_BLOCK_TYPES, "fp8-f16-accum", "fp8-f32-accum", "fp8-musa", "fp8-sgl"}:
             raise NotImplementedError(f"Unsupported MiniMax-H3 video VAE quantization scheme: {quant_scheme!r}")
         if attn_type not in {"torch_sdpa", "sage_attn2", "flash_attn3", "minimax_h3_xpu_cute"}:
             raise ValueError(f"Unsupported MiniMax-H3 video VAE attention type: {attn_type!r}; expected torch_sdpa, sage_attn2, flash_attn3, or minimax_h3_xpu_cute")
@@ -684,8 +687,8 @@ class MiniMaxH3VideoVAE(nn.Module):
             attn_type=attn_type,
         )
         if quant_scheme is not None:
-            self._replace_decoder_linears_with_fp8(self.decoder.transformer_blocks)
-            self.decoder.proj_out = self._make_fp8_linear(self.decoder.proj_out)
+            self._replace_decoder_linears(self.decoder.transformer_blocks)
+            self.decoder.proj_out = self._make_quantized_linear(self.decoder.proj_out)
 
         self.clip_length = int(config.get("clip_length", 17))
         self.token_drop = int(config.get("token_drop", 3))
@@ -717,16 +720,16 @@ class MiniMaxH3VideoVAE(nn.Module):
         self.shared_cpu_weight_owner = None
         self._shared_weights_closed = False
 
-    def _replace_decoder_linears_with_fp8(self, module: nn.Module) -> None:
+    def _replace_decoder_linears(self, module: nn.Module) -> None:
         for name, child in module.named_children():
             if isinstance(child, nn.Linear):
-                setattr(module, name, self._make_fp8_linear(child))
+                setattr(module, name, self._make_quantized_linear(child))
             else:
-                self._replace_decoder_linears_with_fp8(child)
+                self._replace_decoder_linears(child)
 
-    def _pack_decoder_fp8_qkv(self) -> None:
+    def _pack_decoder_quantized_qkv(self) -> None:
         for block in self.decoder.transformer_blocks:
-            block.attn._pack_fp8_qkv()
+            block.attn._pack_quantized_qkv()
 
     def _configure_fp8_f16_accum_linears(self) -> None:
         # Packed QKV, attention output, and FFN use the validated H3 shapes.
@@ -736,8 +739,12 @@ class MiniMaxH3VideoVAE(nn.Module):
             block.ff.net[0].proj.enable_fp8_f16_accum(H3_VIDEO_VAE_ACTIVATION_QMAX)
             block.ff.net[2].enable_fp8_f16_accum(H3_VIDEO_VAE_ACTIVATION_QMAX)
 
-    def _make_fp8_linear(self, linear: nn.Linear) -> nn.Module:
-        if self.quant_scheme == "fp8-f32-accum":
+    def _make_quantized_linear(self, linear: nn.Linear) -> nn.Module:
+        if self.quant_scheme in GGUF_BLOCK_TYPES:
+            from lightx2v.common.ops.mm.gguf import GGUFLinear
+
+            linear_cls = partial(GGUFLinear, qtype=int(GGUF_BLOCK_TYPES[self.quant_scheme]))
+        elif self.quant_scheme == "fp8-f32-accum":
             from lightx2v.models.input_encoders.hf.q_linear import F32AccumQuantLinearFp8 as linear_cls
         elif self.quant_scheme == "fp8-f16-accum":
             from lightx2v.models.input_encoders.hf.q_linear import F16AccumQuantLinearFp8 as linear_cls
@@ -746,7 +753,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         elif self.quant_scheme == "fp8-sgl":
             from lightx2v.models.input_encoders.hf.q_linear import SglQuantLinearFp8 as linear_cls
         else:
-            raise RuntimeError(f"Cannot create FP8 linear for quantization scheme {self.quant_scheme!r}")
+            raise RuntimeError(f"Cannot create linear for quantization scheme {self.quant_scheme!r}")
 
         return linear_cls(
             linear.in_features,
@@ -862,7 +869,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         with (vae_dir / "config.json").open(encoding="utf-8") as handle:
             config = json.load(handle)
         weight_path = checkpoint_path if checkpoint_path is not None else vae_dir
-        encoder_conv_checkpoint_info = inspect_fp8_encoder_conv_checkpoint(weight_path)
+        encoder_conv_checkpoint_info = None if quant_scheme in GGUF_BLOCK_TYPES else inspect_fp8_encoder_conv_checkpoint(weight_path)
         if encoder_conv_mode in FP8_ENCODER_CONV_MODES:
             if encoder_conv_checkpoint_info is None:
                 raise ValueError("MiniMax-H3 FP8 Encoder Conv3D mode requires FP8 Encoder Conv3D weights in a single-file Video VAE checkpoint")
@@ -907,7 +914,16 @@ class MiniMaxH3VideoVAE(nn.Module):
         if encoder_conv_policy is not None:
             model._enable_encoder_fp8_convs(encoder_conv_checkpoint_info, encoder_conv_policy)
         use_channels_last_encoder = encoder_conv_mode == "torch_channels_last"
-        if cpu_weight_store:
+        if quant_scheme in GGUF_BLOCK_TYPES:
+            weights = load_gguf_sd_ckpt(weight_path, packed_type=GGUF_BLOCK_TYPES[quant_scheme])
+            # assign=True preserves checkpoint dtypes. Prepare the decoder's FP16
+            # bias buffers once, before Q/K/V are packed and the decode graph is captured.
+            for name, buffer in model.named_buffers():
+                if name in weights:
+                    weights[name] = weights[name].to(buffer.dtype)
+            model.load_state_dict(weights, assign=True)
+            model.load_report = SafetensorsSubsetReport(Path(weight_path), (Path(weight_path),), tuple(sorted(weights)), 0)
+        elif cpu_weight_store:
             model._prepare_inference_weights(use_channels_last_encoder=use_channels_last_encoder)
             model.load_report = load_safetensors_subset(
                 model, weight_path, cpu_weight_store=cpu_weight_store, layout=cls.store_layout_name(sensitive_layer_dtype, encoder_conv_mode), register_cuda=offload_granularity == "block"
@@ -920,7 +936,7 @@ class MiniMaxH3VideoVAE(nn.Module):
             model.load_report = load_safetensors_subset(model, weight_path)
         if quant_scheme is not None:
             # Pack only after loading the checkpoint's original Q/K/V keys.
-            model._pack_decoder_fp8_qkv()
+            model._pack_decoder_quantized_qkv()
         if quant_scheme in ("fp8-f16-accum", "fp8-f32-accum"):
             model._configure_fp8_f16_accum_linears()
         if shared_cpu_config is None and not cpu_weight_store:

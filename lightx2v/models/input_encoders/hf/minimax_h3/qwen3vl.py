@@ -10,7 +10,7 @@ final norm, and LM head are never loaded.
 
 Only the Hugging Face tokenizer and pixel processor are reused. By default,
 model tensors are streamed directly from the official sharded ``text_encoder``
-checkpoint. An optional FP8-SGL checkpoint can replace the language Linear
+checkpoint. An optional FP8-SGL or GGUF checkpoint can replace the language Linear
 weights while config, tokenizer, and vision tensors keep using the original
 model directory.
 """
@@ -20,7 +20,7 @@ import itertools
 import json
 import os
 from collections import defaultdict
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 
 import torch
@@ -49,6 +49,7 @@ from lightx2v.models.networks.minimax_h3.packing_ref2av import (
 )
 from lightx2v.models.networks.minimax_h3.weights.tensor_parallel import MiniMaxH3TensorParallelLinear, unwrap_tp_linear
 from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt, shard_gguf_columns
 from lightx2v.utils.registry_factory import (
     ATTN_WEIGHT_REGISTER,
     EMBEDDING_WEIGHT_REGISTER,
@@ -429,6 +430,9 @@ class _Qwen3VLTextBackboneWeights(WeightModule):
         elif ".self_attn.o_proj.weight" in linear_weight_name or ".mlp.down_proj.weight" in linear_weight_name:
             if is_weight_scale:
                 return tensor
+            scheme = self.config.get("text_encoder_quant_scheme")
+            if scheme in GGUF_BLOCK_TYPES:
+                return shard_gguf_columns(tensor, scheme, self.tp_rank, self.tp_size)
             split_dim = 1
         else:
             return tensor
@@ -1021,12 +1025,18 @@ class MiniMaxH3Qwen3VLTextEncoder:
             checkpoint_path,
             "pinned" if text_encoder_host_pinned else "pageable",
         )
-        with safe_open(checkpoint_path, framework="pt", device="cpu") as checkpoint:
+        qtype = GGUF_BLOCK_TYPES.get(backbone.config.get("text_encoder_quant_scheme"))
+        if qtype is not None:
+            source = nullcontext(load_gguf_sd_ckpt(checkpoint_path, packed_type=qtype))
+        else:
+            source = safe_open(checkpoint_path, framework="pt", device="cpu")
+        with source as checkpoint:
+            get_tensor = checkpoint.__getitem__ if qtype is not None else checkpoint.get_tensor
             missing = sorted(required_names - set(checkpoint.keys()))
             if missing:
                 raise KeyError(f"MiniMax-H3 quantized text encoder checkpoint is missing tensors: {missing[:8]}")
             for primary_name, module in modules.items():
-                tensors = {name: backbone.select_tp_shard(name, checkpoint.get_tensor(name)) for name in tensor_names[primary_name]}
+                tensors = {name: backbone.select_tp_shard(name, get_tensor(name)) for name in tensor_names[primary_name]}
                 if module is backbone.embed_tokens:
                     module.pin_weight = tensors.pop(primary_name)
                 elif text_encoder_host_pinned:
