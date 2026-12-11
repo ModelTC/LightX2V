@@ -43,16 +43,12 @@ class LongCatVideoAvatarRunner(DefaultRunner):
     def run_warmup(self):
         cudnn = torch.backends.cudnn
         benchmark, deterministic = cudnn.benchmark, cudnn.deterministic
-        warmup_cases = [(index, False) for index in range(len(self._WARMUP_SHAPES))]
-        if self.config.get("use_compile", False) and get_input_value(self.config, "enable_nag", False):
-            # Precompile the enabled path for the existing two-speaker reference case.
-            warmup_cases.extend((index, True) for index, (_, _, _, speakers) in enumerate(self._WARMUP_SHAPES) if speakers == 2)
-        for index, enable_nag in warmup_cases:
+        for index in range(len(self._WARMUP_SHAPES)):
             try:
                 # Match the cuDNN kernels selected by seed_all() in run_request.
                 cudnn.benchmark, cudnn.deterministic = False, True
-                self.input_info = self._prepare_warmup_inputs(index, enable_nag=enable_nag)
-                logger.info(f"Warmup LongCat: size={self.input_info.size}, speakers={len(self.input_info.audio_path)}, segments={self.input_info.num_segments}, enable_nag={enable_nag}")
+                self.input_info = self._prepare_warmup_inputs(index)
+                logger.info(f"Warmup LongCat: size={self.input_info.size}, speakers={len(self.input_info.audio_path)}, segments={self.input_info.num_segments}")
                 self._generate_segments(self._warmup_segment)
             finally:
                 cudnn.benchmark, cudnn.deterministic = benchmark, deterministic
@@ -61,7 +57,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
                 self.__dict__.pop("inputs", None)
         self._maybe_freeze_gc()
 
-    def _prepare_warmup_inputs(self, index, *, enable_nag=False):
+    def _prepare_warmup_inputs(self, index):
         import numpy as np
         import soundfile as sf
 
@@ -88,7 +84,6 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             num_segments=2,
             image_path=image,
             audio_path=[BytesIO(silence.getvalue()) for _ in range(speakers)],
-            enable_nag=enable_nag,
         )
 
     def _warmup_segment(self, _segment_idx):

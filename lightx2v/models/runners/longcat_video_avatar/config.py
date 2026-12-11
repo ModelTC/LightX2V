@@ -28,7 +28,7 @@ def load_config(deployment_config):
     vae_config = read_config(Path(deployment_config["vae_path"]).with_name("config.json"))
 
     nag_defaults = {
-        "enable_nag": True,
+        "enable_nag": False,
         "nag_negative_prompt": "字幕",
         "nag_scale": 11.0,
         "nag_tau": 2.5,
