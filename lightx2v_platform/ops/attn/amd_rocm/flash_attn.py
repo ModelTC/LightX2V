@@ -4,6 +4,8 @@ Provides significantly faster attention computation on AMD GPUs (2.5x-6x speedup
 Internally uses FA3 (fmha_v3) when conditions are met.
 """
 
+import functools
+
 import torch
 from loguru import logger
 
@@ -40,6 +42,30 @@ except ImportError as e:
         logger.warning(f"aiter not found on AMD ROCm platform. For optimal performance, please install aiter:\n{AITER_INSTALL_CMD}")
     else:
         logger.debug("aiter not found (only available on AMD ROCm platform)")
+
+# The gfx11/gfx12 CK FMHA forward runs one head's Q tiles together only for bhsd q (sequence stride == head dim).
+# With bshd input the workgroups running at once read the K/V of every head, which misses the caches once that K/V
+# outgrows the last-level cache (64 MB on gfx1201).
+_HEAD_MAJOR_MIN_KV_BYTES = 64 << 20
+
+
+@functools.cache
+def _ck_runs_bhsd_head_major(device):
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] in ("gfx1200", "gfx1201")
+
+
+def _to_bhsd(q, k, v):
+    """q, plus k and v if device memory allows, copied to bhsd memory and returned as [S, H, D] views."""
+    free = torch.cuda.mem_get_info(q.device)[0] + torch.cuda.memory_reserved(q.device) - torch.cuda.memory_allocated(q.device)
+    out_bytes = q.shape[0] * q.shape[1] * v.shape[-1] * v.element_size()
+    q_bytes = q.numel() * q.element_size()
+    kv_bytes = k.numel() * k.element_size() + v.numel() * v.element_size()
+    to_bhsd = lambda t: t.transpose(0, 1).contiguous().transpose(0, 1)  # noqa: E731
+    if free >= q_bytes + kv_bytes + out_bytes:
+        return to_bhsd(q), to_bhsd(k), to_bhsd(v)
+    if free >= q_bytes + out_bytes:
+        return to_bhsd(q), k, v
+    return q, k, v
 
 
 @PLATFORM_ATTN_WEIGHT_REGISTER("aiter_attn")
@@ -96,6 +122,10 @@ class AiterAttnWeight(AttnWeightTemplate):
             cu_seqlens_q = cu_seqlens_q.to(q.device, non_blocking=True)
         if cu_seqlens_kv is not None and cu_seqlens_kv.is_cpu:
             cu_seqlens_kv = cu_seqlens_kv.to(k.device, non_blocking=True)
+
+        kv_bytes = k.numel() * k.element_size() + v.numel() * v.element_size()
+        if cu_seqlens_q is not None and cu_seqlens_q.numel() == 2 and kv_bytes > _HEAD_MAJOR_MIN_KV_BYTES and _ck_runs_bhsd_head_major(q.device):
+            q, k, v = _to_bhsd(q, k, v)
 
         x = aiter_flash_attn_varlen_func(
             q,
