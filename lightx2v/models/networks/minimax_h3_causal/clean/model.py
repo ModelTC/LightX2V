@@ -7,6 +7,7 @@ from lightx2v.common.ops.attn.utils.all2all import all2all_seq2head_qkv
 from lightx2v.models.networks.minimax_h3.autoregressive_model import H3AutoregressiveModel
 from lightx2v.models.networks.minimax_h3.infer.autoregressive.transformer_infer import shard_attention_output
 from lightx2v.models.networks.minimax_h3.infer.module_io import MiniMaxH3VelocityOutput
+from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.infer.post_infer import MiniMaxH3PostInfer
 from lightx2v.models.networks.minimax_h3.infer.pre_infer import MiniMaxH3PreInfer
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
@@ -109,6 +110,10 @@ class MiniMaxH3CleanTransformerInfer(MiniMaxH3TransformerInfer):
         return weights.to_out.apply(output.flatten(1).to(self.infer_dtype))
 
 
+class MiniMaxH3CleanBlockOffloadInfer(MiniMaxH3CleanTransformerInfer, MiniMaxH3OffloadTransformerInfer):
+    """Run clean attention with H3's double-buffered block dispatcher."""
+
+
 class MiniMaxH3CleanPostInfer(MiniMaxH3PostInfer):
     def __init__(self, config):
         super().__init__(config)
@@ -136,7 +141,7 @@ class MiniMaxH3CleanPostInfer(MiniMaxH3PostInfer):
 class MiniMaxH3CleanModel(H3AutoregressiveModel, MiniMaxH3Model):
     def _init_infer_class(self):
         self.pre_infer_class = MiniMaxH3CleanPreInfer
-        self.transformer_infer_class = MiniMaxH3CleanTransformerInfer
+        self.transformer_infer_class = MiniMaxH3CleanBlockOffloadInfer if self.block_offload else MiniMaxH3CleanTransformerInfer
         self.post_infer_class = MiniMaxH3CleanPostInfer
 
     @torch.no_grad()
