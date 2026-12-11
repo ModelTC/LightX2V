@@ -1,16 +1,33 @@
 """Model registration with import paths relative to this package."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import import_module
+
+from lightx2v.utils.request_spec import Argument
 
 
 @dataclass(frozen=True)
 class ModelEntry:
     runner: str
     config: str = "config.load_config"
+    config_required: bool = True
+    startup_arguments: dict[str, Argument] = field(default_factory=dict)
 
 
 RUNNER_MODULES = {
+    "trellis2": ModelEntry(
+        "trellis2.trellis2_runner",
+        config="trellis2.config.load_config",
+        config_required=False,
+        startup_arguments={
+            name: Argument(help=help)
+            for name, help in {
+                "base_model_path": "Local TRELLIS-image-large weights; defaults to MODEL_PATH/base.",
+                "dino_model_path": "Local DINOv3 weights; defaults to MODEL_PATH/dinov3.",
+                "rembg_model_path": "Local BiRefNet weights; defaults to MODEL_PATH/rembg.",
+            }.items()
+        },
+    ),
     "yingmusic": ModelEntry("yingmusic.yingmusic_runner", "yingmusic.config.load_config"),
     "yue2": ModelEntry("yue2.yue2_runner", "yue2.config.load_config"),
     "seedvc": ModelEntry("seedvc.seedvc_runner", "seedvc.config.load_config"),

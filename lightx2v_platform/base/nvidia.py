@@ -13,6 +13,8 @@ except ImportError:
 
 @PLATFORM_DEVICE_REGISTER("cuda")
 class CudaDevice:
+    textured_mesh_export = "lightx2v_platform.ops.mesh.nvidia.export_textured_mesh"
+    mesh_hole_fill = "lightx2v_platform.ops.mesh.nvidia.fill_mesh_holes"
     name = "cuda"
 
     @staticmethod
