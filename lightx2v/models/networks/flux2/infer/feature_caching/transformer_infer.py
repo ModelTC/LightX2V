@@ -1,6 +1,8 @@
 import torch
 
 from lightx2v.models.networks.flux2.infer.transformer_infer import Flux2TransformerInfer
+from lightx2v.utils.device_utils import empty_device_cache
+from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 class Flux2TransformerInferCaching(Flux2TransformerInfer):
@@ -169,4 +171,4 @@ class Flux2TransformerInferAdaCaching(Flux2TransformerInferCaching):
             ada_args.skipped_step_length = 1
             ada_args.previous_moreg = 1.0
 
-        torch.cuda.empty_cache()
+        empty_device_cache(AI_DEVICE)
