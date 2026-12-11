@@ -9,7 +9,7 @@ FIXED_FRAME_ATTENTION_TYPES = frozenset({"svg_attn", "radial_attn", "nbhd_attn",
 
 
 def get_request_default_arguments(config):
-    """Return serializable, shared CLI/HTTP defaults supported by this deployment."""
+    """Return request defaults and config-only settings supported by this deployment."""
     model_cls = config.get("model_cls")
     if model_cls not in RUNNER_MODULES:
         raise ValueError("A registered model_cls is required to validate request_defaults")
@@ -23,7 +23,7 @@ def get_request_default_arguments(config):
         # Configuration loaders and internal tools may resolve defaults before
         # the caller selects a task or supplies checkpoint-specific variants.
         tasks = (task,) if task is not None else tuple(spec.tasks)
-    arguments = {}
+    arguments = dict(spec.config_only)
     for task in tasks:
         for name, argument in spec.get_arguments(config, task).items():
             if name == "task" or not (argument.cli and argument.server):

@@ -43,6 +43,9 @@ bash scripts/longcat_video_avatar/run_longcat_video_avatar_s2v_sp4.sh
 
 ## 共用参数
 
+NAG 默认关闭。命令行加 `--enable_nag`，或在 HTTP 请求中传 `"enable_nag": true`，即可用负向提示词 `字幕` 抑制字幕。
+负向词 `nag_negative_prompt` 和四个超参数 `nag_scale`、`nag_tau`、`nag_alpha`、`nag_sigma_end` 在启动 JSON 的 `request_defaults` 中配置。
+
 同一个参数在命令行中写作 `--num_segments 2`，在 HTTP 请求中写作 `"num_segments": 2`。
 
 | 需求 | 参数 |
