@@ -2,6 +2,7 @@
 
 import subprocess
 import threading
+from collections import deque
 
 import numpy as np
 import torch
@@ -28,6 +29,9 @@ class BiliLiveVARecorder(VARecorder):
         self.overlay_y = 0
         self.padding_lock = threading.Lock()
         self.start_texts = self.padding_config.get("start_texts", ["AI虚拟主播", "发送弹幕与我互动"])
+        self._pending_credits = deque()
+        self._song_credits = None
+        self._extra_texts = []
 
     def config_video_padding(self) -> None:
         if self.text_mode == "overlay":
@@ -58,6 +62,7 @@ class BiliLiveVARecorder(VARecorder):
             self.update_padding_texts([])
 
     def update_padding_texts(self, texts: list[str]) -> None:
+        self._extra_texts = list(texts)
         if min(self.padding_width, self.padding_height) <= 0:
             return
         config = self.padding_config
@@ -72,7 +77,13 @@ class BiliLiveVARecorder(VARecorder):
         x, y = int(config.get("start_x", 10)), int(config.get("start_y", 10))
         draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
         lines = []
-        for text in self.start_texts + list(texts):
+        song_lines = []
+        if self._song_credits:
+            title, artist = self._song_credits
+            song_lines.append(f"正在演唱《{title}》")
+            if artist:
+                song_lines.append(f"原唱：{artist}")
+        for text in song_lines + self.start_texts + self._extra_texts:
             for paragraph in str(text).split("\n"):
                 line = ""
                 for character in paragraph:
@@ -104,6 +115,25 @@ class BiliLiveVARecorder(VARecorder):
         with self.padding_lock:
             self.padding_tensor = tensor[..., :3]
             self.overlay_alpha = tensor[..., 3:] if overlay else None
+
+    def queue_song_credits(self, credits):
+        # The decoder publishes these audio chunks in order, possibly several at once.
+        self._pending_credits.append(credits)
+
+    def _apply_chunk_credits(self):
+        if self._pending_credits:
+            credits = self._pending_credits.popleft()
+            if credits != self._song_credits:
+                self._song_credits = credits
+                self.update_padding_texts(self._extra_texts)
+
+    def buffer_stream(self, images, audios, gen_video, valid_duration=1e9):
+        self._apply_chunk_credits()
+        return super().buffer_stream(images, audios, gen_video, valid_duration=valid_duration)
+
+    def pub_livestream(self, images, audios):
+        self._apply_chunk_credits()
+        return super().pub_livestream(images, audios)
 
     def padding_video_frames(self, frames: torch.Tensor) -> torch.Tensor:
         with self.padding_lock:

@@ -17,7 +17,7 @@ from .logging_utils import log_preview
 ToolHandler = Callable[[str, dict], Awaitable[dict]]
 
 
-def tool_definitions(images_enabled: bool) -> list[dict]:
+def tool_definitions(images_enabled: bool, songs_enabled: bool = False) -> list[dict]:
     def function(name: str, description: str, properties: dict, required: list[str]) -> dict:
         return {
             "type": "function",
@@ -57,6 +57,16 @@ def tool_definitions(images_enabled: bool) -> list[dict]:
                 ),
                 function("change_origin_host_avatar", "仅在观众要求还原时，换回最开始的造型和背景。返回 ok=true 表示切换请求已提交，回复观众时说明画面稍后切换。", {}, []),
             ]
+        )
+    if songs_enabled:
+        tools.append(
+            function(
+                "play_song",
+                "观众点歌时提交歌名和可选的原唱歌手。受理后用聊天的口吻告诉点歌的观众，你会去找找这首歌，熟悉一下再唱给大家听。"
+                "如果刚才已经说过，就接着聊，别再重复。已有点歌时按工具结果回应。开唱前会另外报歌名。",
+                {"title": {"type": "string", "minLength": 1}, "artist": {"type": "string"}},
+                ["title"],
+            )
         )
     return tools
 

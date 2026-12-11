@@ -12,6 +12,8 @@ from .config import BilibiliConfig
 class BiliLiveOmniVAReader(MinimaxH3CausalWSReader):
     def __init__(self, *args, stream_config=None, **kwargs):
         self.started_event = threading.Event()
+        self._chunk_credits = None
+        self._shared_credits = None
         super().__init__(*args, stream_config=dict(stream_config or {}), **kwargs)
         task = self.model_runner.config.get("task")
         if task not in ("refa2v", "refa2av"):
@@ -50,6 +52,38 @@ class BiliLiveOmniVAReader(MinimaxH3CausalWSReader):
 
     def on_action_switch(self, prompt: str, duration: float = 0, command_id: str = "") -> None:
         self._control_adapter().on_action_switch(prompt, duration, command_id=command_id)
+
+    def prepare_audio_data(self, audio):
+        self._chunk_credits = getattr(audio[1], "song_credits", None) if audio else None
+        return super().prepare_audio_data(audio)
+
+    def braodcast_valid_duration(self, valid_duration):
+        if self.target_rank == self.model_runner.va_controller.target_recorder_rank:
+            return super().braodcast_valid_duration(valid_duration)
+        import torch.distributed as dist
+
+        # A separate recorder rank needs the title only when the audio source changes.
+        # Send that flag in the existing duration collective.
+        if self.valid_duration_tensor.numel() == 1:
+            self.valid_duration_tensor = self.valid_duration_tensor.new_empty(2)
+        if self.rank == self.target_rank:
+            self.valid_duration_tensor[0] = valid_duration
+            self.valid_duration_tensor[1] = self._chunk_credits != self._shared_credits
+        dist.broadcast(self.valid_duration_tensor, src=self.target_rank)
+        duration, changed = self.valid_duration_tensor.tolist()
+        if changed:
+            credits = self.broadcast_data(self._chunk_credits)
+            self._shared_credits = tuple(credits) if credits else None
+        self._chunk_credits = self._shared_credits
+        return duration
+
+    def get_audio_segment(self, segment_duration):
+        self._chunk_credits = None
+        waveform, duration = super().get_audio_segment(segment_duration)
+        recorder = self.model_runner.va_controller.recorder
+        if waveform is not None and recorder is not None:
+            recorder.queue_song_credits(self._chunk_credits)
+        return waveform, duration
 
     def _control_adapter(self) -> BiliLiveChatAdapter:
         if not self.started_event.is_set() or self.chat_adapter is None:

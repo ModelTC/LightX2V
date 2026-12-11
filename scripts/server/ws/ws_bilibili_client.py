@@ -17,7 +17,13 @@ def main() -> None:
     parser.add_argument("--output_url", required=True, help="RTMP 推流地址或 HTTP(S) WHIP 推流地址")
     parser.add_argument("--resolution", default="720p")
     parser.add_argument("--aspect_ratio", default="9:16")
-    parser.add_argument("--prompt", default="A person speaks naturally to the camera, with occasional clear gestures.")
+    parser.add_argument(
+        "--prompt",
+        default=(
+            "[Shot 1] A fixed camera frames <Subject 1> as in the reference image. She faces the camera with a relaxed posture "
+            "and an attentive gaze. Her appearance, the background, and the lighting stay consistent throughout the shot."
+        ),
+    )
     parser.add_argument("--prompt_file", help="UTF-8 file containing the H3 visual prompt")
     parser.add_argument("--reference_audio", help="RefA2AV 的客户端本地 PCM WAV 声音参考，通过 Start.audio_data 上传一次；RefA2V 不传此项")
     parser.add_argument("--config_json", help="Optional JSON file with additional Start.config_json settings")
@@ -38,10 +44,14 @@ def main() -> None:
         "chat_history_max_length": 256,
         "event_batch_seconds": 0,
         "max_dm": 100,
+        "tts_voice": "zh_female_linjianvhai_uranus_bigtts",
         # RefA2AV 使用 --reference_audio /path/on/client/voice_reference.wav 上传声音参考。
         # RefA2V 在音频接收结束且被 Reader 取完后、RefA2AV 在台词结束后恢复此 motion。
         # RefA2V 可通过 speaking_prompt 自定义说话动作，不需要台词或 <Audio 1>。
-        "idle_prompt": "<Subject 1> waits quietly, keeps their mouth closed, and looks naturally at the camera. No speech.",
+        "idle_prompt": (
+            "[Shot 1] <Subject 1> looks quietly toward the camera. Her lips rest lightly together at their natural width, "
+            "with the corners relaxed. Her jaw stays still and this resting mouth shape holds throughout the shot. She blinks occasionally."
+        ),
         # 旧版补边示例（已注释）：扩大画布，在画面左侧添加说明区域。
         # 切回补边时，用这段配置替换下面的 overlay 配置。
         # "padding_config": {
@@ -79,9 +89,7 @@ def main() -> None:
             "text_color": [255, 255, 255],
             # 每个列表项单独起一行，也可在字符串内用 \n 分行。
             "start_texts": [
-                # "我是AI虚拟主播",
-                "发送弹幕参与互动",
-                "可换装、换背景、做动作",
+                "发弹幕互动、换装、点歌"
             ],
             "font_size": 22,
             "spacing_line": 10,
