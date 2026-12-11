@@ -1,14 +1,21 @@
 # MLU590 图像模型 LoRA 训练
 
-在仓库根目录运行下列命令之一。每条命令使用本机 8 张 MLU，读取 `/data/data/dataset_v1_32/train.jsonl`，训练 30 步。模型默认从 `/data/models` 加载。可以用 `MODEL_PATH`、`TRAIN_MANIFEST` 和 `OUTPUT_DIR` 覆盖对应路径。
+在仓库根目录运行下列命令，`model` 可设为 `qwen-image-2512`、`longcat-image` 或 `z-image`。每次使用本机 8 张 MLU，读取 `/data/data/dataset_v1_32/train.jsonl`，训练 30 步。模型默认从 `/data/models` 加载。可以用 `MODEL_PATH`、`TRAIN_MANIFEST` 和 `OUTPUT_DIR` 覆盖对应路径。
 
 ```bash
-bash lightx2v_train/scripts/run_image_lora_mlu590.sh qwen-image-2512
-bash lightx2v_train/scripts/run_image_lora_mlu590.sh longcat-image
-bash lightx2v_train/scripts/run_image_lora_mlu590.sh z-image
+cd lightx2v_train
+model=qwen-image-2512
+export PLATFORM=cambricon_mlu NEUWARE_HOME="${NEUWARE_HOME:-/usr/local/neuware}"
+export LD_LIBRARY_PATH="$NEUWARE_HOME/lib64:$NEUWARE_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PYTORCH_MLU_ALLOC_CONF="${PYTORCH_MLU_ALLOC_CONF:-expandable_segments:True}"
+export TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+if [[ "$model" == z-image ]]; then
+    export PYTHONPATH="${LIGHTX2V_PLUGIN_ROOT:-/data/wushuo_metax/lightx2v_train_plugin}${PYTHONPATH:+:$PYTHONPATH}"
+fi
+torchrun --standalone --nproc-per-node=8 train.py --config "configs/train/flow/mlu590/$model.yaml"
 ```
 
-Z-Image 通过外部插件 `lightx2v_train_plugin.z_image` 注册。启动脚本默认从 `/data/wushuo_metax/lightx2v_train_plugin` 加载，可用 `LIGHTX2V_PLUGIN_ROOT` 指向其他检出位置。直接使用 `torchrun` 启动 Z-Image 时，将插件仓库根目录加入 `PYTHONPATH`。
+Z-Image 通过外部插件 `lightx2v_train_plugin.z_image` 注册。上面的命令默认使用 `/data/wushuo_metax/lightx2v_train_plugin`，可用 `LIGHTX2V_PLUGIN_ROOT` 指向其他检出位置。
 
 每次复测可把 `OUTPUT_DIR` 设为新的目录。训练日志为该目录下的 `train.log`。从第 5 步的完成时间到第 30 步的完成时间，除以 25，即为后 25 步的平均整步耗时。
 
