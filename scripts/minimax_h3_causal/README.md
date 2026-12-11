@@ -15,6 +15,8 @@ Download the example inputs for your task from [refa2av](https://github.com/Mode
 
 Choose the [H100 presets (BF16 SP8 or FP8 SP4)](../../configs/minimax_h3_causal/h100) or the [RTX 5090 presets (FP8 SP8)](../../configs/minimax_h3_causal/5090). For SP4, select four GPUs in `CUDA_VISIBLE_DEVICES` and set `--nproc_per_node=4`.
 
+For one RTX 5090 (32 GB), select the FP8 preset for [refa2av](../../configs/minimax_h3_causal/5090/refa2av_fp8_1gpu.json) or [refa2v](../../configs/minimax_h3_causal/5090/refa2v_fp8_1gpu.json). In the launcher, set `CUDA_VISIBLE_DEVICES=0` and point `--config_json` to the selected preset. Replace the distributed launch command with `python -m lightx2v.infer` for offline inference or `python -m lightx2v.server` for the HTTP server. Keep the task arguments that follow. Both presets offload DiT and text encoder weights by block.
+
 ## AdaLN cache
 
 The presets enable AdaLN caching. Before the first run of each task, set `model_path`, `--task` and `--config_json` in the [cache script](../../tools/cache_minimax_h3_adaln/run_cache_minimax_h3_causal_adaln.sh) to match inference. Build the cache once on a single GPU.

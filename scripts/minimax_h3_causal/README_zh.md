@@ -15,6 +15,8 @@ LightX2V 模型名为 `minimax_h3_causal`。两种任务都支持参考图和动
 
 按硬件选择 [H100 配置（BF16 SP8、FP8 SP4）](../../configs/minimax_h3_causal/h100)或 [RTX 5090 配置（FP8 SP8）](../../configs/minimax_h3_causal/5090)。使用 SP4 时，在 `CUDA_VISIBLE_DEVICES` 中指定四张卡，并设置 `--nproc_per_node=4`。
 
+单张 RTX 5090（32 GB）可使用 FP8 [refa2av 配置](../../configs/minimax_h3_causal/5090/refa2av_fp8_1gpu.json)或 [refa2v 配置](../../configs/minimax_h3_causal/5090/refa2v_fp8_1gpu.json)。在启动脚本中设置 `CUDA_VISIBLE_DEVICES=0`，将 `--config_json` 指向所选配置。将分布式启动命令替换为 `python -m lightx2v.infer`（离线推理）或 `python -m lightx2v.server`（HTTP 服务），后面接脚本中对应的任务参数。两种配置均按 block 卸载 DiT 和文本编码器权重。
+
 ## AdaLN 缓存
 
 示例配置默认启用 AdaLN 缓存。首次运行每个任务前，在[缓存脚本](../../tools/cache_minimax_h3_adaln/run_cache_minimax_h3_causal_adaln.sh)中设置与推理一致的 `model_path`、`--task` 和 `--config_json`，用一张 GPU 生成一次。
