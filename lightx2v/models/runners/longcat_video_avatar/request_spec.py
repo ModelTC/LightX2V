@@ -17,7 +17,16 @@ SPECS = {
                     type=dict[str, list],
                     help="Boxes use integer source-image pixels [top, left, bottom, right]. Set person1 and person2 together. Use others for a flat list of silent bystander boxes.",
                 ),
+                enable_nag=Argument(type=bool, input_info_default=False, strict=True, help="Enable normalized attention guidance."),
+                nag_stats_path=Argument(server=False, help="Write per-step, per-block NAG statistics to a local JSON file."),
             )
-        }
+        },
+        config_only={
+            "nag_negative_prompt": Argument(strict=True, help="Negative text prompt for NAG. An empty string uses empty-prompt conditioning."),
+            "nag_scale": Argument(type=float, ge=1, allow_inf_nan=False, help="NAG extrapolation scale."),
+            "nag_tau": Argument(type=float, ge=0, allow_inf_nan=False, help="Upper bound of the guided-to-positive L1 norm ratio per token."),
+            "nag_alpha": Argument(type=float, ge=0, le=1, help="Blend weight of the guided features."),
+            "nag_sigma_end": Argument(type=float, ge=0, allow_inf_nan=False, help="NAG runs when the denoising step's sigma is at least this value."),
+        },
     )
 }

@@ -9,6 +9,8 @@ from PIL import Image, ImageOps
 from diffusers.image_processor import VaeImageProcessor
 from loguru import logger
 
+from lightx2v.common.ops.guidance.nag_state import NAGRuntimeState, log_nag_schedule, resolve_nag_request
+from lightx2v.common.ops.guidance.nag_stats import NAGStats
 from lightx2v.models.input_encoders.hf.wan.t5.model import T5EncoderModel
 from lightx2v.models.networks.longcat_video_avatar.model import LongCatVideoAvatarModel
 from lightx2v.models.runners.default_runner import DefaultRunner
@@ -42,12 +44,19 @@ class LongCatVideoAvatarRunner(DefaultRunner):
     def run_warmup(self):
         cudnn = torch.backends.cudnn
         benchmark, deterministic = cudnn.benchmark, cudnn.deterministic
-        for index in range(len(self._WARMUP_SHAPES)):
+        warmup_cases = [(index, False) for index in range(len(self._WARMUP_SHAPES))]
+        if self.config.get("use_compile", False) and get_input_value(self.config, "enable_nag", False):
+            # Precompile the enabled path for the existing two-speaker reference case.
+            warmup_cases.extend((index, True) for index, (_, _, _, speakers) in enumerate(self._WARMUP_SHAPES) if speakers == 2)
+        for index, enable_nag in warmup_cases:
             try:
                 # Match the cuDNN kernels selected by seed_all() in run_request.
                 cudnn.benchmark, cudnn.deterministic = False, True
-                self.input_info = self._prepare_warmup_inputs(index)
-                logger.info(f"Warmup LongCat: size={self.input_info.size}, speakers={len(self.input_info.audio_path)}, segments={self.input_info.num_segments}")
+                self.input_info = self._prepare_warmup_inputs(index, enable_nag=enable_nag)
+                logger.info(
+                    f"Warmup LongCat: size={self.input_info.size}, speakers={len(self.input_info.audio_path)}, "
+                    f"segments={self.input_info.num_segments}, enable_nag={enable_nag}"
+                )
                 self._generate_segments(self._warmup_segment)
             finally:
                 cudnn.benchmark, cudnn.deterministic = benchmark, deterministic
@@ -56,7 +65,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
                 self.__dict__.pop("inputs", None)
         self._maybe_freeze_gc()
 
-    def _prepare_warmup_inputs(self, index):
+    def _prepare_warmup_inputs(self, index, *, enable_nag=False):
         import numpy as np
         import soundfile as sf
 
@@ -83,6 +92,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             num_segments=2,
             image_path=image,
             audio_path=[BytesIO(silence.getvalue()) for _ in range(speakers)],
+            enable_nag=enable_nag,
         )
 
     def _warmup_segment(self, _segment_idx):
@@ -107,6 +117,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
         world_size = dist.get_world_size() if dist.is_initialized() else int(os.environ.get("WORLD_SIZE", 1))
         if world_size != (config.get("parallel") or {}).get("seq_p_size", 1):
             raise ValueError("Launch one process per device configured for LongCat sequence parallelism")
+        self._nag_context = None
         self.model = LongCatVideoAvatarModel(config, self.init_device)
         self.spatial_alignment = tuple(stride * parts for stride, parts in zip(self._spatial_token_size(), self.model.spatial_split))
         self.vae = WanVAE(
@@ -147,6 +158,8 @@ class LongCatVideoAvatarRunner(DefaultRunner):
 
     def create_input_info(self, request_data):
         info = super().create_input_info(request_data)
+        if type(info.enable_nag) is not bool:
+            raise ValueError("enable_nag must be a boolean")
         if isinstance(info.audio_path, str):
             info.audio_path = [info.audio_path]
         if not isinstance(info.audio_path, list) or len(info.audio_path) not in (1, 2) or not all(isinstance(path, str) and path.strip() for path in info.audio_path):
@@ -194,6 +207,16 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             raise ValueError(f"size must contain positive integer [height, width] divisible by {alignment}")
         return info
 
+    def _encode_text(self):
+        return {"text": self.text_encoder.infer([self.input_info.prompt])[0]}
+
+    def _project_nag_context(self, prompt, text):
+        if self.model.rank != 0:
+            return {}
+        if text is None:
+            text = self.text_encoder.infer([prompt])[0]
+        return {"nag_context": self.model.pre_infer.project_text(text)}
+
     def _run_input_encoder_local_s2v(self):
         if self.model.rank != 0:
             return {}
@@ -205,7 +228,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
         frame_size = info.size
         inputs = {"audio": audio}
         if self.text_tp_group is None:
-            inputs["text"] = self.text_encoder.infer([info.prompt])[0]
+            inputs.update(self._encode_text())
         if info.image_path:
             with Image.open(info.image_path) as image:
                 image = ImageOps.exif_transpose(image).convert("RGB")
@@ -367,9 +390,22 @@ class LongCatVideoAvatarRunner(DefaultRunner):
         self.video_writer = None
         result_chunks = []
         self.check_stop()
+        nag = resolve_nag_request(input_info, self.config["request_defaults"])
         encoded = self._run_and_broadcast(self.run_input_encoder)
-        text = self.text_encoder.infer([input_info.prompt])[0] if self.text_tp_group is not None else encoded.pop("text")
-        projected_text = self.model.pre_infer.project_text(text)
+        text = self._encode_text() if self.text_tp_group is not None else encoded
+        projected_text = self.model.pre_infer.project_text(text.pop("text"))
+        nag_state = None
+        if nag is not None:
+            if self._nag_context is None:
+                # Finish T5 tensor-parallel collectives before entering the rank-0 broadcast path.
+                nag_text = self.text_encoder.infer([nag.prompt])[0] if self.text_tp_group is not None else None
+                self._nag_context = self._run_and_broadcast(self._project_nag_context, nag.prompt, nag_text)["nag_context"]
+            nag_config = nag.config
+            sigmas = self.scheduler.sigmas[: self.scheduler.infer_steps]
+            active_steps = nag_config.active_steps(sigmas)
+            stats = NAGStats(nag, self.model.group) if nag.stats_path is not None else None
+            nag_state = NAGRuntimeState(nag_config, self._nag_context, active_steps, stats)
+            log_nag_schedule(nag_config, sigmas, active_steps)
         audio = encoded["audio"]
         radius = self.config["audio_window"] // 2
         indices = torch.arange(input_info.num_frames, device=self.init_device)[:, None] + torch.arange(-radius, radius + 1, device=self.init_device)
@@ -382,7 +418,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             start = index * (input_info.num_frames - OVERLAP_FRAMES)
             segment_audio = audio[:, (indices + start).clamp(0, audio.shape[1] - 1)]
             # All continuation segments in this request share the same anchored grid.
-            self.inputs = self.model.prepare_condition(projected_text, segment_audio, encoded.get("speaker_masks"), rope=self.inputs["rope"] if index > 1 else None)
+            self.inputs = self.model.prepare_condition(projected_text, segment_audio, encoded.get("speaker_masks"), rope=self.inputs["rope"] if index > 1 else None, nag_state=nag_state)
             latents = run_segment(index)
             self.check_stop()
             has_next_segment = index + 1 < input_info.num_segments
@@ -393,6 +429,8 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             if has_next_segment or input_info.save_result_path or input_info.return_result_tensor:
                 outputs = self._run_and_broadcast(self._decode_segment, latents, index, has_next_segment, result_chunks)
                 reference = outputs.get("reference")
+        if nag_state is not None and nag_state.stats is not None:
+            nag_state.stats.save()
         return torch.cat(result_chunks) if result_chunks else None
 
     @torch.no_grad()

@@ -45,8 +45,10 @@ class LongCatVideoAvatarModel:
         self.scheduler = scheduler
         self.step_modulations = _make_step_modulation_cache(scheduler, self.pre_infer, self.weights)
 
-    def prepare_condition(self, projected_text, audio, speaker_masks, rope=None):
-        return self.pre_infer.prepare(projected_text, audio, speaker_masks, self.scheduler.latents.shape, self.scheduler.num_cond_latents, self.spatial_split, self.rank, rope)
+    def prepare_condition(self, projected_text, audio, speaker_masks, rope=None, *, nag_state=None):
+        condition = self.pre_infer.prepare(projected_text, audio, speaker_masks, self.scheduler.latents.shape, self.scheduler.num_cond_latents, self.spatial_split, self.rank, rope)
+        condition["nag_state"] = nag_state
+        return condition
 
     def infer(self, condition):
         scheduler = self.scheduler
@@ -64,6 +66,12 @@ class LongCatVideoAvatarModel:
             step_condition = dict(condition, num_cond_latents=0, rope=tuple(part[start:] for part in condition["rope"]))
         elif keep_kv:
             layer_caches = [{} for _ in self.weights.blocks]
+        nag_state = condition["nag_state"]
+        if nag_state is not None:
+            if not nag_state.active_steps[scheduler.step_index]:
+                step_condition = dict(step_condition, nag_state=None)
+            elif nag_state.stats is not None:
+                nag_state.stats.begin_step(scheduler.step_index)
         modulations, final = self.step_modulations(scheduler.step_index, frames - start, step_condition["num_cond_latents"])
         tokens = self.pre_infer.infer(scheduler.latents[:, :, start:], condition["spatial_slices"])
         tokens = self.transformer_infer.infer(tokens, modulations, step_condition, self.weights.blocks, unmerged_strengths, layer_caches)

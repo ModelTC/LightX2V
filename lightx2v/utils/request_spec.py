@@ -12,14 +12,15 @@ def is_list_type(annotation):
 
 
 class Argument:
-    def __init__(self, type=str, *, input_info_default=None, repr=True, cli=True, server=True, gt=None, ge=None, lt=None, le=None, strict=None, **options):
+    def __init__(self, type=str, *, input_info_default=None, repr=True, cli=True, server=True, gt=None, ge=None, lt=None, le=None, strict=None, allow_inf_nan=None, **options):
         self.type = type
         self.input_info_default = input_info_default
         self.repr = repr
         self.cli = cli
         self.server = server
         self.options = options
-        self.constraints = {name: value for name, value in dict(gt=gt, ge=ge, lt=lt, le=le, strict=strict).items() if value is not None}
+        constraints = dict(gt=gt, ge=ge, lt=lt, le=le, strict=strict, allow_inf_nan=allow_inf_nan)
+        self.constraints = {name: value for name, value in constraints.items() if value is not None}
 
     def input_field(self):
         return field(default_factory=lambda: deepcopy(self.input_info_default), repr=self.repr)
@@ -57,9 +58,10 @@ def create_request_model(name, arguments, *, base=None, **fields):
 
 
 class RequestSpec:
-    def __init__(self, tasks: dict[str, dict[str, Argument]], *, context=None):
+    def __init__(self, tasks: dict[str, dict[str, Argument]], *, context=None, config_only=None):
         self.tasks = tasks
         self.context = context or {}
+        self.config_only = config_only or {}
 
     def get_tasks(self, config):
         task = config.get("task", None)
