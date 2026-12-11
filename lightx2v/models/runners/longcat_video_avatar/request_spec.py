@@ -18,7 +18,6 @@ SPECS = {
                     help="Boxes use integer source-image pixels [top, left, bottom, right]. Set person1 and person2 together. Use others for a flat list of silent bystander boxes.",
                 ),
                 enable_nag=Argument(type=bool, input_info_default=False, strict=True, help="Enable normalized attention guidance."),
-                nag_stats_path=Argument(server=False, help="Write per-step, per-block NAG statistics to a local JSON file."),
             )
         },
         config_only={

@@ -32,9 +32,6 @@ def run_cross_attn_with_nag(
 
     config = nag_state.config
     negative = attend(q, *project_kv(nag_state.context))
-    if nag_state.stats is not None:
-        # 原地 NAG 会覆盖 negative，统计必须在融合之前完成。
-        nag_state.stats.record(positive, negative, config, tp_group)
     return apply_normalized_attention_guidance(
         positive,
         negative,

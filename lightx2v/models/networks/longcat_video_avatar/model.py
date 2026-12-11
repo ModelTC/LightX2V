@@ -67,11 +67,8 @@ class LongCatVideoAvatarModel:
         elif keep_kv:
             layer_caches = [{} for _ in self.weights.blocks]
         nag_state = condition["nag_state"]
-        if nag_state is not None:
-            if not nag_state.active_steps[scheduler.step_index]:
-                step_condition = dict(step_condition, nag_state=None)
-            elif nag_state.stats is not None:
-                nag_state.stats.begin_step(scheduler.step_index)
+        if nag_state is not None and not nag_state.active_steps[scheduler.step_index]:
+            step_condition = dict(step_condition, nag_state=None)
         modulations, final = self.step_modulations(scheduler.step_index, frames - start, step_condition["num_cond_latents"])
         tokens = self.pre_infer.infer(scheduler.latents[:, :, start:], condition["spatial_slices"])
         tokens = self.transformer_infer.infer(tokens, modulations, step_condition, self.weights.blocks, unmerged_strengths, layer_caches)

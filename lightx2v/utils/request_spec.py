@@ -19,7 +19,7 @@ class Argument:
         self.cli = cli
         self.server = server
         self.options = options
-        constraints = dict(gt=gt, ge=ge, lt=lt, le=le, strict=strict, allow_inf_nan=allow_inf_nan)
+        constraints = {"gt": gt, "ge": ge, "lt": lt, "le": le, "strict": strict, "allow_inf_nan": allow_inf_nan}
         self.constraints = {name: value for name, value in constraints.items() if value is not None}
 
     def input_field(self):

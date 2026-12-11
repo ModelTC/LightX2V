@@ -10,7 +10,6 @@ from diffusers.image_processor import VaeImageProcessor
 from loguru import logger
 
 from lightx2v.common.ops.guidance.nag_state import NAGRuntimeState, log_nag_schedule, resolve_nag_request
-from lightx2v.common.ops.guidance.nag_stats import NAGStats
 from lightx2v.models.input_encoders.hf.wan.t5.model import T5EncoderModel
 from lightx2v.models.networks.longcat_video_avatar.model import LongCatVideoAvatarModel
 from lightx2v.models.runners.default_runner import DefaultRunner
@@ -53,10 +52,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
                 # Match the cuDNN kernels selected by seed_all() in run_request.
                 cudnn.benchmark, cudnn.deterministic = False, True
                 self.input_info = self._prepare_warmup_inputs(index, enable_nag=enable_nag)
-                logger.info(
-                    f"Warmup LongCat: size={self.input_info.size}, speakers={len(self.input_info.audio_path)}, "
-                    f"segments={self.input_info.num_segments}, enable_nag={enable_nag}"
-                )
+                logger.info(f"Warmup LongCat: size={self.input_info.size}, speakers={len(self.input_info.audio_path)}, segments={self.input_info.num_segments}, enable_nag={enable_nag}")
                 self._generate_segments(self._warmup_segment)
             finally:
                 cudnn.benchmark, cudnn.deterministic = benchmark, deterministic
@@ -403,8 +399,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             nag_config = nag.config
             sigmas = self.scheduler.sigmas[: self.scheduler.infer_steps]
             active_steps = nag_config.active_steps(sigmas)
-            stats = NAGStats(nag, self.model.group) if nag.stats_path is not None else None
-            nag_state = NAGRuntimeState(nag_config, self._nag_context, active_steps, stats)
+            nag_state = NAGRuntimeState(nag_config, self._nag_context, active_steps)
             log_nag_schedule(nag_config, sigmas, active_steps)
         audio = encoded["audio"]
         radius = self.config["audio_window"] // 2
@@ -429,8 +424,6 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             if has_next_segment or input_info.save_result_path or input_info.return_result_tensor:
                 outputs = self._run_and_broadcast(self._decode_segment, latents, index, has_next_segment, result_chunks)
                 reference = outputs.get("reference")
-        if nag_state is not None and nag_state.stats is not None:
-            nag_state.stats.save()
         return torch.cat(result_chunks) if result_chunks else None
 
     @torch.no_grad()
