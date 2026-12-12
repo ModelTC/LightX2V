@@ -183,7 +183,7 @@ class LTX2Model(BaseTransformerModel):
                 else:
                     # Non-TP weights or bias (bias is handled above if it's a TP weight's bias)
                     # Skip bias keys that are already processed above
-                    if not (key.endswith(".bias") and key.replace(".bias", ".weight") in processed_weight_dict):
+                    if not (key.endswith(".bias") and f"{key}__tp_rank_0" in processed_weight_dict):
                         processed_weight_dict[key] = tensor
                         meta_dict[key] = {"shape": tensor.shape, "dtype": tensor.dtype, "is_tp": False}
 
@@ -229,8 +229,8 @@ class LTX2Model(BaseTransformerModel):
                                 # Copy to my own buffer
                                 distributed_weight_dict[key].copy_(weight_dict[rank_key], non_blocking=True)
                             else:
-                                # Send to other ranks
-                                dist.send(weight_dict[rank_key].contiguous(), dst=rank_idx, group=self.tp_group)
+                                shard = weight_dict[rank_key].to(device=device, memory_format=torch.contiguous_format)
+                                dist.send(shard, dst=rank_idx, group=self.tp_group)
                 else:
                     # Other ranks: receive from rank 0
                     dist.recv(distributed_weight_dict[key], src=global_src_rank, group=self.tp_group)
@@ -251,7 +251,7 @@ class LTX2Model(BaseTransformerModel):
         """Check if a weight key needs TP splitting.
 
         TP weights include:
-        - Attention layers: to_q, to_k, to_v, to_out.0, q_norm, k_norm
+        - Attention layers: to_q, to_k, to_v, to_gate_logits, to_out.0, q_norm, k_norm
         - FFN layers: net.0.proj, net.2
         """
         # Generic patterns that apply to all attention and FFN layers
@@ -259,6 +259,7 @@ class LTX2Model(BaseTransformerModel):
             ".to_q.",
             ".to_k.",
             ".to_v.",
+            ".to_gate_logits.",
             ".to_out.0.",
             ".q_norm.",
             ".k_norm.",
@@ -271,14 +272,14 @@ class LTX2Model(BaseTransformerModel):
         """Determine the split type for a weight key.
 
         Returns:
-            "col": Column split (to_q, to_k, to_v, net.0.proj)
+            "col": Column split (to_q, to_k, to_v, to_gate_logits, net.0.proj)
             "row": Row split (to_out.0, net.2)
             "norm": Norm split (q_norm, k_norm)
             None: No split needed
         """
         if ".q_norm." in key or ".k_norm." in key:
             return "norm"
-        elif ".to_q." in key or ".to_k." in key or ".to_v." in key or ".net.0.proj." in key:
+        elif any(projection in key for projection in (".to_q.", ".to_k.", ".to_v.", ".to_gate_logits.", ".net.0.proj.")):
             return "col"
         elif ".to_out.0." in key or ".net.2." in key:
             return "row"

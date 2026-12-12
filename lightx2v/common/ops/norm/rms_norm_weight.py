@@ -287,6 +287,7 @@ class RMSWeightTP(RMSWeightTemplate):
         eps=1e-6,
         lora_prefix="diffusion_model.blocks",
         lora_path="",
+        global_hidden_dim=None,
     ):
         super().__init__(
             weight_name,
@@ -302,6 +303,7 @@ class RMSWeightTP(RMSWeightTemplate):
         self.tp_group = tp_group
         self.tp_rank = tp_rank
         self.tp_size = tp_size
+        self.global_hidden_dim = global_hidden_dim
 
     def apply(self, input_tensor):
         local_sum = input_tensor.pow(2).sum(-1, keepdim=True)
@@ -311,7 +313,7 @@ class RMSWeightTP(RMSWeightTemplate):
             dist.all_reduce(local_sum, op=dist.ReduceOp.SUM, group=self.tp_group)
 
         # Compute global mean: global_sum / hidden_dim
-        hidden_dim = input_tensor.shape[-1] * self.tp_size
+        hidden_dim = self.global_hidden_dim or input_tensor.shape[-1] * self.tp_size
         global_mean = local_sum / hidden_dim
 
         # Apply normalization with global mean
@@ -332,7 +334,7 @@ class RMSWeightTPFP32(RMSWeightTP):
         local_sum = sum_square(input_fp32) if native_reduction and torch.compiler.is_compiling() else input_fp32.square().sum(dim=-1, keepdim=True)
         if self.tp_size > 1 and self.tp_group is not None:
             dist.all_reduce(local_sum, op=dist.ReduceOp.SUM, group=self.tp_group)
-        global_hidden_dim = input_tensor.shape[-1] * self.tp_size
+        global_hidden_dim = self.global_hidden_dim or input_tensor.shape[-1] * self.tp_size
         if native_reduction and torch.compiler.is_compiling():
             return rms_norm_from_sum(input_fp32, local_sum, global_hidden_dim, self.eps)
         return input_fp32 * torch.rsqrt(local_sum / global_hidden_dim + self.eps)

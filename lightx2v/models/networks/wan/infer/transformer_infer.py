@@ -2,6 +2,7 @@ import math
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from loguru import logger
 
 from lightx2v.common.ops.attn.sol_attn import _morton3d_indices
@@ -36,6 +37,8 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         else:
             _tp_size = 1
         self.num_heads = config["num_heads"] // _tp_size
+        if _tp_size > 1 and (config.get("parallel") or {}).get("wan_uneven_attention_heads"):
+            self.num_heads += dist.get_rank(_tp_group) < config["num_heads"] % _tp_size
         self.head_dim = config["dim"] // config["num_heads"]
         self.window_size = config.get("window_size", (-1, -1))
         self.parallel_attention = None
@@ -48,6 +51,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         self.infer_dtype = GET_DTYPE()
         self.sensitive_layer_dtype = GET_SENSITIVE_DTYPE()
 
+        self.seq_p_head_padding = 0
         if self.seq_parallel:
             self.seq_p_group = self.config.get("device_mesh").get_group(mesh_dim="seq_p")
             parallel_config = self.config["parallel"]
@@ -57,6 +61,8 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             self.seq_p_prepost_backend = parallel_config.get("seq_p_prepost_backend", "torch")
             self.seq_p_a2a_backend = parallel_config.get("seq_p_a2a_backend", "torch")
             self.seq_p_quant_scheme = parallel_config.get("seq_p_quant_scheme")
+            if parallel_config.get("wan_pad_attention_heads"):
+                self.seq_p_head_padding = -self.num_heads % dist.get_world_size(self.seq_p_group)
             if self.seq_p_quant_scheme is not None and self.seq_p_quant_scheme not in ("fp8", "fp4"):
                 raise ValueError(f"Unknown seq_p_quant_scheme={self.seq_p_quant_scheme!r}; expected None, 'fp8', or 'fp4'.")
         else:
@@ -252,6 +258,12 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
 
         return shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa
 
+    def _pad_sp_attention_heads(self, tensor):
+        # Align Ulysses head groups without changing attention for real heads.
+        if self.seq_p_head_padding:
+            return F.pad(tensor, (0, 0, 0, self.seq_p_head_padding))
+        return tensor
+
     def infer_self_attn(self, phase, x, shift_msa, scale_msa, grid_sizes=None, **self_attn_kwargs):
         cos_sin = self.cos_sin
         norm1_quant = None
@@ -320,6 +332,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             if self.seq_p_prepost_backend == "triton":
                 # A fused QKV GEMM returns column slices with a packed row stride.
                 q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+            q, k, v = (self._pad_sp_attention_heads(tensor) for tensor in (q, k, v))
             attn_out, aux_attn_out = phase.self_attn_1_parallel.apply(
                 q=q,
                 k=k,
@@ -335,6 +348,8 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             )
             if aux_attn_out is not None:
                 raise RuntimeError("Wan self-attention does not have an auxiliary token output.")
+            if self.seq_p_head_padding:
+                attn_out = attn_out[:, : self.num_heads * self.head_dim].contiguous()
         else:
             attn_out = phase.self_attn_1.apply(
                 q=q,
