@@ -34,6 +34,8 @@ CPU offload needs enough host memory for the offloaded weights and temporary buf
 
 Wan static LoRA merging cannot be combined with `lazy_load` or a quantized DiT. Check [LoRA deployment](../deploy_guides/lora_deploy.md) before combining these options.
 
+On Linux, video saving starts the FFmpeg/x264 encoder with transparent huge pages (THP) disabled for that process. x264 requests huge pages for large buffers, and when pinned offload weights and the page cache leave little free host memory, those requests can stall in kernel memory compaction. If saving is still much slower than denoising, check `cat /sys/kernel/mm/transparent_hugepage/defrag`; setting it to `never` avoids such stalls system-wide and does not change outputs.
+
 ## NUMA-local CPU weights
 
 On Linux CUDA hosts with known GPU NUMA topology, static block offload can optionally place each rank's pinned CPU weights in a local NUMA arena:
