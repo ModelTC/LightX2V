@@ -63,7 +63,9 @@ class Flux2Dev_TextEncoder:
         if self.cpu_offload:
             self.text_encoder = Mistral3ForConditionalGeneration.from_pretrained(text_encoder_path, torch_dtype=GET_DTYPE(), device_map="cpu", **kwargs)
         else:
-            self.text_encoder = Mistral3ForConditionalGeneration.from_pretrained(text_encoder_path, torch_dtype=GET_DTYPE(), device_map=AI_DEVICE, **kwargs)
+            # Transformers loader threads can default to MLU 0. Resolve the rank's device before dispatching copies.
+            device_map = f"mlu:{torch_device_module.current_device()}" if AI_DEVICE == "mlu" else AI_DEVICE
+            self.text_encoder = Mistral3ForConditionalGeneration.from_pretrained(text_encoder_path, torch_dtype=GET_DTYPE(), device_map=device_map, **kwargs)
 
         self.cpu_weights = {}
         if self.cpu_offload:

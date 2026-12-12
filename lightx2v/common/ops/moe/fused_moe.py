@@ -897,7 +897,7 @@ class _TorchFusedMoE(FusedMoETemplate):
         permuted_experts = flat_experts.index_select(0, permuted_to_expanded) if self._needs_permuted_experts else None
         token_indices = torch.div(permuted_to_expanded, top_k, rounding_mode="floor")
         if input.device.type == "mlu":
-            permuted_to_expanded = permuted_to_expanded.to(torch.int32)
+            # Keep the int64 argsort result for index_copy_ on MLU.
             token_indices = token_indices.to(torch.int32)
         permuted_input = input.index_select(0, token_indices)
         return permuted_input, permuted_to_expanded, permuted_experts, counts

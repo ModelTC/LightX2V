@@ -40,7 +40,9 @@ _SDPA = {
     "aten::_scaled_dot_product_efficient_attention",
     "aten::_scaled_dot_product_cudnn_attention",
 }
-_FLASH = {"flash_attn::_flash_attn_forward", "flash_attn::_flash_attn_varlen_forward", "flash_attn_3::_flash_attn_forward"}
+_MLU_XFORMERS = "xformers_cutlass::efficient_attention_forward_cutlass"
+_MLU_FLASH = {"torch_mlu_ops::aot_flash_attention", "torch_mlu_ops::flash_attention"}
+_FLASH = _MLU_FLASH | {"flash_attn::_flash_attn_forward", "flash_attn::_flash_attn_varlen_forward", "flash_attn_3::_flash_attn_forward"}
 
 
 def _token_pairs(sq, sk, causal, bottom_right):
@@ -49,6 +51,15 @@ def _token_pairs(sq, sk, causal, bottom_right):
     diagonal = min(sq, sk)
     rectangle = sq * max(sk - sq, 0) if bottom_right else sk * max(sq - sk, 0)
     return diagonal * (diagonal + 1) // 2 + rectangle
+
+
+def _mlu_xformers_pairs(q, k, options):
+    # MLU xFormers computes dense BSHD attention even with additive bias.
+    if q.ndim != 4 or k.ndim != 4 or any(options.get(key) is not None for key in ("cu_seqlens_q", "cu_seqlens_k", "seqused_k")):
+        return None
+    if options.get("window_left", -1) >= 0 or options.get("window_right", -1) >= 0:
+        return None
+    return q.shape[0] * q.shape[2] * _token_pairs(q.shape[1], k.shape[1], options.get("is_causal", False), not options.get("is_topleft", False))
 
 
 def _attention_pairs(q, k, options, flash):
@@ -155,11 +166,21 @@ class _OpsCounter(TorchDispatchMode):
             transposed = name in ("aten::convolution", "aten::_convolution", "aten::convolution_overrideable") and args[6]
             elements = x.numel() if transposed else result.numel()
             self.add("conv", x.dtype, weight.dtype, None, convolution_flops(elements, weight.shape))
-        elif name in _SDPA or name in _FLASH:
+        elif name in _SDPA or name in _FLASH or (self.device.type == "mlu" and name == _MLU_XFORMERS):
             q, k, v = args[:3]
             options = {field.name: value for field, value in zip(func._schema.arguments, args)}
             options.update(kwargs)
-            pairs = _attention_pairs(q, k, options, name in _FLASH)
+            if name in _MLU_FLASH:
+                # MLU uses BSHD or packed SHD, with different names for cumulative lengths.
+                if any(options.get(key) is not None for key in ("block_tables", "q2k_block_idx", "q2k_block_num", "variable_block_sizes")):
+                    self.gaps[name + " (paged or sparse attention)"] += 1
+                    return result
+                options["cu_seqlens_q"] = options.get("cu_seq_lens_q")
+                options["cu_seqlens_k"] = options.get("cu_seq_lens_kv")
+            if name == _MLU_XFORMERS:
+                pairs = _mlu_xformers_pairs(q, k, options)
+            else:
+                pairs = _attention_pairs(q, k, options, name in _FLASH)
             if pairs is None:
                 self.gaps[name + " (token pairs unavailable)"] += 1
             else:
