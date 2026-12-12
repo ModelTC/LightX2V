@@ -217,6 +217,8 @@ step 5        : active  — 采集并导出 trace
 
 ```bash
 export LIGHTX2V_PROFILE_OPS=1
+# 可选，仅在本次请求存在未计数的算子时输出名称和次数。
+export LIGHTX2V_PROFILE_OPS_GAPS=1
 ```
 
 请求成功后，每个 rank 输出一行，汇总当前设备、当前调用线程在编码、去噪和解码过程中可观测的逻辑运算量。

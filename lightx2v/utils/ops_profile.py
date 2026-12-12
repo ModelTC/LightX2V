@@ -1,5 +1,6 @@
 """Request-local inference work, counted on the current accelerator and calling thread."""
 
+import os
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
@@ -46,8 +47,9 @@ _SDPA = {
     "aten::_scaled_dot_product_cudnn_attention",
 }
 _MLU_XFORMERS = "xformers_cutlass::efficient_attention_forward_cutlass"
+_MLU_SAGE = "lightx2v::mlu_sage_attention"
 _MLU_FLASH = {"torch_mlu_ops::aot_flash_attention", "torch_mlu_ops::flash_attention"}
-_FLASH = _MLU_FLASH | {"flash_attn::_flash_attn_forward", "flash_attn::_flash_attn_varlen_forward", "flash_attn_3::_flash_attn_forward"}
+_FLASH = _MLU_FLASH | {_MLU_SAGE, "flash_attn::_flash_attn_forward", "flash_attn::_flash_attn_varlen_forward", "flash_attn_3::_flash_attn_forward"}
 
 
 def _token_pairs(sq, sk, causal, bottom_right):
@@ -58,13 +60,18 @@ def _token_pairs(sq, sk, causal, bottom_right):
     return diagonal * (diagonal + 1) // 2 + rectangle
 
 
+def _dense_pairs(q, k, causal, flash, bottom_right):
+    seq, head = (1, 2) if flash else (2, 1)
+    return q.shape[0] * q.shape[head] * _token_pairs(q.shape[seq], k.shape[seq], causal, bottom_right)
+
+
 def _mlu_xformers_pairs(q, k, options):
     # MLU xFormers computes dense BSHD attention even with additive bias.
     if q.ndim != 4 or k.ndim != 4 or any(options.get(key) is not None for key in ("cu_seqlens_q", "cu_seqlens_k", "seqused_k")):
         return None
     if options.get("window_left", -1) >= 0 or options.get("window_right", -1) >= 0:
         return None
-    return q.shape[0] * q.shape[2] * _token_pairs(q.shape[1], k.shape[1], options.get("is_causal", False), not options.get("is_topleft", False))
+    return _dense_pairs(q, k, options.get("is_causal", False), flash=True, bottom_right=not options.get("is_topleft", False))
 
 
 def _attention_pairs(q, k, options, flash):
@@ -86,8 +93,7 @@ def _attention_pairs(q, k, options, flash):
         if cu_q.device.type == cu_k.device.type == "cpu":
             return q.shape[1] * sum(_token_pairs(sq, sk, causal, True) for sq, sk in zip(cu_q.diff().tolist(), cu_k.diff().tolist(), strict=True))
         return None
-    seq, head = (1, 2) if flash else (2, 1)
-    return q.shape[0] * q.shape[head] * _token_pairs(q.shape[seq], k.shape[seq], causal, flash)
+    return _dense_pairs(q, k, causal, flash, bottom_right=flash)
 
 
 def _dtype_name(dtype):
@@ -180,6 +186,10 @@ class _OpsCounter(TorchDispatchMode):
                 if any(options.get(key) is not None for key in ("block_tables", "q2k_block_idx", "q2k_block_num", "variable_block_sizes")):
                     self.gaps[name + " (paged or sparse attention)"] += 1
                     return result
+                # Dense additive bias does not change the BSHD matmul sizes.
+                bias = options.get("attn_bias")
+                if q.ndim == k.ndim == 4 and isinstance(bias, torch.Tensor) and bias.layout == torch.strided and bias.is_floating_point():
+                    del options["attn_bias"]
                 options["cu_seqlens_q"] = options.get("cu_seq_lens_q")
                 options["cu_seqlens_k"] = options.get("cu_seq_lens_kv")
             if name == _MLU_XFORMERS:
@@ -189,7 +199,9 @@ class _OpsCounter(TorchDispatchMode):
             if pairs is None:
                 self.gaps[name + " (token pairs unavailable)"] += 1
             else:
-                self.add("attention.qk", q.dtype, k.dtype, None, attention_flops(pairs, q.shape[-1], 0))
+                # The MLU Sage wrapper quantizes Q/K to int8 and leaves V unquantized.
+                lhs, rhs = (torch.int8, torch.int8) if name == _MLU_SAGE else (q.dtype, k.dtype)
+                self.add("attention.qk", lhs, rhs, None, attention_flops(pairs, q.shape[-1], 0))
                 self.add("attention.pv", v.dtype, v.dtype, None, attention_flops(pairs, 0, v.shape[-1]))
         elif name == "lightx2v::sage_attn2_pretransposed_v":
             q, k, _ = args
@@ -254,8 +266,11 @@ def _active_counter(device_type):
 def pipeline_ops_scope(device_type):
     with _active_counter(device_type) as counter:
         start_ops = counter.counts.total()
+        start_gaps = counter.gaps.copy() if os.getenv("LIGHTX2V_PROFILE_OPS_GAPS") == "1" else None
         yield
         ops = counter.counts.total() - start_ops
+        if start_gaps is not None and (gaps := counter.gaps - start_gaps):
+            logger.info(f"[Profile Ops] Uncounted: {dict(gaps)}")
     logger.info(f"[Pipeline] ops={ops}")
 
 

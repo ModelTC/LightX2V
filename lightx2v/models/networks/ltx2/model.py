@@ -75,6 +75,11 @@ class LTX2Model(BaseTransformerModel):
     offload_transformer_infer_class = LTX2OffloadTransformerInfer
 
     def __init__(self, model_path, config, device, lora_path=None, lora_strength=1.0):
+        # The loader sends from global rank 0, and TP attention skips SP gathers.
+        parallel = config.get("parallel") or {}
+        if config.get("tensor_parallel") or int(parallel.get("tensor_p_size", 1)) > 1:
+            if config.get("seq_parallel") or config.get("cfg_parallel") or any(int(parallel.get(key, 1)) > 1 for key in ("seq_p_size", "cfg_p_size", "pp_size")):
+                raise ValueError("LTX2 tensor parallelism requires a single TP group spanning all ranks. Disable SP, CFG parallelism and PP when using TP.")
         super().__init__(model_path, config, device, None, lora_path, lora_strength)
 
         # Track original video sequence length before padding (for sequence parallel)
@@ -148,98 +153,34 @@ class LTX2Model(BaseTransformerModel):
         logger.info(f"Loading distributed weights with tensor parallel on {AI_DEVICE}")
         global_src_rank = 0
 
+        shards = {}
+        metadata = {}
         if is_weight_loader:
-            # Rank 0: prepare weights (split for TP)
-            processed_weight_dict = {}
-            meta_dict = {}
-
             for key, tensor in weight_dict.items():
-                # Only process .weight keys for TP splitting (bias is handled separately)
-                if key.endswith(".weight") and self._is_tp_weight(key):
-                    # Split weights for TP: create one entry per rank with original key name
-                    split_weights = self._split_weight_for_tp(key, tensor, self.tp_size)
-                    # Store all split weights temporarily (will be filtered by rank later)
-                    for rank_idx in range(self.tp_size):
-                        rank_key = f"{key}__tp_rank_{rank_idx}"
-                        processed_weight_dict[rank_key] = split_weights[rank_idx]
-                        if rank_idx == 0:  # Use rank 0's shape for meta (all ranks have same shape after split)
-                            meta_dict[key] = {"shape": split_weights[rank_idx].shape, "dtype": split_weights[rank_idx].dtype, "is_tp": True}
+                parts = self._split_weight_for_tp(key, tensor, self.tp_size)
+                if parts is not None:
+                    shards[key] = parts
+                    tensor = parts[0]
+                metadata[key] = (tensor.shape, tensor.dtype, parts is not None)
 
-                    # Also handle bias if it exists (for column split weights)
-                    bias_key = key.replace(".weight", ".bias")
-                    if bias_key in weight_dict and self._get_split_type(key) == "col":
-                        # Column split: bias also needs to be split
-                        bias_tensor = weight_dict[bias_key]
-                        assert bias_tensor.shape[0] % self.tp_size == 0, f"bias dimension ({bias_tensor.shape[0]}) must be divisible by tp_size ({self.tp_size}) for {bias_key}"
-                        chunk_size = bias_tensor.shape[0] // self.tp_size
-                        for rank_idx in range(self.tp_size):
-                            rank_bias_key = f"{bias_key}__tp_rank_{rank_idx}"
-                            start_idx = rank_idx * chunk_size
-                            end_idx = start_idx + chunk_size
-                            processed_weight_dict[rank_bias_key] = bias_tensor[start_idx:end_idx]
-                            if rank_idx == 0:
-                                meta_dict[bias_key] = {"shape": bias_tensor[start_idx:end_idx].shape, "dtype": bias_tensor.dtype, "is_tp": True}
-                        # For row split weights, bias is not split (added after all-reduce)
-                else:
-                    # Non-TP weights or bias (bias is handled above if it's a TP weight's bias)
-                    # Skip bias keys that are already processed above
-                    if not (key.endswith(".bias") and f"{key}__tp_rank_0" in processed_weight_dict):
-                        processed_weight_dict[key] = tensor
-                        meta_dict[key] = {"shape": tensor.shape, "dtype": tensor.dtype, "is_tp": False}
-
-            obj_list = [meta_dict]
-            dist.broadcast_object_list(obj_list, src=global_src_rank)
-            synced_meta_dict = obj_list[0]
-            weight_dict = processed_weight_dict  # Use processed weights
-        else:
-            obj_list = [None]
-            dist.broadcast_object_list(obj_list, src=global_src_rank)
-            synced_meta_dict = obj_list[0]
-
-        # Allocate tensors on the accelerator selected by the platform layer.
-        distributed_weight_dict = {}
+        obj_list = [metadata]
+        dist.broadcast_object_list(obj_list, src=global_src_rank)
         device = torch.device(f"{AI_DEVICE}:{torch_device_module.current_device()}")
-        for key, meta in synced_meta_dict.items():
-            is_tp = meta.get("is_tp", False)
-            if is_tp:
-                # TP weight: each rank gets its own slice
-                distributed_weight_dict[key] = torch.empty(meta["shape"], dtype=meta["dtype"], device=device)
-            else:
-                # Non-TP weight: all ranks get full weight
-                distributed_weight_dict[key] = torch.empty(meta["shape"], dtype=meta["dtype"], device=device)
-
-        dist.barrier()
-
-        # Distribute weights
-        for key in sorted(synced_meta_dict.keys()):
-            meta = synced_meta_dict[key]
-            is_tp = meta.get("is_tp", False)
-
-            if is_tp:
-                # TP weight: rank 0 sends different slices to each rank
-                # Use send/recv to ensure each rank gets its own slice
-                dist.barrier(group=self.tp_group)
-
+        distributed_weight_dict = {}
+        for key, (shape, dtype, is_tp) in sorted(obj_list[0].items()):
+            target = torch.empty(shape, dtype=dtype, device=device)
+            distributed_weight_dict[key] = target
+            if not is_tp:
                 if is_weight_loader:
-                    # Rank 0: send each rank's slice in order
-                    for rank_idx in range(self.tp_size):
-                        rank_key = f"{key}__tp_rank_{rank_idx}"
-                        if rank_key in weight_dict:
-                            if rank_idx == self.tp_rank:
-                                # Copy to my own buffer
-                                distributed_weight_dict[key].copy_(weight_dict[rank_key], non_blocking=True)
-                            else:
-                                shard = weight_dict[rank_key].to(device=device, memory_format=torch.contiguous_format)
-                                dist.send(shard, dst=rank_idx, group=self.tp_group)
-                else:
-                    # Other ranks: receive from rank 0
-                    dist.recv(distributed_weight_dict[key], src=global_src_rank, group=self.tp_group)
+                    target.copy_(weight_dict[key], non_blocking=True)
+                dist.broadcast(target, src=global_src_rank)
+            elif is_weight_loader:
+                target.copy_(shards[key][0], non_blocking=True)
+                for rank, part in enumerate(shards[key][1:], start=1):
+                    shard = part.to(device=device, memory_format=torch.contiguous_format)
+                    dist.send(shard, dst=rank, group=self.tp_group)
             else:
-                # Non-TP weight: broadcast to all ranks
-                if is_weight_loader:
-                    distributed_weight_dict[key].copy_(weight_dict[key], non_blocking=True)
-
-                dist.broadcast(distributed_weight_dict[key], src=global_src_rank)
+                dist.recv(target, src=global_src_rank, group=self.tp_group)
 
         torch_device_module.synchronize()
 
@@ -247,87 +188,23 @@ class LTX2Model(BaseTransformerModel):
 
         return distributed_weight_dict
 
-    def _is_tp_weight(self, key):
-        """Check if a weight key needs TP splitting.
-
-        TP weights include:
-        - Attention layers: to_q, to_k, to_v, to_gate_logits, to_out.0, q_norm, k_norm
-        - FFN layers: net.0.proj, net.2
-        """
-        # Generic patterns that apply to all attention and FFN layers
-        tp_patterns = [
-            ".to_q.",
-            ".to_k.",
-            ".to_v.",
-            ".to_gate_logits.",
-            ".to_out.0.",
-            ".q_norm.",
-            ".k_norm.",
-            ".net.0.proj.",
-            ".net.2.",
-        ]
-        return any(pattern in key for pattern in tp_patterns)
-
-    def _get_split_type(self, key):
-        """Determine the split type for a weight key.
-
-        Returns:
-            "col": Column split (to_q, to_k, to_v, to_gate_logits, net.0.proj)
-            "row": Row split (to_out.0, net.2)
-            "norm": Norm split (q_norm, k_norm)
-            None: No split needed
-        """
-        if ".q_norm." in key or ".k_norm." in key:
-            return "norm"
-        elif any(projection in key for projection in (".to_q.", ".to_k.", ".to_v.", ".to_gate_logits.", ".net.0.proj.")):
-            return "col"
-        elif ".to_out.0." in key or ".net.2." in key:
-            return "row"
-        return None
-
     def _split_weight_for_tp(self, key, weight, tp_size):
-        """
-        Split a weight tensor for tensor parallel.
-        Returns a list of split weights, one for each rank.
-        """
-        split_type = self._get_split_type(key)
-        if split_type is None:
-            # Unknown pattern, don't split
-            return [weight] * tp_size
-
-        if split_type == "norm":
-            # 1D weights (norm weights): [hidden_dim] -> [hidden_dim/tp_size] per rank
-            assert weight.dim() == 1, f"Norm weight should be 1D, got {weight.dim()}D for {key}"
-            assert weight.shape[0] % tp_size == 0, f"hidden_dim ({weight.shape[0]}) must be divisible by tp_size ({tp_size}) for {key}"
-            chunk_size = weight.shape[0] // tp_size
-            return [weight[rank_idx * chunk_size : (rank_idx + 1) * chunk_size] for rank_idx in range(tp_size)]
-
-        # 2D weights (linear layer weights)
-        assert weight.dim() == 2, f"Linear weight should be 2D, got {weight.dim()}D for {key}"
-
-        # Transpose to [in_dim, out_dim] format for easier splitting
-        weight_t = weight.t()  # [in_dim, out_dim]
-
-        if split_type == "col":
-            # Column split: [out_dim, in_dim] -> [out_dim/tp_size, in_dim] per rank
-            # Split along out_dim dimension
-            assert weight_t.shape[1] % tp_size == 0, f"out_dim ({weight_t.shape[1]}) must be divisible by tp_size ({tp_size}) for {key}"
-            chunk_size = weight_t.shape[1] // tp_size
-            split_weights = []
-            for rank_idx in range(tp_size):
-                split_weight = weight_t[:, rank_idx * chunk_size : (rank_idx + 1) * chunk_size].t()  # Back to [out_dim/tp_size, in_dim]
-                split_weights.append(split_weight)
-        else:  # split_type == "row"
-            # Row split: [out_dim, in_dim] -> [out_dim, in_dim/tp_size] per rank
-            # Split along in_dim dimension
-            assert weight_t.shape[0] % tp_size == 0, f"in_dim ({weight_t.shape[0]}) must be divisible by tp_size ({tp_size}) for {key}"
-            chunk_size = weight_t.shape[0] // tp_size
-            split_weights = []
-            for rank_idx in range(tp_size):
-                split_weight = weight_t[rank_idx * chunk_size : (rank_idx + 1) * chunk_size, :].t()  # Back to [out_dim, in_dim/tp_size]
-                split_weights.append(split_weight)
-
-        return split_weights
+        """Split column biases with their projections. Row biases are replicated."""
+        prefix, _, field = key.rpartition(".")
+        if field not in ("weight", "bias"):
+            return None
+        if prefix.endswith((".to_q", ".to_k", ".to_v", ".to_gate_logits", ".net.0.proj")):
+            dim = 0
+            ndim = 1 if field == "bias" else 2
+        elif field == "weight" and prefix.endswith((".q_norm", ".k_norm")):
+            dim, ndim = 0, 1
+        elif field == "weight" and prefix.endswith((".to_out.0", ".net.2")):
+            dim, ndim = 1, 2
+        else:
+            return None
+        if weight.ndim != ndim or weight.shape[dim] % tp_size:
+            raise ValueError(f"Cannot split {key} shape {tuple(weight.shape)} across {tp_size} TP ranks on dimension {dim}")
+        return weight.chunk(tp_size, dim=dim)
 
     def _init_infer(self):
         self.pre_infer = self.pre_infer_class(self.config)

@@ -217,6 +217,8 @@ Set the switch when running `python -m lightx2v.infer`. It defaults to off and w
 
 ```bash
 export LIGHTX2V_PROFILE_OPS=1
+# Optionally log names and call counts of uncounted operators in this request.
+export LIGHTX2V_PROFILE_OPS_GAPS=1
 ```
 
 After a successful request, each rank logs the logical ops observed on its current device and calling thread across encoders, denoising and decoding.

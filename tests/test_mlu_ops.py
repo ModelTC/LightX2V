@@ -71,3 +71,36 @@ def test_mlu_packed_flash_device_lengths(batch):
         # Avoid synchronizing the device to retrieve individual lengths.
         assert not counter.counts
         assert counter.gaps == {"torch_mlu_ops::aot_flash_attention (token pairs unavailable)": 1}
+
+
+@requires_mlu
+@pytest.mark.parametrize("sage,causal", [(False, False), (True, False), (True, True)])
+def test_mlu_dense_bias_and_sage(sage, causal):
+    pytest.importorskip("torch_mlu_ops")
+    from lightx2v_platform.ops.attn.cambricon_mlu.flash_attn import MluFlashAttnWeight
+    from lightx2v_platform.ops.attn.cambricon_mlu.sage_attn import MluSageAttnWeight
+
+    q = torch.randn(1, 32, 4, 64, device="mlu", dtype=torch.bfloat16)
+    k = torch.randn(1, 64, 4, 64, device="mlu", dtype=q.dtype)
+    op = MluSageAttnWeight() if sage else MluFlashAttnWeight()
+    options = {} if sage else {"attn_bias": torch.zeros(1, 4, 32, 64, device=q.device, dtype=q.dtype)}
+    with _active_counter("mlu") as counter, pipeline_ops_scope("mlu"):
+        op.apply(q, k, k, max_seqlen_q=32, max_seqlen_kv=64, causal=causal, **options)
+    pairs = sum(range(33, 65)) if causal else 32 * 64
+    work = 2 * 4 * pairs * 64
+    dtype = torch.int8 if sage else q.dtype
+    assert counter.counts == {("attention.qk", dtype, dtype, None): work, ("attention.pv", q.dtype, q.dtype, None): work}
+    assert not counter.gaps
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pipeline_gap_log_is_optional_and_local(monkeypatch, enabled):
+    messages = []
+    monkeypatch.setattr("lightx2v.utils.ops_profile.logger.info", messages.append)
+    monkeypatch.setenv("LIGHTX2V_PROFILE_OPS_GAPS", str(int(enabled)))
+    with _active_counter("cpu") as counter:
+        counter.gaps["previous"] += 1
+        with pipeline_ops_scope("cpu"):
+            counter.gaps["current"] += 2
+    assert messages.pop() == "[Pipeline] ops=0"
+    assert messages == (["[Profile Ops] Uncounted: {'current': 2}"] if enabled else [])

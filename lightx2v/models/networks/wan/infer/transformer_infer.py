@@ -18,6 +18,14 @@ from .triton_ops import fuse_scale_shift_kernel
 torch_device_module = getattr(torch, AI_DEVICE)
 
 
+def tp_head_counts(num_heads, tp_size):
+    """Assign complete attention heads, with any remainder on the first ranks."""
+    count, remainder = divmod(num_heads, tp_size)
+    if count == 0:
+        raise ValueError(f"Cannot distribute {num_heads} heads across {tp_size} TP ranks")
+    return tuple(count + (rank < remainder) for rank in range(tp_size))
+
+
 def modulate(x, scale, shift):
     return x * (1 + scale.squeeze()) + shift.squeeze()
 
@@ -38,7 +46,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             _tp_size = 1
         self.num_heads = config["num_heads"] // _tp_size
         if _tp_size > 1 and (config.get("parallel") or {}).get("wan_uneven_attention_heads"):
-            self.num_heads += dist.get_rank(_tp_group) < config["num_heads"] % _tp_size
+            self.num_heads = tp_head_counts(config["num_heads"], _tp_size)[dist.get_rank(_tp_group)]
         self.head_dim = config["dim"] // config["num_heads"]
         self.window_size = config.get("window_size", (-1, -1))
         self.parallel_attention = None
@@ -258,11 +266,15 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
 
         return shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa
 
-    def _pad_sp_attention_heads(self, tensor):
-        # Align Ulysses head groups without changing attention for real heads.
-        if self.seq_p_head_padding:
-            return F.pad(tensor, (0, 0, 0, self.seq_p_head_padding))
-        return tensor
+    def _pad_sp_attention_heads(self, *tensors):
+        if not self.seq_p_head_padding:
+            return tensors
+        return tuple(F.pad(tensor, (0, 0, 0, self.seq_p_head_padding)) for tensor in tensors)
+
+    def _trim_sp_attention_heads(self, output):
+        if not self.seq_p_head_padding:
+            return output
+        return output[:, : self.num_heads * self.head_dim].contiguous()
 
     def infer_self_attn(self, phase, x, shift_msa, scale_msa, grid_sizes=None, **self_attn_kwargs):
         cos_sin = self.cos_sin
@@ -332,7 +344,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             if self.seq_p_prepost_backend == "triton":
                 # A fused QKV GEMM returns column slices with a packed row stride.
                 q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-            q, k, v = (self._pad_sp_attention_heads(tensor) for tensor in (q, k, v))
+            q, k, v = self._pad_sp_attention_heads(q, k, v)
             attn_out, aux_attn_out = phase.self_attn_1_parallel.apply(
                 q=q,
                 k=k,
@@ -348,8 +360,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             )
             if aux_attn_out is not None:
                 raise RuntimeError("Wan self-attention does not have an auxiliary token output.")
-            if self.seq_p_head_padding:
-                attn_out = attn_out[:, : self.num_heads * self.head_dim].contiguous()
+            attn_out = self._trim_sp_attention_heads(attn_out)
         else:
             attn_out = phase.self_attn_1.apply(
                 q=q,

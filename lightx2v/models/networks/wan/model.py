@@ -1,4 +1,5 @@
 import os
+import zlib
 
 import torch
 import torch.distributed as dist
@@ -28,6 +29,7 @@ from lightx2v.models.networks.wan.infer.post_infer import WanPostInfer
 from lightx2v.models.networks.wan.infer.pre_infer import WanPreInfer
 from lightx2v.models.networks.wan.infer.transformer_infer import (
     WanTransformerInfer,
+    tp_head_counts,
 )
 from lightx2v.models.networks.wan.shared_block_weights import (
     WAN_SENSITIVE_LAYERS,
@@ -235,21 +237,27 @@ class WanModel(BaseTransformerModel):
         if ".ffn." not in prefix and (self.config.get("parallel") or {}).get("wan_uneven_attention_heads"):
             # Keep each projected head intact even when TP ranks have different head counts.
             heads = self.config["num_heads"]
-            heads_per_rank, remainder = divmod(heads, self.tp_size)
             head_dim = self.config["dim"] // heads
-            if heads_per_rank == 0 or tensor.shape[split_dim] != heads * head_dim:
+            if tensor.shape[split_dim] != heads * head_dim:
                 raise ValueError(f"Cannot shard complete attention heads in {key} shape {tuple(tensor.shape)} across {self.tp_size} Wan TP ranks.")
-            widths = [(heads_per_rank + (rank < remainder)) * head_dim for rank in range(self.tp_size)]
+            widths = [count * head_dim for count in tp_head_counts(heads, self.tp_size)]
             return tensor.split(widths, dim=split_dim)
         if tensor.shape[split_dim] % self.tp_size:
             raise ValueError(f"Cannot split {key} shape {tuple(tensor.shape)} across tensor parallel size {self.tp_size} on dimension {split_dim}")
         return tensor.chunk(self.tp_size, dim=split_dim)
 
-    def _load_dummy_ckpt(self, unified_dtype, sensitive_layer):
-        weights = super()._load_dummy_ckpt(unified_dtype, sensitive_layer)
+    def _make_dummy_weight(self, key, shape, dtype, device):
         if self.use_tp:
-            return self._shard_weights_locally(weights)
-        return weights
+            # Apply the checkpoint split rules to metadata before allocating any storage.
+            parts = self._split_tensor_for_tp(key, torch.empty(shape, dtype=dtype, device="meta"))
+            if parts is not None:
+                shape = parts[self.tp_rank].shape
+                if dtype.is_floating_point:
+                    # Unequal shards must not desynchronize the RNG for replicated weights.
+                    seed = (torch.initial_seed() + zlib.crc32(key.encode()) * self.tp_size + self.tp_rank) % (2**63)
+                    generator = torch.Generator(device=device).manual_seed(seed)
+                    return torch.randn(shape, dtype=dtype, device=device, generator=generator)
+        return super()._make_dummy_weight(key, shape, dtype, device)
 
     def _should_load_weights(self):
         if self.use_tp and self._use_local_tp_load():
