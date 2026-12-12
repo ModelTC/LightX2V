@@ -140,7 +140,7 @@ def load_text_encoder(
         elif text_encoder_quant_scheme == "fp8-q8f":
             linear_cls = Q8FQuantLinearFp8
         else:
-            NotImplementedError(f"Unsupported Qwen25_vl quant scheme: {text_encoder_quant_scheme}")
+            raise NotImplementedError(f"Unsupported Qwen25_vl quant scheme: {text_encoder_quant_scheme}")
 
         replace_linear(text_encoder.layers, linear_cls)
 
