@@ -34,6 +34,8 @@ CPU 卸载仍需足够的主机内存容纳权重和临时缓冲区；磁盘加�
 
 Wan 静态 LoRA 合并不能与 `lazy_load` 或量化 DiT 同时使用。组合这些选项前，请查看 [LoRA 部署](../deploy_guides/lora_deploy.md)。
 
+在 Linux 上，视频保存会在禁用透明大页（THP）的情况下启动 FFmpeg/x264 编码进程。x264 会为大块缓冲区申请大页；当锁页（pinned）的卸载权重与页缓存占满大部分主机内存时，这些申请可能在内核内存规整中阻塞。若保存耗时仍远超去噪耗时，请检查 `cat /sys/kernel/mm/transparent_hugepage/defrag`；将其设为 `never` 可在全系统范围避免此类阻塞，且不改变输出结果。
+
 ## NUMA 本地 CPU 权重
 
 在已知 GPU NUMA 拓扑的 Linux CUDA 主机上，静态 block offload 可选择将各 rank 的 pinned CPU 权重放到本地 NUMA arena：
