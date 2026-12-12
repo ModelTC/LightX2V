@@ -14,6 +14,11 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from lightx2v.common.ops.compute_stats import attention_flops, convolution_flops, gemm_flops
 from lightx2v.utils.core_op_stats import ops_local
 
+try:
+    from torch._higher_order_ops.triton_kernel_wrap import triton_kernel_wrapper_mutation
+except ImportError:
+    triton_kernel_wrapper_mutation = None
+
 # Match actual dispatcher schemas. Extensions are optional; looking up their names
 # here must not import a backend or require its kernels on other platforms.
 _GEMM = {
@@ -174,6 +179,18 @@ class _OpsCounter(TorchDispatchMode):
         elif func.namespace not in ("aten", "prim", "prims"):
             self.gaps[name] += 1
         return result
+
+
+def _profile_triton_kernel(mode, **kwargs):
+    # PyTorch temporarily pops the mode before calling HOP implementations.
+    result = triton_kernel_wrapper_mutation(**kwargs)
+    if not mode.inside_owner and any(isinstance(arg, torch.Tensor) and mode.on_device(arg) for arg in kwargs["kwargs"].values()):
+        mode.gaps["triton_kernel_wrapper_mutation"] += 1
+    return result
+
+
+if triton_kernel_wrapper_mutation is not None:
+    triton_kernel_wrapper_mutation.py_impl(_OpsCounter)(_profile_triton_kernel)
 
 
 def _report(tag, started, ended, elapsed, counts, gaps):

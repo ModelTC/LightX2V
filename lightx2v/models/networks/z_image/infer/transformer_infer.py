@@ -84,12 +84,13 @@ class ZImageTransformerInfer(BaseTransformerInfer):
         if self.config.get("seq_parallel", False) and image_tokens_len is not None:
             world_size = torch.distributed.get_world_size(self.seq_p_group)
             num_heads = query.shape[1]
-            if num_heads % world_size != 0:
-                raise ValueError(
-                    f"Z-Image Ulysses sequence parallel requires attention heads ({num_heads}) "
-                    f"to be divisible by seq_p_size ({world_size}). Please choose a seq_p_size "
-                    "that divides the head count, such as 2, 3, 5, 6, 10, 15, or 30 for this Z-Image model."
-                )
+            head_padding = -num_heads % world_size
+            if head_padding:
+                # Ulysses exchanges equal head counts. Zero heads are independent
+                # of the model's heads and can be removed after the exchange.
+                query = F.pad(query, (0, 0, 0, head_padding))
+                key = F.pad(key, (0, 0, 0, head_padding))
+                value = F.pad(value, (0, 0, 0, head_padding))
 
             if isinstance(image_tokens_len, torch.Tensor):
                 if image_tokens_len.numel() != 1:
@@ -125,6 +126,8 @@ class ZImageTransformerInfer(BaseTransformerInfer):
                 hidden_states_out = torch.cat([hidden_states_out, aux_hidden_states_out], dim=0)
             elif aux_hidden_states_out is not None:
                 raise RuntimeError("Z-Image main-only attention received an unexpected auxiliary output.")
+            if head_padding:
+                hidden_states_out = hidden_states_out[:, : num_heads * head_dim].contiguous()
         else:
             # todo
             cu_seqlens = torch.tensor([0, total_seq_len], dtype=torch.int32, device="cpu")

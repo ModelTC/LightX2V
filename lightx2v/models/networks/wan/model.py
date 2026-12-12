@@ -50,6 +50,8 @@ class WanModel(BaseTransformerModel):
 
     def __init__(self, model_path, config, device, model_type="wan2.1", lora_path=None, lora_strength=1.0):
         validate_wan_residency_config(config)
+        if (config.get("parallel") or {}).get("wan_uneven_attention_heads") and not config.get("dummy_model", False):
+            raise ValueError("Uneven Wan attention heads currently require dummy_model=true.")
         if config.get("dit_quant_scheme") == "fp8-f16-accum":
             activation_qmax = validate_fp8_f16_accum_qmax(config.get("dit_fp8_activation_qmax", ACTIVATION_QMAX))
             if activation_qmax > ACTIVATION_QMAX:
@@ -230,9 +232,24 @@ class WanModel(BaseTransformerModel):
             if split_type != "col" or (attribute == "weight_scale" and tensor.numel() == 1):
                 return None
             split_dim = 0
+        if ".ffn." not in prefix and (self.config.get("parallel") or {}).get("wan_uneven_attention_heads"):
+            # Keep each projected head intact even when TP ranks have different head counts.
+            heads = self.config["num_heads"]
+            heads_per_rank, remainder = divmod(heads, self.tp_size)
+            head_dim = self.config["dim"] // heads
+            if heads_per_rank == 0 or tensor.shape[split_dim] != heads * head_dim:
+                raise ValueError(f"Cannot shard complete attention heads in {key} shape {tuple(tensor.shape)} across {self.tp_size} Wan TP ranks.")
+            widths = [(heads_per_rank + (rank < remainder)) * head_dim for rank in range(self.tp_size)]
+            return tensor.split(widths, dim=split_dim)
         if tensor.shape[split_dim] % self.tp_size:
             raise ValueError(f"Cannot split {key} shape {tuple(tensor.shape)} across tensor parallel size {self.tp_size} on dimension {split_dim}")
         return tensor.chunk(self.tp_size, dim=split_dim)
+
+    def _load_dummy_ckpt(self, unified_dtype, sensitive_layer):
+        weights = super()._load_dummy_ckpt(unified_dtype, sensitive_layer)
+        if self.use_tp:
+            return self._shard_weights_locally(weights)
+        return weights
 
     def _should_load_weights(self):
         if self.use_tp and self._use_local_tp_load():
