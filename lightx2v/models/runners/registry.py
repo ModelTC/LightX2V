@@ -8,6 +8,7 @@ from importlib import import_module
 class ModelEntry:
     runner: str
     config: str = "config.load_config"
+    config_optional: bool = False
 
 
 RUNNER_MODULES = {
@@ -49,6 +50,7 @@ RUNNER_MODULES = {
     "seedvr2": ModelEntry("seedvr.seedvr_runner"),
     "seko_talk": ModelEntry("wan.wan_audio_runner", config="wan.config.load_config"),
     "seko_talk_ar": ModelEntry("wan.wan_audio_runner", config="wan.config.load_config"),
+    "sf3d": ModelEntry("sf3d.sf3d_runner", config="sf3d.config.load_config", config_optional=True),
     "taomate_h3": ModelEntry("taomate_h3.runner", config="minimax_h3.config.load_config"),
     "streamrender_h3": ModelEntry("streamrender_h3.runner", config="h3.config.load_config"),
     "solarrenderer": ModelEntry("solarrenderer.runner", config="solarrenderer.config.load_config"),

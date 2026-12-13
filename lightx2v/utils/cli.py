@@ -8,20 +8,21 @@ from lightx2v.utils.request_spec import create_request_model
 from lightx2v.utils.set_config import build_startup_config
 
 
-def _startup_parser(*, add_help=True, required=True):
+def _startup_parser(*, add_help=True, required=True, model_cls=None):
     parser = argparse.ArgumentParser(add_help=add_help, allow_abbrev=False)
+    entry = RUNNER_MODULES.get(model_cls)
     parser.add_argument("--model_cls", required=required, choices=RUNNER_MODULES, help="Model implementation.")
     parser.add_argument("--task", help="Inference task.")
     parser.add_argument("--model_path", required=required, help="Model checkpoint directory.")
-    parser.add_argument("--config_json", required=required, help="Startup configuration file.")
+    parser.add_argument("--config_json", required=required and not (entry and entry.config_optional), help="Startup configuration file; optional for models with built-in defaults.")
     parser.add_argument("--model-variant", help="Model-specific startup weight variant; overrides the configuration file.")
     return parser
 
 
-def build_parser(config=None, task=None):
-    parser = _startup_parser()
+def build_parser(config=None, task=None, model_cls=None):
+    parser = _startup_parser(model_cls=config["model_cls"] if config is not None else model_cls)
     if config is None:
-        parser.description = "Add --model_cls, --task, --model_path and --config_json to see the accepted inputs."
+        parser.description = "Select a model, task and model path to see the accepted inputs; provide --config_json when required by the model."
         return parser
 
     spec = get_model_spec(config["model_cls"])
@@ -35,8 +36,8 @@ def build_parser(config=None, task=None):
 def parse_cli_inputs(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     startup, _ = _startup_parser(add_help=False, required=False).parse_known_args(argv)
-    parser = build_parser()
-    has_config = all((startup.model_cls, startup.model_path, startup.config_json))
+    parser = build_parser(model_cls=startup.model_cls)
+    has_config = all((startup.model_cls, startup.model_path)) and (startup.config_json or RUNNER_MODULES[startup.model_cls].config_optional)
     wants_help = "-h" in argv or "--help" in argv
     if not has_config or (wants_help and startup.task is None):
         if startup.model_cls:
