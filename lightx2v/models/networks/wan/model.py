@@ -50,8 +50,9 @@ class WanModel(BaseTransformerModel):
 
     def __init__(self, model_path, config, device, model_type="wan2.1", lora_path=None, lora_strength=1.0):
         validate_wan_residency_config(config)
-        if (config.get("parallel") or {}).get("wan_uneven_attention_heads") and not config.get("dummy_model", False):
-            raise ValueError("Uneven Wan attention heads currently require dummy_model=true.")
+        parallel = config.get("parallel") or {}
+        if parallel.get("wan_uneven_attention_heads") and not config.get("dummy_model", False) and parallel.get("tp_load_mode") != "local":
+            raise ValueError("Uneven Wan attention heads require parallel.tp_load_mode=local for real checkpoints.")
         if config.get("dit_quant_scheme") == "fp8-f16-accum":
             activation_qmax = validate_fp8_f16_accum_qmax(config.get("dit_fp8_activation_qmax", ACTIVATION_QMAX))
             if activation_qmax > ACTIVATION_QMAX:
