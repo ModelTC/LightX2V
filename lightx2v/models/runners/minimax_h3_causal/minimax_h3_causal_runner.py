@@ -39,10 +39,11 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             raise ValueError("MiniMax-H3 causal requires task='refa2v' or 'refa2av'")
         self.generate_audio = config["task"] == "refa2av"
         self.reuse_input_audio = config.get("reuse_input_audio", False)
+        if config.get("cpu_offload") and config.get("offload_granularity") != "block":
+            raise ValueError("Causal H3 DiT CPU offload requires offload_granularity='block'")
         unsupported = [
             key
             for key in (
-                "cpu_offload",
                 "video_vae_shared_cpu_weights",
                 "warmup",
                 "async_vae_decode",

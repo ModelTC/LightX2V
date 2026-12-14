@@ -55,6 +55,7 @@ H3_CHANNEL_QUANT_SCHEMES = {
 class MiniMaxH3Model(MiniMaxH3BaseModel):
     """LightX2V-native MiniMax-H3 joint audio/video transformer."""
 
+    quant_schemes = H3_CHANNEL_QUANT_SCHEMES
     pre_weight_class = MiniMaxH3PreWeights
     transformer_weight_class = MiniMaxH3TransformerWeights
     post_weight_class = MiniMaxH3PostWeights
@@ -75,6 +76,8 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
                 if config.get(option, False):
                     raise ValueError(f"MiniMax-H3 contiguous block offload does not support {option}")
         self.use_adaln_cache = bool(config.get("use_adaln_cache", False))
+        if config.get("model_cls") == "minimax_h3_causal" and not self.use_adaln_cache:
+            raise ValueError("minimax_h3_causal requires use_adaln_cache=true")
         if config.get("cpu_offload", False) and not (self.use_adaln_cache or config.get("allow_online_adaln_offload", False)):
             message = f"\nMINIMAX-H3 CPU OFFLOAD CONFIGURATION ERROR\n\ncpu_offload=true requires use_adaln_cache=true.\n\n{get_adaln_cache_guide(config['model_cls'])}"
             logger.error(message)
@@ -102,8 +105,8 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
         if config.get("dit_quantized", False):
             # dit_quant_scheme selects the quantization backend; dit_quantized_ckpt supplies the weights path.
             quant_scheme = config.get("dit_quant_scheme", "Default")
-            if quant_scheme not in H3_CHANNEL_QUANT_SCHEMES:
-                raise NotImplementedError(f"MiniMax-H3 quantized inference requires a per-output-channel FP8/INT8 scheme; got {quant_scheme!r}. Supported schemes: {sorted(H3_CHANNEL_QUANT_SCHEMES)}")
+            if quant_scheme not in self.quant_schemes:
+                raise NotImplementedError(f"Unsupported MiniMax-H3 DiT quantization scheme {quant_scheme!r}. Supported schemes: {sorted(self.quant_schemes)}")
             if not config.get("dit_quantized_ckpt"):
                 raise ValueError("MiniMax-H3 quantized inference requires dit_quantized_ckpt")
             if quant_scheme in ("fp8-f16-accum", "fp8-f32-accum"):

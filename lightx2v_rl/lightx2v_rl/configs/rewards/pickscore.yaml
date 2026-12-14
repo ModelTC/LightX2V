@@ -1,0 +1,10 @@
+inherits: base
+algorithm:
+  reward_advantage:
+    weights:
+      pickscore_raw: ${reward.custom_reward_function.reward_kwargs.weights.pickscore}
+reward:
+  custom_reward_function:
+    reward_kwargs:
+      weights:
+        pickscore: 1.0
