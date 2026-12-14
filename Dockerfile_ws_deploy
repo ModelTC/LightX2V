@@ -15,6 +15,12 @@ RUN env http_proxy=$PROXY1 https_proxy=$PROXY1 \
     protobuf==7.36.1 \
     grpcio-tools==1.84.0
 
+ENV BILIBILI_MUSICDL_DIR=/opt/musicdl
+RUN python -m venv --without-pip "$BILIBILI_MUSICDL_DIR/.venv" \
+    && env http_proxy="$PROXY1" https_proxy="$PROXY1" \
+        python -m pip --python "$BILIBILI_MUSICDL_DIR/.venv/bin/python" install --no-cache-dir --index-url https://pypi.tuna.tsinghua.edu.cn/simple pip musicdl==2.14.2 \
+    && "$BILIBILI_MUSICDL_DIR/.venv/bin/python" -c "from musicdl.musicdl import MusicClient"
+
 RUN mkdir /workspace/ -p
 WORKDIR /workspace/LightX2V
 ENV PYTHONPATH=/workspace/LightX2V
