@@ -25,9 +25,12 @@ def load_rgb_image(source) -> Image.Image:
                 source = BytesIO(source.read())
             else:
                 stack.callback(source.seek, position)
-        if not isinstance(source, Image.Image):
-            source = stack.enter_context(Image.open(source))
-        image = ImageOps.exif_transpose(source)
+        if isinstance(source, Image.Image):
+            image = ImageOps.exif_transpose(source)
+        else:
+            # Only images opened here can be reoriented without a full copy.
+            image = stack.enter_context(Image.open(source))
+            ImageOps.exif_transpose(image, in_place=True)
         return image if image.mode == "RGB" else image.convert("RGB")
 
 

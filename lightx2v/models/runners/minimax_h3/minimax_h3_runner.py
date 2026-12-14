@@ -395,7 +395,7 @@ class MiniMaxH3Runner(DefaultRunner):
         images = [prepare_keyframe_image(image, self.request_height, self.request_width, stretch=index == 0) for index, image in enumerate(images)]
         return images, anchors
 
-    def _prepare_references(self, sources):
+    def _prepare_references(self, sources, *, resize_pool=None):
         entries = [{kind: path} for kind, paths in sources.items() for path in paths]
         if not entries:
             raise ValueError("MiniMax-H3 ref2av requires --image_path, --video_path, or --audio_path")
@@ -418,7 +418,7 @@ class MiniMaxH3Runner(DefaultRunner):
         for entry, kind in zip(entries, kinds):
             if kind == "image":
                 image = load_rgb_image(entry["image"])
-                prepared = prepare_reference_image(image, target_width=self.request_width, target_height=self.request_height, mode=resize_mode)
+                prepared = prepare_reference_image(image, target_width=self.request_width, target_height=self.request_height, mode=resize_mode, resize_pool=resize_pool)
                 logger.info(f"MiniMax-H3 reference image resized with {resize_mode!r}: {image.width}x{image.height} -> {prepared.width}x{prepared.height}")
                 references.append(MiniMaxH3PreparedReference("image", image=prepared))
                 continue
@@ -443,27 +443,18 @@ class MiniMaxH3Runner(DefaultRunner):
                     reference.waveform = prepare_reference_waveform(waveform, soundtrack.sampling_rate, self.audio_vae.sampling_rate, max_duration)
                 references.append(reference)
                 continue
-            value = entry["audio"]
-            if isinstance(value, (str, os.PathLike)):
-                waveform, sample_rate = decode_reference_audio(value)
-                decoded = Audio(
-                    waveform=waveform,
-                    sampling_rate=int(entry.get("sample_rate", sample_rate)),
-                )
-            else:
-                decoded = Audio(
-                    waveform=torch.as_tensor(value),
-                    sampling_rate=int(entry.get("sample_rate", self.audio_vae.sampling_rate)),
-                )
-            waveform = decoded.waveform.squeeze(0) if decoded.waveform.ndim == 3 else decoded.waveform
-            references.append(
-                MiniMaxH3PreparedReference(
-                    "audio",
-                    has_audio=True,
-                    waveform=prepare_reference_waveform(waveform, decoded.sampling_rate, self.audio_vae.sampling_rate, max_duration),
-                )
-            )
+            references.append(self._prepare_reference_audio(entry["audio"]))
         return references
+
+    def _prepare_reference_audio(self, value):
+        if isinstance(value, (str, os.PathLike)):
+            waveform, sample_rate = decode_reference_audio(value)
+        else:
+            waveform, sample_rate = torch.as_tensor(value), self.audio_vae.sampling_rate
+        if waveform.ndim == 3:
+            waveform = waveform.squeeze(0)
+        waveform = prepare_reference_waveform(waveform, int(sample_rate), self.audio_vae.sampling_rate, self.request_num_frames / 24.0)
+        return MiniMaxH3PreparedReference("audio", has_audio=True, waveform=waveform)
 
     def _ensure_vae_loaded(self):
         if self.video_vae is None or self.audio_vae is None:
