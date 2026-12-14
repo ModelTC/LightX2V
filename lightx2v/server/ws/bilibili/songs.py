@@ -18,13 +18,12 @@ from typing import AsyncIterator
 import aiohttp
 from loguru import logger
 
+from .config import require_musicdl_python
 from .logging_utils import log_preview
 from .musicdl_worker import MUSIC_SOURCES
 
 
 _MUSICDL_WORKER = Path(__file__).with_name("musicdl_worker.py").resolve()
-_MUSICDL_DIR = os.getenv("BILIBILI_MUSICDL_DIR", "").strip()
-_MUSICDL_PYTHON = Path(_MUSICDL_DIR).expanduser().resolve() / ".venv/bin/python" if _MUSICDL_DIR else None
 _MUSICDL_TIMEOUT = 600
 _AUDIO_FORMATS = {
     "wav": ".wav", "mp3": ".mp3", "flac": ".flac", "mov": ".m4a",
@@ -452,19 +451,16 @@ def _download_key(*parts):
 
 
 async def _run_musicdl(directory, title, artist):
-    if _MUSICDL_PYTHON is None:
-        logger.debug("[Bili][点歌] 未设置 BILIBILI_MUSICDL_DIR，跳过在线找歌")
-        raise SongUnavailable("本地曲库里还没有这首歌，暂时没开在线找歌。")
     keep = {"PATH", "LANG", "LANGUAGE", "TZ", "LD_LIBRARY_PATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
             "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"}
     env = {k: v for k, v in os.environ.items() if k.upper() in keep or k.startswith("LC_")}
     env.update(HOME=str(directory), TMPDIR=str(directory))
     try:
         proc = await asyncio.create_subprocess_exec(
-            _MUSICDL_PYTHON, _MUSICDL_WORKER, cwd=directory, env=env, start_new_session=True,
+            require_musicdl_python(), _MUSICDL_WORKER, cwd=directory, env=env, start_new_session=True,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         )
-    except OSError:
+    except (OSError, ValueError):
         raise SongUnavailable("musicdl 的运行环境还没准备好。") from None
     try:
         await asyncio.wait_for(proc.communicate(json.dumps({"title": title, "artist": artist}).encode()), _MUSICDL_TIMEOUT)

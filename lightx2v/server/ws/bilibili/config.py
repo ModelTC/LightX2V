@@ -3,6 +3,7 @@
 import json
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Mapping
 
 BILIBILI_INPUT_URL = "https://bilibili"
@@ -29,6 +30,16 @@ DEFAULT_SYSTEM_PROMPT = """你叫小美，是一位正在B站直播的虚拟主�
 
 def is_bilibili_input(config: Mapping | None) -> bool:
     return str((config or {}).get("input_url", "")).rstrip("/") == BILIBILI_INPUT_URL
+
+
+def require_musicdl_python() -> Path:
+    directory = os.getenv("BILIBILI_MUSICDL_DIR", "").strip()
+    if not directory:
+        raise ValueError("Bilibili live requires BILIBILI_MUSICDL_DIR")
+    python = Path(directory).expanduser().resolve() / ".venv/bin/python"
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise ValueError(f"BILIBILI_MUSICDL_DIR must contain an executable .venv/bin/python: {python}")
+    return python
 
 
 def json_option(config: Mapping, key: str, default):
@@ -134,6 +145,7 @@ class BilibiliConfig:
             song_dir=os.getenv("BILIBILI_SONG_DIR", "").strip(),
         )
         config.validate(requires_tts=requires_tts)
+        require_musicdl_python()
         validate_padding_config(json_option(options, "padding_config", {}))
         return config
 
