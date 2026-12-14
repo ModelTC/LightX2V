@@ -1,10 +1,12 @@
 """Intel XPU matrix multiplication weight implementations."""
 
+from functools import cache
+
 import torch
-import torch.distributed as dist
 
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v_platform.ops.mm.template import MMWeightQuantTemplate
+from lightx2v_platform.ops.utils.intel_xpu import tp_all_reduce_sum_
 from lightx2v_platform.registry_factory import PLATFORM_MM_WEIGHT_REGISTER
 
 try:
@@ -13,43 +15,21 @@ except ImportError:
     sycl_kernels = None
 
 
-_INTEL_TENSOR_PARALLEL_CLASS = None
-
-
+@cache
 def _get_intel_tensor_parallel_class():
     """Build the subclass after the common TensorParallel class is registered."""
-    global _INTEL_TENSOR_PARALLEL_CLASS
-    if _INTEL_TENSOR_PARALLEL_CLASS is None:
-        # Imported lazily: platform ops register before the framework registry exists.
-        from lightx2v.utils.registry_factory import MM_WEIGHT_REGISTER
+    from lightx2v.utils.registry_factory import MM_WEIGHT_REGISTER
 
-        tensor_parallel_class = MM_WEIGHT_REGISTER["TensorParallel"]
+    class IntelTensorParallelWeight(MM_WEIGHT_REGISTER["TensorParallel"]):
+        def apply(self, input_tensor):
+            output = self._mm.apply(input_tensor)
+            if self.split_dim == "row" and self.reduce_output and self.tp_size > 1 and self.tp_group is not None:
+                tp_all_reduce_sum_(output, self.tp_group, self.tp_size)
+                if self._row_split_bias is not None:
+                    output = output + self._row_split_bias
+            return output
 
-        class IntelTensorParallelWeight(tensor_parallel_class):
-            """Tensor-parallel linear layer with a large-world oneCCL workaround."""
-
-            def apply(self, input_tensor):
-                output = self._mm.apply(input_tensor)
-
-                if self.split_dim == "row" and self.reduce_output and self.tp_size > 1 and self.tp_group is not None:
-                    if self.tp_size <= 2:
-                        dist.all_reduce(output, op=dist.ReduceOp.SUM, group=self.tp_group)
-                    else:
-                        # Avoid the large-world oneCCL all-reduce path that has
-                        # previously hung on eight-device configurations.
-                        partials = [torch.empty_like(output) for _ in range(self.tp_size)]
-                        dist.all_gather(partials, output.contiguous(), group=self.tp_group)
-                        output.copy_(partials[0])
-                        for partial in partials[1:]:
-                            output.add_(partial)
-
-                    if self._row_split_bias is not None:
-                        output = output + self._row_split_bias
-
-                return output
-
-        _INTEL_TENSOR_PARALLEL_CLASS = IntelTensorParallelWeight
-    return _INTEL_TENSOR_PARALLEL_CLASS
+    return IntelTensorParallelWeight
 
 
 @PLATFORM_MM_WEIGHT_REGISTER("IntelTensorParallel")
