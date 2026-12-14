@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 MAX_FILE_BYTES = 512 * 1024 * 1024
 RANGE_BYTES = 512 * 1024
 DOWNLOAD_MARKER = ".downloading"
-MUSIC_SOURCES = ("BilibiliMusicClient", "KugouMusicClient", "KuwoMusicClient", "MiguMusicClient", "QQMusicClient")
+MUSIC_SOURCES = ("MiguMusicClient", "KuwoMusicClient", "KugouMusicClient", "QQMusicClient", "BilibiliMusicClient")
 
 
 def _limit_file_size(limit):
@@ -47,7 +47,7 @@ def _read_range(provider, song, start, expected_total, validator):
     headers.update({"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"})
     if validator:
         headers["If-Range"] = validator
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             response = provider.get(
                 song.download_url, headers=headers, cookies=song.default_download_cookies or provider.default_download_cookies,
@@ -83,7 +83,7 @@ def _read_range(provider, song, start, expected_total, validator):
         except ValueError:
             raise
         except Exception:
-            if attempt == 2:
+            if attempt == 1:
                 raise
 
 
@@ -117,6 +117,25 @@ def fetch(request, client_type, root):
         if request["source"] not in MUSIC_SOURCES:
             return _error("invalid_source")
         sources = (request["source"],)
+
+    search_only = request.get("search_only", False)
+    # Browsing lists candidates from every requested source; playback tries one at a time.
+    groups = [sources] if search_only else [(source,) for source in sources]
+    failure = {"status": "missing"}
+    for group in groups:
+        (root / DOWNLOAD_MARKER).unlink(missing_ok=True)
+        try:
+            result = _fetch_sources(title, artist, search_only, client_type, root, group)
+        except Exception:
+            result = _error("search")
+        if result["status"] in ("ok", "ambiguous"):
+            return result
+        if result["status"] == "error" and failure.get("reason") != "download":
+            failure = result
+    return failure
+
+
+def _fetch_sources(title, artist, search_only, client_type, root, sources):
     client = client_type(
         music_sources=list(sources),
         clients_threadings={source: 1 for source in sources},
@@ -136,7 +155,7 @@ def fetch(request, client_type, root):
     rows = client.search(" ".join(part.strip() for part in (title, artist) if part.strip()))
     # MusicClient does not preserve constructor order. Always prefer the configured source order.
     candidates = [(source, song) for source in sources for song in rows.get(source, []) if song.identifier]
-    if request.get("search_only"):
+    if search_only:
         if not candidates and failures:
             return _error("search")
         return {"status": "ok", "candidates": [
