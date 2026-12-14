@@ -39,6 +39,7 @@ RUNNER_MODULES = {
     "minimax_h3": ModelEntry("minimax_h3.minimax_h3_runner", config="minimax_h3.config.load_config"),
     "minimax_h3_image": ModelEntry("minimax_h3_image.minimax_h3_image_runner", config="minimax_h3_image.config.load_config"),
     "minimax_h3_causal": ModelEntry("minimax_h3_causal.minimax_h3_causal_runner", config="minimax_h3.config.load_config"),
+    "moss_image": ModelEntry("moss_image.moss_image_runner", config="moss_image.config.load_config"),
     "motus": ModelEntry("motus.motus_runner", config="motus.config.load_config"),
     "neopp": ModelEntry("neopp.neopp_runner"),
     "qwen_image": ModelEntry("qwen_image.qwen_image_runner"),
