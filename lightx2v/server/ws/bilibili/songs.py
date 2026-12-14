@@ -23,7 +23,8 @@ from .musicdl_worker import MUSIC_SOURCES
 
 
 _MUSICDL_WORKER = Path(__file__).with_name("musicdl_worker.py").resolve()
-_MUSICDL_PYTHON = Path(__file__).resolve().parents[5] / "musicdl/.venv/bin/python"
+_MUSICDL_DIR = os.getenv("BILIBILI_MUSICDL_DIR", "").strip()
+_MUSICDL_PYTHON = Path(_MUSICDL_DIR).expanduser().resolve() / ".venv/bin/python" if _MUSICDL_DIR else None
 _MUSICDL_TIMEOUT = 600
 _AUDIO_FORMATS = {
     "wav": ".wav", "mp3": ".mp3", "flac": ".flac", "mov": ".m4a",
@@ -451,6 +452,9 @@ def _download_key(*parts):
 
 
 async def _run_musicdl(directory, title, artist):
+    if _MUSICDL_PYTHON is None:
+        logger.debug("[Bili][点歌] 未设置 BILIBILI_MUSICDL_DIR，跳过在线找歌")
+        raise SongUnavailable("本地曲库里还没有这首歌，暂时没开在线找歌。")
     keep = {"PATH", "LANG", "LANGUAGE", "TZ", "LD_LIBRARY_PATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
             "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"}
     env = {k: v for k, v in os.environ.items() if k.upper() in keep or k.startswith("LC_")}
