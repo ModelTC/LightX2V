@@ -20,11 +20,12 @@ from loguru import logger
 
 from .config import require_musicdl_python
 from .logging_utils import log_preview
-from .musicdl_worker import MUSIC_SOURCES
+from .musicdl_worker import DOWNLOAD_MARKER, MUSIC_SOURCES
 
 
 _MUSICDL_WORKER = Path(__file__).with_name("musicdl_worker.py").resolve()
-_MUSICDL_TIMEOUT = 600
+_MUSICDL_TIMEOUT = 200
+_MUSICDL_LOG_INTERVAL = 10
 _AUDIO_FORMATS = {
     "wav": ".wav", "mp3": ".mp3", "flac": ".flac", "mov": ".m4a",
     "ogg": ".ogg", "aac": ".aac", "matroska": ".mka",
@@ -535,16 +536,36 @@ async def fetch_original(title: str, artist: str, downloads: Path) -> tuple[Path
         logger.debug("[Bili][点歌] musicdl 原曲缓存未命中 | title={!r} | artist={!r}", title, artist)
         with tempfile.TemporaryDirectory(prefix=".download-", dir=downloads) as temp:
             directory = Path(temp)
-            logger.debug("[Bili][点歌] 发起 musicdl 搜索下载 | title={!r} | artist={!r}", title, artist)
-            result = await _run_musicdl(directory, title, artist)
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+
+            def log_progress():
+                nonlocal reminder
+                stage = "下载" if (directory / DOWNLOAD_MARKER).exists() else "搜索"
+                logger.info("[Bili][点歌] musicdl {}中 | title={!r} | elapsed={:.1f}s", stage, title, loop.time() - started)
+                reminder = loop.call_later(_MUSICDL_LOG_INTERVAL, log_progress)
+
+            logger.info("[Bili][点歌] musicdl 开始搜索原曲 | title={!r} | artist={!r}", title, artist)
+            reminder = loop.call_later(_MUSICDL_LOG_INTERVAL, log_progress)
+            try:
+                result = await _run_musicdl(directory, title, artist)
+            except SongUnavailable as error:
+                logger.warning("[Bili][点歌] musicdl 失败 | title={!r} | elapsed={:.1f}s | {}", title, loop.time() - started, error)
+                raise
+            except asyncio.CancelledError:
+                logger.info("[Bili][点歌] musicdl 已取消 | title={!r} | elapsed={:.1f}s", title, loop.time() - started)
+                raise
+            finally:
+                reminder.cancel()
             if result is None:
-                logger.debug("[Bili][点歌] musicdl 未找到匹配歌曲 | title={!r} | artist={!r}", title, artist)
+                logger.info("[Bili][点歌] musicdl 未找到匹配歌曲 | title={!r} | elapsed={:.1f}s", title, loop.time() - started)
                 return None
             source, track_id, singer = result
             audio = directory / "audio"
             if audio.is_symlink() or not audio.is_file() or audio.stat().st_size > 512 * 1024 * 1024:
+                logger.warning("[Bili][点歌] musicdl 返回的音频文件无效 | title={!r} | elapsed={:.1f}s", title, loop.time() - started)
                 raise SongUnavailable("曲库返回的歌曲文件无效。")
-            logger.debug("[Bili][点歌] musicdl 原曲下载完成 | title={!r} | source={} | bytes={}", title, source, audio.stat().st_size)
+            logger.info("[Bili][点歌] musicdl 原曲下载完成 | title={!r} | source={} | bytes={} | elapsed={:.1f}s", title, source, audio.stat().st_size, loop.time() - started)
             mp3 = directory / "original.mp3"
             await cache_mp3(audio, mp3)
             original_artist = "" if source == "BilibiliMusicClient" else singer

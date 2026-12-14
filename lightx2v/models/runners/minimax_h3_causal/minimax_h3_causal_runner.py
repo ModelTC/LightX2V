@@ -430,12 +430,15 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                     self.va_controller = None
 
     def _run_live(self):
+        from lightx2v.server.ws.bilibili.config import is_bilibili_input
+
         media_inputs = self._prefill_live_conditions()
         self.set_vae_decode_tile_shape()
         origin_motion = (self.inputs["motion_text_output"], self.motion_by_chunk[0], "")
         valid_duration = self._prompt_valid_duration()
         speech_valid_durations = deque()
         text_input = self.generate_audio and self.input_info.audio_path.get("type") == "ws"
+        indexed_controls = text_input or is_bilibili_input(getattr(self.input_info, "stream_config", None))
         restore_at = -1
         chunk_index = stream_start_idx = 0
         output_rank = self.va_controller.target_recorder_rank
@@ -465,7 +468,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             try:
                 while True:
                     self.check_stop()
-                    control = self.va_controller.next_control(chunk_index) if text_input else self.va_controller.next_control()
+                    control = self.va_controller.next_control(chunk_index) if indexed_controls else self.va_controller.next_control()
                     local_index = chunk_index - stream_start_idx
 
                     if control.action == "switch_image":

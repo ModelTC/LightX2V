@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 MAX_FILE_BYTES = 512 * 1024 * 1024
 RANGE_BYTES = 512 * 1024
+DOWNLOAD_MARKER = ".downloading"
 MUSIC_SOURCES = ("BilibiliMusicClient", "KugouMusicClient", "KuwoMusicClient", "MiguMusicClient", "QQMusicClient")
 
 
@@ -150,6 +151,8 @@ def fetch(request, client_type, root):
     if len({_key(song.singers or "") for _, song in matches}) > 1:
         return {"status": "ambiguous"}
 
+    # The live server reads this marker without exposing provider logs or signed URLs.
+    (root / DOWNLOAD_MARKER).touch()
     for source, song in matches:
         try:
             size_text = str(song.file_size_bytes).strip()

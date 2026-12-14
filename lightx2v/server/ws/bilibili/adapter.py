@@ -14,6 +14,7 @@ from typing import AsyncIterator
 import aiohttp
 from loguru import logger
 
+from lightx2v.models.networks.minimax_h3.packing import FPS, FRAMES_PER_CHUNK
 from lightx2v.utils.va_reader_ws import WsAudioSource
 
 from .client import BiliEvent, BilibiliClient
@@ -60,6 +61,8 @@ class BiliLiveChatAdapter(WsAudioSource):
         self._lock = threading.RLock()
         self.config = config
         self._audio_motion_prompt = config.idle_prompt
+        self._base_motion_prompt = config.idle_prompt
+        self._active_gesture: tuple[int, dict] | None = None
         self._audio_wait_since = None
         self.skip_immediate_switch = True
         self.original_image_path = image_path
@@ -366,7 +369,7 @@ class BiliLiveChatAdapter(WsAudioSource):
             state, prompt = "speaking", self.config.speaking_prompt
         if prompt != self._audio_motion_prompt:
             self._audio_motion_prompt = prompt
-            super().on_action_switch(prompt, -1)
+            self._set_base_motion(prompt)
             logger.info("[Bili] RefA2V motion speech state: {}", state)
 
     def on_audio_start(self, note: str = "") -> None:
@@ -412,13 +415,51 @@ class BiliLiveChatAdapter(WsAudioSource):
                 audio[1].song_credits = self._song.credits
             return audio
 
+    def _set_base_motion(self, prompt: str, command_id: str = "") -> None:
+        self._base_motion_prompt = prompt
+        pending = self.action_switch
+        if pending and pending["duration"] > 0:
+            pending["superseded_prompt"] = prompt
+            pending["superseded_command_id"] = command_id
+        else:
+            super().on_action_switch(prompt, -1, command_id=command_id)
+
     def on_action_switch(self, prompt: str, duration: float = 0, command_id: str = "") -> None:
         prompt = str(prompt).strip()
         if not prompt:
             return
         with self._lock:
-            prompt = self._audio_motion_prompt + "\n" + prompt
+            if duration == -1:
+                self._set_base_motion(self._audio_motion_prompt + "\n" + prompt, command_id)
+                return
             super().on_action_switch(prompt, duration, command_id=command_id)
+
+    def take_action_switch(self):
+        return self.take_action_switch_at(None)
+
+    def take_action_switch_at(self, chunk_index):
+        with self._lock:
+            action = super().take_action_switch()
+            if chunk_index is not None and action and action["duration"] > 0:
+                # Keep the original gesture before composing it with the audio motion.
+                self._active_gesture = chunk_index, action.copy()
+            elif chunk_index is not None and self._active_gesture is not None:
+                start, gesture = self._active_gesture
+                remaining_frames = gesture["duration"] * FPS - (chunk_index - start) * FRAMES_PER_CHUNK
+                if remaining_frames <= 0:
+                    self._active_gesture = None
+                elif action:
+                    # A new base changes how the host speaks, not the gesture's deadline.
+                    action = {
+                        **gesture,
+                        "duration": remaining_frames / FPS,
+                        "superseded_prompt": action["prompt"],
+                        "superseded_command_id": action["command_id"],
+                    }
+            if action and action["duration"] > 0:
+                base = action.get("superseded_prompt", self._base_motion_prompt)
+                action["prompt"] = base + "\n" + action["prompt"]
+            return action
 
     def on_clear_audio(self, note: str = "", command_id: str = "") -> None:
         logger.info("[Bili] 收到打断 | note={} | pending_events={}", log_preview(note, self.config, 80), len(self._events))
@@ -431,6 +472,8 @@ class BiliLiveChatAdapter(WsAudioSource):
             super().on_clear_audio(note, command_id=command_id)
             self._audio_wait_since = None
             self._audio_motion_prompt = self.config.idle_prompt
+            self._base_motion_prompt = self._audio_motion_prompt
+            self._active_gesture = None
             super().on_action_switch(self._audio_motion_prompt, -1, command_id=command_id)
             self._turn_busy = False
             self._last_activity = time.monotonic()
