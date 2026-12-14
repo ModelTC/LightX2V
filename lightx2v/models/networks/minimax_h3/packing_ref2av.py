@@ -2,6 +2,7 @@
 
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any
@@ -29,6 +30,7 @@ from .packing import (
 )
 
 REFERENCE_IMAGE_SHORT_EDGE = 2048
+RESIZE_BANDS = 8
 REFERENCE_IMAGE_RESIZE_MODES = ("match", "max", "diffusers", "crop")
 DEFAULT_REFERENCE_IMAGE_RESIZE_MODE = "diffusers"
 QWEN_VIDEO_SAMPLE_FPS = 2
@@ -288,7 +290,24 @@ def build_ref2av_packed_sequence(
     )
 
 
-def prepare_reference_image(image: Image.Image, *, target_width: int, target_height: int, mode: str) -> Image.Image:
+def _resize_bands(image, size, pool):
+    width, height = size
+    # H3 canvas heights are multiples of 32. Resize boxes on the full image
+    # so Lanczos can sample across the boundaries between output bands.
+    band_height = height // RESIZE_BANDS
+    source_height = image.height / RESIZE_BANDS
+
+    def resize(index):
+        box = (0, index * source_height, image.width, (index + 1) * source_height)
+        return image.resize((width, band_height), Image.Resampling.LANCZOS, box=box)
+
+    output = Image.new("RGB", size)
+    for index, band in enumerate(pool.map(resize, range(RESIZE_BANDS))):
+        output.paste(band, (0, index * band_height))
+    return output
+
+
+def prepare_reference_image(image: Image.Image, *, target_width: int, target_height: int, mode: str, resize_pool: ThreadPoolExecutor | None = None) -> Image.Image:
     width, height = image.size
     if min(width, height, target_width, target_height) <= 0:
         raise ValueError(f"Reference and target dimensions must be positive, got {width}x{height} -> {target_width}x{target_height}")
@@ -313,7 +332,11 @@ def prepare_reference_image(image: Image.Image, *, target_width: int, target_hei
         else:
             scale = REFERENCE_IMAGE_SHORT_EDGE / min(width, height)
         size = tuple(max(CANVAS_MULTIPLE, round(edge * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE) for edge in image.size)
-    return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
+    if image.size == size:
+        return image
+    if resize_pool is None:
+        return image.resize(size, Image.Resampling.LANCZOS)
+    return _resize_bands(image, size, resize_pool)
 
 
 def resample_reference_frames(frames: np.ndarray, fps: float) -> np.ndarray:
