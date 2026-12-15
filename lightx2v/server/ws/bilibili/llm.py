@@ -62,11 +62,11 @@ def tool_definitions(images_enabled: bool, songs_enabled: bool = False) -> list[
         tools.append(
             function(
                 "play_song",
-                "仅在点歌位空闲时响应本批新的点歌，最多受理一首。不能使用历史或带 song_busy 的事件。先调用工具，只有 accepted=true 才能答应。",
+                "仅在点歌位空闲时响应本批新的点歌，最多受理一首。不能使用历史或带 song_busy 的事件。询问进度不要调用。先调用工具，accepted=true 只表示开始准备，不保证能唱。",
                 {
                     "event_id": {"type": "integer", "description": "本批点歌弹幕或醒目留言的 event_id"},
                     "title": {"type": "string", "minLength": 1},
-                    "artist": {"type": "string"},
+                    "artist": {"type": "string", "description": "仅传观众明确指定的歌手。未指定时省略，自动按歌名选版本，不要追问或猜测。"},
                 },
                 ["event_id", "title"],
             )

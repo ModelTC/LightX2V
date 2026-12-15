@@ -95,7 +95,7 @@ class BiliLiveVARecorder(VARecorder):
                 song_lines.append("请稍后再点其他歌")
             elif artist:
                 song_lines.append(f"原唱：{artist}")
-        for text in song_lines + self.start_texts + self._extra_texts:
+        for text in (song_lines or self.start_texts) + self._extra_texts:
             for paragraph in str(text).split("\n"):
                 line = ""
                 for character in paragraph:

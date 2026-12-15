@@ -128,7 +128,7 @@ def fetch(request, client_type, root):
             result = _fetch_sources(title, artist, search_only, client_type, root, group)
         except Exception:
             result = _error("search")
-        if result["status"] in ("ok", "ambiguous"):
+        if result["status"] == "ok":
             return result
         if result["status"] == "error" and failure.get("reason") != "download":
             failure = result
@@ -167,8 +167,6 @@ def _fetch_sources(title, artist, search_only, client_type, root, sources):
     ]
     if not matches:
         return _error("search") if failures else {"status": "missing"}
-    if len({_key(song.singers or "") for _, song in matches}) > 1:
-        return {"status": "ambiguous"}
 
     # The live server reads this marker without exposing provider logs or signed URLs.
     (root / DOWNLOAD_MARKER).touch()

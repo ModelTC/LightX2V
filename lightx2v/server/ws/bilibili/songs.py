@@ -51,7 +51,7 @@ class SongService:
         self.tasks = tasks
         self.root = Path(config.song_dir).expanduser() if config.song_dir else None
         self.enabled = self.root is not None
-        self.needs_reference = self.enabled and tasks.enabled
+        self.needs_reference = self.enabled and tasks.m2m_enabled
 
     async def prewarm(self) -> Path | None:
         """Generate the selected host voice without enqueuing any live PCM."""
@@ -92,7 +92,7 @@ class SongService:
         if artist is None:
             artist = ""
         if not isinstance(title, str) or not title.strip() or not isinstance(artist, str):
-            raise SongUnavailable("请告诉我想听的歌名，也可以带上歌手。")
+            raise SongUnavailable("请告诉我想听的歌名。")
         title, artist = title.strip(), artist.strip()
         if not self.enabled:
             raise SongUnavailable("目前还不能点歌。")
@@ -106,21 +106,28 @@ class SongService:
             return cached
         # An original's alias identifies the same cover even after the source audio is removed.
         aliases = await asyncio.to_thread(_alias_targets, originals, title, artist)
-        if aliases:
-            if len(aliases) > 1:
-                raise SongUnavailable("这首歌有多个版本，想听哪位歌手的？")
-            artist, title = aliases.pop()
-            cached = await _find_cover(covers, title, artist)
+        for singer, name in sorted(aliases):
+            cached = await _find_cover(covers, name, singer)
             if cached is not None:
                 return cached
         logger.debug("[Bili][点歌] cover 缓存未命中 | song={}", song)
-        original = await asyncio.to_thread(_lookup_local, originals, title, artist)
+        original = None
+        duration = None
+        for path, singer in await asyncio.to_thread(_local_candidates, originals, title, artist, aliases):
+            try:
+                duration = await probe_audio(path)
+            except SongUnavailable:
+                continue
+            original = path, singer
+            break
         if original:
             logger.debug("[Bili][点歌] 本地原曲命中 | file={}", log_preview(original[0].name, self.config))
         else:
             logger.debug("[Bili][点歌] 本地原曲未命中 | song={}", song)
         uploader_only = False
         if original is None and self.needs_reference:
+            if len(aliases) == 1:
+                artist, title = next(iter(aliases))
             original = await fetch_original(title, artist, self.root / "downloads")
             if original is not None:
                 # BilibiliMusicClient identifies the uploader, who can differ from the original artist.
@@ -140,7 +147,8 @@ class SongService:
             cached = await _find_cover(covers, title, singer)
             if cached is not None:
                 return cached[0], cached[1] if not uploader_only else artist
-            duration = await probe_audio(path)
+            if duration is None:
+                duration = await probe_audio(path)
             reference = await self.prewarm()
             with tempfile.TemporaryDirectory(prefix=".convert-", dir=covers) as work:
                 tmp = Path(work) / "audio"
@@ -321,21 +329,17 @@ def _alias_targets(directory, title, artist):
     return {key for key in targets if not artist or key[0] == artist}
 
 
-def _lookup_local(directory, title, artist):
-    """Find an original by its resolved title and optional singer."""
-    if not directory.is_dir():
-        return None
+def _local_candidates(directory, title, artist, aliases):
+    """Prefer the first playable local file in stable filename order."""
     title, artist = normalize_name(title), normalize_name(artist)
-    matches = {}
-    for path in sorted(directory.iterdir()):
+    matches = []
+    for path in sorted(directory.glob("*")):
         if path.suffix.lower() not in _AUDIO_SUFFIXES or path.name.startswith(".") or not path.is_file():
             continue
         singer, name = key = _song_key(path.stem)
-        if name == title and (not artist or artist == singer):
-            matches.setdefault(key, (path, path.stem.partition(" - ")[0].strip() if singer else ""))
-    if len(matches) > 1:
-        raise SongUnavailable("这首歌有多个版本，想听哪位歌手的？")
-    return next(iter(matches.values()), None)
+        if (name == title or key in aliases) and (not artist or artist == singer):
+            matches.append((path, path.stem.partition(" - ")[0].strip() if singer else ""))
+    return matches
 
 
 def _cache_name(value):
@@ -385,7 +389,6 @@ def _song_identity(record):
 async def _find_cover(directory, title, artist):
     title_key, artist_key = normalize_name(title), normalize_name(artist)
     targets = _alias_targets(directory, title, artist)
-    matches = {}
     for path in sorted(directory.glob("*")):
         if path.name.startswith(".") or path.suffix.lower() not in _AUDIO_SUFFIXES or not path.is_file():
             continue
@@ -413,13 +416,9 @@ async def _find_cover(directory, title, artist):
                 await probe_audio(path)
         except SongUnavailable:
             continue
-        matches[singer] = path, display_artist
-    if len(matches) > 1:
-        raise SongUnavailable("这首歌有多个版本，想听哪位歌手的？")
-    match = next(iter(matches.values()), None)
-    if match:
-        logger.debug("[Bili][点歌] cover 缓存命中 | voice={!r} | file={!r}", directory.name, match[0].name)
-    return match
+        logger.debug("[Bili][点歌] cover 缓存命中 | voice={!r} | file={!r}", directory.name, path.name)
+        return path, display_artist
+    return None
 
 
 def _key(*values):
@@ -488,12 +487,10 @@ async def _run_musicdl(directory, title, artist):
             return result["source"], result["id"], singer.strip()
         if status == "missing":
             return None
-        if status == "ambiguous":
-            raise SongUnavailable("这首歌有多个版本，想听哪位歌手的？")
         errors = {
             "search": "曲库搜索暂时没有成功，稍后再试吧。",
             "download": "找到了这首歌，但这次没能下载下来。",
-            "invalid_query": "请用歌名和歌手重新点歌。",
+            "invalid_query": "请检查歌名后再试试。",
             "dependency": "musicdl 的运行环境还没准备好。",
         }
         raise SongUnavailable(errors.get(result.get("reason"), "曲库暂时无法获取这首歌。"))
