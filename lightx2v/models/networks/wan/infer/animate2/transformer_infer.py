@@ -123,7 +123,7 @@ class WanAnimate2TransformerInfer(WanOffloadTransformerInfer):
             q=q,
             k=k_img,
             v=v_img,
-            cu_seqlens_q=self.cross_attn_cu_seqlens_q,
+            cu_seqlens_q=self.cross_attn_cu_seqlens_q_img,
             cu_seqlens_kv=self.cross_attn_cu_seqlens_kv_img,
             max_seqlen_q=q.shape[0],
             max_seqlen_kv=k_img.shape[0],
