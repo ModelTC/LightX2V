@@ -11,9 +11,7 @@ def load_config(deployment_config):
     if causal:
         if deployment_config.get("task") not in {"refa2v", "refa2av"}:
             raise ValueError("MiniMax-H3 causal requires task='refa2v' or 'refa2av'")
-        if not deployment_config.get("dit_original_ckpt"):
-            raise ValueError("MiniMax-H3 causal inference requires dit_original_ckpt pointing to the causal checkpoint")
-        transformer_subfolder = "transformer_ref"
+        transformer_subfolder = "transformer_realita"
     else:
         model_variant = deployment_config.get("model_variant")
         if model_variant not in ("fl2av", "ref2av"):
@@ -24,8 +22,7 @@ def load_config(deployment_config):
     transformer_path = os.path.join(deployment_config["model_path"], transformer_subfolder)
     path = os.path.join(transformer_path, "config.json")
     config = {"patch_size": (1, 2, 2)} | read_config(path)
-    if not causal:
-        config["dit_original_ckpt"] = transformer_path
+    config["dit_original_ckpt"] = transformer_path
     config.setdefault("fps", 24)
     config.setdefault("video_flow_shift", 12.0)
     config.setdefault("audio_flow_shift", 3.0)

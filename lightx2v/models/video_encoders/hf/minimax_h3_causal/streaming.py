@@ -30,9 +30,7 @@ class MiniMaxH3VideoWindowDecoder:
         else:
             video = self.vae.postprocess(video).float()
             if self.output_uint8:
-                # Quantize before the host copy. Channels-last
-                # lets the video encoder view FHWC frames without another copy.
-                video = (video * 255.0).round().to(dtype=torch.uint8, memory_format=torch.channels_last_3d)
+                video = self.vae.rgb_to_uint8(video)
         if self.output_writer is not None:
             self.output_writer.write(video)
             return None
@@ -55,14 +53,7 @@ class MiniMaxH3VideoWindowDecoder:
             latents = vae.denormalize_latents(latents.to(device)).to(vae.infer_dtype)
             with torch.no_grad():
                 layout = vae._spatial_tile_layout(latents)
-                tiles = vae._get_all_tiles(latents, 1, layout)
-                if vae.decode_parallel:
-                    decoded = vae._decode_parallel(tiles, output_rank=self.output_rank, temporal_position_offset=temporal_position_offset)
-                    if decoded is None:
-                        return None
-                else:
-                    decoded = [vae.decoder(vae.post_quant_conv(tile), temporal_position_offset=temporal_position_offset) for tile in tiles]
-                return vae._stitch_clip(decoded, layout.height_overlaps, layout.width_overlaps)
+                return vae.decode_spatial_tiles(latents, layout, output_rank=self.output_rank, temporal_position_offset=temporal_position_offset)
         finally:
             if vae.cpu_offload:
                 vae.offload()
@@ -77,7 +68,7 @@ class MiniMaxH3VideoWindowDecoder:
             device = vae._activate()
             latents = vae.denormalize_latents(latents.to(device)).to(vae.infer_dtype)
             layout = vae._spatial_tile_layout(latents)
-            tiles = vae._get_all_tiles(latents, 1, layout)
+            tiles = layout.tiles(latents)
             counts = vae._balanced_task_counts(len(tiles), dist.get_world_size())
             rank = (dist.get_rank() - self.output_rank) % len(counts)
             start = sum(counts[:rank])

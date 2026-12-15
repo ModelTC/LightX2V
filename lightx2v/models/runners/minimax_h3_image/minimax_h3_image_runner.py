@@ -35,6 +35,11 @@ class MiniMaxH3ImageRunner(DefaultRunner):
         "A wide cinematic photograph of a quiet mountain lake at dawn. A wooden rowboat rests beside a weathered dock in the foreground, with small ripples reflecting a pale orange sky. Across the water, a dark pine forest rises toward snow-covered peaks. Thin layers of mist drift between the trees and the shore. Soft morning light catches the reeds and smooth stones at the edge of the lake.",
     )
 
+    def close(self):
+        super().close()
+        for encoder in getattr(self, "text_encoders", None) or ():
+            encoder.unload_text_encoder()
+
     def __init__(self, config):
         if config.get("enable_cfg", False) or config.get("cfg_parallel", False):
             raise ValueError("MiniMax-H3-Image is guidance-distilled and does not have a CFG/unconditional branch")

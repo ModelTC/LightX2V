@@ -50,10 +50,6 @@ class TaoMateH3NativeModel(H3AutoregressiveModel, MiniMaxH3Model):
         self.transformer_infer_class = TaoMateH3OffloadTransformerInfer if self.cpu_offload else TaoMateH3TransformerInfer
         self.post_infer_class = TaoMateH3PostInfer
 
-    def _seq_parallel_pre_process(self, pre):
-        # Stage3 exchanges unpadded rows for its clean-history attention.
-        return MiniMaxH3Model._seq_parallel_pre_process(self, pre)
-
     def initialize_kv_cache(self, capacity):
         pool = self._bind_rolling_kv_cache(capacity, step_cache=False)
         cache = getattr(self, "clean_kv_cache", None)

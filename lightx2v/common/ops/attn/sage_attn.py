@@ -234,6 +234,8 @@ class SparseSageAttn2Weight(AttnWeightTemplate):
         k = k.unsqueeze(0).transpose(1, 2).contiguous()
         v = v.unsqueeze(0).transpose(1, 2).contiguous()
         bs = q.shape[0]
+        if max_seqlen_q is None:
+            max_seqlen_q = q.shape[-2]
 
         if self.sparse_mode == "sla_mode":
             sparse_map, lut, real_topk = self._get_block_map(q, k, topk_ratio=self.topk, BLKQ=self.BLKQ, BLKK=self.BLKK)

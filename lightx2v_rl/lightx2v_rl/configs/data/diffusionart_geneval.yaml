@@ -1,0 +1,3 @@
+data:
+  train_files: [lightx2v_rl/data/diffusionart_geneval/train.jsonl]
+  val_files: [lightx2v_rl/data/diffusionart_geneval/val.jsonl]

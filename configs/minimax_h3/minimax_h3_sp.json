@@ -11,6 +11,8 @@
   "vae_decode_parallel": true,
   "attn_type": "sage_attn2",
   "rms_type": "sgl-kernel",
+  "use_fused_qkv_norm_rope": true,
+  "rope_compute_dtype": "bf16",
   "rope_type": "minimax_h3_triton_rope",
   "feature_caching": "NoCaching",
   "use_compile": false,

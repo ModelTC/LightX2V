@@ -10,7 +10,7 @@ final norm, and LM head are never loaded.
 
 Only the Hugging Face tokenizer and pixel processor are reused. By default,
 model tensors are streamed directly from the official sharded ``text_encoder``
-checkpoint. An optional FP8-SGL checkpoint can replace the language Linear
+checkpoint. An optional FP8-SGL or GGUF checkpoint can replace the language Linear
 weights while config, tokenizer, and vision tensors keep using the original
 model directory.
 """
@@ -20,7 +20,7 @@ import itertools
 import json
 import os
 from collections import defaultdict
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 
 import torch
@@ -32,6 +32,8 @@ from safetensors import safe_open
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
 from lightx2v.common.offload.cpu_weight_store import open_cpu_shard
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
+from lightx2v.common.offload.module_adapter import temporary_device_weights
+from lightx2v.common.offload.resident import uniform_resident_indices
 from lightx2v.common.ops.attn.template import AttnWeightTemplate
 
 # Import the concrete implementations so their registry decorators run even
@@ -48,6 +50,7 @@ from lightx2v.models.networks.minimax_h3.packing_ref2av import (
 )
 from lightx2v.models.networks.minimax_h3.weights.tensor_parallel import MiniMaxH3TensorParallelLinear, unwrap_tp_linear
 from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt, shard_gguf_columns
 from lightx2v.utils.registry_factory import (
     ATTN_WEIGHT_REGISTER,
     EMBEDDING_WEIGHT_REGISTER,
@@ -354,6 +357,12 @@ class _Qwen3VLTextBackboneWeights(WeightModule):
         self.offload_manager = None
         self.offload_cuda_buffers = None
         self._offload_completion_event = None
+        resident_indices = uniform_resident_indices(self.num_layers, config.get("text_encoder_resident_blocks", 0))
+        if resident_indices and not block_offload:
+            raise ValueError("text_encoder_resident_blocks requires text encoder block offload")
+        self.resident_indices = frozenset(resident_indices)
+        self.streamed_indices = tuple(index for index in range(self.num_layers) if index not in self.resident_indices)
+        self.resident_layers = {}
         self.hidden_size = int(text_config["hidden_size"])
         self.head_dim = int(text_config["head_dim"])
         self.rope_theta = float(text_config["rope_theta"])
@@ -422,6 +431,9 @@ class _Qwen3VLTextBackboneWeights(WeightModule):
         elif ".self_attn.o_proj.weight" in linear_weight_name or ".mlp.down_proj.weight" in linear_weight_name:
             if is_weight_scale:
                 return tensor
+            scheme = self.config.get("text_encoder_quant_scheme")
+            if scheme in GGUF_BLOCK_TYPES:
+                return shard_gguf_columns(tensor, scheme, self.tp_rank, self.tp_size)
             split_dim = 1
         else:
             return tensor
@@ -459,12 +471,10 @@ class _Qwen3VLTextBackboneWeights(WeightModule):
     def init_block_offload(self):
         if not self.block_offload or self.offload_manager is not None:
             return
-        if self.num_layers < 2:
-            raise ValueError("Qwen3-VL ping-pong block offload requires at least two decoder layers")
 
-        buffers = WeightModuleList(
-            _Qwen3VLDecoderLayerWeights(
-                slot_index,
+        def device_layer(index):
+            return _Qwen3VLDecoderLayerWeights(
+                index,
                 self.config,
                 self.text_config,
                 self.attn_type,
@@ -473,16 +483,38 @@ class _Qwen3VLTextBackboneWeights(WeightModule):
                 tp_size=self.tp_size,
                 create_cuda_buffer=True,
             )
-            for slot_index in range(2)
-        )
-        allocated_bytes = sum(self._allocate_layer_buffer(buffers[slot_index], self.layers[slot_index]) for slot_index in range(2))
+
         manager = EventSlotWeightAsyncStreamManager(offload_granularity="block")
-        manager.init_cuda_buffer(blocks_cuda_buffer=buffers)
+        buffers = WeightModuleList(device_layer(index) for index in self.streamed_indices[: manager.slot_count])
+        slot_bytes = sum(self._allocate_layer_buffer(slot, self.layers[index]) for slot, index in zip(buffers, self.streamed_indices))
+        # The manager expects two slot entries even when only slot zero is used.
+        slots = list(buffers)
+        if len(slots) == 1:
+            slots *= manager.slot_count
+        manager.init_cuda_buffer(blocks_cuda_buffer=slots)
+
+        resident = {}
+        resident_bytes = 0
+        for index in sorted(self.resident_indices):
+            source = self.layers[index]
+            layer = device_layer(index)
+            resident_bytes += self._allocate_layer_buffer(layer, source)
+            layer.load_state_dict(source.state_dict(), index)
+            resident[index] = layer
+
+        self.resident_layers = resident
         self.offload_cuda_buffers = buffers
         self.offload_manager = manager
+        # The load stream may differ from the one that allocated the buffers
+        # and populated the resident layers.
+        self._offload_completion_event = torch_device_module.Event()
+        self._offload_completion_event.record(torch_device_module.current_stream())
         logger.info(
-            "MiniMax-H3 Qwen3-VL block offload allocated two ping-pong buffers ({:.2f} GiB total)",
-            allocated_bytes / (1024**3),
+            "MiniMax-H3 Qwen3-VL block offload: {} resident layers ({:.2f} GiB), {} staging buffers ({:.2f} GiB)",
+            len(resident),
+            resident_bytes / 1024**3,
+            len(buffers),
+            slot_bytes / 1024**3,
         )
 
     def release_block_offload_buffers(self):
@@ -490,11 +522,20 @@ class _Qwen3VLTextBackboneWeights(WeightModule):
         if self.offload_manager is None:
             return
         torch_device_module.synchronize()
+        # Quantized operators can reference their own bound methods. Drop the
+        # device tensors explicitly, including when cyclic GC is frozen.
+        for layer in itertools.chain(self.offload_cuda_buffers, self.resident_layers.values()):
+            for weight in layer.weight_modules():
+                storage = unwrap_tp_linear(weight)
+                for name, tensor in vars(storage).items():
+                    if isinstance(tensor, torch.Tensor) and tensor.device.type != "cpu":
+                        setattr(storage, name, None)
         self.offload_manager = None
         self.offload_cuda_buffers = None
+        self.resident_layers.clear()
         self._offload_completion_event = None
         _empty_device_cache()
-        logger.info("MiniMax-H3 Qwen3-VL released its two block-offload device buffers")
+        logger.info("MiniMax-H3 Qwen3-VL released its block-offload device buffers")
 
     def named_weight_modules(self):
         return self._weight_modules.items()
@@ -557,33 +598,34 @@ class _Qwen3VLTextBackboneWeights(WeightModule):
             caller_stream.wait_event(self._offload_completion_event)
         manager.reset_slots()
 
-        # Look up the current tokens on the host while layer 0 is prefetched.
+        # Look up the current tokens on the host while the first streamed layer is prefetched.
         # Only their embeddings cross to the device, not the vocabulary table.
         try:
-            manager.prefetch_to_slot(0, 0, self.layers)
+            streamed = iter(self.streamed_indices)
+            for slot, index in zip(range(manager.slot_count), streamed):
+                manager.prefetch_to_slot(slot, index, self.layers)
+            slot = 0
             hidden_states = self.embed_tokens.apply(input_ids).to(AI_DEVICE, non_blocking=True)
             hidden_states = self._inject_vision_embeds(hidden_states, vision_mask, vision_embeds)
             position_embeddings = self._position_embeddings(hidden_states, position_ids)
 
             for layer_index in range(self.num_layers):
-                slot_index = layer_index % 2
-                manager.wait_ready(slot_index, caller_stream)
-                if layer_index + 1 < self.num_layers:
-                    manager.prefetch_to_slot((slot_index + 1) % 2, layer_index + 1, self.layers)
-
-                # Keep all Qwen math on the caller's stream for numerical and
-                # allocator parity with the resident/model-offload path. The
-                # independent load stream still overlaps layer i+1 H2D with
-                # layer i compute through the slot events above.
-                hidden_states = manager.cuda_buffers[slot_index].forward(hidden_states, position_embeddings)
+                use_slot = layer_index not in self.resident_layers
+                layer = manager.wait_ready(slot, caller_stream) if use_slot else self.resident_layers[layer_index]
+                hidden_states = layer.forward(hidden_states, position_embeddings)
                 hidden_states = self._inject_deepstack(hidden_states, layer_index, vision_mask, deepstack_embeds)
-                manager.record_free(slot_index, caller_stream)
+                if use_slot:
+                    manager.record_free(slot, caller_stream)
+                    next_index = next(streamed, None)
+                    if next_index is not None:
+                        manager.prefetch_to_slot(slot, next_index, self.layers)
+                    slot = (slot + 1) % manager.slot_count
 
             completion_event = torch_device_module.Event()
             completion_event.record(caller_stream)
             self._offload_completion_event = completion_event
             return hidden_states
-        except Exception:
+        except BaseException:
             # Do not leave an in-flight copy able to overwrite a slot after an
             # exceptional exit or before a retry.
             torch_device_module.synchronize()
@@ -672,12 +714,15 @@ def _host_pinned(config):
 class MiniMaxH3Qwen3VLTextEncoder:
     """Encode with the native first 50 Qwen3-VL layers.
 
-    ``text_encoder_offload_granularity=block`` keeps the immutable layer
-    weights on CPU and streams them through two preallocated device buffers.
+    With ``text_encoder_offload_granularity=block``, two device buffers stage
+    weights from the CPU. ``text_encoder_resident_blocks`` optionally keeps a
+    fixed number of uniformly spaced layers on each rank across requests.
     When text TP is enabled, the language backbone uses the distributed world
     group.  This avoids replicating the conditioner across DiT SP/CFG lanes;
     set ``text_encoder_tensor_parallel=false`` to opt out.
     """
+
+    vision_tower_cls = MiniMaxH3Qwen3VLVisionTower
 
     def __init__(self, config):
         self.config = config
@@ -983,12 +1028,18 @@ class MiniMaxH3Qwen3VLTextEncoder:
             checkpoint_path,
             "pinned" if text_encoder_host_pinned else "pageable",
         )
-        with safe_open(checkpoint_path, framework="pt", device="cpu") as checkpoint:
+        qtype = GGUF_BLOCK_TYPES.get(backbone.config.get("text_encoder_quant_scheme"))
+        if qtype is not None:
+            source = nullcontext(load_gguf_sd_ckpt(checkpoint_path, packed_type=qtype))
+        else:
+            source = safe_open(checkpoint_path, framework="pt", device="cpu")
+        with source as checkpoint:
+            get_tensor = checkpoint.__getitem__ if qtype is not None else checkpoint.get_tensor
             missing = sorted(required_names - set(checkpoint.keys()))
             if missing:
                 raise KeyError(f"MiniMax-H3 quantized text encoder checkpoint is missing tensors: {missing[:8]}")
             for primary_name, module in modules.items():
-                tensors = {name: backbone.select_tp_shard(name, checkpoint.get_tensor(name)) for name in tensor_names[primary_name]}
+                tensors = {name: backbone.select_tp_shard(name, get_tensor(name)) for name in tensor_names[primary_name]}
                 if module is backbone.embed_tokens:
                     module.pin_weight = tensors.pop(primary_name)
                 elif text_encoder_host_pinned:
@@ -1077,13 +1128,9 @@ class MiniMaxH3Qwen3VLTextEncoder:
         if self.vision_encoder is not None:
             return self.vision_encoder
         text_encoder_path = self._component_path("text_encoder_path", "text_encoder")
-        model_config = self._read_model_config(text_encoder_path)
-        vision_config = dict(model_config["vision_config"])
-        logger.info(
-            "Building native MiniMax-H3 Qwen3-VL vision tower from {} for image input task.",
-            text_encoder_path,
-        )
-        vision_encoder = MiniMaxH3Qwen3VLVisionTower.from_pretrained(text_encoder_path, vision_config, cpu_weight_store=self.config.get("cpu_weight_store"))
+        vision_config = self._read_model_config(text_encoder_path)["vision_config"]
+        logger.info("Loading {} from {}", self.vision_tower_cls.__name__, text_encoder_path)
+        vision_encoder = self.vision_tower_cls.from_pretrained(text_encoder_path, vision_config, cpu_weight_store=self.config.get("cpu_weight_store"))
         if not self.vision_cpu_offload:
             vision_encoder.to(AI_DEVICE)
         self.vision_encoder = vision_encoder
@@ -1094,9 +1141,10 @@ class MiniMaxH3Qwen3VLTextEncoder:
         self.text_encoder = None
         if text_encoder is not None:
             owner = getattr(text_encoder, "shared_cpu_weight_owner", None)
+            if text_encoder.block_offload:
+                text_encoder.release_block_offload_buffers()
             if owner is not None:
                 torch_device_module.synchronize()
-                text_encoder.release_block_offload_buffers()
                 owner.close()
             del text_encoder
             gc.collect()
@@ -1112,6 +1160,8 @@ class MiniMaxH3Qwen3VLTextEncoder:
 
     def to_cpu(self):
         if self.text_encoder is not None:
+            if self.text_encoder.resident_layers:
+                self.text_encoder.release_block_offload_buffers()
             self.text_encoder.to_cpu()
             _empty_device_cache()
             gc.collect()
@@ -1239,52 +1289,42 @@ class MiniMaxH3Qwen3VLTextEncoder:
         token_ids, token_tags = build_ref2av_presentation(self.tokenizer, prompt, references, image_counts, video_counts)
         return token_ids, token_tags, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw
 
-    def _encode_vision(self, input_ids, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw, *, collect_garbage=True):
-        if pixel_values is None and pixel_values_videos is None:
-            return None, None, None
-        vision_encoder = self.load_vision_encoder().to(AI_DEVICE)
-        parameter = next(vision_encoder.parameters())
+    def vision_weights(self):
+        return temporary_device_weights(self.load_vision_encoder(), device=AI_DEVICE, enabled=self.vision_cpu_offload)
+
+    def _encode_vision(self, input_ids, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw):
         image_features = image_deepstack = video_features = video_deepstack = None
-        try:
-            with torch.no_grad():
-                if pixel_values is not None:
-                    image_features, image_deepstack = vision_encoder(pixel_values.to(AI_DEVICE, parameter.dtype), image_grid_thw.to(AI_DEVICE))
-                if pixel_values_videos is not None:
-                    video_features, video_deepstack = vision_encoder(pixel_values_videos.to(AI_DEVICE, parameter.dtype), video_grid_thw.to(AI_DEVICE))
-            image_token_id = self.tokenizer.convert_tokens_to_ids("<|image_pad|>")
-            video_token_id = self.tokenizer.convert_tokens_to_ids("<|video_pad|>")
-            image_mask, video_mask = input_ids == image_token_id, input_ids == video_token_id
-            vision_mask = image_mask | video_mask
-            feature_dim = image_features.shape[-1] if image_features is not None else video_features.shape[-1]
-            combined = torch.empty((int(vision_mask.sum()), feature_dim), device=AI_DEVICE, dtype=parameter.dtype)
-            image_joint = image_mask[vision_mask]
-            video_joint = video_mask[vision_mask]
-            if image_features is not None:
-                combined[image_joint] = image_features
-            if video_features is not None:
-                combined[video_joint] = video_features
-            deepstack = []
-            source = image_deepstack if image_deepstack is not None else video_deepstack
-            for layer_index in range(len(source)):
-                one = torch.empty_like(combined)
-                if image_deepstack is not None:
-                    one[image_joint] = image_deepstack[layer_index]
-                if video_deepstack is not None:
-                    one[video_joint] = video_deepstack[layer_index]
-                deepstack.append(one.cpu())
-            return vision_mask.cpu(), combined.cpu(), deepstack
-        finally:
-            if self.vision_cpu_offload:
-                if (sources := getattr(vision_encoder, "_cpu_weight_sources", None)) is not None:
-                    sources.restore()
-                else:
-                    vision_encoder.to("cpu")
-                _empty_device_cache()
-                if collect_garbage:
-                    gc.collect()
+        vision_encoder = self.vision_encoder
+        dtype = next(vision_encoder.parameters()).dtype
+        if pixel_values is not None:
+            image_features, image_deepstack = vision_encoder(pixel_values.to(AI_DEVICE, dtype), image_grid_thw.to(AI_DEVICE))
+        if pixel_values_videos is not None:
+            video_features, video_deepstack = vision_encoder(pixel_values_videos.to(AI_DEVICE, dtype), video_grid_thw.to(AI_DEVICE))
+        image_token_id = self.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        video_token_id = self.tokenizer.convert_tokens_to_ids("<|video_pad|>")
+        image_mask, video_mask = input_ids == image_token_id, input_ids == video_token_id
+        vision_mask = image_mask | video_mask
+        feature_dim = image_features.shape[-1] if image_features is not None else video_features.shape[-1]
+        combined = torch.empty((int(vision_mask.sum()), feature_dim), device=AI_DEVICE, dtype=dtype)
+        image_joint = image_mask[vision_mask]
+        video_joint = video_mask[vision_mask]
+        if image_features is not None:
+            combined[image_joint] = image_features
+        if video_features is not None:
+            combined[video_joint] = video_features
+        deepstack = []
+        source = image_deepstack if image_deepstack is not None else video_deepstack
+        for layer_index in range(len(source)):
+            one = torch.empty_like(combined)
+            if image_deepstack is not None:
+                one[image_joint] = image_deepstack[layer_index]
+            if video_deepstack is not None:
+                one[video_joint] = video_deepstack[layer_index]
+            deepstack.append(one.cpu())
+        return vision_mask.cpu(), combined.cpu(), deepstack
 
     @torch.inference_mode()
-    def infer(self, prompt, image_list=None, references=None, *, collect_garbage=True):
+    def infer(self, prompt, image_list=None, references=None, *, prefetched_vision=None, collect_garbage=True):
         """Return unbatched ``[tokens, 5120]`` conditioning and text tags."""
         self._ensure_loaded()
         try:
@@ -1314,9 +1354,10 @@ class MiniMaxH3Qwen3VLTextEncoder:
                     image_grid_thw,
                     video_grid_thw,
                 )
-                vision_mask, vision_embeds, deepstack = self._encode_vision(
-                    input_ids, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw, collect_garbage=collect_garbage
-                )
+                # Take over cleanup only after preprocessing succeeds. Release before the backbone.
+                weights = prefetched_vision.pop_all() if prefetched_vision is not None else self.vision_weights()
+                with weights:
+                    vision_mask, vision_embeds, deepstack = self._encode_vision(input_ids, pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw)
             if self.cpu_offload and not self.block_offload:
                 self.text_encoder.to_cuda()
             elif self.block_offload:

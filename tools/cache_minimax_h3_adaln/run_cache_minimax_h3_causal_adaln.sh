@@ -3,7 +3,7 @@ set -eo pipefail
 
 # Set paths first.
 lightx2v_path=/path/to/LightX2V
-model_path=/path/to/MiniMax-H3
+model_path=/path/to/sensenova/SenseNova-Realita-V1.0
 
 # Select one platform. NVIDIA is enabled by default.
 

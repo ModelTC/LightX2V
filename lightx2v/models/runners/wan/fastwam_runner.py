@@ -222,6 +222,8 @@ class FastWAMPolicy:
             checkpoint_path=t5_path,
             tokenizer_path=str(tokenizer_path),
             cpu_offload=self.t5_cpu_offload,
+            resident_blocks=self.config.get("text_encoder_resident_blocks", 0),
+            release_resident_after_infer=self.config.get("text_encoder_release_block_offload_buffers", False),
             rms_norm_type=self.config.get("t5_rms_norm_type", "sgl-kernel"),
         )
 
@@ -375,6 +377,8 @@ class FastWAMPolicy:
         return context[0].to(device=self.device, dtype=GET_DTYPE()), mask[0].to(device=self.device)
 
     def close(self):
+        if self.config.get("text_encoder_resident_blocks", 0) and getattr(self, "text_encoder", None) is not None:
+            self.text_encoder.release_resident_blocks()
         self.pending_actions.clear()
 
 

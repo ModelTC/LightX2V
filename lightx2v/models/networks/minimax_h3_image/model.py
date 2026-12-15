@@ -11,7 +11,7 @@ from lightx2v.models.networks.minimax_h3.adaln_cache import validate_adaln_cache
 from lightx2v.models.networks.minimax_h3.base_model import MiniMaxH3BaseModel
 from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import MiniMaxH3OffloadTransformerInfer, validate_minimax_h3_residency_config
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
-from lightx2v.models.networks.minimax_h3.parallel import shard_full_packed_sequence, split_tensor_parallel_weight
+from lightx2v.models.networks.minimax_h3.parallel import split_tensor_parallel_weight
 from lightx2v.models.networks.minimax_h3.weights.transformer_weights import MiniMaxH3TransformerWeights
 from lightx2v.models.networks.minimax_h3_image.checkpoint import convert_pdd_heads, convert_transformer_tensor
 from lightx2v.models.networks.minimax_h3_image.infer import MiniMaxH3ImagePostInfer, MiniMaxH3ImagePreInfer
@@ -175,9 +175,6 @@ class MiniMaxH3ImageModel(MiniMaxH3BaseModel):
                 local_weights[name] = tensor.to(device=target_device)
         logger.info("MiniMax-H3-Image rank {} loaded TP shard {}/{} from rank 0", rank, self.tp_rank, self.tp_size)
         return local_weights
-
-    def _seq_parallel_pre_process(self, pre_infer_out):
-        return shard_full_packed_sequence(pre_infer_out, self.seq_p_group)
 
     def to_cpu(self):
         if not self.block_offload:

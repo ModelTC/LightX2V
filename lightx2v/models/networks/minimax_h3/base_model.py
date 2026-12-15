@@ -1,7 +1,7 @@
 import torch
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
-from lightx2v.models.networks.minimax_h3.parallel import gather_packed_sequence
+from lightx2v.models.networks.minimax_h3.parallel import gather_packed_sequence, shard_packed_sequence
 
 
 class MiniMaxH3BaseModel(BaseTransformerModel):
@@ -15,6 +15,9 @@ class MiniMaxH3BaseModel(BaseTransformerModel):
             pre = self._seq_parallel_pre_process(pre)
         hidden_states = self.transformer_infer.infer(self.transformer_weights, pre)
         return self.post_infer.infer(self.post_weight, hidden_states, pre, self._seq_parallel_post_process)
+
+    def _seq_parallel_pre_process(self, pre_infer_out):
+        return shard_packed_sequence(pre_infer_out, self.seq_p_group)
 
     def _seq_parallel_post_process(self, output, pre_infer_out):
         return gather_packed_sequence(output, pre_infer_out, self.seq_p_group)

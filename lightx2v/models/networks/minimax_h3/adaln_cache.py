@@ -117,7 +117,7 @@ def resolve_adaln_cache(config) -> tuple[Path, dict]:
     else:
         spec = _video_cache_spec(config, plan)
     name = plan.cache_name
-    if config["model_cls"] in ("minimax_h3", "solarrenderer"):
+    if config["model_cls"] in ("minimax_h3", "minimax_h3_causal", "solarrenderer"):
         spec["checkpoint"] = [_file_identity(path) for path in checkpoint_files(config["dit_original_ckpt"])]
         if config["model_cls"] == "solarrenderer":
             from lightx2v.models.networks.minimax_h3.solarrenderer.adaln_cache import adapter_identities
