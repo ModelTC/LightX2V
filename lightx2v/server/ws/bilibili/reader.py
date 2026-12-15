@@ -55,6 +55,8 @@ class BiliLiveOmniVAReader(MinimaxH3CausalWSReader):
 
     def prepare_audio_data(self, audio):
         self._chunk_credits = getattr(audio[1], "song_credits", None) if audio else None
+        if self._chunk_credits is None and (title := self.chat_adapter.preparing_song_title):
+            self._chunk_credits = ("preparing", title, "")
         return super().prepare_audio_data(audio)
 
     def braodcast_valid_duration(self, valid_duration):

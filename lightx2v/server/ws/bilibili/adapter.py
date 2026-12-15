@@ -47,7 +47,7 @@ class SongRequest:
     artist: str
     phase: str = "preparing"
     task: asyncio.Task | None = None
-    credits: tuple[str, str] | None = None
+    credits: tuple[str, str, str] | None = None
 
 
 class BiliLiveChatAdapter(WsAudioSource):
@@ -87,8 +87,10 @@ class BiliLiveChatAdapter(WsAudioSource):
         self._images: ImageTaskClient | None = None
         self._songs: SongService | None = None
         self._song: SongRequest | None = None
+        self._event_serial = 0
         self._song_notice = ""
         self._finished_song: dict[str, str] | None = None
+        self._failed_song: dict[str, str] | None = None
 
     def start(self) -> None:
         if self._thread is not None:
@@ -172,6 +174,12 @@ class BiliLiveChatAdapter(WsAudioSource):
             self._dropped_events += 1
             if self._dropped_events == 1:
                 logger.warning("[Bili] 事件缓存已满 | max_events={} | 开始丢弃较早记录", self._events.maxlen)
+        if event.kind in ("danmaku", "super_chat") and self._songs and self._songs.enabled:
+            # Busy requests stay blocked until a completed performance releases its own batch.
+            self._event_serial += 1
+            event.event_id = self._event_serial
+            with self._lock:
+                event.song_busy = self._song.title if self._song else ""
         self._events.append(event)
         logger.info("[Bili] 收到事件 {} | pending={}/{}", log_preview(self._event_record(event), self.config, 260), len(self._events), self._events.maxlen)
 
@@ -182,6 +190,10 @@ class BiliLiveChatAdapter(WsAudioSource):
         record = {"type": event.kind, "received_at": datetime.fromtimestamp(event.received_at, timezone.utc).isoformat(timespec="seconds"), "user": str(data.get("uname") or user_id or "观众")}
         if user_id:
             record["user_id"] = user_id
+        if event.event_id:
+            record["event_id"] = event.event_id
+            if event.song_busy:
+                record["song_busy"] = event.song_busy
         if event.kind == "danmaku":
             record["text"] = str(data.get("msg", ""))
         elif event.kind == "gift":
@@ -189,6 +201,11 @@ class BiliLiveChatAdapter(WsAudioSource):
         elif event.kind == "super_chat":
             record["text"] = str(data.get("message", ""))
         return record
+
+    @property
+    def preparing_song_title(self) -> str:
+        with self._lock:
+            return self._song.title if self._song and self._song.phase == "preparing" else ""
 
     def _take_event_batch(self, now: float) -> str:
         if not self._finished_song and (not self._events or now < self._batch_ready_at):
@@ -200,13 +217,23 @@ class BiliLiveChatAdapter(WsAudioSource):
             snapshot["song_finished"] = self._finished_song
             logger.debug("[Bili][点歌] 本轮 LLM 包含演唱完成事件 | song={}", log_preview(self._finished_song, self.config))
             self._finished_song = None
-            song_instruction = "song_finished 是你刚唱完的歌。结合本批弹幕自然接话，只有本批有新的点歌请求才再次点歌。"
-        if self._events and self._songs and self._songs.enabled:
-            song_instruction += (
-                "观众明确点歌并给出歌名时，本轮必须调用 play_song，传入歌名和观众提到的原唱。"
-                "例如“唱一首周杰伦的稻香”，调用 play_song(title='稻香', artist='周杰伦')。"
-                "等工具返回后再告诉观众是否已受理。"
-            )
+            song_instruction = "song_finished 是你刚唱完的歌。演唱期间收到的点歌现在可以受理，按本批顺序选择最早的有效请求。没有新点歌时自然接话。"
+        if self._songs and self._songs.enabled:
+            with self._lock:
+                song = self._song
+                snapshot["song_state"] = {"phase": song.phase, "title": song.title, "artist": song.artist} if song else {"phase": "idle"}
+                if self._failed_song:
+                    snapshot["song_failed"] = self._failed_song
+                    self._failed_song = None
+            song_instruction += "以本轮 song_state 为准。song_failed 已通知过观众，不要重复播报。"
+            if song:
+                song_instruction += "点歌位正忙，不要调用 play_song。有人点别的歌时，明确说这次没点上，告诉对方正在准备的歌名，请稍后再点。不要承诺排队或预留。"
+            else:
+                song_instruction += (
+                    "点歌位空闲。按 events 顺序跳过带 song_busy 的留言，只选最早一条明确点歌且给出歌名的新留言。以前点过或失败过的歌可以重新点。"
+                    "选中后只调用一次 play_song，传入该条留言的 event_id、歌名和可选原唱。即使调用失败，本批也不重试、不改点下一首。"
+                    "只有 accepted=true 后才能答应。其他点歌可合并回应，请观众等这首唱完后重新点歌，不承诺排队或预留。"
+                )
         self._events.clear()
         self._batch_ready_at = 0.0
         self._dropped_events = 0
@@ -237,10 +264,16 @@ class BiliLiveChatAdapter(WsAudioSource):
                 self._last_activity = time.monotonic()
                 continue
             prompt = ""
+            song_event_ids = ()
             if notice:
                 prompt = notice
             elif self._events or self._finished_song:
-                prompt = self._take_event_batch(time.monotonic())
+                now = time.monotonic()
+                if not self._finished_song and now < self._batch_ready_at:
+                    continue
+                if self._song is None:
+                    song_event_ids = tuple(event.event_id for event in self._events if event.event_id and not event.song_busy)
+                prompt = self._take_event_batch(now)
                 if not prompt:
                     continue
                 self._opened = True
@@ -252,16 +285,17 @@ class BiliLiveChatAdapter(WsAudioSource):
             elif self.config.silence_seconds > 0 and time.monotonic() - self._last_activity >= self.config.silence_seconds:
                 prompt = self.config.silence_prompt
                 if prompt:
+                    if title := self.preparing_song_title:
+                        prompt += "\n当前仍在准备歌曲，没有新点歌请求。不要承诺其他歌曲。\n" + json.dumps({"song_state": {"phase": "preparing", "title": title}}, ensure_ascii=False)
                     logger.info("[Bili] 已沉默 {}s，准备主动互动", self.config.silence_seconds)
             if prompt:
                 with self._lock:
                     if generation != self._generation or self._stopping.is_set():
                         continue
                     self._turn_busy = True
-                    answer = self._answer(prompt, announce=True) if notice else self._answer(prompt)
-                    self._turn_task = asyncio.create_task(answer)
+                    self._turn_task = asyncio.create_task(self._answer(prompt, announce=bool(notice), generation=generation, song_event_ids=song_event_ids))
 
-    async def _answer(self, prompt: str, *, announce: bool = False, generation: int | None = None) -> None:
+    async def _answer(self, prompt: str, *, announce: bool = False, generation: int | None = None, song_event_ids: tuple[int, ...] = ()) -> None:
         self._reply_serial += 1
         reply_id = self._reply_serial
         started = time.monotonic()
@@ -283,13 +317,19 @@ class BiliLiveChatAdapter(WsAudioSource):
                 return
 
             async def execute(name, arguments):
+                nonlocal song_event_ids
                 if generation != self._generation or self._stopping.is_set():
                     raise asyncio.CancelledError
                 if name == "play_song":
-                    return await self.execute_tool(name, arguments, generation=generation)
+                    result = await self.execute_tool(name, arguments, generation=generation, song_event_ids=song_event_ids)
+                    if result.get("accepted"):
+                        # A fast preparation failure must not reopen this same batch.
+                        song_event_ids = ()
+                    return result
                 return await self.execute_tool(name, arguments)
 
-            tools = tool_definitions(self._images.enabled, songs_enabled=True) if self._songs and self._songs.enabled else tool_definitions(self._images.enabled)
+            # Keep the tool schema stable across busy/idle transitions for prefix caching.
+            tools = tool_definitions(self._images.enabled, songs_enabled=bool(self._songs and self._songs.enabled))
             stream = self._llm.stream_reply(prompt, tools, execute)
             try:
                 async for text in speech_chunks(stream, self.config.max_reply_chars):
@@ -468,6 +508,7 @@ class BiliLiveChatAdapter(WsAudioSource):
             song_task = self._song.task if self._song else None
             self._song = None
             self._song_notice = ""
+            self._failed_song = None
             self._generation += 1
             super().on_clear_audio(note, command_id=command_id)
             self._audio_wait_since = None
@@ -493,7 +534,8 @@ class BiliLiveChatAdapter(WsAudioSource):
             self.requested_image_path = image_path
         logger.info("[Bili] 参考图已提交 | path={}", log_preview(image_path, self.config, 180))
 
-    def _request_song(self, title: str, artist: str, generation: int | None) -> dict:
+    def _request_song(self, arguments: dict, generation: int | None, song_event_ids: tuple[int, ...] | None) -> dict:
+        title, artist = arguments.get("title"), arguments.get("artist", "")
         if self._songs is None or not self._songs.enabled:
             return {"ok": False, "message": "目前还不能点歌。"}
         if not isinstance(title, str) or not title.strip() or not isinstance(artist, str):
@@ -505,12 +547,20 @@ class BiliLiveChatAdapter(WsAudioSource):
             if self._stopping.is_set() or (generation is not None and generation != self._generation):
                 raise asyncio.CancelledError
             if self._song:
-                same = (self._song.title.casefold(), self._song.artist.casefold()) == (title.casefold(), artist.casefold())
-                return {"ok": same, "message": "这首已经点过啦。" if same else "已经有人点了一首，等这首唱完再点吧。"}
+                same = self._song.title.casefold() == title.casefold() and (not artist or not self._song.artist or self._song.artist.casefold() == artist.casefold())
+                state = "正在唱" if self._song.phase == "playing" else "正在准备"
+                current = f"我{state}《{self._song.title}》"
+                if same:
+                    return {"ok": True, "accepted": False, "message": f"{current}，不用重复点啦。"}
+                return {"ok": False, "accepted": False, "message": f"《{title}》这次没点上，{current}，请稍后再点歌吧。"}
+            event_id = arguments.get("event_id")
+            if song_event_ids is not None and (type(event_id) is not int or event_id not in song_event_ids):
+                return {"ok": False, "accepted": False, "message": f"《{title}》这次没点上，现在可以重新点啦。"}
             song = SongRequest(title, artist)
             self._song = song
             song.task = asyncio.create_task(self._perform_song(song))
-        return {"ok": True, "message": "我去找找这首歌，学一小会儿，待会儿唱给你听。"}
+        logger.info("[Bili][点歌] 已受理 | title={}", log_preview(title, self.config))
+        return {"ok": True, "accepted": True, "message": f"我去找找《{title}》，学一小会儿，待会儿唱给你听。"}
 
     async def _perform_song(self, song: "SongRequest") -> None:
         started = time.monotonic()
@@ -547,7 +597,8 @@ class BiliLiveChatAdapter(WsAudioSource):
                             if (opened or buffered == 0) and buffered + len(pcm) <= 3 * chunk_bytes:
                                 if not opened:
                                     song.phase = "playing"
-                                    song.credits = (song.title, artist)
+                                    playback_start_id = self._event_serial
+                                    song.credits = (song.phase, song.title, artist)
                                     self.on_audio_start()
                                     opened = True
                                     logger.info("[Bili] 开始唱歌 | title={} | ready_secs={:.2f}", log_preview(song.title, self.config), time.monotonic() - started)
@@ -567,6 +618,10 @@ class BiliLiveChatAdapter(WsAudioSource):
                     if self._song is not song or self._stopping.is_set():
                         return
                     if not self._has_pending_audio_locked():
+                        # Only release requests received during playback, never during preparation.
+                        for event in self._events:
+                            if event.event_id > playback_start_id:
+                                event.song_busy = ""
                         self._finished_song = {"title": song.title, "artist": artist}
                         break
                 await asyncio.sleep(0.05)
@@ -583,11 +638,14 @@ class BiliLiveChatAdapter(WsAudioSource):
                         self.on_audio_end()
                     self._song = None
                     self._song_notice = error_notice
+                    if error_notice:
+                        self._failed_song = {"title": song.title, "artist": song.artist}
+                        logger.info("[Bili][点歌] 本次未能播放，已可重新点歌 | title={}", log_preview(song.title, self.config))
                     self._last_activity = time.monotonic()
 
-    async def execute_tool(self, name: str, arguments: dict, *, generation: int | None = None) -> dict:
+    async def execute_tool(self, name: str, arguments: dict, *, generation: int | None = None, song_event_ids: tuple[int, ...] | None = None) -> dict:
         if name == "play_song":
-            return self._request_song(arguments.get("title"), arguments.get("artist", ""), generation)
+            return self._request_song(arguments, generation, song_event_ids)
         if name == "host_avatar_perform_action":
             prompt = arguments.get("action_prompt").strip()
             duration = float(arguments.get("duration"))

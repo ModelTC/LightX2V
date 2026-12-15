@@ -62,10 +62,13 @@ def tool_definitions(images_enabled: bool, songs_enabled: bool = False) -> list[
         tools.append(
             function(
                 "play_song",
-                "观众点歌时提交歌名和可选的原唱歌手。受理后用聊天的口吻告诉点歌的观众，你会去找找这首歌，熟悉一下再唱给大家听。"
-                "如果刚才已经说过，就接着聊，别再重复。已有点歌时按工具结果回应。开唱前会另外报歌名。",
-                {"title": {"type": "string", "minLength": 1}, "artist": {"type": "string"}},
-                ["title"],
+                "仅在点歌位空闲时响应本批新的点歌，最多受理一首。不能使用历史或带 song_busy 的事件。先调用工具，只有 accepted=true 才能答应。",
+                {
+                    "event_id": {"type": "integer", "description": "本批点歌弹幕或醒目留言的 event_id"},
+                    "title": {"type": "string", "minLength": 1},
+                    "artist": {"type": "string"},
+                },
+                ["event_id", "title"],
             )
         )
     return tools
@@ -140,6 +143,7 @@ class StreamingLLMClient:
                 raise RuntimeError("%s exceeded the maximum number of tool rounds" % self.label)
             # End the TTS segment before waiting for tools.
             yield None
+            refusal = None
             for call in calls:
                 tool_started = time.monotonic()
                 name = log_preview(call.get("name", ""), self.config)
@@ -161,6 +165,13 @@ class StreamingLLMClient:
                     log_preview(result, self.config),
                 )
                 turn.append({"type": "function_call_output", "call_id": call["call_id"], "output": json.dumps(result, ensure_ascii=False)})
+                if call["name"] == "play_song" and not result.get("accepted"):
+                    refusal = result.get("message", "这次没点上，请稍后再点歌吧。")
+            if refusal:
+                # Speak the actual refusal without asking the model to rephrase it.
+                self.history.append([turn[0], {"role": "assistant", "content": refusal}])
+                yield refusal
+                return
 
     async def _check_response(self, response) -> None:
         if response.status == 200:
@@ -219,6 +230,10 @@ class ResponsesLLMClient(StreamingLLMClient):
                     completed = event["response"]
                     if completed.get("status") != "completed":
                         raise RuntimeError("%s stream ended without a completed response" % self.label)
+                    usage = completed.get("usage") or {}
+                    cached = (usage.get("input_tokens_details") or {}).get("cached_tokens")
+                    if cached is not None:
+                        logger.debug("[LLM] provider={} input_tokens={} cached_tokens={}", self.config.llm_provider, usage.get("input_tokens"), cached)
                     yield {"output": completed["output"]}
                     return
                 elif kind in ("error", "response.failed", "response.incomplete"):

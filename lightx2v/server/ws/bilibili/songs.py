@@ -24,7 +24,7 @@ from .musicdl_worker import DOWNLOAD_MARKER, MUSIC_SOURCES
 
 
 _MUSICDL_WORKER = Path(__file__).with_name("musicdl_worker.py").resolve()
-_MUSICDL_TIMEOUT = 200
+_MUSICDL_TIMEOUT = 120
 _MUSICDL_LOG_INTERVAL = 10
 _AUDIO_FORMATS = {
     "wav": ".wav", "mp3": ".mp3", "flac": ".flac", "mov": ".m4a",

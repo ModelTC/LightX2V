@@ -24,6 +24,8 @@ class BiliEvent:
     kind: str
     data: dict
     received_at: float = field(default_factory=time.time)
+    event_id: int = 0
+    song_busy: str = ""
 
 
 def pack_packet(body: str = "", operation: int = 2) -> bytes:

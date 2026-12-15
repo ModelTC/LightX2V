@@ -79,16 +79,27 @@ class BiliLiveVARecorder(VARecorder):
         draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
         lines = []
         song_lines = []
+        text_width = max(1, self.padding_width - 2 * x)
         if self._song_credits:
-            title, artist = self._song_credits
-            song_lines.append(f"正在演唱《{title}》")
-            if artist:
+            phase, title, artist = self._song_credits
+            preparing = phase == "preparing"
+            prefix = "正在准备" if preparing else "正在演唱"
+            title = " ".join(title.splitlines())
+            label = f"{prefix}《{title}》"
+            if draw.textlength(label, font=font) > text_width:
+                while title and draw.textlength(f"{prefix}《{title}…》", font=font) > text_width:
+                    title = title[:-1]
+                label = f"{prefix}《{title}…》"
+            song_lines.append(label)
+            if preparing:
+                song_lines.append("请稍后再点其他歌")
+            elif artist:
                 song_lines.append(f"原唱：{artist}")
         for text in song_lines + self.start_texts + self._extra_texts:
             for paragraph in str(text).split("\n"):
                 line = ""
                 for character in paragraph:
-                    if line and draw.textlength(line + character, font=font) > max(1, self.padding_width - 2 * x):
+                    if line and draw.textlength(line + character, font=font) > text_width:
                         lines.append(line)
                         line = ""
                     line += character
