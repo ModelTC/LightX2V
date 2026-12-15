@@ -6,6 +6,14 @@ from lightx2v.common.ops.norm.rms_norm_weight import apply_qk_rms_norm
 from lightx2v.common.ops.silu_mul import fused_silu_mul
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.utils.registry_factory import ROPE_REGISTER
+from lightx2v_platform.ops.utils import amd_rocm
+
+
+def _concat_kv(prefix, current, head_major):
+    if head_major:
+        # Keep the [tokens, heads, dim] interface, but give SDPA contiguous tokens per head.
+        return torch.cat((prefix.transpose(0, 1), current.transpose(0, 1)), dim=1).transpose(0, 1)
+    return torch.cat((prefix, current))
 
 
 class QwenImage21TransformerInfer(BaseTransformerInfer):
@@ -45,6 +53,9 @@ class QwenImage21TransformerInfer(BaseTransformerInfer):
         # One timestep per stream; the same modulation is shared by all blocks.
         scale1, gate1, scale2, gate2 = state.modulation.chunk(4, -1)
         return 1 + scale1, gate1.tanh(), 1 + scale2, gate2.tanh()
+
+    def _use_head_major_kv(self, hidden_states):
+        return not self.seq_parallel and self.config.get("attn_type", "torch_sdpa") == "torch_sdpa" and amd_rocm.prefer_head_major_sdpa(hidden_states)
 
     def _qkv(self, block, x, scale, rotary, rotary_positions):
         h = block.norm1.apply(x) * scale
@@ -91,7 +102,7 @@ class QwenImage21TransformerInfer(BaseTransformerInfer):
         modulation = self._modulation(state)
         self._prefill_blocks(weights.blocks, state.hidden_states, modulation, state, cache)
 
-    def infer_block(self, block, x, modulation, rotary, rotary_positions, cached_k, cached_v):
+    def infer_block(self, block, x, modulation, rotary, rotary_positions, cached_k, cached_v, head_major_kv):
         q, k, v = self._qkv(block, x, modulation[0], rotary, rotary_positions)
         if self.seq_parallel:
             attention, _ = block.calculate_parallel.apply(
@@ -113,12 +124,12 @@ class QwenImage21TransformerInfer(BaseTransformerInfer):
                 attention_kwargs={},
             )
         else:
-            k = torch.cat((cached_k, k))
-            v = torch.cat((cached_v, v))
+            k = _concat_kv(cached_k, k, head_major_kv)
+            v = _concat_kv(cached_v, v, head_major_kv)
             attention = block.attention.apply(q, k, v)
         return self._finish_block(block, x, attention, modulation)
 
-    def _infer_blocks(self, blocks, x, modulation, state, cache):
+    def _infer_blocks(self, blocks, x, modulation, state, cache, head_major_kv):
         for index, block in enumerate(blocks):
             x = self.run_block(
                 index,
@@ -129,6 +140,7 @@ class QwenImage21TransformerInfer(BaseTransformerInfer):
                 state.rotary_positions,
                 cache.k_cache(index),
                 cache.v_cache(index),
+                head_major_kv,
             )
         return x
 
@@ -136,6 +148,7 @@ class QwenImage21TransformerInfer(BaseTransformerInfer):
         """Denoise only target tokens, attending to the prefilled condition K/V."""
         if not cache.is_ready():
             raise RuntimeError("Condition KV must be prefilled before denoising")
-        # Shared across every block; kept outside the compiled block graph.
+        # Keep the SDPA backend query outside the compiled block graph.
+        head_major_kv = self._use_head_major_kv(state.hidden_states)
         modulation = self._modulation(state)
-        return self._infer_blocks(weights.blocks, state.hidden_states, modulation, state, cache)
+        return self._infer_blocks(weights.blocks, state.hidden_states, modulation, state, cache, head_major_kv)

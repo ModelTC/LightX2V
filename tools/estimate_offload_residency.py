@@ -254,6 +254,7 @@ def build_qwen_image_21_case(config, prompt, image_path=None):
         rotary_positions=layout.rotary_positions[: layout.target_len] if layout.rotary_positions is not None else None,
     )
     modulation = infer._modulation(pre)
+    head_major_kv = infer._use_head_major_kv(source)
     # Prefill is performed once per request, so it is not part of per-step c.
     cached_k = torch.randn(layout.prefix_len, heads, head_dim, device=AI_DEVICE, dtype=GET_DTYPE()) * 0.05
     cached_v = torch.randn_like(cached_k) * 0.05
@@ -270,7 +271,7 @@ def build_qwen_image_21_case(config, prompt, image_path=None):
         prefix_tokens=layout.prefix_len,
         target_tokens=layout.target_len,
         reference_image_sizes=reference_sizes,
-        compute=lambda: (infer.run_block(0, manager.cuda_buffers[0], hidden, modulation, pre.rotary, pre.rotary_positions, cached_k, cached_v),),
+        compute=lambda: (infer.run_block(0, manager.cuda_buffers[0], hidden, modulation, pre.rotary, pre.rotary_positions, cached_k, cached_v, head_major_kv),),
         reset=lambda: hidden.copy_(source),
     )
 

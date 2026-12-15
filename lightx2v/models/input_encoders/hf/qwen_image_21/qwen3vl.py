@@ -17,13 +17,15 @@ from safetensors import safe_open
 from transformers import Qwen3VLProcessor
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
+from lightx2v.common.ops.conv.conv3d import Conv3dWeight
 from lightx2v.common.ops.embedding.embedding_weight import EmbeddingWeight
 from lightx2v.common.ops.mm.mm_weight import MMWeightTP, unwrap_tp_weight
 from lightx2v.common.ops.norm.layer_norm_weight import LNWeightTemplate
 from lightx2v.models.networks.qwen_image_21.input_utils import condition_token_metadata, prepare_condition_inputs
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER, CONV3D_WEIGHT_REGISTER, EMBEDDING_WEIGHT_REGISTER, LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, RMS_WEIGHT_REGISTER
+from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER, EMBEDDING_WEIGHT_REGISTER, LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, RMS_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.utils import amd_rocm
 
 
 class Qwen3VLVocabParallelEmbedding(EmbeddingWeight):
@@ -156,17 +158,26 @@ class Qwen3VLPatchMerger(WeightModule):
         return self.linear_fc2.apply(F.gelu(self.linear_fc1.apply(x)))
 
 
+class Qwen3VLPatchEmbed(Conv3dWeight):
+    def __init__(self, prefix, config):
+        stride = (config["temporal_patch_size"], config["patch_size"], config["patch_size"])
+        super().__init__(f"{prefix}.patch_embed.proj.weight", f"{prefix}.patch_embed.proj.bias", stride=stride)
+
+    def apply(self, input_tensor):
+        if amd_rocm.is_windows_gfx1151(input_tensor.device) and input_tensor.dtype == torch.bfloat16:
+            weight = self._get_actual_weight()
+            bias = self._get_actual_bias()
+            if input_tensor.shape[1:] == weight.shape[1:] and bias is not None:
+                return amd_rocm.project_patches(input_tensor, weight, bias)
+        return super().apply(input_tensor)
+
+
 class Qwen3VLVision(WeightModule):
     def __init__(self, config):
         super().__init__()
         self.config = config
         prefix = "model.visual"
-        self.add_module(
-            "patch",
-            CONV3D_WEIGHT_REGISTER["Default"](
-                f"{prefix}.patch_embed.proj.weight", f"{prefix}.patch_embed.proj.bias", stride=(config["temporal_patch_size"], config["patch_size"], config["patch_size"])
-            ),
-        )
+        self.add_module("patch", Qwen3VLPatchEmbed(prefix, config))
         self.add_module("position", EMBEDDING_WEIGHT_REGISTER["Default"](f"{prefix}.pos_embed.weight"))
         self.add_module("blocks", WeightModuleList(Qwen3VLVisionLayer(i, config) for i in range(config["depth"])))
         self.add_module("merger", Qwen3VLPatchMerger(f"{prefix}.merger", config))
