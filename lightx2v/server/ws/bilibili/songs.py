@@ -24,7 +24,7 @@ from .musicdl_worker import DOWNLOAD_MARKER, MUSIC_SOURCES
 
 
 _MUSICDL_WORKER = Path(__file__).with_name("musicdl_worker.py").resolve()
-_MUSICDL_TIMEOUT = 120
+_MUSICDL_TIMEOUT = 20  # Per source, including search and download.
 _MUSICDL_LOG_INTERVAL = 10
 _AUDIO_FORMATS = {
     "wav": ".wav", "mp3": ".mp3", "flac": ".flac", "mov": ".m4a",
@@ -51,7 +51,7 @@ class SongService:
         self.tasks = tasks
         self.root = Path(config.song_dir).expanduser() if config.song_dir else None
         self.enabled = self.root is not None
-        self.needs_reference = self.enabled and tasks.enabled
+        self.needs_reference = self.enabled and tasks.m2m_enabled
 
     async def prewarm(self) -> Path | None:
         """Generate the selected host voice without enqueuing any live PCM."""
@@ -92,7 +92,7 @@ class SongService:
         if artist is None:
             artist = ""
         if not isinstance(title, str) or not title.strip() or not isinstance(artist, str):
-            raise SongUnavailable("请告诉我想听的歌名，也可以带上歌手。")
+            raise SongUnavailable("请告诉我想听的歌名。")
         title, artist = title.strip(), artist.strip()
         if not self.enabled:
             raise SongUnavailable("目前还不能点歌。")
@@ -106,21 +106,28 @@ class SongService:
             return cached
         # An original's alias identifies the same cover even after the source audio is removed.
         aliases = await asyncio.to_thread(_alias_targets, originals, title, artist)
-        if aliases:
-            if len(aliases) > 1:
-                raise SongUnavailable("这首歌有多个版本，想听哪位歌手的？")
-            artist, title = aliases.pop()
-            cached = await _find_cover(covers, title, artist)
+        for singer, name in sorted(aliases):
+            cached = await _find_cover(covers, name, singer)
             if cached is not None:
                 return cached
         logger.debug("[Bili][点歌] cover 缓存未命中 | song={}", song)
-        original = await asyncio.to_thread(_lookup_local, originals, title, artist)
+        original = None
+        duration = None
+        for path, singer in await asyncio.to_thread(_local_candidates, originals, title, artist, aliases):
+            try:
+                duration = await probe_audio(path)
+            except SongUnavailable:
+                continue
+            original = path, singer
+            break
         if original:
             logger.debug("[Bili][点歌] 本地原曲命中 | file={}", log_preview(original[0].name, self.config))
         else:
             logger.debug("[Bili][点歌] 本地原曲未命中 | song={}", song)
         uploader_only = False
         if original is None and self.needs_reference:
+            if len(aliases) == 1:
+                artist, title = next(iter(aliases))
             original = await fetch_original(title, artist, self.root / "downloads")
             if original is not None:
                 # BilibiliMusicClient identifies the uploader, who can differ from the original artist.
@@ -140,7 +147,8 @@ class SongService:
             cached = await _find_cover(covers, title, singer)
             if cached is not None:
                 return cached[0], cached[1] if not uploader_only else artist
-            duration = await probe_audio(path)
+            if duration is None:
+                duration = await probe_audio(path)
             reference = await self.prewarm()
             with tempfile.TemporaryDirectory(prefix=".convert-", dir=covers) as work:
                 tmp = Path(work) / "audio"
@@ -321,21 +329,17 @@ def _alias_targets(directory, title, artist):
     return {key for key in targets if not artist or key[0] == artist}
 
 
-def _lookup_local(directory, title, artist):
-    """Find an original by its resolved title and optional singer."""
-    if not directory.is_dir():
-        return None
+def _local_candidates(directory, title, artist, aliases):
+    """Prefer the first playable local file in stable filename order."""
     title, artist = normalize_name(title), normalize_name(artist)
-    matches = {}
-    for path in sorted(directory.iterdir()):
+    matches = []
+    for path in sorted(directory.glob("*")):
         if path.suffix.lower() not in _AUDIO_SUFFIXES or path.name.startswith(".") or not path.is_file():
             continue
         singer, name = key = _song_key(path.stem)
-        if name == title and (not artist or artist == singer):
-            matches.setdefault(key, (path, path.stem.partition(" - ")[0].strip() if singer else ""))
-    if len(matches) > 1:
-        raise SongUnavailable("这首歌有多个版本，想听哪位歌手的？")
-    return next(iter(matches.values()), None)
+        if (name == title or key in aliases) and (not artist or artist == singer):
+            matches.append((path, path.stem.partition(" - ")[0].strip() if singer else ""))
+    return matches
 
 
 def _cache_name(value):
@@ -385,7 +389,6 @@ def _song_identity(record):
 async def _find_cover(directory, title, artist):
     title_key, artist_key = normalize_name(title), normalize_name(artist)
     targets = _alias_targets(directory, title, artist)
-    matches = {}
     for path in sorted(directory.glob("*")):
         if path.name.startswith(".") or path.suffix.lower() not in _AUDIO_SUFFIXES or not path.is_file():
             continue
@@ -413,13 +416,9 @@ async def _find_cover(directory, title, artist):
                 await probe_audio(path)
         except SongUnavailable:
             continue
-        matches[singer] = path, display_artist
-    if len(matches) > 1:
-        raise SongUnavailable("这首歌有多个版本，想听哪位歌手的？")
-    match = next(iter(matches.values()), None)
-    if match:
-        logger.debug("[Bili][点歌] cover 缓存命中 | voice={!r} | file={!r}", directory.name, match[0].name)
-    return match
+        logger.debug("[Bili][点歌] cover 缓存命中 | voice={!r} | file={!r}", directory.name, path.name)
+        return path, display_artist
+    return None
 
 
 def _key(*values):
@@ -451,7 +450,7 @@ def _download_key(*parts):
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
-async def _run_musicdl(directory, title, artist):
+async def _run_musicdl_source(directory, title, artist, source):
     keep = {"PATH", "LANG", "LANGUAGE", "TZ", "LD_LIBRARY_PATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
             "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"}
     env = {k: v for k, v in os.environ.items() if k.upper() in keep or k.startswith("LC_")}
@@ -463,42 +462,69 @@ async def _run_musicdl(directory, title, artist):
         )
     except (OSError, ValueError):
         raise SongUnavailable("musicdl 的运行环境还没准备好。") from None
+    request = json.dumps({"title": title, "artist": artist, "source": source}).encode()
     try:
-        await asyncio.wait_for(proc.communicate(json.dumps({"title": title, "artist": artist}).encode()), _MUSICDL_TIMEOUT)
+        await asyncio.wait_for(proc.communicate(request), _MUSICDL_TIMEOUT)
     except (asyncio.TimeoutError, asyncio.CancelledError) as error:
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         await proc.wait()
         if isinstance(error, asyncio.CancelledError):
             raise
-        raise SongUnavailable("曲库搜索或下载超时了，稍后再试吧。") from None
+        return {"status": "error", "reason": "timeout"}
 
     record = directory / "result.json"
     if proc.returncode or record.is_symlink() or not record.is_file() or record.stat().st_size > 64 * 1024:
-        raise SongUnavailable("曲库下载程序暂时无法返回结果。")
+        return {"status": "error", "reason": "worker"}
     try:
         result = json.loads(record.read_text(encoding="utf-8"))
-        status = result["status"]
-        if status == "ok" and isinstance(result["id"], str) and result["id"]:
+        if result["status"] == "ok":
             singer = result["artist"]
             if not isinstance(singer, str) or (artist and normalize_name(singer) != normalize_name(artist)):
                 raise ValueError("Unexpected artist")
-            if result["source"] not in MUSIC_SOURCES:
-                raise ValueError("Unexpected musicdl source")
-            return result["source"], result["id"], singer.strip()
-        if status == "missing":
-            return None
-        if status == "ambiguous":
-            raise SongUnavailable("这首歌有多个版本，想听哪位歌手的？")
-        errors = {
-            "search": "曲库搜索暂时没有成功，稍后再试吧。",
-            "download": "找到了这首歌，但这次没能下载下来。",
-            "invalid_query": "请用歌名和歌手重新点歌。",
-            "dependency": "musicdl 的运行环境还没准备好。",
-        }
-        raise SongUnavailable(errors.get(result.get("reason"), "曲库暂时无法获取这首歌。"))
+            if result["source"] != source or not isinstance(result["id"], str) or not result["id"]:
+                raise ValueError("Unexpected musicdl track")
+        return result
     except (ValueError, OSError, KeyError, TypeError):
-        raise SongUnavailable("曲库下载程序返回的数据无效。") from None
+        return {"status": "error", "reason": "invalid_result"}
+
+
+async def _run_musicdl(directory, title, artist, source=None):
+    if source is not None and source not in MUSIC_SOURCES:
+        raise SongUnavailable("不支持的曲源。")
+    failure = None
+    for current in (source,) if source else MUSIC_SOURCES:
+        started = time.monotonic()
+        logger.info("[Bili][点歌] musicdl 尝试曲源 | source={} | timeout={}s", current, _MUSICDL_TIMEOUT)
+        # A timed-out worker may leave partial audio and a download marker behind.
+        with tempfile.TemporaryDirectory(dir=directory) as temp:
+            work = Path(temp)
+            result = await _run_musicdl_source(work, title, artist, current)
+            if result["status"] == "ok":
+                audio = work / "audio"
+                if not audio.is_symlink() and audio.is_file() and 0 < audio.stat().st_size <= 512 * 1024 * 1024:
+                    audio.replace(directory / "audio")
+                    return current, result["id"], result["artist"].strip()
+                result = {"status": "error", "reason": "invalid_result"}
+        reason = result.get("reason", result["status"])
+        logger.info("[Bili][点歌] musicdl 曲源未命中 | source={} | reason={} | elapsed={:.1f}s", current, reason, time.monotonic() - started)
+        if reason in ("dependency", "invalid_query"):
+            failure = reason
+            break
+        if reason != "missing" and failure != "download":
+            failure = reason
+    if failure is None:
+        return None
+    errors = {
+        "timeout": "曲库搜索或下载超时了，稍后再试吧。",
+        "worker": "曲库下载程序暂时无法返回结果。",
+        "invalid_result": "曲库下载程序返回的数据无效。",
+        "search": "曲库搜索暂时没有成功，稍后再试吧。",
+        "download": "找到了这首歌，但这次没能下载下来。",
+        "invalid_query": "请检查歌名后再试试。",
+        "dependency": "musicdl 的运行环境还没准备好。",
+    }
+    raise SongUnavailable(errors.get(failure, "曲库暂时无法获取这首歌。"))
 
 
 def _indexed_original(downloads, query, title_key, artist_key):
@@ -541,7 +567,7 @@ async def fetch_original(title: str, artist: str, downloads: Path) -> tuple[Path
 
             def log_progress():
                 nonlocal reminder
-                stage = "下载" if (directory / DOWNLOAD_MARKER).exists() else "搜索"
+                stage = "下载" if any(directory.glob(f"*/{DOWNLOAD_MARKER}")) else "搜索"
                 logger.info("[Bili][点歌] musicdl {}中 | title={!r} | elapsed={:.1f}s", stage, title, loop.time() - started)
                 reminder = loop.call_later(_MUSICDL_LOG_INTERVAL, log_progress)
 
@@ -562,9 +588,6 @@ async def fetch_original(title: str, artist: str, downloads: Path) -> tuple[Path
                 return None
             source, track_id, singer = result
             audio = directory / "audio"
-            if audio.is_symlink() or not audio.is_file() or audio.stat().st_size > 512 * 1024 * 1024:
-                logger.warning("[Bili][点歌] musicdl 返回的音频文件无效 | title={!r} | elapsed={:.1f}s", title, loop.time() - started)
-                raise SongUnavailable("曲库返回的歌曲文件无效。")
             logger.info("[Bili][点歌] musicdl 原曲下载完成 | title={!r} | source={} | bytes={} | elapsed={:.1f}s", title, source, audio.stat().st_size, loop.time() - started)
             mp3 = directory / "original.mp3"
             await cache_mp3(audio, mp3)

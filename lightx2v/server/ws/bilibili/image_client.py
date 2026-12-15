@@ -6,7 +6,9 @@ import io
 import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
+from functools import cached_property
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -22,6 +24,14 @@ SONG_TIMEOUT = 600
 MAX_SONG_BYTES = 512 * 1024 * 1024
 
 
+@dataclass
+class _TaskAPI:
+    base_url: str
+    api_key: str = field(repr=False)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    next_request_at: float = 0.0
+
+
 class ImageTaskClient:
     REQUEST_INTERVAL = 0.1
     MAX_RATE_LIMIT_RETRIES = 3
@@ -30,25 +40,51 @@ class ImageTaskClient:
         self.session = session
         self.config = config
         self.output_dir = Path(output_dir)
-        self._request_lock = asyncio.Lock()
-        self._next_request_at = 0.0
+
+    @cached_property
+    def _image_api(self) -> _TaskAPI:
+        return _TaskAPI(self.config.image_base_url, self.config.image_api_key)
+
+    @cached_property
+    def _m2m_api(self) -> _TaskAPI:
+        image = self._image_api
+        base_url = self.config.m2m_base_url or image.base_url
+        api_key = self.config.m2m_api_key or image.api_key
+        # Only requests using the same service and credentials share a rate limit.
+        if base_url == image.base_url and api_key == image.api_key:
+            return image
+        return _TaskAPI(base_url, api_key)
 
     @property
     def enabled(self) -> bool:
-        return bool(self.config.image_base_url and self.config.image_api_key)
+        return bool(self._image_api.base_url and self._image_api.api_key)
 
-    async def _json(self, method, path, **kwargs):
-        async with self._request(method, self.config.image_base_url + path, **kwargs) as response:
+    @property
+    def m2m_enabled(self) -> bool:
+        return bool(self._m2m_api.base_url and self._m2m_api.api_key)
+
+    async def _json(self, method, path, *, api, **kwargs):
+        async with self._request(method, api.base_url + path, api=api, **kwargs) as response:
             return await response.json()
 
     @asynccontextmanager
-    async def _request(self, method, url, *, headers=None, timeout=30, data_factory=None, **kwargs):
+    async def _request(self, method, url, *, api: _TaskAPI, task="", log_request=True, headers=None, timeout=30, data_factory=None, **kwargs):
         headers = dict(headers or {})
-        if urlsplit(url)[:2] == urlsplit(self.config.image_base_url)[:2]:
-            headers["Authorization"] = "Bearer " + self.config.image_api_key
+        parts = urlsplit(url)
+        # Download paths and query strings can contain signed credentials.
+        origin = f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}"
+        safe_url = log_preview(origin + (parts.path if task else ""), self.config)
+        if parts[:2] == urlsplit(api.base_url)[:2]:
+            headers["Authorization"] = "Bearer " + api.api_key
+        if method == "POST":
+            logger.info("[Bili] LightX2V 提交任务 | task={} | method={} | url={}", task, method, safe_url)
+        elif not task:
+            logger.debug("[Bili] LightX2V 下载结果 | method={} | origin={}", method, safe_url)
+        elif log_request:
+            logger.debug("[Bili] LightX2V 请求 | task={} | method={} | url={}", task, method, safe_url)
         for attempt in range(self.MAX_RATE_LIMIT_RETRIES + 1):
-            async with self._request_lock:
-                wait = self._next_request_at - time.monotonic()
+            async with api.lock:
+                wait = api.next_request_at - time.monotonic()
                 if wait > 0:
                     await asyncio.sleep(wait)
                 delay = self.REQUEST_INTERVAL
@@ -57,16 +93,15 @@ class ImageTaskClient:
                         async with self.session.request(method, url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout), data=data, **kwargs) as response:
                             if response.status == 429 and attempt < self.MAX_RATE_LIMIT_RETRIES:
                                 delay = self._retry_delay(response.headers.get("Retry-After"), attempt)
-                                logger.warning("[Bili] 服务请求限流 | retry={}/{} | wait={:.2f}s", attempt + 1, self.MAX_RATE_LIMIT_RETRIES, delay)
+                                logger.warning("[Bili] 服务请求限流 | retry={}/{} | wait={:.2f}s | url={}", attempt + 1, self.MAX_RATE_LIMIT_RETRIES, delay, safe_url)
                                 continue
                             if response.status != 200:
-                                logger.warning("[Bili] LightX2V 请求失败 | method={} | status={}", method, response.status)
+                                logger.warning("[Bili] LightX2V 请求失败 | method={} | status={} | url={}", method, response.status, safe_url)
                                 raise RuntimeError("LightX2V task service failed (HTTP %s)" % response.status)
                             yield response
                             return
                 finally:
-                    # Images and songs share an account-wide deadline, including failed requests.
-                    self._next_request_at = time.monotonic() + delay
+                    api.next_request_at = time.monotonic() + delay
 
     @classmethod
     def _retry_delay(cls, retry_after: str | None, attempt: int) -> float:
@@ -79,17 +114,21 @@ class ImageTaskClient:
                 delay = 0.5 * 2**attempt
         return max(cls.REQUEST_INTERVAL, delay)
 
-    async def task_result_url(self, output_name: str | None = None, *, song_file: str = "", **submit_kwargs) -> str:
+    async def task_result_url(self, output_name: str | None = None, *, api: _TaskAPI | None = None, song_file: str = "", **submit_kwargs) -> str:
         """Submit once, poll completion, and resolve a named output to its download URL."""
+        api = api or self._image_api
         if song_file:
             logger.debug("[Bili][点歌] 提交 LightX2V m2m 换声任务 | model={} | file={}", SONG_MODEL, song_file)
-        submitted = await self._json("POST", "/api/v1/task/submit", **submit_kwargs)
+        task = "m2m" if song_file else "i2i"
+        submitted = await self._json("POST", "/api/v1/task/submit", api=api, task=task, **submit_kwargs)
         task_id = submitted["task_id"]
         if song_file:
             logger.debug("[Bili][点歌] LightX2V m2m 已受理 | task_id={} | file={}", log_preview(task_id, self.config), song_file)
         started = last_status_log = time.monotonic()
+        first_poll = True
         while True:
-            result = await self._json("GET", "/api/v1/task/query", params={"task_id": task_id})
+            result = await self._json("GET", "/api/v1/task/query", api=api, task=task, log_request=first_poll, params={"task_id": task_id})
+            first_poll = False
             status = str(result.get("status", "")).upper()
             pending = status in {"CREATED", "PENDING", "RUNNING"}
             now = time.monotonic()
@@ -109,11 +148,11 @@ class ImageTaskClient:
             if not pending:
                 raise RuntimeError("LightX2V task ended with status %s" % status)
             await asyncio.sleep(self.config.image_poll_interval)
-        result = await self._json("GET", "/api/v1/task/result_url", params={"task_id": task_id, "name": name})
+        result = await self._json("GET", "/api/v1/task/result_url", api=api, task=task, params={"task_id": task_id, "name": name})
         link = result["url"]
         if not isinstance(link, str) or not link.strip():
             raise ValueError("LightX2V task returned an empty result URL")
-        url = urljoin(self.config.image_base_url + "/", link)
+        url = urljoin(api.base_url + "/", link)
         parts = urlsplit(url)
         if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None or parts.password is not None:
             raise ValueError("LightX2V task returned an invalid result URL")
@@ -141,7 +180,7 @@ class ImageTaskClient:
             "input_image": {"type": "base64", "data": base64.b64encode(image).decode("ascii")},
         }
         url = await self.task_result_url(json=payload)
-        async with self._request("GET", url, timeout=60) as response:
+        async with self._request("GET", url, api=self._image_api, timeout=60) as response:
             content = await response.read()
         path = self.output_dir / ("avatar_" + uuid.uuid4().hex + ".png")
         await asyncio.to_thread(self._save_image, content, path)
@@ -157,6 +196,8 @@ class ImageTaskClient:
 
     async def convert_song(self, source: Path, reference: Path, destination: Path) -> None:
         """Convert a song to the reference voice and stream the result to a temporary file."""
+        if not self.m2m_enabled:
+            raise ValueError("Set M2M_API_BASE_URL and M2M_API_KEY or the X2V defaults to enable voice conversion")
         await asyncio.wait_for(self._convert_song(source, reference, destination), timeout=SONG_TIMEOUT)
 
     async def _convert_song(self, source, reference, destination):
@@ -189,10 +230,10 @@ class ImageTaskClient:
 
         song_file = log_preview(source.name, self.config)
         url = await self.task_result_url(
-            output_name="output_audio", song_file=song_file, data_factory=upload, timeout=SONG_TIMEOUT,
+            api=self._m2m_api, output_name="output_audio", song_file=song_file, data_factory=upload, timeout=SONG_TIMEOUT,
             headers={"Content-Type": "application/json", "Content-Length": str(length)},
         )
-        async with self._request("GET", url, timeout=SONG_TIMEOUT) as response:
+        async with self._request("GET", url, api=self._m2m_api, timeout=SONG_TIMEOUT) as response:
             with destination.open("wb") as output:
                 async for block in response.content.iter_chunked(128 * 1024):
                     if output.tell() + len(block) > MAX_SONG_BYTES:

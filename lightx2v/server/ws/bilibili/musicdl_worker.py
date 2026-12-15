@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 MAX_FILE_BYTES = 512 * 1024 * 1024
 RANGE_BYTES = 512 * 1024
 DOWNLOAD_MARKER = ".downloading"
-MUSIC_SOURCES = ("MiguMusicClient", "KuwoMusicClient", "KugouMusicClient", "QQMusicClient", "BilibiliMusicClient")
+MUSIC_SOURCES = ("BodianMusicClient", "KuwoMusicClient", "MiguMusicClient")
 
 
 def _limit_file_size(limit):
@@ -128,7 +128,7 @@ def fetch(request, client_type, root):
             result = _fetch_sources(title, artist, search_only, client_type, root, group)
         except Exception:
             result = _error("search")
-        if result["status"] in ("ok", "ambiguous"):
+        if result["status"] == "ok":
             return result
         if result["status"] == "error" and failure.get("reason") != "download":
             failure = result
@@ -140,7 +140,7 @@ def _fetch_sources(title, artist, search_only, client_type, root, sources):
         music_sources=list(sources),
         clients_threadings={source: 1 for source in sources},
         init_music_clients_cfg={
-            source: {"work_dir": str(root / source), "max_retries": 1, "search_size_per_source": 10}
+            source: {"work_dir": str(root / source), "max_retries": 1, "search_size_per_source": 1}
             for source in sources
         },
     )
@@ -167,8 +167,6 @@ def _fetch_sources(title, artist, search_only, client_type, root, sources):
     ]
     if not matches:
         return _error("search") if failures else {"status": "missing"}
-    if len({_key(song.singers or "") for _, song in matches}) > 1:
-        return {"status": "ambiguous"}
 
     # The live server reads this marker without exposing provider logs or signed URLs.
     (root / DOWNLOAD_MARKER).touch()
