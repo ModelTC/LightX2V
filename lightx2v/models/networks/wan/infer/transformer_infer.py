@@ -8,7 +8,7 @@ from lightx2v.common.ops.attn.sol_attn import _morton3d_indices
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.wan.conditioning import has_image_context
 from lightx2v.utils.envs import *
-from lightx2v.utils.registry_factory import *
+from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 from .mxfp8_fuse import WanMxfp8FuseMixin, scaled_mxfp8_modulate_quant
@@ -27,6 +27,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         self.task = config["task"]
         self.seq_parallel = config.get("seq_parallel", False)
         self.has_image_context = has_image_context(config)
+
         self.blocks_num = config["num_layers"]
         self.phases_num = 3
         self.has_post_adapter = False
@@ -68,6 +69,8 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             self.seq_p_a2a_backend = "torch"
             self.seq_p_quant_scheme = None
 
+        self._cu_seqlens_key = None
+
         sol_attn_setting = self.config.get("sol_attn_setting", {})
         morton_requested = self.config.get("self_attn_1_type") == "sol_attn" and str(sol_attn_setting.get("reorder", "none")).lower() == "morton3d"
         self._sol_global_morton_enabled = morton_requested and not self.seq_parallel
@@ -87,17 +90,35 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
     def reset_post_adapter_states(self):
         pass
 
-    def reset_infer_states(self, x, context):
-        query_len = x.shape[0]
-        context_len = context.shape[0]
+    def _text_context_len(self):
+        return self.config["text_len"]
 
-        self.self_attn_cu_seqlens_qkv = torch.tensor([0, query_len], dtype=torch.int32)
-        self.cross_attn_cu_seqlens_q = torch.tensor([0, query_len], dtype=torch.int32)
+    def _init_cu_seqlens(self, query_len, context_len, text_len, device):
+        # Backends on the same device can share equal-length offsets.
+        offsets = {}
+
+        def cu_seqlens(attn_type, length):
+            backend = ATTN_WEIGHT_REGISTER.get(self.config.get(attn_type))
+            target = device if getattr(backend, "cu_seqlens_on_device", False) else torch.device("cpu")
+            if (length, target) not in offsets:
+                offsets[length, target] = torch.tensor([0, length], dtype=torch.int32, device=target)
+            return offsets[length, target]
+
+        if not self.seq_parallel:
+            self.self_attn_cu_seqlens_qkv = cu_seqlens("self_attn_1_type", query_len)
+        self.cross_attn_cu_seqlens_q = cu_seqlens("cross_attn_1_type", query_len)
+        self.cross_attn_cu_seqlens_kv = cu_seqlens("cross_attn_1_type", text_len)
         if self.has_image_context:
-            self.image_context_len = context_len - self.config["text_len"]
-            self.cross_attn_cu_seqlens_kv_img = torch.tensor([0, self.image_context_len], dtype=torch.int32)
-            context_len -= self.image_context_len
-        self.cross_attn_cu_seqlens_kv = torch.tensor([0, context_len], dtype=torch.int32)
+            self.image_context_len = context_len - text_len
+            self.cross_attn_cu_seqlens_q_img = cu_seqlens("cross_attn_2_type", query_len)
+            self.cross_attn_cu_seqlens_kv_img = cu_seqlens("cross_attn_2_type", self.image_context_len)
+
+    def reset_infer_states(self, x, context):
+        text_len = self._text_context_len() if self.has_image_context else context.shape[0]
+        key = (x.shape[0], context.shape[0], text_len, x.device)
+        if self._cu_seqlens_key != key:
+            self._init_cu_seqlens(*key)
+            self._cu_seqlens_key = key
 
         if self.has_post_adapter:
             self.reset_post_adapter_states()
@@ -398,7 +419,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
                 q=q,
                 k=k_img,
                 v=v_img,
-                cu_seqlens_q=self.cross_attn_cu_seqlens_q,
+                cu_seqlens_q=self.cross_attn_cu_seqlens_q_img,
                 cu_seqlens_kv=self.cross_attn_cu_seqlens_kv_img,
                 max_seqlen_q=q.size(0),
                 max_seqlen_kv=k_img.size(0),
