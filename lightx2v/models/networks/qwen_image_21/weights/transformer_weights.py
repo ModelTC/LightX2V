@@ -77,7 +77,6 @@ class QwenImage21BlockWeights(WeightModule):
     def load_state_dict(self, destination, block_index, adapter_block_index=None):
         # Offload buffers can visit blocks with different LoRA targets/ranks.
         # Allocate matching factor buffers and clear branches absent in this block.
-        active = []
         for module in self._modules.values():
             weight = unwrap_tp_weight(module)
             if not isinstance(weight, MMWeightTemplate):
@@ -95,10 +94,7 @@ class QwenImage21BlockWeights(WeightModule):
                     setattr(weight, attr, torch.empty_like(source, device=device))
             weight.has_lora_branch = True
             weight.lora_strength = self.lora_strength
-            active.append(weight)
         super().load_state_dict(destination, block_index, adapter_block_index)
-        for weight in active:
-            weight.lora_scale = weight.lora_alpha / weight.lora_down.shape[0]
 
 
 class QwenImage21TransformerWeights(WeightModule):
