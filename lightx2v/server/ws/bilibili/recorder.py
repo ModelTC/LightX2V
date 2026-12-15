@@ -25,6 +25,7 @@ class BiliLiveVARecorder(VARecorder):
         self.padding_height = 0
         self.padding_tensor = None
         self.overlay_alpha = None
+        self._has_visible_text = False
         self.overlay_x = 0
         self.overlay_y = 0
         self.padding_lock = threading.Lock()
@@ -103,16 +104,18 @@ class BiliLiveVARecorder(VARecorder):
             height = min(height, max(1, 2 * y + len(lines) * line_height - (spacing if lines else 0)))
         bg_color = tuple(config.get("bg_color", [0, 0, 0] if overlay else [255, 255, 255]))
         color = tuple(config.get("text_color", [255, 255, 255] if overlay else [0, 0, 0]))
+        outline = config.get("stroke_color")
         if overlay:
             bg_color += (round(255 * float(config.get("bg_opacity", 0.55))),)
             color += (255,)
         image = Image.new("RGBA" if overlay else "RGB", (self.padding_width, height), bg_color)
         draw = ImageDraw.Draw(image)
         for line in lines:
-            draw.text((x, y), line, font=font, fill=color, anchor="lt")
+            draw.text((x, y), line, font=font, fill=color, anchor="lt", stroke_width=1 if outline else 0, stroke_fill=tuple(outline) if outline else None)
             y += line_height
         tensor = torch.from_numpy(np.asarray(image).copy()).unsqueeze(0).float().div_(255)
         with self.padding_lock:
+            self._has_visible_text = any(line.strip() for line in lines)
             self.padding_tensor = tensor[..., :3]
             self.overlay_alpha = tensor[..., 3:] if overlay else None
 
@@ -137,6 +140,8 @@ class BiliLiveVARecorder(VARecorder):
 
     def padding_video_frames(self, frames: torch.Tensor) -> torch.Tensor:
         with self.padding_lock:
+            if self.text_mode == "overlay" and not self._has_visible_text:
+                return frames
             padding = self.padding_tensor
             alpha = self.overlay_alpha
         if padding is None:

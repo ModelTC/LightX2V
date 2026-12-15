@@ -36,10 +36,13 @@ def main() -> None:
     # 服务端 task=refa2av 时，模型根据 motion prompt 中的动作和台词生成音视频，
     # 不需要 TTS。声音参考通过 Start.audio_data 上传，仅用于初始化声音条件。
     # task=refa2v 时仍使用流式 TTS 作为驱动音频。
+    if (args.resolution, args.aspect_ratio) == ("720p", "9:16"):
+        # 736×1280 竖屏上，文字区域贴底、水平居中。
+        overlay_position = {"x": 200, "y": 1180, "height": 100}
+    else:
+        # 其他画幅沿用左上角定位，高度随文字行数变化。
+        overlay_position = {"x": 0, "y": 0}
     config = {
-        # 主播对话模型在这里改；当前示例通过 SenseNova 调用 DeepSeek。
-        # 优先于服务端 SENSENOVA_MODEL；删除此项则使用服务端设置。
-        # "llm_model": "sensenova-6.8-flash-lite",
         "silence_duration": 30,
         "chat_history_max_length": 256,
         "event_batch_seconds": 0,
@@ -52,49 +55,24 @@ def main() -> None:
             "[Shot 1] <Subject 1> looks quietly toward the camera. Her lips rest lightly together at their natural width, "
             "with the corners relaxed. Her jaw stays still and this resting mouth shape holds throughout the shot. She blinks occasionally."
         ),
-        # 旧版补边示例（已注释）：扩大画布，在画面左侧添加说明区域。
-        # 切回补边时，用这段配置替换下面的 overlay 配置。
-        # "padding_config": {
-        #     "mode": "padding",
-        #     "target_ratio": -1.7333,
-        #     "start_texts": [
-        #         "我是一个AI虚拟主播",
-        #         "--------------------------------",
-        #         "【聊天问答】发送弹幕与我互动",
-        #         "【更换装扮】如：主播戴个帽子",
-        #         "【更换背景】如：换个森林背景",
-        #         "【点播歌曲】即将支持",
-        #         "--------------------------------",
-        #         "视频生成项目：",
-        #         "github.com/ModelTC/LightX2V",
-        #         "视频生成网站：",
-        #         "x2v.light-ai.top",
-        #     ],
-        #     "font_size": 20,
-        #     "spacing_line": 10,
-        # },
-        # 内嵌文字示例（当前启用）：推流前叠加半透明说明框，输出分辨率不变。
-        # 内嵌文字也复用 padding_config，通过 mode="overlay" 区分；不使用 target_ratio。
+        # overlay 模式将文字直接叠加在推流画面上。
         "padding_config": {
             "mode": "overlay",
-            # 说明框左上角坐标，单位为原视频画面的像素。
-            "x": 0,
-            "y": 0,
-            # 宽度不足时自动换行；省略 height 时按行数自动计算高度。
-            "width": 272,
-            # "height": 380,  # 可选：固定说明框高度，超出高度的文字行会截断。
-            # 仅控制背景不透明度：0 为透明，1 为不透明；文字保持不透明。
-            "bg_opacity": 0.55,
-            "bg_color": [0, 0, 0],
-            "text_color": [255, 255, 255],
+            **overlay_position,
+            "width": 535,  # 左右各留 5 像素，一行可放 15 个 36 像素的汉字。
+            # 半透明白底，黑字保持不透明。
+            "bg_opacity": 0,
+            "bg_color": [255, 255, 255],
+            "text_color": [30, 30, 30],
+            "stroke_color": [200, 200, 200],  # 1 像素白色描边，删除此项可关闭。
             # 每个列表项单独起一行，也可在字符串内用 \n 分行。
             "start_texts": [
-                "发弹幕互动、换装、点歌"
+                # "发弹幕互动、换装、点歌",
             ],
-            "font_size": 22,
-            "spacing_line": 10,
-            "start_x": 5,  # 说明框内部的左右边距。
-            "start_y": 5,  # 说明框内部的上下边距。
+            "font_size": 28,
+            "spacing_line": 8,
+            "start_x": 0,  # 文字区域的左右边距。
+            "start_y": 0,  # 文字区域的上下边距。
             # 使用容器内的中文字体；Dockerfile_ws_deploy 已包含该字体的安装配置。
             # "font_path": "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         },
