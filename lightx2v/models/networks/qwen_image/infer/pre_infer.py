@@ -14,6 +14,7 @@ class QwenImagePreInfer:
         self.cpu_offload = config.get("cpu_offload", False)
         self.zero_cond_t = config.get("zero_cond_t", False)
         self.use_additional_t_cond = config.get("use_additional_t_cond", False)
+        self._is_rgb = None
         self.img_rope = None
         self.txt_rope = None
         self.scheduler = None
@@ -79,7 +80,12 @@ class QwenImagePreInfer:
         embed0 = weights.time_text_embed_timestep_embedder_linear_2.apply(embed0)
 
         if self.use_additional_t_cond:
-            is_rgb = torch.tensor([0] * 1).to(device=AI_DEVICE, dtype=torch.long)
+            if hidden_states.device.type == "gcu":
+                if self._is_rgb is None or self._is_rgb.device != hidden_states.device:
+                    self._is_rgb = torch.zeros(1, device=hidden_states.device, dtype=torch.int32)
+                is_rgb = self._is_rgb
+            else:
+                is_rgb = torch.tensor([0] * 1).to(device=AI_DEVICE, dtype=torch.long)
             addition_t_emb = weights.time_text_embed_addition_t_embedding.apply(is_rgb)
             addition_t_emb = addition_t_emb.to(dtype=hidden_states.dtype)
             embed0 = embed0 + addition_t_emb

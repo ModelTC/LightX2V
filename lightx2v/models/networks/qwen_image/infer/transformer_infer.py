@@ -171,6 +171,20 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
 
         return txt_query, txt_key, txt_value, seq_txt, txt_gate1, txt_mod2
 
+    def _get_cu_seqlens_qkv(self, img_qkv_len, device):
+        cache_key = (img_qkv_len, device)
+        if self.img_qkv_len1 == cache_key:
+            return self.cu_seqlens_qkv1
+        if self.img_qkv_len2 == cache_key:
+            return self.cu_seqlens_qkv2
+
+        cu_seqlens_qkv = torch.tensor([0, img_qkv_len], dtype=torch.int32, device=device)
+        self.img_qkv_len2 = self.img_qkv_len1
+        self.cu_seqlens_qkv2 = self.cu_seqlens_qkv1
+        self.img_qkv_len1 = cache_key
+        self.cu_seqlens_qkv1 = cu_seqlens_qkv
+        return cu_seqlens_qkv
+
     def infer_cross_attn(
         self,
         cross_attn_phase,
@@ -211,7 +225,10 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
             joint_key = torch.cat([txt_key, img_key], dim=0)
             joint_value = torch.cat([txt_value, img_value], dim=0)
             img_qkv_len = joint_query.shape[0]
-            cu_seqlens_qkv = torch.tensor([0, img_qkv_len], dtype=torch.int32, device="cpu")
+            if self.attn_type == "flash_attn_enflame_gcu":
+                cu_seqlens_qkv = self._get_cu_seqlens_qkv(img_qkv_len, joint_query.device)
+            else:
+                cu_seqlens_qkv = torch.tensor([0, img_qkv_len], dtype=torch.int32, device="cpu")
             joint_hidden_states = cross_attn_phase.calculate.apply(
                 q=joint_query,
                 k=joint_key,

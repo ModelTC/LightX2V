@@ -91,13 +91,19 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         query_len = x.shape[0]
         context_len = context.shape[0]
 
-        self.self_attn_cu_seqlens_qkv = torch.tensor([0, query_len], dtype=torch.int32)
-        self.cross_attn_cu_seqlens_q = torch.tensor([0, query_len], dtype=torch.int32)
+        # Cross-attention shares query offsets across the text and image branches.
+        attn_keys = ("self_attn_1_type", "cross_attn_1_type")
+        if self.has_image_context:
+            attn_keys += ("cross_attn_2_type",)
+        use_gcu = x.device.type == "gcu" and all(self.config.get(key) == "flash_attn_enflame_gcu" for key in attn_keys)
+        device = x.device if use_gcu else None
+        self.self_attn_cu_seqlens_qkv = torch.tensor([0, query_len], dtype=torch.int32, device=device)
+        self.cross_attn_cu_seqlens_q = torch.tensor([0, query_len], dtype=torch.int32, device=device)
         if self.has_image_context:
             self.image_context_len = context_len - self.config["text_len"]
-            self.cross_attn_cu_seqlens_kv_img = torch.tensor([0, self.image_context_len], dtype=torch.int32)
+            self.cross_attn_cu_seqlens_kv_img = torch.tensor([0, self.image_context_len], dtype=torch.int32, device=device)
             context_len -= self.image_context_len
-        self.cross_attn_cu_seqlens_kv = torch.tensor([0, context_len], dtype=torch.int32)
+        self.cross_attn_cu_seqlens_kv = torch.tensor([0, context_len], dtype=torch.int32, device=device)
 
         if self.has_post_adapter:
             self.reset_post_adapter_states()
