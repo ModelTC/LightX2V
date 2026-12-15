@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 MAX_FILE_BYTES = 512 * 1024 * 1024
 RANGE_BYTES = 512 * 1024
 DOWNLOAD_MARKER = ".downloading"
-MUSIC_SOURCES = ("BodianMusicClient", "KuwoMusicClient", "MiguMusicClient")
+MUSIC_SOURCES = ("MiguMusicClient", "BodianMusicClient", "KuwoMusicClient")
 
 
 def _limit_file_size(limit):
