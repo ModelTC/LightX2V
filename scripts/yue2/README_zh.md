@@ -1,5 +1,22 @@
 # YuE2 端到端音频推理
 
+## Apple Silicon 单设备推理
+
+在仓库根目录激活带 MPS 版 PyTorch 的 arm64 LightX2V 环境，按下文准备权重。运行 CLI 样例 1，或启动 HTTP 服务，再用下文的客户端提交同一样例。 安装 yue2-infer 解码器，并将 YuE2-Vae 和 YuE2-3B 放在同级目录。
+
+```bash
+export PLATFORM=mps
+export MODEL_PATH="/path/to/models/YuE2-3B"
+bash scripts/yue2/run_yue2.sh 1
+bash scripts/yue2/server/start_server.sh
+```
+
+在另一个终端激活相同环境，并使用相同的数据目录。
+
+```bash
+python scripts/yue2/server/post_t2a.py --function-id 1 --output yue2.flac
+```
+
 环境默认已经配置好，脚本直接使用当前环境的 `python` / `torchrun`。13 个功能共用一个数据目录和一个 `run_yue2.sh`，第一个参数指定功能序号。
 
 以下命令均在 LightX2V 仓库根目录执行。运行前，按实际位置设置启动脚本顶部的 `lightx2v_path` 和 `model_path`；样例数据默认读取仓库内的 `assets/inputs/yue2`。

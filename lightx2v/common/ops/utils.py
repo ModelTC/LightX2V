@@ -7,7 +7,7 @@ from loguru import logger
 from safetensors import safe_open
 
 from lightx2v.common.offload.block_layout import BlockLoadContext
-from lightx2v.common.offload.shared_weight_map import consume_weight
+from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
 from lightx2v.utils.envs import *
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.offload import copy_to_cpu, get_transposed_weight_copy
@@ -223,7 +223,7 @@ def move_tensor_to_device(obj, attr_name, target_device, non_blocking=False, use
     pin_tensor = getattr(obj, f"pin_{attr_name}", None)
     tensor = getattr(obj, attr_name, None)
     if pin_tensor is not None:
-        if use_copy and tensor is not None:
+        if use_copy and tensor is not None and not is_store_tensor(pin_tensor):
             tensor = copy_to_cpu(pin_tensor, tensor, non_blocking=non_blocking)
             setattr(obj, attr_name, tensor.to(target_device))
         else:

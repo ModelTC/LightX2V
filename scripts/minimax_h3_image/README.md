@@ -91,6 +91,8 @@ bash scripts/minimax_h3_image/run_minimax_h3_image_i2i_tp_sp.sh
 
 All six scripts currently generate `4096 × 4096` PNG files in the repository's `save_results/` directory, with filenames corresponding to the task and parallel mode. The default I2I reference image is `$model_path/examples/reference1.png`.
 
+For JPEG or WebP, set the filename and quality together, for example `--save_result_path result.webp --quality 80`. T2I and I2I accept integer quality values from 0 to 100. When quality is omitted from both the request and the deployment defaults, OpenCV uses quality 95 for JPEG and lossless encoding for WebP. An explicit WebP quality selects lossy encoding, with 0 treated as 1. For file output with Pillow, omitting quality uses Pillow’s defaults. PNG ignores this setting. Python and HTTP requests use the same `quality` field. Set `request_defaults.quality` in the deployment JSON to change the default.
+
 ### Parallel configurations
 
 The CUDA configs in [configs/minimax_h3_image](../../configs/minimax_h3_image) have the following defaults and can be used for T2I, I2I, and serving:

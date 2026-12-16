@@ -92,6 +92,10 @@ class MiniMaxH3PreInfer:
     def prepare_rope(self):
         return self._rotary_embedding(self.scheduler.layout.position_ids)
 
+    def prepare_text(self, weights, prompt_embeds):
+        projected = weights.context_embedder.apply(prompt_embeds.to(GET_DTYPE()))
+        return self._refine_text(weights, projected)
+
     def prepare_inputs(self, weights, prompt_embeds):
         layout = self.scheduler.layout
         bulk_dtype = GET_DTYPE()
@@ -100,9 +104,7 @@ class MiniMaxH3PreInfer:
         audio_embeds = self.project_audio(weights)
         hidden_states = video_embeds.new_zeros((layout.sequence_length, self.hidden_size))
         if layout.text_indices.numel():
-            text_embeds = weights.context_embedder.apply(prompt_embeds.to(bulk_dtype))
-            text_embeds = self._refine_text(weights, text_embeds)
-            hidden_states.index_copy_(0, layout.text_indices, text_embeds)
+            hidden_states.index_copy_(0, layout.text_indices, self.prepare_text(weights, prompt_embeds))
         hidden_states.index_copy_(0, layout.audio_indices, audio_embeds)
         hidden_states.index_copy_(0, layout.video_indices, video_embeds)
         return hidden_states, self.prepare_rope()

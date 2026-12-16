@@ -35,6 +35,11 @@ class MiniMaxH3ImageRunner(DefaultRunner):
         "A wide cinematic photograph of a quiet mountain lake at dawn. A wooden rowboat rests beside a weathered dock in the foreground, with small ripples reflecting a pale orange sky. Across the water, a dark pine forest rises toward snow-covered peaks. Thin layers of mist drift between the trees and the shore. Soft morning light catches the reeds and smooth stones at the edge of the lake.",
     )
 
+    def close(self):
+        super().close()
+        for encoder in getattr(self, "text_encoders", None) or ():
+            encoder.unload_text_encoder()
+
     def __init__(self, config):
         if config.get("enable_cfg", False) or config.get("cfg_parallel", False):
             raise ValueError("MiniMax-H3-Image is guidance-distilled and does not have a CFG/unconditional branch")
@@ -46,6 +51,12 @@ class MiniMaxH3ImageRunner(DefaultRunner):
         if get_input_value(config, "negative_prompt", None) or config.get("sample_guide_scale", 1.0) != 1.0:
             raise ValueError("MiniMax-H3-Image uses one positive branch without negative prompts or guidance")
         super().__init__(config)
+
+    def create_input_info(self, request_data):
+        info = super().create_input_info(request_data)
+        if info.quality is not None and (type(info.quality) is not int or not 0 <= info.quality <= 100):
+            raise ValueError("quality must be an integer from 0 to 100")
+        return info
 
     @ProfilingContext4DebugL1("Warmup")
     def run_warmup(self):
@@ -376,7 +387,7 @@ class MiniMaxH3ImageRunner(DefaultRunner):
             method = self.config.get("save_image_method", "opencv")
             with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {output_path}", time_unit="ms"):
                 image = self._prepare_output_image(value, method)
-                save_image(image, output_path, method)
+                save_image(image, output_path, method, quality=self.input_info.quality)
             logger.info(f"✅ Image saved successfully to: {output_path} ✅")
         return {"images": None}
 

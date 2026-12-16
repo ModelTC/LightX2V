@@ -179,6 +179,8 @@ class FlashAttn2VarlenWeight(FlashAttn2Weight):
 
 @ATTN_WEIGHT_REGISTER("flash_attn3")
 class FlashAttn3Weight(AttnWeightTemplate):
+    supports_strided_qkv = True
+
     def __init__(self):
         self.config = {}
 

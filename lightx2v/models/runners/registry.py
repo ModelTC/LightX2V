@@ -11,6 +11,7 @@ class ModelEntry:
 
 
 RUNNER_MODULES = {
+    "yingmusic": ModelEntry("yingmusic.yingmusic_runner", "yingmusic.config.load_config"),
     "yue2": ModelEntry("yue2.yue2_runner", "yue2.config.load_config"),
     "seedvc": ModelEntry("seedvc.seedvc_runner", "seedvc.config.load_config"),
     "bagel": ModelEntry("bagel.bagel_runner"),
@@ -34,9 +35,13 @@ RUNNER_MODULES = {
     "longcat_video_avatar": ModelEntry("longcat_video_avatar.longcat_video_avatar_runner", config="longcat_video_avatar.config.load_config"),
     "ltx2": ModelEntry("ltx2.ltx2_runner", config="ltx2.config.load_config"),
     "ltx2_5": ModelEntry("ltx2.ltx25_runner", config="ltx2.config.load_config"),
+    "magi2": ModelEntry("magi2.magi2_runner", config="magi2.config.load_config"),
     "minimax_h3": ModelEntry("minimax_h3.minimax_h3_runner", config="minimax_h3.config.load_config"),
+    "minimax_h3_animate": ModelEntry("minimax_h3.edit.runner", config="minimax_h3.edit.config.load_config"),
+    "minimax_h3_replace": ModelEntry("minimax_h3.edit.runner", config="minimax_h3.edit.config.load_config"),
     "minimax_h3_image": ModelEntry("minimax_h3_image.minimax_h3_image_runner", config="minimax_h3_image.config.load_config"),
     "minimax_h3_causal": ModelEntry("minimax_h3_causal.minimax_h3_causal_runner", config="minimax_h3.config.load_config"),
+    "moss_image": ModelEntry("moss_image.moss_image_runner", config="moss_image.config.load_config"),
     "motus": ModelEntry("motus.motus_runner", config="motus.config.load_config"),
     "neopp": ModelEntry("neopp.neopp_runner"),
     "qwen_image": ModelEntry("qwen_image.qwen_image_runner"),
@@ -49,6 +54,7 @@ RUNNER_MODULES = {
     "seko_talk_ar": ModelEntry("wan.wan_audio_runner", config="wan.config.load_config"),
     "taomate_h3": ModelEntry("taomate_h3.runner", config="minimax_h3.config.load_config"),
     "streamrender_h3": ModelEntry("streamrender_h3.runner", config="h3.config.load_config"),
+    "solarrenderer": ModelEntry("solarrenderer.runner", config="solarrenderer.config.load_config"),
     "swiftvr": ModelEntry("swiftvr.swiftvr_runner"),
     "tbdub": ModelEntry("wan.wan_tbdub_runner", config="wan.tbdub_config.load_config"),
     "wan2.1": ModelEntry("wan.wan_runner", config="wan.config.load_config"),

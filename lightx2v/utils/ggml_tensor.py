@@ -14,6 +14,21 @@ c_float_p = ctypes.POINTER(ctypes.c_float)
 TORCH_COMPATIBLE_QTYPES = (None, gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16, gguf.GGMLQuantizationType.BF16)
 
 
+GGUF_BLOCK_TYPES = {f"gguf-{name}": gguf.GGMLQuantizationType[name] for name in ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q6_K", "Q8_0")}
+
+
+def shard_gguf_columns(tensor, scheme, rank, world_size):
+    """Keep the complete GGML blocks intersecting this rank's input columns."""
+    block, size = gguf.GGML_QUANT_SIZES[GGUF_BLOCK_TYPES[scheme]]
+    columns = tensor.shape[1] // size * block
+    width, remainder = divmod(columns, world_size)
+    if remainder:
+        raise ValueError(f"Cannot split {columns} GGUF columns across {world_size} ranks")
+    first = rank * width // block
+    end = ((rank + 1) * width + block - 1) // block
+    return tensor[:, first * size : end * size].contiguous()
+
+
 class GGMLTensor:
     def __init__(
         self,
@@ -217,15 +232,18 @@ class GGMLTensor:
         return self
 
 
-def load_gguf_sd_ckpt(gguf_path, return_arch=False, to_device: Optional[Union[int, torch.device]] = None):
+def load_gguf_sd_ckpt(gguf_path, return_arch=False, to_device: Optional[Union[int, torch.device]] = None, *, packed_type=None, remove_keys=()):
+    """Load GGUF weights, skipping tensor names containing any of the given remove_keys."""
     import warnings
 
-    logger.info(f"Loading gguf-quant dit model from {gguf_path}")
+    logger.info(f"Loading GGUF checkpoint from {gguf_path}")
 
     reader = gguf.GGUFReader(gguf_path)
     state_dict = {}
     for tensor in reader.tensors:
         tensor_name = tensor.name
+        if any(part in tensor_name for part in remove_keys):
+            continue
 
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The given NumPy array is not writable")
@@ -236,6 +254,14 @@ def load_gguf_sd_ckpt(gguf_path, return_arch=False, to_device: Optional[Union[in
             shape = torch.Size(tuple(int(v) for v in reversed(tensor.shape)))
 
         if tensor.tensor_type in TORCH_COMPATIBLE_QTYPES:
+            if tensor.tensor_type == gguf.GGMLQuantizationType.BF16:
+                torch_tensor = torch_tensor.view(torch.bfloat16)
+            state_dict[tensor.name] = torch_tensor.reshape(shape).to(to_device)
+        elif packed_type is not None:
+            if len(shape) != 2:
+                raise ValueError(f"{tensor_name}: expected a 2D GGUF weight, got shape {tuple(shape)}")
+            if tensor.tensor_type != packed_type:
+                raise ValueError(f"{tensor_name}: expected {packed_type.name}, found {tensor.tensor_type.name}")
             state_dict[tensor.name] = torch_tensor.to(to_device)
         else:
             state_dict[tensor.name] = GGMLTensor(
@@ -269,7 +295,7 @@ def get_field(reader, field_name, field_type):
     field = reader.get_field(field_name)
     if field is None:
         return None
-    elif isinstance(field_type, str):
+    elif field_type is str:
         # extra check here as this is used for checking arch string
         if len(field.types) != 1 or field.types[0] != gguf.GGUFValueType.STRING:
             raise TypeError(f"Bad type for GGUF {field_name} key: expected string, got {field.types!r}")

@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from loguru import logger
 
-from lightx2v.models.video_encoders.hf.wan.checkpoint import remap_diffusers_wan_vae_weights
+from lightx2v.models.video_encoders.hf.wan.checkpoint import remap_diffusers_wan_vae_weights, wan_vae_store_layout
 from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
 from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -27,9 +27,9 @@ CACHE_T = 2
 class _CompiledVaeComponent(nn.Module):
     """Normalize chunk strides before entering the compiler's input guards."""
 
-    def __init__(self, module):
+    def __init__(self, module, dynamic=None):
         super().__init__()
-        self.compiled = torch.compile(module, dynamic=None)
+        self.compiled = torch.compile(module, dynamic=dynamic)
 
     def forward(self, x, *args, **kwargs):
         # A one-frame view keeps the channel stride of its source video. Make
@@ -854,7 +854,7 @@ class WanVAE_(nn.Module):
         return y.transpose(1, 2).to(x)
 
 
-def _video_vae(pretrained_path=None, z_dim=None, device="cpu", cpu_offload=False, dtype=torch.float, load_from_rank0=False, pruning_rate=0.0, dummy_model=False, **kwargs):
+def _video_vae(pretrained_path=None, z_dim=None, device="cpu", cpu_offload=False, dtype=torch.float, load_from_rank0=False, pruning_rate=0.0, dummy_model=False, cpu_weight_store=None, **kwargs):
     """
     Autoencoder3d adapted from Stable Diffusion 1.x, 2.x and XL.
     """
@@ -880,7 +880,14 @@ def _video_vae(pretrained_path=None, z_dim=None, device="cpu", cpu_offload=False
             model = WanVAE_(**cfg)
 
         # load checkpoint
-        weights_dict = load_weights(pretrained_path, cpu_offload=cpu_offload, load_from_rank0=load_from_rank0)
+        if cpu_weight_store:
+            from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+
+            layout = wan_vae_store_layout()
+            checkpoint = attach_checkpoint(cpu_weight_store, pretrained_path, dtype, register_cuda=False, layout=layout.name if layout else "native")
+            weights_dict = checkpoint.tensors
+        else:
+            weights_dict = load_weights(pretrained_path, cpu_offload=cpu_offload, load_from_rank0=load_from_rank0)
         if "encoder.down_blocks.0.conv1.weight" in weights_dict:
             weights_dict = remap_diffusers_wan_vae_weights(weights_dict)
         for k in weights_dict.keys():
@@ -889,7 +896,7 @@ def _video_vae(pretrained_path=None, z_dim=None, device="cpu", cpu_offload=False
         model.load_state_dict(weights_dict, assign=True)
 
     # Convert Conv3d weights to channels_last_3d for cuDNN optimization
-    if GET_USE_CHANNELS_LAST_3D():
+    if GET_USE_CHANNELS_LAST_3D() and not cpu_weight_store:
         convert_to_channels_last_3d(model)
         logger.info("VAE: Converted Conv3d weights to channels_last_3d format")
 
@@ -912,6 +919,7 @@ class WanVAE:
         use_cache_vae=False,
         dummy_model=False,
         weight_dtype=None,
+        cpu_weight_store=None,
     ):
         self.dtype = dtype
         self.weight_dtype = dtype if weight_dtype is None else weight_dtype
@@ -1014,20 +1022,25 @@ class WanVAE:
                 load_from_rank0=load_from_rank0,
                 pruning_rate=pruning_rate,
                 dummy_model=dummy_model,
+                cpu_weight_store=cpu_weight_store,
             )
             .eval()
             .requires_grad_(False)
-            .to(device)
-            .to(self.weight_dtype)
         )
+        self._cpu_weight_sources = None
+        if cpu_weight_store:
+            from lightx2v.common.offload.module_adapter import ModuleCPUWeights
+
+            self._cpu_weight_sources = ModuleCPUWeights(self.model)
+        self.model.to(device=device, dtype=self.weight_dtype)
 
     def compile_encoder(self):
         if not isinstance(self.model.encoder, _CompiledVaeComponent):
             self.model.encoder = _CompiledVaeComponent(self.model.encoder)
 
-    def compile_decoder(self):
+    def compile_decoder(self, dynamic=None):
         if not isinstance(self.model.decoder, _CompiledVaeComponent):
-            self.model.decoder = _CompiledVaeComponent(self.model.decoder)
+            self.model.decoder = _CompiledVaeComponent(self.model.decoder, dynamic=dynamic)
 
     def compile(self):
         """Compile native chunks without replacing their temporal cache owner."""
@@ -1060,9 +1073,10 @@ class WanVAE:
         return next(self.model.parameters()).device
 
     def to_cpu(self):
-        self.model.encoder = self.model.encoder.to("cpu")
-        self.model.decoder = self.model.decoder.to("cpu")
-        self.model = self.model.to("cpu")
+        if self._cpu_weight_sources is not None:
+            self._cpu_weight_sources.restore()
+        else:
+            self.model.to("cpu")
         self.mean = self.mean.cpu()
         self.inv_std = self.inv_std.cpu()
         self.scale = [self.mean, self.inv_std]

@@ -174,6 +174,7 @@ class UlyssesAttnWeight(AttnWeightTemplate):
             rank,
             world_size,
             aux_first,
+            allow_strided=getattr(attention_module, "supports_strided_qkv", False),
         )
         attn = UlyssesAttnWeight._run_attention(attention_module, attn_q, attn_k, attn_v, attention_kwargs, valid_seq_len)
         output, local_aux_attn = split_main_aux_output(attn, global_len, aux_len, aux_first)
@@ -284,6 +285,7 @@ class UlyssesAttnWeight(AttnWeightTemplate):
                 world_size,
                 aux_first,
                 head_index=record.head_index,
+                allow_strided=getattr(attention_module, "supports_strided_qkv", False),
             )
             group_attn = UlyssesAttnWeight._run_attention(attention_module, attn_q, attn_k, attn_v, attention_kwargs, valid_seq_len)
             expected_width = group_size * hidden_dims
@@ -344,13 +346,13 @@ class UlyssesAttnWeight(AttnWeightTemplate):
 
     @staticmethod
     def _run_attention(attention_module, q, k, v, attention_kwargs, valid_seq_len):
-        transport_length = q.shape[0]
-        if valid_seq_len is not None:
+        padding = q.shape[0] - valid_seq_len if valid_seq_len is not None else 0
+        if padding:
             q, k, v = q[:valid_seq_len], k[:valid_seq_len], v[:valid_seq_len]
         kwargs = UlyssesAttnWeight._dense_attention_kwargs(attention_kwargs, q, k)
         output = attention_module.apply(q=q, k=k, v=v, **kwargs).reshape(q.shape[0], -1)
-        if valid_seq_len is not None:
-            output = F.pad(output, (0, 0, 0, transport_length - valid_seq_len))
+        if padding:
+            output = F.pad(output, (0, 0, 0, padding))
         return output
 
     @staticmethod

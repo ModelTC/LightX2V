@@ -34,6 +34,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -59,6 +60,7 @@ from lightx2v.models.video_encoders.hf.minimax_h3.weights import (
     load_safetensors_subset,
 )
 from lightx2v.utils.fp8_f16_accum_checkpoint import H3_QUANTIZATION_PROFILE, H3_VIDEO_VAE_ACTIVATION_QMAX, WEIGHT_QMAX, validate_checkpoint
+from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -90,9 +92,8 @@ class _SpatialTileLayout(NamedTuple):
     height_overlaps: list[int]
     width_overlaps: list[int]
 
-    @property
-    def num_tiles(self) -> int:
-        return len(self.height_slices) * len(self.width_slices)
+    def tiles(self, clip: torch.Tensor) -> list[torch.Tensor]:
+        return [clip[..., height, width] for height in self.height_slices for width in self.width_slices]
 
 
 def _empty_device_cache(device: torch.device) -> None:
@@ -364,20 +365,22 @@ class MiniMaxH3VideoAttention(nn.Module):
         self.to_qkv = None
         self.to_out = nn.ModuleList([nn.Linear(self.inner_dim, dim, bias=bias), nn.Dropout(0.0)])
 
-    def _pack_fp8_qkv(self) -> None:
+    def _pack_quantized_qkv(self) -> None:
         linears = (self.to_q, self.to_k, self.to_v)
         linear_cls = type(linears[0])
         if any(type(linear) is not linear_cls for linear in linears[1:]):
-            raise TypeError("MiniMax-H3 video VAE Q/K/V projections must use one FP8 linear class")
+            raise TypeError("MiniMax-H3 video VAE Q/K/V projections must use one quantized linear class")
         with torch.device("meta"):
             self.to_qkv = linear_cls(
                 linears[0].in_features,
                 sum(linear.out_features for linear in linears),
                 bias=linears[0].bias is not None,
                 dtype=linears[0].bias.dtype if linears[0].bias is not None else torch.float16,
+                **({"qtype": linears[0].qtype} if hasattr(linears[0], "qtype") else {}),
             )
         self.to_qkv.weight = torch.cat([linear.weight for linear in linears], dim=0)
-        self.to_qkv.weight_scale = torch.cat([linear.weight_scale for linear in linears], dim=0)
+        if hasattr(linears[0], "weight_scale"):
+            self.to_qkv.weight_scale = torch.cat([linear.weight_scale for linear in linears], dim=0)
         if linears[0].bias is not None:
             self.to_qkv.bias = torch.cat([linear.bias for linear in linears], dim=0)
         self.to_q = None
@@ -625,10 +628,10 @@ class MiniMaxH3VideoVAE(nn.Module):
         attn_type: str = "torch_sdpa",
     ) -> None:
         super().__init__()
-        if quant_scheme not in {None, "fp8-f16-accum", "fp8-f32-accum", "fp8-musa", "fp8-sgl"}:
+        if quant_scheme not in {None, *GGUF_BLOCK_TYPES, "fp8-f16-accum", "fp8-f32-accum", "fp8-musa", "fp8-sgl"}:
             raise NotImplementedError(f"Unsupported MiniMax-H3 video VAE quantization scheme: {quant_scheme!r}")
-        if attn_type not in {"torch_sdpa", "sage_attn2", "flash_attn3", "minimax_h3_xpu_cute"}:
-            raise ValueError(f"Unsupported MiniMax-H3 video VAE attention type: {attn_type!r}; expected torch_sdpa, sage_attn2, flash_attn3, or minimax_h3_xpu_cute")
+        if attn_type not in {"torch_sdpa", "sage_attn2", "flash_attn3", "minimax_h3_xpu_cute", "aiter_attn"}:
+            raise ValueError(f"Unsupported MiniMax-H3 video VAE attention type: {attn_type!r}; expected torch_sdpa, sage_attn2, flash_attn3, minimax_h3_xpu_cute, or aiter_attn")
         self.config = dict(config)
         self.execution_device = torch.device(device or AI_DEVICE)
         self.cpu_offload = cpu_offload
@@ -684,8 +687,8 @@ class MiniMaxH3VideoVAE(nn.Module):
             attn_type=attn_type,
         )
         if quant_scheme is not None:
-            self._replace_decoder_linears_with_fp8(self.decoder.transformer_blocks)
-            self.decoder.proj_out = self._make_fp8_linear(self.decoder.proj_out)
+            self._replace_decoder_linears(self.decoder.transformer_blocks)
+            self.decoder.proj_out = self._make_quantized_linear(self.decoder.proj_out)
 
         self.clip_length = int(config.get("clip_length", 17))
         self.token_drop = int(config.get("token_drop", 3))
@@ -717,16 +720,16 @@ class MiniMaxH3VideoVAE(nn.Module):
         self.shared_cpu_weight_owner = None
         self._shared_weights_closed = False
 
-    def _replace_decoder_linears_with_fp8(self, module: nn.Module) -> None:
+    def _replace_decoder_linears(self, module: nn.Module) -> None:
         for name, child in module.named_children():
             if isinstance(child, nn.Linear):
-                setattr(module, name, self._make_fp8_linear(child))
+                setattr(module, name, self._make_quantized_linear(child))
             else:
-                self._replace_decoder_linears_with_fp8(child)
+                self._replace_decoder_linears(child)
 
-    def _pack_decoder_fp8_qkv(self) -> None:
+    def _pack_decoder_quantized_qkv(self) -> None:
         for block in self.decoder.transformer_blocks:
-            block.attn._pack_fp8_qkv()
+            block.attn._pack_quantized_qkv()
 
     def _configure_fp8_f16_accum_linears(self) -> None:
         # Packed QKV, attention output, and FFN use the validated H3 shapes.
@@ -736,8 +739,12 @@ class MiniMaxH3VideoVAE(nn.Module):
             block.ff.net[0].proj.enable_fp8_f16_accum(H3_VIDEO_VAE_ACTIVATION_QMAX)
             block.ff.net[2].enable_fp8_f16_accum(H3_VIDEO_VAE_ACTIVATION_QMAX)
 
-    def _make_fp8_linear(self, linear: nn.Linear) -> nn.Module:
-        if self.quant_scheme == "fp8-f32-accum":
+    def _make_quantized_linear(self, linear: nn.Linear) -> nn.Module:
+        if self.quant_scheme in GGUF_BLOCK_TYPES:
+            from lightx2v.common.ops.mm.gguf import GGUFLinear
+
+            linear_cls = partial(GGUFLinear, qtype=int(GGUF_BLOCK_TYPES[self.quant_scheme]))
+        elif self.quant_scheme == "fp8-f32-accum":
             from lightx2v.models.input_encoders.hf.q_linear import F32AccumQuantLinearFp8 as linear_cls
         elif self.quant_scheme == "fp8-f16-accum":
             from lightx2v.models.input_encoders.hf.q_linear import F16AccumQuantLinearFp8 as linear_cls
@@ -746,7 +753,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         elif self.quant_scheme == "fp8-sgl":
             from lightx2v.models.input_encoders.hf.q_linear import SglQuantLinearFp8 as linear_cls
         else:
-            raise RuntimeError(f"Cannot create FP8 linear for quantization scheme {self.quant_scheme!r}")
+            raise RuntimeError(f"Cannot create linear for quantization scheme {self.quant_scheme!r}")
 
         return linear_cls(
             linear.in_features,
@@ -803,6 +810,33 @@ class MiniMaxH3VideoVAE(nn.Module):
             encoder_modules[name]._enable_fp8(policy)
         logger.info(f"Enabled FP8 on {len(checkpoint_info.quantized_module_names)} MiniMax-H3 Encoder Conv3D weights for mode {policy.mode!r}")
 
+    @staticmethod
+    def store_layout_name(sensitive_dtype, encoder_conv_mode):
+        return f"h3-video-vae-v1-{sensitive_dtype}-{encoder_conv_mode}"
+
+    @classmethod
+    def store_layout(cls, vae_dir, sensitive_dtype, encoder_conv_mode):
+        from lightx2v.common.offload.cpu_weight_store import WeightLayout
+        from lightx2v.common.offload.shared_pinned_arena import SharedWeightManifest
+
+        with (Path(vae_dir) / "config.json").open(encoding="utf-8") as handle:
+            config = json.load(handle)
+        with torch.device("meta"):
+            model = cls(config, device="cpu", sensitive_layer_dtype=sensitive_dtype)
+        original = model.state_dict()
+        model._prepare_inference_weights(use_channels_last_encoder=encoder_conv_mode == "torch_channels_last")
+        runtime = model.state_dict()
+
+        def manifest(metadata, signature):
+            for key in metadata.keys() & original.keys():
+                source = metadata[key]
+                if source.shape != original[key].shape or source.dtype != original[key].dtype:
+                    raise ValueError(f"H3 video VAE checkpoint shape/dtype mismatch for {key}")
+                metadata[key] = runtime[key]
+            return SharedWeightManifest.from_tensors(metadata, signature, alignment=4096, preserve_strides=True)
+
+        return WeightLayout(cls.store_layout_name(sensitive_dtype, encoder_conv_mode), manifest)
+
     @classmethod
     def from_pretrained(
         cls,
@@ -818,6 +852,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         attn_type: str = "torch_sdpa",
         offload_granularity: str = "model",
         shared_cpu_config: dict | None = None,
+        cpu_weight_store: str | None = None,
     ) -> "MiniMaxH3VideoVAE":
         if offload_granularity not in {"model", "block"}:
             raise ValueError("video_vae_offload_granularity must be model or block")
@@ -834,7 +869,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         with (vae_dir / "config.json").open(encoding="utf-8") as handle:
             config = json.load(handle)
         weight_path = checkpoint_path if checkpoint_path is not None else vae_dir
-        encoder_conv_checkpoint_info = inspect_fp8_encoder_conv_checkpoint(weight_path)
+        encoder_conv_checkpoint_info = None if quant_scheme in GGUF_BLOCK_TYPES else inspect_fp8_encoder_conv_checkpoint(weight_path)
         if encoder_conv_mode in FP8_ENCODER_CONV_MODES:
             if encoder_conv_checkpoint_info is None:
                 raise ValueError("MiniMax-H3 FP8 Encoder Conv3D mode requires FP8 Encoder Conv3D weights in a single-file Video VAE checkpoint")
@@ -878,7 +913,22 @@ class MiniMaxH3VideoVAE(nn.Module):
         model._reset_runtime_buffers()
         if encoder_conv_policy is not None:
             model._enable_encoder_fp8_convs(encoder_conv_checkpoint_info, encoder_conv_policy)
-        if shared_cpu_config is not None:
+        use_channels_last_encoder = encoder_conv_mode == "torch_channels_last"
+        if quant_scheme in GGUF_BLOCK_TYPES:
+            weights = load_gguf_sd_ckpt(weight_path, packed_type=GGUF_BLOCK_TYPES[quant_scheme])
+            # assign=True preserves checkpoint dtypes. Prepare the decoder's FP16
+            # bias buffers once, before Q/K/V are packed and the decode graph is captured.
+            for name, buffer in model.named_buffers():
+                if name in weights:
+                    weights[name] = weights[name].to(buffer.dtype)
+            model.load_state_dict(weights, assign=True)
+            model.load_report = SafetensorsSubsetReport(Path(weight_path), (Path(weight_path),), tuple(sorted(weights)), 0)
+        elif cpu_weight_store:
+            model._prepare_inference_weights(use_channels_last_encoder=use_channels_last_encoder)
+            model.load_report = load_safetensors_subset(
+                model, weight_path, cpu_weight_store=cpu_weight_store, layout=cls.store_layout_name(sensitive_layer_dtype, encoder_conv_mode), register_cuda=offload_granularity == "block"
+            )
+        elif shared_cpu_config is not None:
             from lightx2v.models.video_encoders.hf.minimax_h3.weights import load_shared_video_vae
 
             model.load_report = load_shared_video_vae(model, weight_path, shared_cpu_config)
@@ -886,20 +936,19 @@ class MiniMaxH3VideoVAE(nn.Module):
             model.load_report = load_safetensors_subset(model, weight_path)
         if quant_scheme is not None:
             # Pack only after loading the checkpoint's original Q/K/V keys.
-            model._pack_decoder_fp8_qkv()
+            model._pack_decoder_quantized_qkv()
         if quant_scheme in ("fp8-f16-accum", "fp8-f32-accum"):
             model._configure_fp8_f16_accum_linears()
-        use_channels_last_encoder = encoder_conv_mode == "torch_channels_last"
-        if shared_cpu_config is None:
+        if shared_cpu_config is None and not cpu_weight_store:
             model._prepare_inference_weights(use_channels_last_encoder=use_channels_last_encoder)
         model._use_channels_last_encoder_input = use_channels_last_encoder
         model.eval().requires_grad_(False)
-        if offload_granularity == "block" or shared_cpu_config is not None:
+        if offload_granularity == "block" or shared_cpu_config is not None or cpu_weight_store:
             from lightx2v.common.offload.module_adapter import ModuleCPUWeights
             from lightx2v.models.video_encoders.hf.minimax_h3.offload import VideoVAEDecoderOffload
 
             if offload_granularity == "block":
-                model.decoder.block_offload_runner = VideoVAEDecoderOffload(model.decoder.transformer_blocks, model.execution_device, shared=shared_cpu_config is not None)
+                model.decoder.block_offload_runner = VideoVAEDecoderOffload(model.decoder.transformer_blocks, model.execution_device, shared=shared_cpu_config is not None or bool(cpu_weight_store))
             model._cpu_weight_sources = ModuleCPUWeights(model)
         if not cpu_offload:
             model.to(model.execution_device)
@@ -943,14 +992,16 @@ class MiniMaxH3VideoVAE(nn.Module):
     def to_cpu(self):
         self.offload()
 
-    def enable_decode_parallel(self) -> None:
-        """Enable tiled parallel decoding; must be called on every rank."""
+    def enable_decode_parallel(self, group=None) -> None:
+        """Enable tiled decoding on every rank, optionally reusing a full-world group."""
         if not self.use_tiling:
             raise RuntimeError("MiniMax-H3 VAE decode parallel requires tiling")
         if not dist.is_initialized() or dist.get_world_size() <= 1:
             raise RuntimeError("MiniMax-H3 VAE decode parallel requires an initialized multi-rank process group")
         # Initialize the full-group communicator on the VAE device before subset P2P.
-        self.decode_group = dist.new_group()
+        if group is not None and dist.get_process_group_ranks(group) != list(range(dist.get_world_size())):
+            raise ValueError("MiniMax-H3 VAE decode group must contain all ranks in global order")
+        self.decode_group = dist.new_group() if group is None else group
         dist.all_reduce(torch.zeros(1, device=self.execution_device), group=self.decode_group)
         self.decode_parallel = True
 
@@ -1113,7 +1164,7 @@ class MiniMaxH3VideoVAE(nn.Module):
             moments = moments[:, :, : -self.token_drop]
         return moments
 
-    def _encode_parallel(self, pixels: torch.Tensor, video: bool) -> torch.Tensor:
+    def _encode_parallel(self, pixels: torch.Tensor, video: bool, posterior_noise: torch.Tensor | None = None) -> torch.Tensor:
         """Encode the global ``(clip, row, column)`` tile pool across all ranks.
 
         Rank 0 stitches and samples the conditioning latent, then broadcasts it
@@ -1166,7 +1217,7 @@ class MiniMaxH3VideoVAE(nn.Module):
                     moments = moments[:, :, : -self.token_drop]
             else:
                 moments = clip_moments[0]
-            latents = self._sample_condition_latents(moments).contiguous()
+            latents = self._sample_condition_latents(moments, posterior_noise).contiguous()
             latent_shape = torch.tensor(latents.shape, dtype=torch.int64, device=pixels.device)
         else:
             latent_shape = torch.empty(5, dtype=torch.int64, device=pixels.device)
@@ -1179,17 +1230,29 @@ class MiniMaxH3VideoVAE(nn.Module):
         return latents
 
     @staticmethod
-    def _sample_posterior(moments: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+    def sample_condition_noise(shape, dtype: torch.dtype) -> torch.Tensor:
+        """Draw the released whole-reference posterior noise on CPU."""
+        generator = torch.Generator(device="cpu").manual_seed(42)
+        return torch.randn(shape, generator=generator, device="cpu", dtype=dtype)
+
+    @staticmethod
+    def _sample_posterior(moments: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
         mean, logvar = torch.chunk(moments, 2, dim=1)
+        if noise.shape != mean.shape:
+            raise ValueError(f"Posterior noise shape {tuple(noise.shape)} does not match moments {tuple(mean.shape)}")
         logvar = torch.clamp(logvar, -30.0, 20.0)
         # Diffusers' randn_tensor preserves a CPU generator by drawing on CPU
         # and moving the result, even when the posterior itself is on CUDA.
-        noise = torch.randn(mean.shape, generator=generator, device="cpu", dtype=mean.dtype).to(mean.device)
-        return mean + torch.exp(0.5 * logvar) * noise
+        return mean + torch.exp(0.5 * logvar) * noise.to(mean.device)
 
-    def _sample_condition_latents(self, moments: torch.Tensor) -> torch.Tensor:
-        generator = torch.Generator(device="cpu").manual_seed(42)
-        latents = self._sample_posterior(moments, generator).to(self.infer_dtype)
+    def _sample_condition_latents(self, moments: torch.Tensor, posterior_noise: torch.Tensor | None = None) -> torch.Tensor:
+        if posterior_noise is None:
+            shape = (moments.shape[0], moments.shape[1] // 2, *moments.shape[2:])
+            posterior_noise = self.sample_condition_noise(shape, moments.dtype)
+        else:
+            # A streamed final clip retains only the whole video's valid prefix.
+            moments = moments[:, :, : posterior_noise.shape[2]]
+        latents = self._sample_posterior(moments, posterior_noise).to(self.infer_dtype)
         return self.normalize_latents(latents)
 
     def normalize_latents(self, latents: torch.Tensor) -> torch.Tensor:
@@ -1202,8 +1265,13 @@ class MiniMaxH3VideoVAE(nn.Module):
         std = self.pixel_std.to(pixels.device).view(1, -1, 1, 1, 1)
         return (pixels.to(self.sensitive_layer_dtype) - mean) / std
 
-    def encode_condition(self, pixels: torch.Tensor, *, video: bool = False, return_cpu: bool = True) -> torch.Tensor:
-        """Encode an RGB ``[1,3,F,H,W]`` reference with the released seed-42 posterior."""
+    def encode_condition(self, pixels: torch.Tensor, *, video: bool = False, return_cpu: bool = True, posterior_noise: torch.Tensor | None = None) -> torch.Tensor:
+        """Encode an RGB [1,3,F,H,W] reference with the released seed-42 posterior.
+
+        For streaming, encode each padded clip with video=False and a temporal
+        slice of the whole-reference noise. Its length selects the valid prefix.
+        Only rank 0 needs to supply noise during parallel encoding.
+        """
         try:
             if pixels.ndim != 5 or pixels.shape[0] != 1 or pixels.shape[1] != 3:
                 raise ValueError(f"reference pixels must be [1,3,F,H,W], got {tuple(pixels.shape)}")
@@ -1213,31 +1281,14 @@ class MiniMaxH3VideoVAE(nn.Module):
                 pixels = pixels.contiguous(memory_format=torch.channels_last_3d)
             with torch.no_grad():
                 if self.encode_parallel:
-                    latents = self._encode_parallel(pixels, video)
+                    latents = self._encode_parallel(pixels, video, posterior_noise)
                 else:
                     moments = self._encode(pixels) if video else self._encode_clip(pixels)
-                    latents = self._sample_condition_latents(moments)
+                    latents = self._sample_condition_latents(moments, posterior_noise)
             return latents.cpu() if return_cpu else latents
         finally:
             if self.cpu_offload:
                 self.offload()
-
-    def _get_all_tiles(
-        self,
-        latents: torch.Tensor,
-        num_clips: int,
-        spatial_layout: _SpatialTileLayout,
-    ) -> list[torch.Tensor]:
-        """Get latent tile views ordered by temporal clip, row, and column."""
-        all_tiles = []
-        for clip_index in range(num_clips):
-            clip_start = clip_index * self.tokens_chunk_size
-            clip_end = clip_start + self.tokens_chunk_size + self.token_overlap
-            clip = latents[:, :, clip_start:clip_end]
-            for height_slice in spatial_layout.height_slices:
-                for width_slice in spatial_layout.width_slices:
-                    all_tiles.append(clip[..., height_slice, width_slice])
-        return all_tiles
 
     @staticmethod
     def _balanced_task_counts(num_tasks: int, world_size: int) -> list[int]:
@@ -1281,96 +1332,67 @@ class MiniMaxH3VideoVAE(nn.Module):
                 local_tiles.append(tile)
         return local_tiles
 
-    def _decode_parallel(
-        self,
-        all_tiles: list[torch.Tensor],
-    ) -> list[torch.Tensor] | None:
-        """Decode balanced tiles and gather them on rank 0 in global order."""
-        rank = dist.get_rank()
-        world_size = dist.get_world_size()
-
-        num_tiles = len(all_tiles)
-        task_counts = self._balanced_task_counts(num_tiles, world_size)
-        local_start = sum(task_counts[:rank])
-        local_end = local_start + task_counts[rank]
-        local_tiles = all_tiles[local_start:local_end]
-        local_tiles = [self.decoder(self.post_quant_conv(tile)) for tile in local_tiles]
-
-        return self._gather_tiles(local_tiles, task_counts, self.decode_group)
-
-    def _decode(self, latents: torch.Tensor) -> torch.Tensor | None:
-        """Decode tiled latents and assemble the full video on rank 0.
-
-        Tiles are ordered by temporal clip, spatial row, and spatial column.
-        Parallel mode balances them across ranks and gathers decoded tiles back
-        in that order. Rank 0 and serial mode then share the same spatial
-        stitching, temporal blending, and tail-cropping path. Nonzero ranks
-        return ``None`` after sending their decoded tiles.
-        """
-        tokens_chunk_size = self.tokens_chunk_size
-        temporal_ratio = self.temporal_compression_ratio
-        chunk_num_frames = tokens_chunk_size * temporal_ratio
-
-        num_tokens = latents.shape[2] + self.token_drop
-        pad_tokens = (-num_tokens) % tokens_chunk_size
-        num_clips = (num_tokens + pad_tokens) // tokens_chunk_size - int(self.token_drop > 0)
-        if num_clips <= 0:
-            raise ValueError(f"Video latent sequence is too short for clip_length={self.clip_length}, token_drop={self.token_drop}: got {latents.shape[2]} frames")
-        if pad_tokens > 0:
-            latents = torch.cat(
-                [latents, latents[:, :, -1:].repeat(1, 1, pad_tokens, 1, 1)],
-                dim=2,
-            )
-
-        spatial_layout = self._spatial_tile_layout(latents)
-        tiles_per_clip = spatial_layout.num_tiles
-        all_tiles = self._get_all_tiles(latents, num_clips, spatial_layout)
-
+    def decode_spatial_tiles(self, clip: torch.Tensor, layout: _SpatialTileLayout) -> torch.Tensor | None:
+        """Decode one temporal window and stitch its tiles on the output rank."""
+        tiles = layout.tiles(clip)
         if self.decode_parallel:
-            all_tiles = self._decode_parallel(all_tiles)
-            if dist.get_rank() != 0:
+            rank = dist.get_rank()
+            counts = self._balanced_task_counts(len(tiles), dist.get_world_size())
+            start = sum(counts[:rank])
+            tiles = tiles[start : start + counts[rank]]
+
+        decoded = [self.decoder(self.post_quant_conv(tile)) for tile in tiles]
+        if self.decode_parallel:
+            decoded = self._gather_tiles(decoded, counts, self.decode_group)
+            if decoded is None:
                 return None
+        return self._stitch_clip(decoded, layout.height_overlaps, layout.width_overlaps)
 
-        decoded_chunks: list[torch.Tensor] = []
+    def _decode_windows(self, latents: torch.Tensor) -> Iterator[torch.Tensor]:
+        """Gather one time window at a time. Only the output rank yields frames."""
+        stride = self.tokens_chunk_size
+        ratio = self.temporal_compression_ratio
+        latent_frames = latents.shape[2]
+        pad_tokens = (-(latent_frames + self.token_drop)) % stride
+        num_clips = (latent_frames + self.token_drop + pad_tokens) // stride - int(self.token_drop > 0)
+        if num_clips <= 0:
+            raise ValueError(f"Video latent sequence is too short for clip_length={self.clip_length}, token_drop={self.token_drop}: got {latent_frames} frames")
+        if pad_tokens:
+            latents = torch.cat((latents, latents[:, :, -1:].expand(-1, -1, pad_tokens, -1, -1)), dim=2)
+
+        # Account for partial tokens at clip boundaries when trimming padded frames.
+        intra_tail = self.clip_length % ratio
+        pad_frames = sum(intra_tail if intra_tail and index % stride == 0 else ratio for index in range(latent_frames, latent_frames + pad_tokens))
+        remaining = num_clips * self.clip_length + self.frame_overlap - pad_frames
+        layout = self._spatial_tile_layout(latents)
         overlap = None
-        for clip_index in range(num_clips):
-            clip_start = clip_index * tiles_per_clip
-            clip_end = clip_start + tiles_per_clip
-            clip_tiles = all_tiles[clip_start:clip_end]
-            if not self.decode_parallel:
-                clip_tiles = [self.decoder(self.post_quant_conv(tile)) for tile in clip_tiles]
-
-            clip = self._stitch_clip(
-                clip_tiles,
-                spatial_layout.height_overlaps,
-                spatial_layout.width_overlaps,
-            )
-
-            for overlap_index in range(int(self.token_drop > 0) + 1):
-                frame_start = overlap_index * chunk_num_frames
-                chunk = clip[:, :, frame_start : frame_start + chunk_num_frames]
-                chunk = chunk[:, :, self.frame_pre_padding :]
-                if overlap_index == 0:
-                    if overlap is not None:
-                        chunk = self._blend(overlap, chunk, self.frame_overlap, dim=-3)
-                    decoded_chunks.append(chunk)
-                else:
-                    overlap = chunk
-        if overlap is not None:
-            decoded_chunks.append(overlap)
-
-        decoded = torch.cat(decoded_chunks, dim=2)
-        if pad_tokens > 0:
-            intra_tail = self.clip_length % temporal_ratio
-            num_tokens_before_pad = latents.shape[2] - pad_tokens
-            pad_frames = sum(intra_tail if intra_tail and (num_tokens_before_pad + offset) % tokens_chunk_size == 0 else temporal_ratio for offset in range(pad_tokens))
-            decoded = decoded[:, :, :-pad_frames]
-        return decoded
+        for start in range(0, num_clips * stride, stride):
+            clip = self.decode_spatial_tiles(latents[:, :, start : start + stride + self.token_overlap], layout)
+            if clip is None:
+                continue
+            chunk = clip[:, :, self.frame_pre_padding : stride * ratio]
+            if overlap is not None:
+                chunk = self._blend(overlap, chunk, self.frame_overlap, dim=-3)
+            # Keep only the overlap while decoding the next window.
+            overlap = clip[:, :, stride * ratio + self.frame_pre_padding :].contiguous() if self.frame_overlap else None
+            chunk = chunk[:, :, :remaining]
+            yield chunk
+            remaining -= chunk.shape[2]
+            del clip, chunk
+        if overlap is not None and remaining:
+            yield overlap[:, :, :remaining]
 
     def denormalize_latents(self, latents: torch.Tensor) -> torch.Tensor:
         mean = self.latents_mean.to(device=latents.device).view(1, -1, 1, 1, 1)
         std = self.latents_std.to(device=latents.device).view(1, -1, 1, 1, 1)
         return latents.to(self.sensitive_layer_dtype) * std + mean
+
+    @staticmethod
+    def rgb_to_uint8(video: torch.Tensor) -> torch.Tensor:
+        if video.dtype == torch.uint8:
+            return video
+        # Interleave RGB on the source device before copying into the writer's host buffers.
+        return (video.float() * 255).round_().to(dtype=torch.uint8, memory_format=torch.channels_last_3d)
 
     def postprocess(self, video: torch.Tensor) -> torch.Tensor:
         mean = self.pixel_mean.to(device=video.device).view(1, -1, 1, 1, 1)
@@ -1381,7 +1403,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         if self._shared_weights_closed:
             raise RuntimeError("Video VAE shared weights have been closed; reload the model before inference")
         sources = self._cpu_weight_sources
-        if sources is not None:
+        if sources is not None and self.cpu_offload:
             if operation == "encode":
                 prefixes = ("encoder", "quant_conv")
             elif self.decoder.block_offload_runner is not None:
@@ -1402,7 +1424,8 @@ class MiniMaxH3VideoVAE(nn.Module):
         if sources is None:
             self.to("cpu")
         else:
-            torch.cuda.synchronize(self.execution_device)
+            if self.execution_device.type == "cuda":
+                torch.cuda.synchronize(self.execution_device)
             block_offload = self.decoder.block_offload_runner
             if block_offload is not None:
                 block_offload.release()
@@ -1422,34 +1445,31 @@ class MiniMaxH3VideoVAE(nn.Module):
         self,
         latents: torch.Tensor,
         *,
-        denormalize: bool,
-        postprocess: bool,
+        raw: bool,
         return_cpu: bool | None,
+        output_writer=None,
     ) -> torch.Tensor | None:
         try:
             if latents.ndim != 5 or latents.shape[1] != self.post_quant_conv.in_channels:
                 raise ValueError(f"video latents must have shape [batch, {self.post_quant_conv.in_channels}, frames, height, width], got {tuple(latents.shape)}")
             device = self._activate()
             latents = latents.to(device=device, dtype=self.sensitive_layer_dtype)
-            if denormalize:
+            if not raw:
                 latents = self.denormalize_latents(latents)
             if self.sensitive_layer_dtype != self.infer_dtype:
                 latents = latents.to(self.infer_dtype)
-            with torch.no_grad():
-                video = self._decode(latents)
-            if video is None:
-                return None
-            if self.sensitive_layer_dtype != self.infer_dtype:
-                video = video.to(self.sensitive_layer_dtype)
-            if postprocess:
-                video = self.postprocess(video)
-            video = video.float()
-
             if return_cpu is None:
                 return_cpu = self.cpu_offload
-            if return_cpu:
-                video = video.cpu()
-            return video
+            chunks = []
+            with torch.no_grad():
+                for chunk in self._decode_windows(latents):
+                    chunk = chunk.to(self.sensitive_layer_dtype) if raw else self.postprocess(chunk)
+                    if output_writer is None:
+                        chunk = chunk.float()
+                        chunks.append(chunk.cpu() if return_cpu else chunk)
+                    else:
+                        output_writer.write(self.rgb_to_uint8(chunk))
+            return torch.cat(chunks, dim=2) if chunks else None
         finally:
             if self.cpu_offload:
                 self.offload()
@@ -1457,27 +1477,18 @@ class MiniMaxH3VideoVAE(nn.Module):
     def decode_raw(self, denormalized_latents: torch.Tensor, *, return_cpu: bool | None = None) -> torch.Tensor | None:
         """Decode VAE-space latents to ImageNet-normalized RGB."""
 
-        return self._run_decode(
-            denormalized_latents,
-            denormalize=False,
-            postprocess=False,
-            return_cpu=return_cpu,
-        )
+        return self._run_decode(denormalized_latents, raw=True, return_cpu=return_cpu)
 
-    def decode(self, latents: torch.Tensor, *, return_cpu: bool | None = None) -> torch.Tensor | None:
+    def decode(self, latents: torch.Tensor, *, return_cpu: bool | None = None, output_writer=None) -> torch.Tensor | None:
         """Decode normalized diffusion latents to RGB in ``[0, 1]``.
 
         Args:
             latents: ``[B, 24, T, H, W]`` diffusion-space video latents.
             return_cpu: Move the result to CPU. Defaults to ``cpu_offload``.
+            output_writer: Consume uint8 windows as they are decoded and return None.
         """
 
-        return self._run_decode(
-            latents,
-            denormalize=True,
-            postprocess=True,
-            return_cpu=return_cpu,
-        )
+        return self._run_decode(latents, raw=False, return_cpu=return_cpu, output_writer=output_writer)
 
 
 # Explicit alias for callers that prefer the upstream autoencoder naming.
