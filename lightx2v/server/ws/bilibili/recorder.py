@@ -11,7 +11,30 @@ from loguru import logger
 
 from lightx2v.utils.va_recorder import VARecorder
 
-from .config import json_option, validate_padding_config
+from .config import DEFAULT_MAX_LINES, DEFAULT_START_TEXTS, json_option, validate_padding_config
+
+_ROW_STYLE = {
+    "preparing": ("...", (20, 65, 150), "准备中 "),
+    "playing": ("...", (20, 65, 150), "演唱中 "),
+    "ok": ("✓", (15, 110, 50), ""),
+    "failed": ("×", (180, 30, 30), ""),
+    "interrupted": ("×", (180, 30, 30), "已中断 "),
+}
+
+
+def _fit_text(font, text, width):
+    if font.getlength(text) <= width:
+        return text
+    if font.getlength("…") > width:
+        return ""
+    lo, hi = 0, len(text)
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if font.getlength(text[:mid] + "…") <= width:
+            lo = mid
+        else:
+            hi = mid
+    return text[:lo].rstrip() + "…"
 
 
 class BiliLiveVARecorder(VARecorder):
@@ -29,10 +52,10 @@ class BiliLiveVARecorder(VARecorder):
         self.overlay_x = 0
         self.overlay_y = 0
         self.padding_lock = threading.Lock()
-        self.start_texts = self.padding_config.get("start_texts", ["AI虚拟主播", "发送弹幕与我互动"])
+        self.start_texts = [" ".join(t.split()) for t in self.padding_config.get("start_texts", DEFAULT_START_TEXTS) if t.strip()]
+        self._font = None
         self._pending_credits = deque()
-        self._song_credits = None
-        self._extra_texts = []
+        self._overlay_rows = None
 
     def config_video_padding(self) -> None:
         if self.text_mode == "overlay":
@@ -41,8 +64,8 @@ class BiliLiveVARecorder(VARecorder):
             if self.overlay_x >= self.width or self.overlay_y >= self.height:
                 raise ValueError("padding_config.x and y must be inside the video frame")
             self.padding_width = min(int(self.padding_config.get("width", 400)), self.width - self.overlay_x)
-            self.padding_height = min(int(self.padding_config.get("height", self.height - self.overlay_y)), self.height - self.overlay_y)
-            self.update_padding_texts([])
+            self.padding_height = min(int(self.padding_config.get("max_height", self.height)), self.height - self.overlay_y)
+            self._render_panel()
             return
         ratio = float(self.padding_config.get("target_ratio", 0))
         if ratio == 0:
@@ -60,86 +83,79 @@ class BiliLiveVARecorder(VARecorder):
             self.padding_width = self.width
             self.padding_direction = "bottom" if ratio > 0 else "top"
         if min(self.padding_width, self.padding_height) > 0:
-            self.update_padding_texts([])
+            self._render_panel()
 
-    def update_padding_texts(self, texts: list[str]) -> None:
-        self._extra_texts = list(texts)
+    def _panel_lines(self, font, width, limit, color, symbol_width):
+        lines = [("", _fit_text(font, text, width), color) for text in self.start_texts[:limit]]
+        width -= symbol_width
+        # Snapshots are newest first, with the active song at the front. Display it last.
+        for kind, status, text, artist in reversed((self._overlay_rows or ())[: limit - len(lines)]):
+            symbol, fill, prefix = _ROW_STYLE[status]
+            tag = "[换装] " if kind == "image" else "[点歌] "
+            label = tag + prefix + " ".join(text.split())
+            full = label + " " + " ".join(artist.split())
+            if not artist or font.getlength(full) > width:
+                full = _fit_text(font, label, width)
+            lines.append((symbol, full, fill))
+        return lines
+
+    def _render_panel(self) -> None:
         if min(self.padding_width, self.padding_height) <= 0:
             return
         config = self.padding_config
         overlay = self.text_mode == "overlay"
         font_size = int(config.get("font_size", 23))
-        font_path = config.get("font_path", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
-        try:
-            font = ImageFont.truetype(font_path, font_size)
-        except OSError:
-            logger.warning("[Bili] Text font unavailable: {}; install fonts-noto-cjk or set padding_config.font_path", font_path)
-            font = ImageFont.load_default()
+        if self._font is None:
+            font_path = config.get("font_path", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+            try:
+                self._font = ImageFont.truetype(font_path, font_size)
+            except OSError:
+                logger.warning("[Bili] Text font unavailable: {}; install fonts-noto-cjk or set padding_config.font_path", font_path)
+                self._font = ImageFont.load_default()
+        font = self._font
         x, y = int(config.get("start_x", 10)), int(config.get("start_y", 10))
-        draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-        lines = []
-        song_lines = []
         text_width = max(1, self.padding_width - 2 * x)
-        if self._song_credits:
-            phase, title, artist = self._song_credits
-            preparing = phase == "preparing"
-            prefix = "正在准备" if preparing else "正在演唱"
-            title = " ".join(title.splitlines())
-            label = f"{prefix}《{title}》"
-            if draw.textlength(label, font=font) > text_width:
-                while title and draw.textlength(f"{prefix}《{title}…》", font=font) > text_width:
-                    title = title[:-1]
-                label = f"{prefix}《{title}…》"
-            song_lines.append(label)
-            if preparing:
-                song_lines.append("请稍后再点其他歌")
-            elif artist:
-                song_lines.append(f"原唱：{artist}")
-        for text in (song_lines or self.start_texts) + self._extra_texts:
-            for paragraph in str(text).split("\n"):
-                line = ""
-                for character in paragraph:
-                    if line and draw.textlength(line + character, font=font) > text_width:
-                        lines.append(line)
-                        line = ""
-                    line += character
-                lines.append(line)
         bbox = font.getbbox("Ag国")
         text_height = max(font_size, bbox[3] - bbox[1])
         spacing = int(config.get("spacing_line", 10))
         line_height = text_height + spacing
         max_lines = max(0, (self.padding_height - 2 * y + spacing) // line_height)
-        lines = lines[:max_lines]
-        height = self.padding_height
-        if overlay and "height" not in config:
-            height = min(height, max(1, 2 * y + len(lines) * line_height - (spacing if lines else 0)))
         bg_color = tuple(config.get("bg_color", [0, 0, 0] if overlay else [255, 255, 255]))
         color = tuple(config.get("text_color", [255, 255, 255] if overlay else [0, 0, 0]))
         outline = config.get("stroke_color")
         if overlay:
             bg_color += (round(255 * float(config.get("bg_opacity", 0.55))),)
             color += (255,)
+        symbol_width = font_size + 3
+        limit = min(max_lines, int(config.get("max_lines", DEFAULT_MAX_LINES)))
+        lines = self._panel_lines(font, text_width, limit, color, symbol_width)
+        height = self.padding_height
+        if overlay:
+            height = 2 * y + len(lines) * line_height - spacing if lines else 1
         image = Image.new("RGBA" if overlay else "RGB", (self.padding_width, height), bg_color)
         draw = ImageDraw.Draw(image)
-        for line in lines:
-            draw.text((x, y), line, font=font, fill=color, anchor="lt", stroke_width=1 if outline else 0, stroke_fill=tuple(outline) if outline else None)
+        style = dict(font=font, stroke_width=1 if outline else 0, stroke_fill=tuple(outline) if outline else None)
+        for symbol, line, fill in lines:
+            if symbol:
+                draw.text((x + font_size // 2, y + text_height // 2), symbol, anchor="mm", fill=fill, **style)
+            draw.text((x + (symbol_width if symbol else 0), y), line, fill=fill, anchor="lt", **style)
             y += line_height
         tensor = torch.from_numpy(np.asarray(image).copy()).unsqueeze(0).float().div_(255)
         with self.padding_lock:
-            self._has_visible_text = any(line.strip() for line in lines)
+            self._has_visible_text = any(line.strip() for _, line, _ in lines)
             self.padding_tensor = tensor[..., :3]
             self.overlay_alpha = tensor[..., 3:] if overlay else None
 
-    def queue_song_credits(self, credits):
+    def queue_overlay_rows(self, credits):
         # The decoder publishes these audio chunks in order, possibly several at once.
         self._pending_credits.append(credits)
 
     def _apply_chunk_credits(self):
         if self._pending_credits:
             credits = self._pending_credits.popleft()
-            if credits != self._song_credits:
-                self._song_credits = credits
-                self.update_padding_texts(self._extra_texts)
+            if credits != self._overlay_rows:
+                self._overlay_rows = credits
+                self._render_panel()
 
     def buffer_stream(self, images, audios, gen_video, valid_duration=1e9):
         self._apply_chunk_credits()

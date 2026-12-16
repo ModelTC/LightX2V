@@ -47,7 +47,6 @@ class SongRequest:
     artist: str
     phase: str = "preparing"
     task: asyncio.Task | None = None
-    credits: tuple[str, str, str] | None = None
 
 
 class BiliLiveChatAdapter(WsAudioSource):
@@ -87,6 +86,7 @@ class BiliLiveChatAdapter(WsAudioSource):
         self._images: ImageTaskClient | None = None
         self._songs: SongService | None = None
         self._song: SongRequest | None = None
+        self._overlay_history = deque(maxlen=config.overlay_history_size)
         self._event_serial = 0
         self._song_notice = ""
         self._finished_song: dict[str, str] | None = None
@@ -202,10 +202,21 @@ class BiliLiveChatAdapter(WsAudioSource):
             record["text"] = str(data.get("message", ""))
         return record
 
-    @property
-    def preparing_song_title(self) -> str:
+    def overlay_rows(self) -> tuple | None:
+        # Freeze rows with their source audio, before the final PCM can release the song.
         with self._lock:
-            return self._song.title if self._song and self._song.phase == "preparing" else ""
+            song = self._song
+            if song:
+                phase = "playing" if song.phase == "playing" else "preparing"
+                return (("song", phase, song.title, song.artist), *self._overlay_history)
+            return tuple(self._overlay_history) or None
+
+    def _finish_song_locked(self, status: str, notice: str = "") -> None:
+        song = self._song
+        self._overlay_history.appendleft(("song", status, song.title, song.artist))
+        self._song = None
+        self._song_notice = notice
+        self._last_activity = time.monotonic()
 
     def _song_snapshot(self) -> dict:
         with self._lock:
@@ -334,7 +345,7 @@ class BiliLiveChatAdapter(WsAudioSource):
                         # A fast preparation failure must not reopen this same batch.
                         song_event_ids = ()
                     return result
-                return await self.execute_tool(name, arguments)
+                return await self.execute_tool(name, arguments, generation=generation)
 
             # Keep the tool schema stable across busy/idle transitions for prefix caching.
             tools = tool_definitions(self._images.enabled, songs_enabled=bool(self._songs and self._songs.enabled))
@@ -459,8 +470,8 @@ class BiliLiveChatAdapter(WsAudioSource):
                 self._audio_wait_since = None
             if not self._has_pending_audio_locked():
                 self._set_speech_active(False)
-            if audio is not None and self._song is not None and self._song.credits is not None:
-                audio[1].song_credits = self._song.credits
+            if audio is not None:
+                audio[1].overlay_rows = self.overlay_rows()
             return audio
 
     def _set_base_motion(self, prompt: str, command_id: str = "") -> None:
@@ -514,7 +525,8 @@ class BiliLiveChatAdapter(WsAudioSource):
         with self._lock:
             loop, turn_task = self._loop, self._turn_task
             song_task = self._song.task if self._song else None
-            self._song = None
+            if self._song:
+                self._finish_song_locked("interrupted")
             self._song_notice = ""
             self._failed_song = None
             self._generation += 1
@@ -583,6 +595,7 @@ class BiliLiveChatAdapter(WsAudioSource):
                 if self._song is not song or self._stopping.is_set():
                     return
                 song.phase = "ready"
+                song.artist = artist or song.artist
                 generation = self._generation
             logger.info("[Bili] 歌曲准备完成 | title={} | elapsed_secs={:.2f}", log_preview(song.title, self.config), time.monotonic() - started)
             # Reserve the next audio slot, but let the current spoken reply finish.
@@ -609,7 +622,6 @@ class BiliLiveChatAdapter(WsAudioSource):
                                 if not opened:
                                     song.phase = "playing"
                                     playback_start_id = self._event_serial
-                                    song.credits = (song.phase, song.title, artist)
                                     self.on_audio_start()
                                     opened = True
                                     logger.info("[Bili] 开始唱歌 | title={} | ready_secs={:.2f}", log_preview(song.title, self.config), time.monotonic() - started)
@@ -633,7 +645,8 @@ class BiliLiveChatAdapter(WsAudioSource):
                         for event in self._events:
                             if event.event_id > playback_start_id:
                                 event.song_busy = ""
-                        self._finished_song = {"title": song.title, "artist": artist}
+                        self._finished_song = {"title": song.title, "artist": song.artist}
+                        self._finish_song_locked("ok")
                         break
                 await asyncio.sleep(0.05)
             logger.info("[Bili] 歌曲播放结束 | title={}", log_preview(song.title, self.config))
@@ -647,12 +660,10 @@ class BiliLiveChatAdapter(WsAudioSource):
                 if self._song is song:
                     if opened:
                         self.on_audio_end()
-                    self._song = None
-                    self._song_notice = error_notice
+                    self._finish_song_locked("failed", error_notice)
                     if error_notice:
                         self._failed_song = {"title": song.title, "artist": song.artist}
                         logger.info("[Bili][点歌] 本次未能播放，已可重新点歌 | title={}", log_preview(song.title, self.config))
-                    self._last_activity = time.monotonic()
 
     async def execute_tool(self, name: str, arguments: dict, *, generation: int | None = None, song_event_ids: tuple[int, ...] | None = None) -> dict:
         if name == "play_song":
@@ -662,18 +673,28 @@ class BiliLiveChatAdapter(WsAudioSource):
             duration = float(arguments.get("duration"))
             self.on_action_switch(prompt, duration)
             return {"ok": True, "message": "动作设置成功。", "duration": duration}
-        if name == "change_host_avatar":
-            prompt = str(arguments.get("prompt", "")).strip()
-            if not prompt:
-                raise ValueError("Image editing needs a non-empty prompt")
-            path = await self._images.edit(prompt, self.requested_image_path)
-            message = "新形象已准备好，直播画面稍后切换。"
-        elif name == "change_origin_host_avatar":
-            path = self.original_image_path
-            message = "初始形象已准备好，直播画面稍后切换。"
-        else:
+        if name not in ("change_host_avatar", "change_origin_host_avatar"):
             raise ValueError("Unknown tool: " + name)
-        self.on_image_switch(path)
+        restore = name == "change_origin_host_avatar"
+        prompt = "恢复初始造型" if restore else str(arguments.get("prompt", "")).strip()
+        if not prompt:
+            raise ValueError("Image editing needs a non-empty prompt")
+        if generation is None:
+            generation = self._generation
+        label = " ".join(prompt.split())[:200]
+        try:
+            path = self.original_image_path if restore else await self._images.edit(prompt, self.requested_image_path)
+            with self._lock:
+                if self._stopping.is_set() or generation != self._generation:
+                    raise asyncio.CancelledError
+                self.on_image_switch(path)
+                self._overlay_history.appendleft(("image", "ok", label, ""))
+        except Exception:
+            with self._lock:
+                if not self._stopping.is_set() and generation == self._generation:
+                    self._overlay_history.appendleft(("image", "failed", label, ""))
+            raise
+        message = "初始形象已准备好，直播画面稍后切换。" if restore else "新形象已准备好，直播画面稍后切换。"
         return {"ok": True, "message": message}
 
     def stop(self) -> None:
@@ -693,3 +714,4 @@ class BiliLiveChatAdapter(WsAudioSource):
             if self._thread.is_alive():
                 logger.warning("Bilibili agent is still finishing shutdown")
         super().stop()
+        self._overlay_history.clear()

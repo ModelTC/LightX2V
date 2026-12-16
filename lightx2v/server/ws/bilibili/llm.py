@@ -52,7 +52,7 @@ def tool_definitions(images_enabled: bool, songs_enabled: bool = False) -> list[
                 function(
                     "change_host_avatar",
                     "按观众要求更换装扮或背景，将同一次调整合并为一次调用。返回 ok=true 表示切换请求已提交，回复观众时说明画面稍后切换。",
-                    {"prompt": {"type": "string"}},
+                    {"prompt": {"type": "string", "description": "用简洁中文描述换装或背景要求，开头写明主要变化，不带昵称。"}},
                     ["prompt"],
                 ),
                 function("change_origin_host_avatar", "仅在观众要求还原时，换回最开始的造型和背景。返回 ok=true 表示切换请求已提交，回复观众时说明画面稍后切换。", {}, []),

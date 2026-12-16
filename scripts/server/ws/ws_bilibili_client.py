@@ -16,7 +16,7 @@ def main() -> None:
     parser.add_argument("--image", required=True)
     parser.add_argument("--output_url", required=True, help="RTMP 推流地址或 HTTP(S) WHIP 推流地址")
     parser.add_argument("--resolution", default="720p")
-    parser.add_argument("--aspect_ratio", default="9:16")
+    parser.add_argument("--aspect_ratio", help="默认 720p 使用 9:19，其他分辨率使用 9:16")
     parser.add_argument(
         "--prompt",
         default=(
@@ -36,12 +36,9 @@ def main() -> None:
     # 服务端 task=refa2av 时，模型根据 motion prompt 中的动作和台词生成音视频，
     # 不需要 TTS。声音参考通过 Start.audio_data 上传，仅用于初始化声音条件。
     # task=refa2v 时仍使用流式 TTS 作为驱动音频。
-    if (args.resolution, args.aspect_ratio) == ("720p", "9:16"):
-        # 736×1280 竖屏上，文字区域贴底、水平居中。
-        overlay_position = {"x": 200, "y": 1180, "height": 100}
-    else:
-        # 其他画幅沿用左上角定位，高度随文字行数变化。
-        overlay_position = {"x": 0, "y": 0}
+    # 竖屏避开顶部主播信息和左下角弹幕，其他画幅沿用左上角定位。
+    aspect_ratio = args.aspect_ratio or ("9:19" if args.resolution == "720p" else "9:16")
+    panel_x, panel_y = {("720p", "9:19"): (36, 100), ("720p", "9:16"): (24, 100)}.get((args.resolution, aspect_ratio), (0, 0))
     config = {
         "silence_duration": 30,
         "chat_history_max_length": 256,
@@ -58,21 +55,25 @@ def main() -> None:
         # overlay 模式将文字直接叠加在推流画面上。
         "padding_config": {
             "mode": "overlay",
-            **overlay_position,
-            "width": 535,  # 左右各留 5 像素，一行可放 15 个 36 像素的汉字。
-            # 半透明白底，黑字保持不透明。
-            "bg_opacity": 0,
+            "x": panel_x,
+            "y": panel_y,
+            "width": 336,
+            "max_lines": 10,  # 常驻提示和互动记录共用行数，高度随内容变化。
+            "max_height": 300,
+            "bg_opacity": 0.45,
             "bg_color": [255, 255, 255],
-            "text_color": [30, 30, 30],
-            "stroke_color": [200, 200, 200],  # 1 像素白色描边，删除此项可关闭。
-            # 每个列表项单独起一行，也可在字符串内用 \n 分行。
+            "text_color": [0, 0, 0],
+            # "stroke_color": [255, 255, 255],
             "start_texts": [
-                "发弹幕互动、换装、点歌"
+                "发弹幕参与互动，例如：",
+                "  比个爱心",
+                "  换一件绿色的毛衣",
+                "  唱一首王菲的红豆",
             ],
-            "font_size": 28,
-            "spacing_line": 8,
-            "start_x": 0,  # 文字区域的左右边距。
-            "start_y": 0,  # 文字区域的上下边距。
+            "font_size": 22,
+            "spacing_line": 4,
+            "start_x": 10,
+            "start_y": 8,
             # 使用容器内的中文字体；Dockerfile_ws_deploy 已包含该字体的安装配置。
             # "font_path": "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         },
@@ -81,6 +82,9 @@ def main() -> None:
         overrides = json.loads(Path(args.config_json).read_text(encoding="utf-8"))
         if not isinstance(overrides, dict):
             parser.error("--config_json must contain a JSON object")
+        panel = overrides.get("padding_config")
+        if isinstance(panel, dict) and panel.get("mode", "overlay") == "overlay":
+            overrides["padding_config"] = {**config["padding_config"], **panel}
         config.update(overrides)
     config.update({"input_url": "https://bilibili", "output_url": args.output_url, "resolution": args.resolution})
     # 协议字段是 map<string, string>；数值和嵌套对象统一编码成字符串。
@@ -93,7 +97,7 @@ def main() -> None:
         image_data=[image.read_bytes()],
         audio_data=[Path(args.reference_audio).read_bytes()] if args.reference_audio else [],
         prompt=Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt,
-        aspect_ratio=args.aspect_ratio,
+        aspect_ratio=aspect_ratio,
         config_json=config,
     )
     try:

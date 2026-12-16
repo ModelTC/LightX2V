@@ -54,9 +54,7 @@ class BiliLiveOmniVAReader(MinimaxH3CausalWSReader):
         self._control_adapter().on_action_switch(prompt, duration, command_id=command_id)
 
     def prepare_audio_data(self, audio):
-        self._chunk_credits = getattr(audio[1], "song_credits", None) if audio else None
-        if self._chunk_credits is None and (title := self.chat_adapter.preparing_song_title):
-            self._chunk_credits = ("preparing", title, "")
+        self._chunk_credits = audio[1].overlay_rows if audio else self.chat_adapter.overlay_rows()
         return super().prepare_audio_data(audio)
 
     def braodcast_valid_duration(self, valid_duration):
@@ -64,7 +62,7 @@ class BiliLiveOmniVAReader(MinimaxH3CausalWSReader):
             return super().braodcast_valid_duration(valid_duration)
         import torch.distributed as dist
 
-        # A separate recorder rank needs the title only when the audio source changes.
+        # Only broadcast the panel to a separate recorder rank when its contents change.
         # Send that flag in the existing duration collective.
         if self.valid_duration_tensor.numel() == 1:
             self.valid_duration_tensor = self.valid_duration_tensor.new_empty(2)
@@ -80,11 +78,11 @@ class BiliLiveOmniVAReader(MinimaxH3CausalWSReader):
         return duration
 
     def get_audio_segment(self, segment_duration):
-        self._chunk_credits = None
+        # Waiting for partial PCM skips prepare_audio_data; keep the last snapshot until a chunk is consumed.
         waveform, duration = super().get_audio_segment(segment_duration)
         recorder = self.model_runner.va_controller.recorder
         if waveform is not None and recorder is not None:
-            recorder.queue_song_credits(self._chunk_credits)
+            recorder.queue_overlay_rows(self._chunk_credits)
         return waveform, duration
 
     def _control_adapter(self) -> BiliLiveChatAdapter:

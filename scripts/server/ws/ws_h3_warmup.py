@@ -29,14 +29,14 @@ def read_reference_wav(path: Path) -> bytes:
         return wav.read_bytes()
 
 
-def warmup(port, image, reference_audio):
+def warmup(port, image, reference_audio, aspect_ratio):
     start = Start(
         request_id="h3-warmup",
         image_fromat=image.suffix.lstrip("."),
         image_data=[image.read_bytes()],
         audio_format="pcm_s16le/16000/1",
         prompt="<Subject 1> faces the camera.",
-        aspect_ratio="9:16",
+        aspect_ratio=aspect_ratio,
         config_json={"resolution": "720p"},
         chunk_frames=17,
     )
@@ -84,6 +84,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--image", required=True, type=Path)
+    parser.add_argument("--aspect-ratio", default="9:16", help="Aspect ratio for the 720p warmup request")
     parser.add_argument("--reference-audio", type=Path, help="RefA2AV voice reference (PCM WAV or MP3)")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="server command, starting with torchrun")
     args = parser.parse_args()
@@ -102,7 +103,7 @@ def main():
     with subprocess.Popen(args.command) as server:
         try:
             wait_idle(server, args.port, timeout=900)
-            warmup(args.port, args.image, args.reference_audio)
+            warmup(args.port, args.image, args.reference_audio, args.aspect_ratio)
             wait_idle(server, args.port, timeout=120)
             print(f"WS ready: warmup received {VIDEO_PACKETS} nonempty video packets; session released", flush=True)
             return server.wait()

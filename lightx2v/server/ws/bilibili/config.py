@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Mapping
 
 BILIBILI_INPUT_URL = "https://bilibili"
+DEFAULT_MAX_LINES = 10
+DEFAULT_START_TEXTS = ("AI虚拟主播", "发送弹幕与我互动")
 DEFAULT_IDLE_PROMPT = "<Subject 1> waits quietly, keeps their mouth closed, and looks naturally at the camera. No speech."
 DEFAULT_SPEAKING_PROMPT = (
     "[Shot 1] <Subject 1> speaks naturally to the camera with a friendly, expressive face, "
@@ -72,9 +74,16 @@ def validate_padding_config(padding: dict) -> None:
         for key in ("x", "y"):
             if int(padding.get(key, 20)) < 0:
                 raise ValueError("padding_config.%s must be non-negative" % key)
-        for key in ("width", "height"):
+        for key in ("width", "max_height"):
             if key in padding and int(padding[key]) <= 0:
                 raise ValueError("padding_config.%s must be positive" % key)
+
+    if int(padding.get("max_lines", DEFAULT_MAX_LINES)) <= 0:
+        raise ValueError("padding_config.max_lines must be positive")
+    if "start_texts" in padding:
+        texts = padding["start_texts"]
+        if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
+            raise ValueError("padding_config.start_texts must be a list of strings")
 
 
 @dataclass
@@ -97,6 +106,7 @@ class BilibiliConfig:
     idle_prompt: str = DEFAULT_IDLE_PROMPT
     speaking_prompt: str = DEFAULT_SPEAKING_PROMPT
     max_pending: int = 100
+    overlay_history_size: int = DEFAULT_MAX_LINES - len(DEFAULT_START_TEXTS)
     event_batch_seconds: float = 0.0
     history_turns: int = 20
     max_tool_rounds: int = 4
@@ -154,7 +164,10 @@ class BilibiliConfig:
         )
         config.validate(requires_tts=requires_tts)
         require_musicdl_python()
-        validate_padding_config(json_option(options, "padding_config", {}))
+        padding = json_option(options, "padding_config", {})
+        validate_padding_config(padding)
+        hints = padding.get("start_texts", DEFAULT_START_TEXTS)
+        config.overlay_history_size = max(0, int(padding.get("max_lines", DEFAULT_MAX_LINES)) - sum(bool(t.strip()) for t in hints))
         return config
 
     def validate(self, *, requires_tts: bool = True) -> None:
