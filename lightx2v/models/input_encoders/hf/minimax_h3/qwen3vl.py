@@ -1311,8 +1311,8 @@ class MiniMaxH3Qwen3VLTextEncoder:
                 one[image_joint] = image_deepstack[layer_index]
             if video_deepstack is not None:
                 one[video_joint] = video_deepstack[layer_index]
-            deepstack.append(one.cpu())
-        return vision_mask.cpu(), combined.cpu(), deepstack
+            deepstack.append(one)
+        return vision_mask, combined, deepstack
 
     @torch.inference_mode()
     def infer(self, prompt, image_list=None, references=None, *, prefetched_vision=None):
