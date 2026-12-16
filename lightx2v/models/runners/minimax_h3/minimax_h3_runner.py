@@ -611,7 +611,6 @@ class MiniMaxH3Runner(DefaultRunner):
             condition_video_latents=self.condition_video_latents,
             condition_audio_latents=self.condition_audio_latents,
             references=self.prepared_references,
-            target_audio_latents=self.inputs.get("target_audio_latents"),
             source_video_latents=self.source_video_latents,
             source_audio_latents=self.source_audio_latents,
             resample_start_step=self._resample_option("resample_start_step", 1),
@@ -735,17 +734,14 @@ class MiniMaxH3Runner(DefaultRunner):
         )
         self.set_vae_decode_tile_shape()
 
+        self.init_video_writer(self.input_info.save_result_path)
         with ProfilingContext4DebugL1("Run Video VAE Decoder"):
-            video = self.decode_output_video(video_latents)
+            video = self.video_vae.decode(video_latents, output_writer=self.video_writer)
         audio = None
         if not self.video_vae.decode_parallel or is_main_process():
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
                 audio = self.decode_output_audio(audio_rows)
         return video, audio
-
-    def decode_output_video(self, video_latents):
-        self.init_video_writer(self.input_info.save_result_path)
-        return self.video_vae.decode(video_latents, output_writer=self.video_writer)
 
     def decode_output_audio(self, audio_rows):
         latents = unpack_audio_tokens(audio_rows, self.scheduler.num_audio_latents)
@@ -794,14 +790,14 @@ class MiniMaxH3Runner(DefaultRunner):
                 with suppress(Exception):
                     self._offload_transformer()
 
-    def _generate_video_audio(self):
-        return self.run_denoising_window()
+    def _run_generation(self):
+        self.gen_video, self.gen_audio = self.run_denoising_window()
+        return self.process_images_after_vae_decoder()
 
     @ProfilingContext4DebugL2("Run DiT")
     def run_main(self):
         try:
-            self.gen_video, self.gen_audio = self._generate_video_audio()
-            return self.process_images_after_vae_decoder()
+            return self._run_generation()
         finally:
             try:
                 self._release_low_memory_vae()

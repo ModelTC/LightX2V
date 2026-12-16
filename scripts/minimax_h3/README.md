@@ -20,55 +20,21 @@ Set `--model-variant` at startup: `fl2av` supports the first four tasks in the t
 
 ## Video editing
 
-Use `--model_cls minimax_h3_edit` for editing and select the required `edit_mode` in the inference JSON. For ordinary generation, use `--model_cls minimax_h3`. Remake, head swap, and person removal use eight Euler steps. Motion transfer and character swap use six Pika Flex LCM steps. Both use video and audio flow shifts of 12 and 3. [Editing configs](../../configs/minimax_h3/editing)
+Choose the scene you want to keep, then use the matching `--model_cls` and JSON. Both models take one driving video and one or more reference images for the `ref2av` task.
 
-| `edit_mode` | JSON preset | Request task | Inputs and output |
-| --- | --- | --- | --- |
-| `remake` | `remake_swap.json` or `remake_edit.json` | `i2av` or `fl2av` | Supply an edited first frame and a prompt. The swap adapter changes the character, and the edit adapter changes the scene or object. Add an edited last frame to control the ending. Both use FL2V Turbo v1.2. |
-| `swap` | `head_swap.json` | `ref2av` | Supply the driving video and a portrait of the replacement head. The output retains the driving clip's soundtrack for the rendered duration. Uses Ref2V Turbo Fusion v1.0. |
-| `removal` | `person_removal.json` | `ref2av` | Supply a 24 fps guide with the person covered in solid green and a clean first frame. The output reconstructs the masked area and has a silent audio track. Uses Ref2V Turbo Fusion v1.0. |
-| `motion_transfer` | `motion_transfer.json` | `ref2av` | Keep the characters and scene from the reference image. Transfer the driving video's actions and timing. |
-| `character_swap` | `character_swap.json` | `ref2av` | Replace the full characters using one or more reference images. Keep the driving video's scene, camera motion and timing. |
+| Model and config | Result | Example script |
+| --- | --- | --- |
+| [`minimax_h3_animate`](../../configs/minimax_h3/minimax_h3_animate.json) | **Motion transfer** keeps the people and setting from the image and follows the actions, timing and interactions in the video. | [Animate](run_minimax_h3_animate.sh) |
+| [`minimax_h3_replace`](../../configs/minimax_h3/minimax_h3_replace.json) | **Character replacement** replaces selected people with the pictured characters and keeps the video's setting, camera moves and performance. | [Replace](run_minimax_h3_replace.sh) |
 
-For person removal, the guide and clean first frame must have the same dimensions, both divisible by 32. The runner processes longer guides in overlapping 22-frame windows and trims the result to the input length. Set `--num_frames` to limit the output length.
+### Prepare the shared weights
 
-**Weights.** Use a native [MiniMax-H3 checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-H3) with the `transformer` partition for Remake or `transformer_ref` for the reference tasks. Run the commands for the presets you need. Relative adapter paths in the JSON resolve under `--model_path`. Point them at existing copies if the weights are already installed elsewhere.
+Both models use the FL2VA + Ref2VA hybrid with Pika Flex 1.0 at strength 1.0 and Character Swap v1.5 at 0.5, sampled in six LCM steps. Keep the native H3 `transformer_ref` shards and index. Run these commands once from the repository root to merge the LoRAs and build the shared AdaLN cache.
 
 ```bash
 export H3_MODEL_PATH=/path/to/MiniMax-H3
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
 
-# Remake
-hf download lightx2v/Minimax-h3-Turbo minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors \
-  --local-dir "$H3_MODEL_PATH/loras"
-hf download Viggle/Viggle-Remake lora/swap/pytorch_lora_weights.safetensors lora/edit/pytorch_lora_weights.safetensors \
-  --local-dir "$H3_MODEL_PATH/loras/viggle"
-
-# Shared accelerator for head swap and person removal
-hf download lightx2v/Minimax-H3-Turbo-Fusion minimax_h3_ref2v_turbo_fusion_8step_v1.0.safetensors \
-  --local-dir "$H3_MODEL_PATH/loras"
-hf download Alissonerdx/BFS-Best-Face-Swap-Video h3/minimax_h3_head_swap_v1.0_r32.safetensors \
-  --local-dir "$H3_MODEL_PATH/loras"
-hf download akatz-ai/MiniMax-H3-Person-Remover-LoRA H3-Person-Remover-V1.safetensors \
-  --local-dir "$H3_MODEL_PATH/loras"
-```
-
-**Offline inference**
-
-Set the repository, checkpoint and input paths in the script for your edit, then run it from the repository root.
-
-```bash
-bash scripts/minimax_h3/run_minimax_h3_remake.sh
-bash scripts/minimax_h3/run_minimax_h3_head_swap.sh
-bash scripts/minimax_h3/run_minimax_h3_person_removal.sh
-```
-
-The Remake script defaults to `remake_swap.json` and `--task i2av`. Select `remake_edit.json` for a scene or object edit. With either preset, set `--task fl2av` and add `--last_frame_path` to use both keyframes. Describe movement and camera work in the prompt. Optional `--video_path` supplies the soundtrack, and `--audio_path` overrides it. H3 generates audio when both are omitted. A source video with no audio track yields silence.
-
-**Pika 6-step editing**
-
-Motion transfer and character swap share the FL2VA + Ref2VA hybrid base with Pika Flex 1.0 (strength 1.0) and Character Swap v1.5 (strength 0.5). Keep the native `transformer_ref` shards and index. Run the preparation command once with either preset to merge `premerged_loras` into `editing/character_swap_pika6_bf16.safetensors` and build the shared AdaLN cache.
-
-```bash
 hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
   --local-dir "$H3_MODEL_PATH/editing"
 hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
@@ -76,51 +42,57 @@ hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
 hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
   --local-dir "$H3_MODEL_PATH/loras"
 
-mode=character_swap  # or motion_transfer
-preset="configs/minimax_h3/editing/$mode.json"
-export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$preset"
-python -m lightx2v.infer --model_cls minimax_h3_edit --model-variant ref2av --task ref2av \
-  --model_path "$H3_MODEL_PATH" --config_json "$preset" \
-  --video_path driving.mp4 --image_path character.png --save_result_path "$mode.mp4"
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" \
+  --config_json configs/minimax_h3/minimax_h3_animate.json
 ```
 
-Both presets process the full driving video at 24 fps with seed 42 and keep its soundtrack. H3 fits the source aspect ratio to a 768p canvas aligned to 32 pixels. Use `--size 768 1344` to set height and width explicitly or `--num_frames 240` to limit the edit to the first 10 seconds.
+### Run an edit
 
-While more than 141 frames remain, the runner processes 124 frames and advances by 119. Each subsequent window reuses the last five generated frames as two video latents. The runner trims the overlap and any padding from the final window.
-
-For multiple characters, pass `--image_path first.png second.png` and map each `<Picture N>` to a character in `--prompt`. A single prompt applies to all windows. To override it, pass one complete prompt per window in order, e.g. `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"` for 240 frames. HTTP accepts arrays for `image_path`, `video_path` (one clip) and optional `window_prompts`. See the [H3 video editing skill](../../.agents/skills/h3-video-edit/SKILL.md) for examples.
-
-**HTTP service**
-
-Start the server with the preset you want to serve. This example loads head swap on one GPU. Run it from the repository root using the checkpoint directory from the download step.
+This example keeps the scene from the image. To keep the video's scene and replace its characters, set `model=minimax_h3_replace`.
 
 ```bash
-lightx2v_path="$PWD"
-model_path="$H3_MODEL_PATH"
-source "${lightx2v_path}/scripts/base/base.sh"
-export CUDA_VISIBLE_DEVICES=0
-export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
-python -m lightx2v.server \
-  --model_cls minimax_h3_edit \
-  --model-variant ref2av \
-  --model_path "${model_path}" \
-  --config_json "${lightx2v_path}/configs/minimax_h3/editing/head_swap.json" \
+model=minimax_h3_animate
+python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "configs/minimax_h3/$model.json" \
+  --video_path driving.mp4 --image_path character.png --save_result_path "$model.mp4"
+```
+
+You can also use the example scripts with the same input arguments. Set `H3_MODEL_PATH` as above.
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_animate.sh --video_path driving.mp4 --image_path character.png --save_result_path animate.mp4
+bash scripts/minimax_h3/run_minimax_h3_replace.sh --video_path driving.mp4 --image_path character.png --save_result_path replace.mp4
+```
+
+By default, both models edit the full video at 24 fps with seed 42 and keep its soundtrack. H3 fits the driving video's aspect ratio to a 768p canvas with dimensions divisible by 32. Set the height and width with `--size 768 1344` or limit the edit to the first ten seconds with `--num_frames 240`.
+
+While more than 141 frames remain, H3 processes 124 frames and advances by 119. The next window reuses the last five generated frames as two video latents. The runner trims the overlap and any final padding.
+
+For multiple characters, pass `--image_path first.png second.png` and assign `<Picture 1>` and `<Picture 2>` to their roles in `--prompt`. One prompt applies to all windows by default. To describe actions separately, provide one complete prompt per window in playback order, e.g. `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"` for 240 frames. See the [prompt writing guide](../../.agents/skills/h3-video-edit/SKILL.md).
+
+### HTTP service
+
+Start the server in the same shell where you prepared the weights. This example serves character replacement.
+
+```bash
+model=minimax_h3_replace
+python -m lightx2v.server --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "configs/minimax_h3/$model.json" \
   --host 127.0.0.1 --port 8000
 ```
 
-In a second shell, submit files visible to the server. Head swap and person removal each serve one task, so the request body contains the file paths and prompt. A Remake server uses `--model-variant fl2av` and the selected Remake JSON. Include `"task": "i2av"` or `"task": "fl2av"` in Remake requests.
+From a second shell, submit paths the server can read. Use arrays for `image_path`, `video_path` and optional `window_prompts`.
 
 ```bash
 curl -sS http://127.0.0.1:8000/v1/tasks/video/ -H 'Content-Type: application/json' \
-  -d '{"video_path":"/data/driving.mp4","image_path":"/data/portrait.png","prompt":"The person turns toward the camera."}'
+  -d '{"video_path":["/data/driving.mp4"],"image_path":["/data/character.png"],"save_result_path":"replace.mp4"}'
 ```
 
 Poll `GET /v1/tasks/{task_id}/status` and download the MP4 from `GET /v1/tasks/{task_id}/result`.
 
 ## AdaLN cache
 
-The AdaLN cache stores reusable computation results to avoid repeating work during inference. For configs with `use_adaln_cache: true`, generate the cache before first inference or server startup. Remake, head swap, and person removal compute AdaLN online by default. The Pika 6-step preparation command builds the cache.
+The preparation command above builds the cache for both editing models. For standard `minimax_h3` inference or serving, follow the steps below if you need a new cache.
 
 1. **Check the cache settings.** Keep these fields in your inference JSON (already included in the example configs):
 
@@ -138,7 +110,6 @@ The AdaLN cache stores reusable computation results to avoid repeating work duri
    | `lightx2v_path`, `model_path` | Use the same repository and model paths as inference. |
    | `CUDA_VISIBLE_DEVICES` | Select a GPU, e.g. `0`; cache generation only needs one GPU. |
    | `--config_json` | Use the inference JSON. |
-   | `--model_cls` | Use the inference model class (`minimax_h3` or `minimax_h3_edit`). |
    | `--model-variant` | Use `fl2av` for `t2av`, `i2av`, `l2av`, and `fl2av`; use `ref2av` for reference generation. |
 
 3. **Generate the cache.** Run from the repository root:
@@ -422,6 +393,6 @@ python scripts/minimax_h3/server/post_ref2av.py
 ## Request and startup settings
 
 - **Startup and requests**: set model paths, variant, weights/LoRA, kernels, offload, parallelism, compile, and warmup at startup. Pass `prompt`, media paths, `seed`, and the output path through Python, CLI, or POST.
-- **Output settings**: The JSON `request_defaults` object provides defaults for `num_frames` and `size`; requests can override them. `size` is `[height, width]`, with both dimensions divisible by 32. Frame counts round up to `17*n+5` (e.g. 125 → 141). The aligned count must be 22–362 frames. Output is MP4 with 24 FPS video and 32 kHz stereo audio.
+- **Output settings**: The JSON `request_defaults` object provides defaults for `num_frames` and `size`; requests can override them. `size` is `[height, width]`, with both dimensions divisible by 32. For standard `minimax_h3` generation, frame counts round up to `17*n+5` (e.g. 125 → 141). The aligned count must be 22–362 frames. Output is MP4 with 24 FPS video and 32 kHz stereo audio.
 - **Random seed**: an omitted or `null` `seed` uses 42. You can specify any non-negative integer, including 0.
-- **Saving results**: CLI skips saving when no output path is supplied. For service requests, prefer a relative `save_result_path` such as `./minimax_h3_t2av.mp4`, resolved under the service output directory. For asynchronous video requests with no output path, the server generates an MP4 in the task output directory for download.
+- **Saving results**: CLI skips saving when no output path is supplied. For service requests, prefer a relative `save_result_path` such as `./minimax_h3_t2av.mp4`, resolved under the service output directory. Omitted or `null` paths skip saving; saved results can be downloaded.

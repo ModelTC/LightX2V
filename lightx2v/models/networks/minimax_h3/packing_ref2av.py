@@ -4,7 +4,7 @@ import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from itertools import chain, islice
+from itertools import chain
 from typing import Any
 
 import numpy as np
@@ -145,10 +145,8 @@ def _decode_24fps_prefix(av, container, stream, count):
     return _rotate_reference_frames(frames, frame.rotation)
 
 
-def decode_reference_video(
-    media, *, max_duration: float | None = None, include_audio: bool = True, max_frames_at_24fps: int | None = None
-) -> tuple[np.ndarray, float, tuple[torch.Tensor, int] | None]:
-    """Limit both streams by duration, or decode a visual-only prefix at 24 fps."""
+def decode_reference_video(media, *, max_frames_at_24fps=None) -> tuple[np.ndarray, float, tuple[torch.Tensor, int] | None]:
+    """Decode a video with its soundtrack, or just the requested 24 FPS visual prefix."""
 
     path = os.fspath(media)
     if not os.path.isfile(path):
@@ -165,17 +163,14 @@ def decode_reference_video(
         if max_frames_at_24fps is not None:
             return _decode_24fps_prefix(av, container, stream, max_frames_at_24fps), FPS, None
         frames, rotation = [], 0.0
-        frame_rate = float(stream.average_rate or stream.guessed_rate)
-        decoded = _decode_skipping_invalid_packets(av, container, stream)
-        if max_duration is not None:
-            decoded = islice(decoded, math.ceil(max_duration * frame_rate))
-        for frame in decoded:
+        for frame in _decode_skipping_invalid_packets(av, container, stream):
             rotation = frame.rotation
             frames.append(frame.to_ndarray(format="rgb24"))
+        frame_rate = float(stream.average_rate or stream.guessed_rate)
         soundtrack = None
-        if include_audio and container.streams.audio:
+        if container.streams.audio:
             container.seek(0)
-            soundtrack = _decode_reference_soundtrack(av, container, container.streams.audio[0], max_duration)
+            soundtrack = _decode_reference_soundtrack(av, container, container.streams.audio[0])
 
     if not frames:
         raise ValueError(f"No video frames to decode in {path}")
@@ -320,9 +315,7 @@ def _resize_bands(image, size, pool):
     return output
 
 
-def prepare_reference_image(
-    image: Image.Image, *, target_width: int, target_height: int, mode: str, short_edge: int = REFERENCE_IMAGE_SHORT_EDGE, resize_pool: ThreadPoolExecutor | None = None
-) -> Image.Image:
+def prepare_reference_image(image: Image.Image, *, target_width: int, target_height: int, mode: str, resize_pool: ThreadPoolExecutor | None = None) -> Image.Image:
     width, height = image.size
     if min(width, height, target_width, target_height) <= 0:
         raise ValueError(f"Reference and target dimensions must be positive, got {width}x{height} -> {target_width}x{target_height}")
@@ -343,9 +336,9 @@ def prepare_reference_image(
         if mode == "match":
             scale = min(1.0, math.sqrt((target_width * target_height) / (width * height)))
         elif mode == "max":
-            scale = min(1.0, short_edge / min(width, height))
+            scale = min(1.0, REFERENCE_IMAGE_SHORT_EDGE / min(width, height))
         else:
-            scale = short_edge / min(width, height)
+            scale = REFERENCE_IMAGE_SHORT_EDGE / min(width, height)
         size = tuple(max(CANVAS_MULTIPLE, round(edge * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE) for edge in image.size)
     if image.size == size:
         return image

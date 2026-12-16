@@ -11,10 +11,10 @@ Turn the user's edit request and reference media into an English prompt that des
 
 Follow explicit instructions about the cast, set, and camera. When the request is brief, use the intended background to choose the task.
 
-| Request | Task | Take from the pictures | Take from the driving video |
+| Request | Model class | Take from the pictures | Take from the driving video |
 | --- | --- | --- | --- |
-| “Replace the lead in this clip.” | `character_swap` | The replacement's identity, build, hair, and wardrobe | The setting, light, framing, camera moves, cuts, performance, props, and everyone left unchanged |
-| “Make the people in this photo do the dance.” | `motion_transfer` | The cast, setting, light, spatial layout, and composition | The poses, paths, rhythm, pauses, and interactions. Transfer camera movement only when requested. |
+| “Replace the lead in this clip.” | `minimax_h3_replace` | The replacement's identity, build, hair, and wardrobe | The setting, light, framing, camera moves, cuts, performance, props, and everyone left unchanged |
+| “Make the people in this photo do the dance.” | `minimax_h3_animate` | The cast, setting, light, spatial layout, and composition | The poses, paths, rhythm, pauses, and interactions. Transfer camera movement only when requested. |
 
 Carry the selected setting through the summary, retention lines, and every shot. If both interpretations remain equally plausible, ask which background to keep.
 

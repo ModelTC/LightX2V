@@ -134,4 +134,5 @@ def iter_reference_requests(request, windows, fps, soundtrack, audio_references,
                 audio_path=[_audio_slice(track, window.start, window.length, rate) for track in audio_references],
                 size=list(guide.shape[1:3]),
                 num_frames=window.length,
+                return_result_tensor=True,
             )

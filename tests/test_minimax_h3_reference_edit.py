@@ -9,16 +9,20 @@ import pytest
 import torch
 
 from lightx2v.models.runners.minimax_h3.edit.reference import iter_reference_requests, plan_windows, prepare_reference_edit
-from lightx2v.models.runners.minimax_h3.edit.request_spec import SPECS
+from lightx2v.models.runners.registry import get_model_spec
 from lightx2v.utils.input_info import build_input_info_type
 
 
 def test_reference_presets_share_the_pika_swap_merge():
-    root = Path(__file__).resolve().parents[1] / "configs/minimax_h3/editing"
-    swap, motion = (json.loads((root / f"{mode}.json").read_text()) for mode in ("character_swap", "motion_transfer"))
+    root = Path(__file__).resolve().parents[1] / "configs/minimax_h3"
+    swap, motion = (json.loads((root / f"minimax_h3_{name}.json").read_text()) for name in ("replace", "animate"))
+    assert swap["model_cls"] == "minimax_h3_replace"
+    assert motion["model_cls"] == "minimax_h3_animate"
     assert swap["dit_original_ckpt"] == motion["dit_original_ckpt"]
     assert swap["request_defaults"]["prompt"] != motion["request_defaults"]["prompt"]
     for preset in (swap, motion):
+        assert get_model_spec(preset["model_cls"]).get_tasks(preset) == ("ref2av",)
+        assert preset["model_variant"] == "ref2av"
         assert (preset["scheduler_type"], preset["infer_steps"], preset["lora_mode"]) == ("lcm", 6, "merge")
         assert [(Path(item["path"]).name, item["strength"]) for item in preset["premerged_loras"]] == [
             ("pika_h3_flex_ref2va_v1_bf16.safetensors", 1.0),
@@ -41,9 +45,9 @@ def test_windows_cover_each_frame_once(count):
     assert written == count
 
 
-@pytest.fixture
-def edit_request(tmp_path):
-    arguments = SPECS["minimax_h3_edit"].get_input_arguments({"edit_mode": "motion_transfer"}, "ref2av")
+@pytest.fixture(params=["minimax_h3_animate", "minimax_h3_replace"])
+def edit_request(tmp_path, request):
+    arguments = get_model_spec(request.param).get_input_arguments({}, "ref2av")
     request_type = build_input_info_type("ReferenceEdit", arguments)
     path = str(tmp_path / "driver.mov")
     # Lossless frame indices at 12 fps and exactly 1,000 audio samples per output frame.
@@ -71,6 +75,8 @@ def test_driver_overlap_padding_and_prompts(edit_request):
     first, last = iter_reference_requests(edit_request, rate=24000, **data)
     assert (first.prompt, last.prompt) == ("first", "second")
     assert (first.num_frames, last.num_frames) == (124, 39)
+    assert first.return_result_tensor and last.return_result_tensor
+    assert not edit_request.return_result_tensor
     a, b = first.video_path[0], last.video_path[0]
     assert b.frames.shape == (39, 32, 64, 3)
     np.testing.assert_array_equal(a.frames[-5:], b.frames[:5])
@@ -98,28 +104,34 @@ def test_one_prompt_per_window(edit_request):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Native H3 scheduler requires an accelerator")
-def test_history_is_aligned_with_target_without_changing_target_noise():
+@pytest.mark.parametrize("with_audio", [False, True])
+def test_history_is_aligned_with_target_without_changing_target_noise(with_audio):
     from lightx2v.models.networks.minimax_h3.packing import TEXT_TAG, patchify_video_latents
     from lightx2v.models.networks.minimax_h3.packing_ref2av import MiniMaxH3PreparedReference
     from lightx2v.models.schedulers.minimax_h3.edit.scheduler import H3ReferenceEditScheduler
 
-    config = json.loads((Path(__file__).resolve().parents[1] / "configs/minimax_h3/editing/motion_transfer.json").read_text())
+    config = json.loads((Path(__file__).resolve().parents[1] / "configs/minimax_h3/minimax_h3_animate.json").read_text())
     config["patch_size"] = (1, 2, 2)
     scheduler = H3ReferenceEditScheduler(config)
-    reference = MiniMaxH3PreparedReference("image", latent_height=4, latent_width=4)
-    image = torch.zeros(1, 24, 1, 4, 4)
-    args = dict(seed=42, height=64, width=64, num_frames=22, text_token_tags=torch.tensor([TEXT_TAG]), references=[reference])
-    scheduler.prepare(condition_video_latents=[image], **args)
+    portrait = MiniMaxH3PreparedReference("image", latent_height=4, latent_width=4)
+    guide = MiniMaxH3PreparedReference("video", latent_height=4, latent_width=4, num_latent_frames=7, has_audio=with_audio, num_audio_latents=37 if with_audio else 0)
+    conditions = [torch.zeros(1, 24, 1, 4, 4), torch.zeros(1, 24, 7, 4, 4)]
+    audio = [torch.zeros(2, 32, 37)] if with_audio else []
+    args = dict(seed=42, height=64, width=64, num_frames=22, text_token_tags=torch.tensor([TEXT_TAG]), references=[portrait, guide], condition_audio_latents=audio)
+    scheduler.prepare(condition_video_latents=conditions, **args)
+    audio_positions = scheduler.layout_cpu.position_ids[scheduler.layout_cpu.audio_indices]
     target = scheduler.video_latents[scheduler.num_condition_video_rows :].clone()
     history = scheduler.video_tail()
     assert history.shape == (1, 24, 2, 4, 4)
     torch.testing.assert_close(patchify_video_latents(history, config["patch_size"]), target[-8:])
 
     scheduler.clear()
-    scheduler.prepare(condition_video_latents=[image, history], **args)
+    scheduler.prepare(condition_video_latents=[*conditions, history], **args)
     layout = scheduler.layout_cpu
     start = layout.num_condition_video_rows
-    assert start == 4 + 8
+    assert start == portrait.num_video_rows + guide.num_video_rows + 8
+    torch.testing.assert_close(layout.position_ids[layout.audio_indices], audio_positions)
+    assert len(layout.audio_indices) == len(scheduler.audio_latents)
     assert len(layout.video_indices) == len(scheduler.video_latents)
     positions = layout.position_ids[layout.video_indices]
     torch.testing.assert_close(positions[start - 8 : start], positions[start : start + 8])

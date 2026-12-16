@@ -16,7 +16,7 @@ from safetensors import safe_open
 
 from lightx2v.common.offload.checkpoint_metadata import read_checkpoint_json, read_safetensors_header
 from lightx2v.models.networks.minimax_h3.adaln_cache import _validate_cache, resolve_adaln_cache
-from lightx2v.models.runners.minimax_h3.edit.config import REFERENCE_EDIT_MODES
+from lightx2v.models.runners.minimax_h3.edit.config import EDIT_MODELS
 from lightx2v.utils.set_config import build_startup_config
 from tools.cache_minimax_h3_adaln.builder import build_persistent_adaln_cache
 
@@ -165,8 +165,8 @@ def main():
     parser.add_argument("--overwrite", action="store_true", help="Rebuild the merged checkpoint from the current recipe")
     args = parser.parse_args()
     config = read_checkpoint_json(args.config_json)
-    if config.get("edit_mode") not in REFERENCE_EDIT_MODES:
-        parser.error(f"Expected an edit_mode in {REFERENCE_EDIT_MODES}")
+    if config.get("model_cls") not in EDIT_MODELS:
+        parser.error(f"Expected a model_cls in {EDIT_MODELS}")
     model_path = args.model_path.expanduser().resolve()
     destination = model_path / config["dit_original_ckpt"]
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -177,7 +177,7 @@ def main():
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             prepare_checkpoint(model_path / "transformer_ref", model_path / config["hybrid_checkpoint"], adapters, destination, device)
             print(f"Prepared {destination}", flush=True)
-        inference_config = build_startup_config(dict(model_cls="minimax_h3_edit", task="ref2av", model_path=str(model_path), config_json=str(args.config_json)))
+        inference_config = build_startup_config(dict(model_cls=config["model_cls"], task="ref2av", model_path=str(model_path), config_json=str(args.config_json)))
         cache, spec = resolve_adaln_cache(inference_config)
         if _validate_cache(cache, spec):
             print(f"Using AdaLN cache {cache}", flush=True)

@@ -1,5 +1,5 @@
 {
-  "edit_mode": "character_swap",
+  "model_cls": "minimax_h3_replace",
   "lora_mode": "merge",
   "model_variant": "ref2av",
   "infer_steps": 6,

@@ -1,5 +1,5 @@
 {
-  "edit_mode": "motion_transfer",
+  "model_cls": "minimax_h3_animate",
   "lora_mode": "merge",
   "model_variant": "ref2av",
   "infer_steps": 6,

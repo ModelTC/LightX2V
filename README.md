@@ -214,7 +214,7 @@ LightX2V supports image, video, and world models and provides quantized weights,
 | Models / Variants and Weights | Guides / Scripts |
 | --- | --- |
 | [MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) | [Guide](scripts/minimax_h3/README.md) |
-| [Viggle-Remake](https://huggingface.co/Viggle/Viggle-Remake), [BFS Head Swap](https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap-Video/tree/main/h3), [H3 Person Remover](https://huggingface.co/akatz-ai/MiniMax-H3-Person-Remover-LoRA) | [MiniMax-H3 video editing](scripts/minimax_h3/README.md#video-editing) |
+| [Pika Flex 1.0](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/loras) + [Character Swap v1.5](https://huggingface.co/akatz-ai/MiniMax-H3-Character-Swap-LoRA) | [MiniMax-H3 motion transfer and character replacement](scripts/minimax_h3/README.md#video-editing) |
 | [SenseNova-Realita-V1.0](https://huggingface.co/sensenova/SenseNova-Realita-V1.0) (RefA2AV and RefA2V) | [Inference and weights](scripts/minimax_h3_causal/README.md) |
 | TaoMate-H3 (autoregressive T2AV) | [Run script](scripts/taomate_h3/run_t2av_3step.sh) |
 | StreamRender-H3 (autoregressive RefV2V) | [Run script](scripts/streamrender_h3/run_refv2v_2step.sh) |

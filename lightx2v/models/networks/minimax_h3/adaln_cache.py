@@ -118,7 +118,7 @@ def resolve_adaln_cache(config) -> tuple[Path, dict]:
         spec = _video_cache_spec(config, plan)
     name = plan.cache_name
     # Editing uses the same modulation as H3 for matching weights, LoRAs and timesteps.
-    cache_model = "minimax_h3" if config["model_cls"] == "minimax_h3_edit" else config["model_cls"]
+    cache_model = "minimax_h3" if config["model_cls"] in ("minimax_h3_animate", "minimax_h3_replace") else config["model_cls"]
     if cache_model in ("minimax_h3", "minimax_h3_causal", "solarrenderer"):
         spec["checkpoint"] = [_file_identity(path) for path in checkpoint_files(config["dit_original_ckpt"])]
         if cache_model == "solarrenderer":
