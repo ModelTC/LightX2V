@@ -5,9 +5,11 @@ AMD ROCm provides CUDA-compatible APIs through HIP (Heterogeneous-computing Inte
 This module handles AMD-specific optimizations including:
 - Disabling cudnn for faster VAE convolution
 - sgl_kernel compatibility layer using aiter library (optional; only for the aiter-backed GEMM/RMSNorm path)
+- A single fp8-triton GEMM config on RDNA4 (gfx1200/gfx1201)
 """
 
 import sys
+from functools import cache
 
 import torch
 import torch.distributed as dist
@@ -26,6 +28,11 @@ git clone --recursive --branch {AITER_COMMIT} {AITER_REPO} /tmp/aiter &&
 cd /tmp/aiter &&
 AITER_USE_SYSTEM_TRITON=1 pip install --no-build-isolation -e .
 """.strip()
+
+
+@cache
+def is_rdna4(device):
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] in ("gfx1200", "gfx1201")
 
 
 class AiterSglKernelCompat:
@@ -122,6 +129,15 @@ class AmdRocmDevice:
             logger.info("  - aiter sgl_kernel compatibility layer enabled (RMSNorm, GEMM)")
 
     @staticmethod
+    def fp8_gemm_triton_configs(device):
+        if not is_rdna4(device):
+            return None
+        from triton import Config
+
+        # Only one default candidate fits the 64 KiB per workgroup. Skip tuning for each new sequence length.
+        return [Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64}, num_stages=2, num_warps=8)]
+
+    @staticmethod
     def is_available() -> bool:
         """Check if AMD ROCm is available."""
         return IS_AMD_ROCM and torch.cuda.is_available()
@@ -141,6 +157,7 @@ class AmdRocmDevice:
 # Export constants
 __all__ = [
     "IS_AMD_ROCM",
+    "is_rdna4",
     "AITER_REPO",
     "AITER_COMMIT",
     "AITER_INSTALL_CMD",

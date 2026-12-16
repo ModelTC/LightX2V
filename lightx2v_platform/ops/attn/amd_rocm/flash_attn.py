@@ -1,10 +1,8 @@
 """AMD ROCm attention using AITER."""
 
-import functools
-
 import torch
 
-from lightx2v_platform.base.amd_rocm import AITER_INSTALL_CMD, IS_AMD_ROCM
+from lightx2v_platform.base.amd_rocm import AITER_INSTALL_CMD, IS_AMD_ROCM, is_rdna4
 from lightx2v_platform.ops.attn.template import AttnWeightTemplate
 from lightx2v_platform.registry_factory import PLATFORM_ATTN_WEIGHT_REGISTER
 
@@ -12,11 +10,6 @@ from lightx2v_platform.registry_factory import PLATFORM_ATTN_WEIGHT_REGISTER
 # With bshd input the workgroups running at once read the K/V of every head, which misses the caches once that K/V
 # outgrows the last-level cache (64 MB on gfx1201).
 _HEAD_MAJOR_MIN_KV_BYTES = 64 << 20
-
-
-@functools.cache
-def _is_rdna4(device):
-    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] in ("gfx1200", "gfx1201")
 
 
 def _head_major_view(t):
@@ -90,7 +83,7 @@ class AiterAttnWeight(AttnWeightTemplate):
             cu_seqlens_kv = cu_seqlens_kv.to(k.device, non_blocking=True)
 
         single_sequence = cu_seqlens_q is not None and cu_seqlens_q.numel() == 2
-        if self.use_ck and single_sequence and k.nbytes + v.nbytes > _HEAD_MAJOR_MIN_KV_BYTES and _is_rdna4(q.device):
+        if self.use_ck and single_sequence and k.nbytes + v.nbytes > _HEAD_MAJOR_MIN_KV_BYTES and is_rdna4(q.device):
             q, k, v = _to_bhsd(q, k, v)
 
         output = self.flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv)
