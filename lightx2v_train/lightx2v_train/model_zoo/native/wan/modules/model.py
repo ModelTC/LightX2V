@@ -1,5 +1,6 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 import math
+from functools import lru_cache
 
 import torch
 import torch.nn as nn
@@ -7,6 +8,13 @@ import torch.nn.functional as F
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 from einops import repeat
+from loguru import logger
+from torch.utils.checkpoint import checkpoint
+
+try:
+    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+except ImportError:
+    CheckpointPolicy = create_selective_checkpoint_contexts = None
 
 from lightx2v_train.runtime.ops.rope import rope_apply_complex
 from lightx2v_train.runtime.sequence_parallel import all_gather_sequence, all_to_all_4d, is_sequence_parallel_enabled, shrink_sequence
@@ -14,6 +22,46 @@ from lightx2v_train.runtime.sequence_parallel import all_gather_sequence, all_to
 from .attention import flash_attention
 
 __all__ = ["WanModel"]
+
+_FUSED_ATTENTION_OPS = frozenset(
+    op
+    for name in (
+        "_scaled_dot_product_efficient_attention",
+        "_scaled_dot_product_flash_attention",
+        "_scaled_dot_product_flash_attention_for_cpu",
+        "_scaled_dot_product_fused_attention_overrideable",
+    )
+    if (op := getattr(getattr(torch.ops.aten, name, None), "default", None)) is not None
+)
+
+
+@lru_cache(maxsize=None)
+def _log_saved_attention(op):
+    logger.info("[train] selective checkpoint saved attention op={}", op)
+
+
+def _attention_sequence_dim(op):
+    if op in _FUSED_ATTENTION_OPS:
+        return -2  # BHSD
+    if getattr(op, "namespace", None) == "flash_attn" and op.name() == "flash_attn::_flash_attn_forward":
+        return 1  # BSHD
+    return None
+
+
+def _save_square_attention(_ctx, op, *args, **kwargs):
+    # Full-video self attention is square. Text cross attention has a much
+    # shorter key sequence and is cheaper to recompute.
+    seq_dim = _attention_sequence_dim(op)
+    if seq_dim is not None and args[0].size(seq_dim) == args[1].size(seq_dim):
+        _log_saved_attention(op)
+        return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _save_attention_contexts():
+    if create_selective_checkpoint_contexts is None:
+        raise RuntimeError("gradient_checkpointing_save_attention_blocks requires PyTorch selective activation checkpointing.")
+    return create_selective_checkpoint_contexts(_save_square_attention)
 
 
 def sinusoidal_embedding_1d(dim, position, dtype):
@@ -77,6 +125,7 @@ class WanLayerNorm(nn.LayerNorm):
 
 class WanSelfAttention(nn.Module):
     rope_apply = staticmethod(rope_apply_complex)
+    rope_apply_qk = None
     attention = staticmethod(flash_attention)
 
     def __init__(self, dim, num_heads, window_size=(-1, -1), qk_norm=True, eps=1e-6):
@@ -121,8 +170,11 @@ class WanSelfAttention(nn.Module):
             k = all_to_all_4d(k, scatter_dim=2, gather_dim=1)
             v = all_to_all_4d(v, scatter_dim=2, gather_dim=1)
 
-        q = self.rope_apply(q, grid_sizes, freqs)
-        k = self.rope_apply(k, grid_sizes, freqs)
+        if not self.training or self.rope_apply_qk is None:
+            q = self.rope_apply(q, grid_sizes, freqs)
+            k = self.rope_apply(k, grid_sizes, freqs)
+        else:
+            q, k = self.rope_apply_qk(q, k, grid_sizes, freqs, eager=self.rope_apply)
         x = self.attention(q=q, k=k, v=v, k_lens=seq_lens, window_size=self.window_size)
 
         if is_sequence_parallel_enabled():
@@ -425,6 +477,7 @@ class WanModel(ModelMixin, ConfigMixin):
     ignore_for_config = ["patch_size", "cross_attn_norm", "qk_norm", "text_dim", "window_size"]
     _no_split_modules = ["WanAttentionBlock"]
     _supports_gradient_checkpointing = True
+    rope_prepare = None
     positional_dtype = torch.float64
 
     @register_to_config
@@ -529,6 +582,8 @@ class WanModel(ModelMixin, ConfigMixin):
         self.init_weights()
 
         self.gradient_checkpointing = False
+        self.gradient_checkpointing_blocks = None
+        self.gradient_checkpointing_save_attention_blocks = frozenset()
 
     def _set_gradient_checkpointing(
         self,
@@ -538,6 +593,13 @@ class WanModel(ModelMixin, ConfigMixin):
         gradient_checkpointing_func=None,
     ):
         self.gradient_checkpointing = value if enable is None else enable
+        self.gradient_checkpointing_blocks = None
+        self.gradient_checkpointing_save_attention_blocks = frozenset()
+
+    def _checkpoint_block(self, index, block, x, **kwargs):
+        if index in self.gradient_checkpointing_save_attention_blocks:
+            return checkpoint(block, x, use_reentrant=False, context_fn=_save_attention_contexts, **kwargs)
+        return checkpoint(block, x, use_reentrant=False, **kwargs)
 
     def forward(self, *args, **kwargs):
         # if kwargs.get('classify_mode', False) is True:
@@ -615,13 +677,10 @@ class WanModel(ModelMixin, ConfigMixin):
             context = torch.concat([context_clip, context], dim=1)
 
         # arguments
-        kwargs = dict(e=e0, seq_lens=seq_lens, grid_sizes=grid_sizes, freqs=self.freqs, context=context, context_lens=context_lens)
-
-        def create_custom_forward(module):
-            def custom_forward(*inputs, **kwargs):
-                return module(*inputs, **kwargs)
-
-            return custom_forward
+        freqs = self.freqs
+        if self.training and self.rope_prepare is not None:
+            freqs = self.rope_prepare(freqs, grid_sizes)
+        kwargs = dict(e=e0, seq_lens=seq_lens, grid_sizes=grid_sizes, freqs=freqs, context=context, context_lens=context_lens)
 
         # TODO: Tune the number of blocks for feature extraction
         final_x = None
@@ -637,14 +696,11 @@ class WanModel(ModelMixin, ConfigMixin):
             # x = torch.cat([registers, x], dim=1)
 
         gan_idx = 0
+        checkpoint_blocks = self.gradient_checkpointing_blocks
+        checkpoint_enabled = torch.is_grad_enabled() and self.gradient_checkpointing
         for ii, block in enumerate(self.blocks):
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                x = torch.utils.checkpoint.checkpoint(
-                    create_custom_forward(block),
-                    x,
-                    **kwargs,
-                    use_reentrant=False,
-                )
+            if checkpoint_enabled and (checkpoint_blocks is None or ii in checkpoint_blocks):
+                x = self._checkpoint_block(ii, block, x, **kwargs)
             else:
                 x = block(x, **kwargs)
 
@@ -738,23 +794,17 @@ class WanModel(ModelMixin, ConfigMixin):
             context = torch.concat([context_clip, context], dim=1)
 
         # arguments
-        kwargs = dict(e=e0, seq_lens=seq_lens, grid_sizes=grid_sizes, freqs=self.freqs, context=context, context_lens=context_lens)
-
-        def create_custom_forward(module):
-            def custom_forward(*inputs, **kwargs):
-                return module(*inputs, **kwargs)
-
-            return custom_forward
+        freqs = self.freqs
+        if self.training and self.rope_prepare is not None:
+            freqs = self.rope_prepare(freqs, grid_sizes)
+        kwargs = dict(e=e0, seq_lens=seq_lens, grid_sizes=grid_sizes, freqs=freqs, context=context, context_lens=context_lens)
 
         # TODO: Tune the number of blocks for feature extraction
-        for block in self.blocks[:16]:
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                x = torch.utils.checkpoint.checkpoint(
-                    create_custom_forward(block),
-                    x,
-                    **kwargs,
-                    use_reentrant=False,
-                )
+        checkpoint_blocks = self.gradient_checkpointing_blocks
+        checkpoint_enabled = torch.is_grad_enabled() and self.gradient_checkpointing
+        for index, block in enumerate(self.blocks[:16]):
+            if checkpoint_enabled and (checkpoint_blocks is None or index in checkpoint_blocks):
+                x = self._checkpoint_block(index, block, x, **kwargs)
             else:
                 x = block(x, **kwargs)
 

@@ -1,1 +1,1 @@
-"""Differentiable training operators independent of model and algorithm."""
+"""Differentiable training operators and backend-specific model fusions."""
