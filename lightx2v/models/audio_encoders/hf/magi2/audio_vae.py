@@ -13,6 +13,7 @@ from safetensors import safe_open
 from torch import nn
 from torch.nn.utils import remove_weight_norm, weight_norm
 
+from lightx2v.models.audio_encoders.hf.snake_kernel import snake
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -30,12 +31,7 @@ class Snake1d(nn.Module):
         self.logscale = logscale
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        shape = x.shape
-        alpha = torch.exp(self.alpha) if self.logscale else self.alpha
-        beta = torch.exp(self.beta) if self.logscale else self.beta
-        x = x.reshape(shape[0], shape[1], -1)
-        x = x + (beta + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2)
-        return x.reshape(shape)
+        return snake(x, self.alpha, self.beta, logscale=self.logscale)
 
 
 class OobleckResidualUnit(nn.Module):
