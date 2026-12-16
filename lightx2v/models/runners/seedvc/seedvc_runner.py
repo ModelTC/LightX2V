@@ -13,7 +13,7 @@ from loguru import logger
 
 from lightx2v.models.audio_encoders.hf.seedvc.vocoder import SeedVCVocoder
 from lightx2v.models.networks.seedvc.model import SeedVCModel
-from lightx2v.models.runners.default_runner import DefaultRunner
+from lightx2v.models.runners.audio_runner import AudioRunner
 from lightx2v.models.schedulers.seedvc.scheduler import SeedVCScheduler
 from lightx2v.utils.input_info import InputInfo
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
@@ -28,13 +28,8 @@ class SeedVCInputInfo(InputInfo):
 
 
 @RUNNER_REGISTER("seedvc")
-class SeedVCRunner(DefaultRunner):
+class SeedVCRunner(AudioRunner):
     input_info_state = SeedVCInputInfo
-
-    def set_init_device(self):
-        if not torch.cuda.is_available():
-            raise RuntimeError("Seed-VC requires CUDA")
-        self.init_device = torch.device("cuda", torch.cuda.current_device())
 
     def init_scheduler(self):
         self.scheduler = SeedVCScheduler()
@@ -95,6 +90,8 @@ class SeedVCRunner(DefaultRunner):
 
     @torch.inference_mode()
     def generate(self, info):
+        if self.init_device.type == "mps":
+            return self._generate(info)
         previous_tf32 = torch.backends.cuda.matmul.allow_tf32
         try:
             torch.backends.cuda.matmul.allow_tf32 = False
@@ -150,7 +147,7 @@ class SeedVCRunner(DefaultRunner):
             processed += chunk.shape[1] - overlap_frames
         audio = torch.from_numpy(np.concatenate(output).astype(np.float32)) if self.model.tp_rank == 0 else None
         self.rank_zero(lambda: self._validate_audio(audio, frames * self.hop_length))
-        torch.cuda.synchronize(self.init_device)
+        self.synchronize()
         return audio, {
             "generation_seconds": time.perf_counter() - started,
             "chunks": chunks,
@@ -171,7 +168,7 @@ class SeedVCRunner(DefaultRunner):
     @torch.inference_mode()
     def run_pipeline(self, input_info):
         self.input_info = input_info
-        torch.cuda.reset_peak_memory_stats(self.init_device)
+        self.reset_memory_peak()
         before = self.model.runtime_stats()
         try:
             audio, timing = self.generate(input_info)
@@ -196,7 +193,7 @@ class SeedVCRunner(DefaultRunner):
                     "warmup_seconds": self.warmup_seconds,
                     "compile_graphs_after_warmup": self.compile_graphs_after_warmup,
                     "compile_graphs_total": self.graph_count(),
-                    "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.init_device),
+                    **self.allocation_metrics(),
                 }
             )
             logger.info("Seed-VC metrics: {}", json.dumps(self.last_metrics))
@@ -209,11 +206,11 @@ class SeedVCRunner(DefaultRunner):
         started = time.perf_counter()
         self.warmup_passes += 1
         try:
-            with torch.random.fork_rng(devices=[self.init_device.index]):
+            with torch.random.fork_rng(devices=[self.init_device], device_type=self.init_device.type):
                 for cfg in (0.0, 0.7):
                     info = self.create_input_info({"task": "a2a", "sample_path": sample_path, "diffusion_steps": 1, "cfg_rate": cfg, "seed": 0})
                     self.generate(info)
-            torch.cuda.synchronize(self.init_device)
+            self.synchronize()
         finally:
             self.input_info = None
             self._outputs = []

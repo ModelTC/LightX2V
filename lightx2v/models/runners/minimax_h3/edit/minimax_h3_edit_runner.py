@@ -236,6 +236,9 @@ class MiniMaxH3EditRunner(MiniMaxH3Runner):
             stride = WINDOW_FRAMES - 1
             start = max(stride, min(start + stride, frame_count - WINDOW_FRAMES))
 
+    def _video_to_uint8_frames(self, video):
+        return self.video_vae.rgb_to_uint8(video)[0].permute(1, 2, 3, 0).contiguous().cpu()
+
     def _encode_removal_window(self, guide, anchor, history):
         self.clear_conditioning_state()
         self.request_num_frames, self.request_height, self.request_width = guide.shape[:3]
@@ -281,11 +284,14 @@ class MiniMaxH3EditRunner(MiniMaxH3Runner):
             dist.broadcast(waveform, src=0)
         return frames.cpu(), waveform.cpu()
 
-    def run_vae_decoder(self, video_rows, audio_rows):
-        video, audio = super().run_vae_decoder(video_rows, audio_rows)
+    def decode_output_video(self, video_latents):
+        if self.edit_mode == "remake":
+            return super().decode_output_video(video_latents)
+        # The other modes crop or join decoded frames before writing the final MP4.
+        video = self.video_vae.decode(video_latents)
         if self.edit_mode == "swap" and video is not None:
-            video = self._crop_swap_video(video, self.inputs["content_size"], self.inputs["output_size"])
-        return video, audio
+            return self._crop_swap_video(video, self.inputs["content_size"], self.inputs["output_size"])
+        return video
 
     def decode_output_audio(self, audio_rows):
         if "soundtrack" in self.inputs:
@@ -386,6 +392,7 @@ class MiniMaxH3EditRunner(MiniMaxH3Runner):
                     output_video[:, :, written:stop] = video[:, :, written - start : stop - start]
                     offset, left, right = (round(i * rate / FPS) for i in (start, written, stop))
                     output_audio[..., left:right] = audio[..., left - offset : right - offset]
+            self.request_num_frames = count
             if output_audio is not None:
                 output_audio.zero_()
             return output_video, output_audio

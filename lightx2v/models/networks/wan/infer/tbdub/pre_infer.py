@@ -71,19 +71,23 @@ class TBDubPreInfer(WanPreInfer):
         x = x.flatten(2).transpose(1, 2).squeeze(0).contiguous()
 
         timestep = self.scheduler.timestep_input.to(device=x.device, dtype=latents.dtype).reshape(1)
-        positions = timestep.expand(frames, height * width).clone()
+        # Only the generated suffix has a nonzero timestep. Project the two
+        # distinct rows before gathering the original per-token layout.
         motion = inputs.get("motion_latents")
-        if motion is not None:
-            positions[: motion.shape[1]] = 0
-        positions = torch.cat((torch.zeros_like(positions), positions)).flatten()
+        prefix = target_tokens + (0 if motion is None else motion.shape[1] * height * width)
+        token_types = (torch.arange(2 * target_tokens, device=x.device) >= prefix).long()
+        positions = torch.cat((torch.zeros_like(timestep), timestep))
         frequencies = 10000 ** (-torch.arange(self.freq_dim // 2, device=x.device, dtype=torch.float64) / (self.freq_dim // 2))
         sinusoid = torch.outer(positions.double(), frequencies)
         embed = torch.cat((sinusoid.cos(), sinusoid.sin()), dim=-1).to(self.sensitive_layer_dtype)
         embed = weights.time_embedding_2.apply(F.silu(weights.time_embedding_0.apply(embed)))
         embed0 = weights.time_projection_1.apply(F.silu(embed)).unflatten(1, (6, self.dim))
-        context = inputs["text_encoder_output"]["context"].reshape(-1, self.config["text_dim"]).to(self.sensitive_layer_dtype)
-        context = weights.text_embedding_2.apply(F.gelu(weights.text_embedding_0.apply(context), approximate="tanh"))
-        audio = self.infer_audio(weights, inputs["audio_feats"])
+        embed, embed0 = embed[token_types], embed0[token_types]
+        if "tbdub_conditioning" not in inputs:
+            context = inputs["text_encoder_output"]["context"].reshape(-1, self.config["text_dim"]).to(self.sensitive_layer_dtype)
+            context = weights.text_embedding_2.apply(F.gelu(weights.text_embedding_0.apply(context), approximate="tanh"))
+            inputs["tbdub_conditioning"] = (context, self.infer_audio(weights, inputs["audio_feats"]))
+        context, audio = inputs["tbdub_conditioning"]
         if audio.shape[0] != frames:
             raise ValueError(f"TBDub audio frame count {audio.shape[0]} does not match latent frames {frames}")
 

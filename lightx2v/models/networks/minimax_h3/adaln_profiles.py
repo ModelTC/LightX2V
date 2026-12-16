@@ -40,6 +40,10 @@ def _scheduled_timesteps(config, profiles):
 def cache_plan(config) -> AdaLNCachePlan:
     """Select the model's timestep batches without loading model weights."""
     model = config["model_cls"]
+    if model == "solarrenderer":
+        from lightx2v.models.networks.minimax_h3.solarrenderer.adaln_cache import cache_plan as solar_cache_plan
+
+        return solar_cache_plan(config)
     if model == "minimax_h3_image":
         from lightx2v.models.schedulers.minimax_h3_image.scheduler import REFERENCE_TIMESTEP
 

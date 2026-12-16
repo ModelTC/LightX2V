@@ -2,8 +2,9 @@
 
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import chain, islice
 from typing import Any
 
 import numpy as np
@@ -30,6 +31,7 @@ from .packing import (
 
 REFERENCE_OVERLAP = 5
 REFERENCE_IMAGE_SHORT_EDGE = 2048
+RESIZE_BANDS = 8
 REFERENCE_IMAGE_RESIZE_MODES = ("match", "max", "diffusers", "crop")
 DEFAULT_REFERENCE_IMAGE_RESIZE_MODE = "diffusers"
 QWEN_VIDEO_SAMPLE_FPS = 2
@@ -112,8 +114,41 @@ def _decode_reference_soundtrack(av, container, stream, max_duration=None) -> tu
     return torch.cat(chunks, dim=-1)[:, :limit].to(torch.float32), sample_rate
 
 
-def decode_reference_video(media, *, max_duration: float | None = None, include_audio: bool = True) -> tuple[np.ndarray, float, tuple[torch.Tensor, int] | None]:
-    """Decode RGB frames and optionally the soundtrack. max_duration caps both streams in seconds."""
+def _rotate_reference_frames(frames, rotation):
+    turns = round(rotation / 90.0) % 4
+    return np.ascontiguousarray(np.rot90(frames, k=-turns, axes=(1, 2))) if turns else frames
+
+
+def _decode_24fps_prefix(av, container, stream, count):
+    decoded = _decode_skipping_invalid_packets(av, container, stream)
+    first = next(decoded, None)
+    if first is None:
+        raise ValueError(f"No video frames to decode in {container.name}")
+    fps = float(stream.average_rate or stream.guessed_rate)
+    if fps <= 0:
+        raise ValueError(f"A reference video needs positive fps, got {fps}")
+    scale = FPS / fps
+    height, width = first.height, first.width
+    storage = bytearray()
+    written = 0
+    for index, frame in enumerate(chain((first,), decoded)):
+        if (frame.height, frame.width) != (height, width):
+            raise ValueError(f"Reference video changes frame dimensions in {container.name}")
+        stop = min(count, math.floor((index + 1) * scale + 0.5))
+        if stop > written:
+            pixels = np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+            for _ in range(stop - written):
+                storage.extend(memoryview(pixels).cast("B"))
+            written = stop
+    frames = np.frombuffer(storage, dtype=np.uint8).reshape(written, height, width, 3)
+    # The full-video path uses the last decoded frame's display rotation.
+    return _rotate_reference_frames(frames, frame.rotation)
+
+
+def decode_reference_video(
+    media, *, max_duration: float | None = None, include_audio: bool = True, max_frames_at_24fps: int | None = None
+) -> tuple[np.ndarray, float, tuple[torch.Tensor, int] | None]:
+    """Limit both streams by duration, or decode a visual-only prefix at 24 fps."""
 
     path = os.fspath(media)
     if not os.path.isfile(path):
@@ -127,6 +162,8 @@ def decode_reference_video(media, *, max_duration: float | None = None, include_
         if not container.streams.video:
             raise ValueError(f"No video stream to decode in {path}")
         stream = container.streams.video[0]
+        if max_frames_at_24fps is not None:
+            return _decode_24fps_prefix(av, container, stream, max_frames_at_24fps), FPS, None
         frames, rotation = [], 0.0
         frame_rate = float(stream.average_rate or stream.guessed_rate)
         decoded = _decode_skipping_invalid_packets(av, container, stream)
@@ -142,11 +179,7 @@ def decode_reference_video(media, *, max_duration: float | None = None, include_
 
     if not frames:
         raise ValueError(f"No video frames to decode in {path}")
-    frames = np.stack(frames)
-    turns = round(rotation / 90.0) % 4
-    if turns:
-        frames = np.ascontiguousarray(np.rot90(frames, k=-turns, axes=(1, 2)))
-    return frames, frame_rate, soundtrack
+    return _rotate_reference_frames(np.stack(frames), rotation), frame_rate, soundtrack
 
 
 def decode_reference_audio(media, *, max_duration=None, optional_stream=False) -> tuple[torch.Tensor, int] | None:
@@ -270,7 +303,26 @@ def build_ref2av_packed_sequence(
     )
 
 
-def prepare_reference_image(image: Image.Image, *, target_width: int, target_height: int, mode: str, short_edge: int = REFERENCE_IMAGE_SHORT_EDGE) -> Image.Image:
+def _resize_bands(image, size, pool):
+    width, height = size
+    # H3 canvas heights are multiples of 32. Resize boxes on the full image
+    # so Lanczos can sample across the boundaries between output bands.
+    band_height = height // RESIZE_BANDS
+    source_height = image.height / RESIZE_BANDS
+
+    def resize(index):
+        box = (0, index * source_height, image.width, (index + 1) * source_height)
+        return image.resize((width, band_height), Image.Resampling.LANCZOS, box=box)
+
+    output = Image.new("RGB", size)
+    for index, band in enumerate(pool.map(resize, range(RESIZE_BANDS))):
+        output.paste(band, (0, index * band_height))
+    return output
+
+
+def prepare_reference_image(
+    image: Image.Image, *, target_width: int, target_height: int, mode: str, short_edge: int = REFERENCE_IMAGE_SHORT_EDGE, resize_pool: ThreadPoolExecutor | None = None
+) -> Image.Image:
     width, height = image.size
     if min(width, height, target_width, target_height) <= 0:
         raise ValueError(f"Reference and target dimensions must be positive, got {width}x{height} -> {target_width}x{target_height}")
@@ -295,7 +347,11 @@ def prepare_reference_image(image: Image.Image, *, target_width: int, target_hei
         else:
             scale = short_edge / min(width, height)
         size = tuple(max(CANVAS_MULTIPLE, round(edge * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE) for edge in image.size)
-    return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
+    if image.size == size:
+        return image
+    if resize_pool is None:
+        return image.resize(size, Image.Resampling.LANCZOS)
+    return _resize_bands(image, size, resize_pool)
 
 
 def resample_reference_frames(frames: np.ndarray, fps: float) -> np.ndarray:
