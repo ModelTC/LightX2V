@@ -110,7 +110,11 @@ class ZImagePreInfer:
         rotary_dim = sum(self.config.get("axes_dims", [32, 48, 48]))
         x_freqs_cis = self.rope.prepare_freqs(x_freqs_cis, rotary_dim=rotary_dim)
         cap_freqs_cis = self.rope.prepare_freqs(cap_freqs_cis, rotary_dim=rotary_dim)
-        unified_freqs_cis = torch.cat([x_freqs_cis, cap_freqs_cis], dim=0)
+        if isinstance(x_freqs_cis, tuple):
+            # Real RoPE keeps cosine and sine in separate tensors.
+            unified_freqs_cis = tuple(torch.cat(pair, dim=0) for pair in zip(x_freqs_cis, cap_freqs_cis, strict=True))
+        else:
+            unified_freqs_cis = torch.cat([x_freqs_cis, cap_freqs_cis], dim=0)
         value = (
             x_freqs_cis,
             cap_freqs_cis,

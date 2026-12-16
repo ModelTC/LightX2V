@@ -1,23 +1,63 @@
 """Core-op statistics entry; MM, attention, conv, and MoE bases provide the formulas.
 
 Subclasses still implement apply. Install a default-off diagnostic branch without changing arguments or returns.
-Collect only when an explicit WorkloadStats session selects the family; do not double-count super().apply.
+WorkloadStats collects diagnostic facts; profile_ops accumulates work for the current thread.
 """
 
+import threading
 from functools import wraps
 from inspect import signature
 
 from lightx2v.utils import workload_stats
 
+ops_local = threading.local()
+
+
+def auxiliary_gemm(method):
+    """Count the adapter's matmuls without treating them as evidence for the base GEMM."""
+
+    @wraps(method)
+    def call(self, input_tensor):
+        counter = getattr(ops_local, "counter", None)
+        if counter is None:
+            return method(self, input_tensor)
+        before = counter.observations
+        try:
+            return method(self, input_tensor)
+        finally:
+            counter.observations = before
+
+    return call
+
+
+def quantized_linear_stats(apply):
+    """One fused GEMM whose quantized A and B both use the loaded weight dtype."""
+
+    @wraps(apply)
+    def call(self, input_tensor):
+        counter = getattr(ops_local, "counter", None)
+        if counter is None or counter.inside_owner or not counter.on_device(input_tensor):
+            return apply(self, input_tensor)
+        output = counter.call_owned(apply, self, input_tensor)
+        counter.add_linear(input_tensor, output, self.weight.dtype, self.weight.dtype)
+        return output
+
+    return call
+
 
 def _observed(method):
     parameters = signature(method)
 
+    def diagnostic(self, *args, **kwargs):
+        return workload_stats.capture_core_op(self, method, parameters, args, kwargs)
+
     @wraps(method)
     def call(self, *args, **kwargs):
-        if not workload_stats.enabled(self.compute_family):
-            return method(self, *args, **kwargs)
-        return workload_stats.capture_core_op(self, method, parameters, args, kwargs)
+        apply = diagnostic if workload_stats.enabled(self.compute_family) else method
+        counter = getattr(ops_local, "counter", None)
+        if counter is None:
+            return apply(self, *args, **kwargs)
+        return counter.call_core(self, apply, parameters, args, kwargs)
 
     return call
 

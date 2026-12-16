@@ -95,6 +95,7 @@ def _rms_weight(config, weight_name, create_cuda_buffer=False, create_cpu_buffer
         tp_group = config["device_mesh"].get_group(mesh_dim="tensor_p")
         default_norm = "TensorParallelTorch" if config.get("model_cls") == "matrix_game4" and config.get("rms_norm_type") in ("torch", "torch_opaque") else "TensorParallelFP32"
         tp_rms_norm_type = config.get("tp_rms_norm_type", default_norm)
+        norm_options = {"global_hidden_dim": config["dim"]} if (config.get("parallel") or {}).get("wan_uneven_attention_heads") else {}
         return RMS_WEIGHT_REGISTER[tp_rms_norm_type](
             weight_name=weight_name,
             tp_group=tp_group,
@@ -106,6 +107,7 @@ def _rms_weight(config, weight_name, create_cuda_buffer=False, create_cpu_buffer
             lazy_load_file=lazy_load_file,
             lora_prefix=lora_prefix,
             lora_path=lora_path,
+            **norm_options,
         )
     return RMS_WEIGHT_REGISTER[config.get("rms_norm_type", "sgl-kernel")](
         weight_name,

@@ -1,4 +1,5 @@
 import os
+import zlib
 
 import torch
 import torch.distributed as dist
@@ -28,6 +29,7 @@ from lightx2v.models.networks.wan.infer.post_infer import WanPostInfer
 from lightx2v.models.networks.wan.infer.pre_infer import WanPreInfer
 from lightx2v.models.networks.wan.infer.transformer_infer import (
     WanTransformerInfer,
+    tp_head_counts,
 )
 from lightx2v.models.networks.wan.shared_block_weights import (
     WAN_SENSITIVE_LAYERS,
@@ -50,6 +52,9 @@ class WanModel(BaseTransformerModel):
 
     def __init__(self, model_path, config, device, model_type="wan2.1", lora_path=None, lora_strength=1.0):
         validate_wan_residency_config(config)
+        parallel = config.get("parallel") or {}
+        if parallel.get("wan_uneven_attention_heads") and not config.get("dummy_model", False) and parallel.get("tp_load_mode") != "local":
+            raise ValueError("Uneven Wan attention heads require parallel.tp_load_mode=local for real checkpoints.")
         if config.get("dit_quant_scheme") == "fp8-f16-accum":
             activation_qmax = validate_fp8_f16_accum_qmax(config.get("dit_fp8_activation_qmax", ACTIVATION_QMAX))
             if activation_qmax > ACTIVATION_QMAX:
@@ -230,9 +235,30 @@ class WanModel(BaseTransformerModel):
             if split_type != "col" or (attribute == "weight_scale" and tensor.numel() == 1):
                 return None
             split_dim = 0
+        if ".ffn." not in prefix and (self.config.get("parallel") or {}).get("wan_uneven_attention_heads"):
+            # Keep each projected head intact even when TP ranks have different head counts.
+            heads = self.config["num_heads"]
+            head_dim = self.config["dim"] // heads
+            if tensor.shape[split_dim] != heads * head_dim:
+                raise ValueError(f"Cannot shard complete attention heads in {key} shape {tuple(tensor.shape)} across {self.tp_size} Wan TP ranks.")
+            widths = [count * head_dim for count in tp_head_counts(heads, self.tp_size)]
+            return tensor.split(widths, dim=split_dim)
         if tensor.shape[split_dim] % self.tp_size:
             raise ValueError(f"Cannot split {key} shape {tuple(tensor.shape)} across tensor parallel size {self.tp_size} on dimension {split_dim}")
         return tensor.chunk(self.tp_size, dim=split_dim)
+
+    def _make_dummy_weight(self, key, shape, dtype, device):
+        if self.use_tp:
+            # Apply the checkpoint split rules to metadata before allocating any storage.
+            parts = self._split_tensor_for_tp(key, torch.empty(shape, dtype=dtype, device="meta"))
+            if parts is not None:
+                shape = parts[self.tp_rank].shape
+                if dtype.is_floating_point:
+                    # Unequal shards must not desynchronize the RNG for replicated weights.
+                    seed = (torch.initial_seed() + zlib.crc32(key.encode()) * self.tp_size + self.tp_rank) % (2**63)
+                    generator = torch.Generator(device=device).manual_seed(seed)
+                    return torch.randn(shape, dtype=dtype, device=device, generator=generator)
+        return super()._make_dummy_weight(key, shape, dtype, device)
 
     def _should_load_weights(self):
         if self.use_tp and self._use_local_tp_load():

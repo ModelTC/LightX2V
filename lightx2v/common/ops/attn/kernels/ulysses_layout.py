@@ -13,7 +13,8 @@ The public pre/post wrappers each launch one Triton kernel on the hot path.
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+
+from lightx2v.utils.triton_compat import libdevice
 
 # Validation and launch-shape helpers
 

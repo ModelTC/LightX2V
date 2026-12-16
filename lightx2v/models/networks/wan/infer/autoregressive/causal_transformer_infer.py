@@ -24,7 +24,13 @@ class WanCausalTransformerInfer(WanAutoregressiveTransformerInfer, WanOffloadTra
 
     def __init__(self, config):
         super().__init__(config)
-        self.kv_cache_manager = KVCacheManager(config, device=torch.device(AI_DEVICE), sp_group=self.seq_p_group)
+        self.kv_cache_manager = KVCacheManager(
+            config,
+            device=torch.device(AI_DEVICE),
+            sp_group=self.seq_p_group,
+            tensor_num_heads=self.num_heads,
+            sequence_head_padding=self.seq_p_head_padding,
+        )
         self.kv_cache_manager.quantized_only = (
             config["self_attn_1_type"] == "sage_attn2" and not self.kv_cache_manager.key_only and not self._ar_kv_offload and config["ar_config"].get("kv_cache_scheme", "rolling") == "rolling"
         )
@@ -125,6 +131,7 @@ class WanCausalTransformerInfer(WanAutoregressiveTransformerInfer, WanOffloadTra
         normalized = self.apply_self_attn_norm(phase, x, shift, scale)
         key, value = self.project_self_attn_kv(phase, normalized)
         if self.seq_parallel:
+            key, value = self._pad_sp_attention_heads(key, value)
             key = all2all_seq2head(key, group=self.seq_p_group)[: self._cache_token_count]
             value = all2all_seq2head(value, group=self.seq_p_group)[: self._cache_token_count]
         if start_frame is not None:
@@ -366,6 +373,7 @@ class WanCausalTransformerInfer(WanAutoregressiveTransformerInfer, WanOffloadTra
         if self_attn_cache is not None:
             padded_tokens = q.shape[0]
             if self.seq_parallel:
+                q, k, v = self._pad_sp_attention_heads(q, k, v)
                 q, k, v = all2all_seq2head_qkv(q, k, v, group=self.seq_p_group)
                 padded_tokens = q.shape[0]
                 q, k, v = q[: self._cache_token_count], k[: self._cache_token_count], v[: self._cache_token_count]
@@ -374,7 +382,7 @@ class WanCausalTransformerInfer(WanAutoregressiveTransformerInfer, WanOffloadTra
             if self.seq_parallel:
                 output = output.view(q.shape[0], -1, self.head_dim)
                 output = F.pad(output, (0, 0, 0, 0, 0, padded_tokens - output.shape[0]))
-                output = all2all_head2seq(output, group=self.seq_p_group).flatten(1)
+                output = self._trim_sp_attention_heads(all2all_head2seq(output, group=self.seq_p_group).flatten(1))
             return phase.self_attn_o.apply(output)
 
         seg_index = int(self.scheduler.seg_index)
@@ -389,6 +397,7 @@ class WanCausalTransformerInfer(WanAutoregressiveTransformerInfer, WanOffloadTra
         seq_parallel = self.config.get("seq_parallel", False)
         cache_update = self.get_kv_cache_update(q.shape[0], is_ref_prefill)
         if seq_parallel:
+            q, k, v = self._pad_sp_attention_heads(q, k, v)
             k = all2all_seq2head(k, group=self.seq_p_group)
             v = all2all_seq2head(v, group=self.seq_p_group)
         attn_k, attn_v = kv_cache.update(k, v, self.block_idx, cache_update)
@@ -400,9 +409,10 @@ class WanCausalTransformerInfer(WanAutoregressiveTransformerInfer, WanOffloadTra
                 v_cache=attn_v,
                 attention_module=phase.self_attn_1,
                 seq_p_group=self.seq_p_group,
-                num_heads=self.num_heads,
+                num_heads=self.num_heads + self.seq_p_head_padding,
                 head_dim=self.head_dim,
             )
+            attn_out = self._trim_sp_attention_heads(attn_out)
         else:
             k_lens = torch.empty_like(seq_lens).fill_(attn_k.size(0))
             cu_seqlens_q, cu_seqlens_k = self._calculate_q_k_len(q, k_lens=k_lens)
