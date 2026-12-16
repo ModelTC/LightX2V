@@ -1810,12 +1810,11 @@ class MMWeightWfp8channelAfp8channeldynamicTriton(MMWeightQuantTemplate):
             lora_prefix,
             lora_path,
         )
-        from .triton_kernels import fp8_gemm_bias_triton, fp8_gemm_triton, fp8_quantize_triton
+        from .triton_kernels import fp8_gemm_triton, fp8_quantize_triton
 
         self.load_func = self.load_fp8_perchannel_sym
         self.act_quant_func = fp8_quantize_triton
         self._gemm = fp8_gemm_triton
-        self._gemm_bias = fp8_gemm_bias_triton
         self.weight_need_transpose = False
         self.bias_force_fp32 = True
 
@@ -1839,27 +1838,19 @@ class MMWeightWfp8channelAfp8channeldynamicTriton(MMWeightQuantTemplate):
 
     def apply(self, input_tensor):
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
-        bias = self._get_actual_bias()
-        if bias is not None:
-            output_tensor = self._gemm_bias(
-                input_tensor_quant,
-                self.weight,
-                bias,
-                input_tensor_scale,
-                self.weight_scale,
-                output_dtype=self.infer_dtype,
-            )
-        else:
-            output_tensor = self._gemm(
-                input_tensor_quant,
-                self.weight,
-                input_tensor_scale,
-                self.weight_scale,
-                output_dtype=self.infer_dtype,
-            )
+        output_tensor = self._gemm(
+            input_tensor_quant,
+            self.weight,
+            input_tensor_scale,
+            self.weight_scale,
+            output_dtype=self.infer_dtype,
+            bias=self._get_actual_bias(),
+        )
+        if output_tensor.ndim == 3:
+            output_tensor = output_tensor.squeeze(0)
         if self.has_lora_branch:
-            return self.add_lora(output_tensor.squeeze(0), input_tensor) if len(output_tensor.shape) == 3 else self.add_lora(output_tensor, input_tensor)
-        return output_tensor.squeeze(0) if len(output_tensor.shape) == 3 else output_tensor
+            return self.add_lora(output_tensor, input_tensor)
+        return output_tensor
 
 
 @MM_WEIGHT_REGISTER("int8-triton")

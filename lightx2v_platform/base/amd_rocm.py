@@ -9,6 +9,7 @@ This module handles AMD-specific optimizations including:
 """
 
 import sys
+from functools import cache
 
 import torch
 import torch.distributed as dist
@@ -27,6 +28,11 @@ git clone --recursive --branch {AITER_COMMIT} {AITER_REPO} /tmp/aiter &&
 cd /tmp/aiter &&
 AITER_USE_SYSTEM_TRITON=1 pip install --no-build-isolation -e .
 """.strip()
+
+
+@cache
+def is_rdna4(device):
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] in ("gfx1200", "gfx1201")
 
 
 class AiterSglKernelCompat:
@@ -124,18 +130,12 @@ class AmdRocmDevice:
 
     @staticmethod
     def fp8_gemm_triton_configs(device):
-        """Launch configs for the fp8-triton GEMM kernels on ``device``, or None to keep their autotuning.
-
-        RDNA4 (gfx1200/gfx1201) has 64 KB of LDS: only one of the default candidates fits, yet autotuning still
-        benchmarks the list on every new M (extra time and GiBs of memory on the first request at each sequence
-        length). This is the fastest candidate that fits, measured on gfx1201 over the MiniMax-H3 DiT shapes; a single
-        config skips autotuning.
-        """
-        if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] not in ("gfx1200", "gfx1201"):
+        if not is_rdna4(device):
             return None
         from triton import Config
 
-        return [Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64, "SPLIT_K": 1}, num_stages=2, num_warps=8)]
+        # Only one default candidate fits the 64 KiB per workgroup. Skip tuning for each new sequence length.
+        return [Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64}, num_stages=2, num_warps=8)]
 
     @staticmethod
     def is_available() -> bool:
@@ -157,6 +157,7 @@ class AmdRocmDevice:
 # Export constants
 __all__ = [
     "IS_AMD_ROCM",
+    "is_rdna4",
     "AITER_REPO",
     "AITER_COMMIT",
     "AITER_INSTALL_CMD",

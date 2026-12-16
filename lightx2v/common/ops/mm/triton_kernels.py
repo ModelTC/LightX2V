@@ -549,17 +549,8 @@ def int8_gemm_triton(a, b, a_scales, b_scales, fuse_gelu=False, output_dtype=Non
     return c.view(*out_shape)
 
 
-@autotune(
-    configs=[
-        Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 128, "SPLIT_K": 1}, num_stages=3, num_warps=8),
-        Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 128, "SPLIT_K": 1}, num_stages=4, num_warps=8),
-        Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 1}, num_stages=3, num_warps=8),
-        Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 1}, num_stages=4, num_warps=8),
-    ],
-    key=["M", "N", "K"],
-)
 @jit
-def fp8_gemm_bias_kernel(
+def fp8_gemm_kernel(
     A,
     B,
     BIAS,
@@ -580,15 +571,11 @@ def fp8_gemm_bias_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
-    SPLIT_K: tl.constexpr,
     EVEN_K: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    pid_z = tl.program_id(1)
-
     grid_m = tl.cdiv(M, BLOCK_M)
     grid_n = tl.cdiv(N, BLOCK_N)
-
     width = GROUP_M * grid_n
     group_id = pid // width
     group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
@@ -599,81 +586,88 @@ def fp8_gemm_bias_kernel(
     rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
     rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
-
-    rk = pid_z * BLOCK_K + tl.arange(0, BLOCK_K)
+    rk = tl.arange(0, BLOCK_K)
 
     A_ptr = A + (ram[:, None].to(tl.int64) * stride_am + rk[None, :] * stride_ak)
     B_ptr = B + (rk[:, None] * stride_bk + rbn[None, :] * stride_bn)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-
-    for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
         if EVEN_K:
             a = tl.load(A_ptr)
             b = tl.load(B_ptr)
         else:
-            k_remaining = K - k * (BLOCK_K * SPLIT_K)
+            k_remaining = K - k * BLOCK_K
             a = tl.load(A_ptr, mask=rk[None, :] < k_remaining, other=0.0)
             b = tl.load(B_ptr, mask=rk[:, None] < k_remaining, other=0.0)
 
         acc = tl.dot(a, b, acc, out_dtype=tl.float32, input_precision=None)
+        A_ptr += BLOCK_K * stride_ak
+        B_ptr += BLOCK_K * stride_bk
 
-        A_ptr += BLOCK_K * SPLIT_K * stride_ak
-        B_ptr += BLOCK_K * SPLIT_K * stride_bk
-
-    a_scales_ptr = A_SCALES + pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    b_scales_ptr = B_SCALES + pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    a_scales = tl.load(a_scales_ptr, mask=rm < M, other=0.0).to(tl.float32)  # [BM]
-    b_scales = tl.load(b_scales_ptr, mask=rn < N, other=0.0).to(tl.float32)  # [BN]
-
-    bias_ptr = BIAS + pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    bias = tl.load(bias_ptr, mask=rn < N, other=0.0).to(tl.float32)  # [BN]
-
-    out = (acc * a_scales[:, None]) * b_scales[None, :] + bias[None, :]
+    rows = rm < M
+    cols = rn < N
+    a_scales = tl.load(A_SCALES + rm, mask=rows, other=0.0).to(tl.float32)
+    b_scales = tl.load(B_SCALES + rn, mask=cols, other=0.0).to(tl.float32)
+    out = (acc * a_scales[:, None]) * b_scales[None, :]
+    if BIAS is not None:
+        bias = tl.load(BIAS + rn, mask=cols, other=0.0).to(tl.float32)
+        out += bias[None, :]
     if fuse_gelu:
         out = gelu(out)
 
-    out = out.to(C.dtype.element_ty)
-
-    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     C_ptr = C + (rm[:, None].to(tl.int64) * stride_cm + rn[None, :] * stride_cn)
-    mask = (rm < M)[:, None] & (rn < N)[None, :]
-
-    if SPLIT_K == 1:
-        tl.store(C_ptr, out, mask=mask)
-    else:
-        tl.atomic_add(C_ptr, out, mask=mask)
+    tl.store(C_ptr, out.to(C.dtype.element_ty), mask=rows[:, None] & cols[None, :])
 
 
-def fp8_gemm_bias_triton(a, b, bias, a_scales, b_scales, fuse_gelu=False, output_dtype=None):
-    assert a.is_cuda and b.is_cuda, "This kernel is for CUDA"
-    _prepare_fp8_gemm_configs(a.device)
-    assert a.dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e4m3fnuz", None)), f"a.dtype={a.dtype} is not FP8 E4M3"
-    assert b.dtype in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e4m3fnuz", None)), f"b.dtype={b.dtype} is not FP8 E4M3"
+# Triton's autotune key does not distinguish devices.
+_fp8_gemm_kernels = {}
 
-    a_orig_shape = a.shape
+
+@torch.compiler.assume_constant_result
+def _fp8_gemm_for_device(device):
+    if device in _fp8_gemm_kernels:
+        return _fp8_gemm_kernels[device]
+
+    configs = get_fp8_gemm_triton_configs(device)
+    if configs is None:
+        configs = [
+            Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 128}, num_stages=3, num_warps=8),
+            Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 128}, num_stages=4, num_warps=8),
+            Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 64}, num_stages=3, num_warps=8),
+            Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 64}, num_stages=4, num_warps=8),
+        ]
+    kernel = autotune(configs=configs, key=["M", "N", "K"])(fp8_gemm_kernel)
+    _fp8_gemm_kernels[device] = kernel
+    return kernel
+
+
+def fp8_gemm_triton(a, b, a_scales, b_scales, fuse_gelu=False, output_dtype=None, *, bias=None):
+    assert a.is_cuda and b.is_cuda
+    e4m3 = (torch.float8_e4m3fn, getattr(torch, "float8_e4m3fnuz", None))
+    assert a.dtype in e4m3, f"a.dtype={a.dtype} is not FP8 E4M3"
+    assert b.dtype in e4m3, f"b.dtype={b.dtype} is not FP8 E4M3"
+
     a2 = a.view(-1, a.shape[-1])
     b2 = b.t()
-
     if a2.stride(0) > 1 and a2.stride(1) > 1:
         a2 = a2.contiguous()
     if b2.stride(0) > 1 and b2.stride(1) > 1:
         b2 = b2.contiguous()
+    if bias is not None:
+        bias = bias.contiguous()
 
     M, K = a2.shape
-    _, N = b2.shape
-    out_shape = a_orig_shape[:-1] + (N,)
-
+    N = b2.shape[1]
     if output_dtype is None:
         output_dtype = torch.float16
-
     c = torch.empty((M, N), device=a.device, dtype=output_dtype)
 
-    grid = lambda META: (cdiv(M, META["BLOCK_M"]) * cdiv(N, META["BLOCK_N"]), META["SPLIT_K"])  # noqa E731
-    even_k = K % 128 == 0
+    def grid(meta):
+        return (cdiv(M, meta["BLOCK_M"]) * cdiv(N, meta["BLOCK_N"]),)
 
-    fp8_gemm_bias_kernel[grid](
+    kernel = _fp8_gemm_for_device(a.device)
+    kernel[grid](
         a2,
         b2,
         bias,
@@ -691,173 +685,7 @@ def fp8_gemm_bias_triton(a, b, bias, a_scales, b_scales, fuse_gelu=False, output
         c.stride(1),
         fuse_gelu=fuse_gelu,
         GROUP_M=8,
-        EVEN_K=even_k,
+        # Every candidate BLOCK_K must divide 128 for the unmasked loads.
+        EVEN_K=K % 128 == 0,
     )
-    return c.view(*out_shape)
-
-
-@autotune(
-    configs=[
-        Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 128, "SPLIT_K": 1}, num_stages=3, num_warps=8),
-        Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 128, "SPLIT_K": 1}, num_stages=4, num_warps=8),
-        Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 1}, num_stages=3, num_warps=8),
-        Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 64, "SPLIT_K": 1}, num_stages=4, num_warps=8),
-    ],
-    key=["M", "N", "K"],
-)
-@jit
-def fp8_gemm_kernel(
-    A,
-    B,
-    A_SCALES,
-    B_SCALES,
-    C,
-    M,
-    N,
-    K,
-    stride_am,
-    stride_ak,
-    stride_bk,
-    stride_bn,
-    stride_cm,
-    stride_cn,
-    fuse_gelu: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr,
-    SPLIT_K: tl.constexpr,
-    EVEN_K: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    pid_z = tl.program_id(1)
-
-    grid_m = tl.cdiv(M, BLOCK_M)
-    grid_n = tl.cdiv(N, BLOCK_N)
-
-    width = GROUP_M * grid_n
-    group_id = pid // width
-    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
-    pid_m = group_id * GROUP_M + (pid % group_size)
-    pid_n = (pid % width) // group_size
-
-    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-
-    ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
-    rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
-
-    rk = pid_z * BLOCK_K + tl.arange(0, BLOCK_K)
-
-    A_ptr = A + (ram[:, None].to(tl.int64) * stride_am + rk[None, :] * stride_ak)
-    B_ptr = B + (rk[:, None] * stride_bk + rbn[None, :] * stride_bn)
-
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-
-    for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
-        if EVEN_K:
-            a = tl.load(A_ptr)
-            b = tl.load(B_ptr)
-        else:
-            k_remaining = K - k * (BLOCK_K * SPLIT_K)
-            a = tl.load(A_ptr, mask=rk[None, :] < k_remaining, other=0.0)
-            b = tl.load(B_ptr, mask=rk[:, None] < k_remaining, other=0.0)
-
-        acc = tl.dot(a, b, acc, out_dtype=tl.float32, input_precision=None)
-
-        A_ptr += BLOCK_K * SPLIT_K * stride_ak
-        B_ptr += BLOCK_K * SPLIT_K * stride_bk
-
-    a_scales_ptr = A_SCALES + pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    b_scales_ptr = B_SCALES + pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    a_scales = tl.load(a_scales_ptr, mask=rm < M, other=0.0).to(tl.float32)  # [BM]
-    b_scales = tl.load(b_scales_ptr, mask=rn < N, other=0.0).to(tl.float32)  # [BN]
-
-    out = (acc * a_scales[:, None]) * b_scales[None, :]
-    if fuse_gelu:
-        out = gelu(out)
-
-    out = out.to(C.dtype.element_ty)
-
-    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    C_ptr = C + (rm[:, None].to(tl.int64) * stride_cm + rn[None, :] * stride_cn)
-    mask = (rm < M)[:, None] & (rn < N)[None, :]
-
-    if SPLIT_K == 1:
-        tl.store(C_ptr, out, mask=mask)
-    else:
-        tl.atomic_add(C_ptr, out, mask=mask)
-
-
-_fp8_gemm_configs_ready = False
-
-
-def _prepare_fp8_gemm_configs(device):
-    global _fp8_gemm_configs_ready
-    if _fp8_gemm_configs_ready:
-        return
-    _fp8_gemm_configs_ready = True
-    configs = get_fp8_gemm_triton_configs(device)
-    if configs:
-        fp8_gemm_kernel.configs = configs
-        fp8_gemm_bias_kernel.configs = configs
-
-
-def fp8_gemm_triton(a, b, a_scales, b_scales, fuse_gelu=False, output_dtype=None):
-    assert a.is_cuda and b.is_cuda
-    _prepare_fp8_gemm_configs(a.device)
-    e4m3_ok = []
-    if hasattr(torch, "float8_e4m3fn"):
-        e4m3_ok.append(torch.float8_e4m3fn)
-    if hasattr(torch, "float8_e4m3fnuz"):
-        e4m3_ok.append(torch.float8_e4m3fnuz)
-    e4m3_ok = tuple(e4m3_ok)
-
-    assert a.dtype in e4m3_ok, f"a.dtype={a.dtype} is not FP8 E4M3"
-    assert b.dtype in e4m3_ok, f"b.dtype={b.dtype} is not FP8 E4M3"
-
-    a_orig_shape = a.shape
-    a2 = a.view(-1, a.shape[-1])
-    b2 = b.t()
-
-    if a2.stride(0) > 1 and a2.stride(1) > 1:
-        a2 = a2.contiguous()
-    if b2.stride(0) > 1 and b2.stride(1) > 1:
-        b2 = b2.contiguous()
-
-    M, K = a2.shape
-    _, N = b2.shape
-    out_shape = a_orig_shape[:-1] + (N,)
-
-    if output_dtype is None:
-        output_dtype = torch.float16
-
-    c = torch.empty((M, N), device=a.device, dtype=output_dtype)
-
-    grid = lambda META: (  # noqa E731
-        cdiv(M, META["BLOCK_M"]) * cdiv(N, META["BLOCK_N"]),
-        META["SPLIT_K"],
-    )  # noqa E731
-    even_k = K % 128 == 0
-
-    fp8_gemm_kernel[grid](
-        a2,
-        b2,
-        a_scales,
-        b_scales,
-        c,
-        M,
-        N,
-        K,
-        a2.stride(0),
-        a2.stride(1),
-        b2.stride(0),
-        b2.stride(1),
-        c.stride(0),
-        c.stride(1),
-        fuse_gelu=fuse_gelu,
-        GROUP_M=8,
-        EVEN_K=even_k,
-    )
-    return c.view(*out_shape)
+    return c.view(*a.shape[:-1], N)
