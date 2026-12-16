@@ -29,6 +29,7 @@ from .packing import (
     resolve_canvas_size,
 )
 
+REFERENCE_OVERLAP = 5
 REFERENCE_IMAGE_SHORT_EDGE = 2048
 RESIZE_BANDS = 8
 REFERENCE_IMAGE_RESIZE_MODES = ("match", "max", "diffusers", "crop")
@@ -90,7 +91,7 @@ def _decode_skipping_invalid_packets(av, container, stream):
         logger.warning("Skipped {} undecodable {} packet(s) in MiniMax-H3 reference {}", skipped, stream.type, container.name)
 
 
-def _decode_reference_soundtrack(av, container, stream) -> tuple[torch.Tensor, int]:
+def _decode_reference_soundtrack(av, container, stream, max_duration=None) -> tuple[torch.Tensor, int]:
     """Decode one container stream as planar float at its native rate."""
 
     sample_rate = int(stream.codec_context.sample_rate)
@@ -100,12 +101,17 @@ def _decode_reference_soundtrack(av, container, stream) -> tuple[torch.Tensor, i
         rate=sample_rate,
     )
     chunks = []
+    limit = math.ceil(max_duration * sample_rate) if max_duration is not None else None
+    samples = 0
     for frame in _decode_skipping_invalid_packets(av, container, stream):
         chunks.extend(torch.from_numpy(value.to_ndarray()) for value in resampler.resample(frame))
+        samples += frame.samples
+        if limit is not None and samples >= limit:
+            break
     chunks.extend(torch.from_numpy(value.to_ndarray()) for value in resampler.resample(None))
     if not chunks:
         raise ValueError("The MiniMax-H3 reference audio stream contains no samples")
-    return torch.cat(chunks, dim=-1).to(torch.float32), sample_rate
+    return torch.cat(chunks, dim=-1)[:, :limit].to(torch.float32), sample_rate
 
 
 def _rotate_reference_frames(frames, rotation):
@@ -171,7 +177,7 @@ def decode_reference_video(media, *, max_frames_at_24fps=None) -> tuple[np.ndarr
     return _rotate_reference_frames(np.stack(frames), rotation), frame_rate, soundtrack
 
 
-def decode_reference_audio(media) -> tuple[torch.Tensor, int]:
+def decode_reference_audio(media, *, max_duration=None, optional_stream=False) -> tuple[torch.Tensor, int] | None:
     """Decode a local audio reference at the sample rate it carries."""
 
     path = os.fspath(media)
@@ -184,8 +190,10 @@ def decode_reference_audio(media) -> tuple[torch.Tensor, int]:
 
     with av.open(path) as container:
         if not container.streams.audio:
+            if optional_stream:
+                return None
             raise ValueError(f"No audio stream to decode in {path}")
-        return _decode_reference_soundtrack(av, container, container.streams.audio[0])
+        return _decode_reference_soundtrack(av, container, container.streams.audio[0], max_duration)
 
 
 def _temporal_position_span(num_latent_frames: int) -> float:

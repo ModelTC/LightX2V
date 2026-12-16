@@ -214,6 +214,7 @@ LightX2V 支持多种图像、视频与世界模型，并提供量化权重、�
 | 模型 / 变体与权重 | 使用指南 / 脚本 |
 | --- | --- |
 | [MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) | [使用指南](scripts/minimax_h3/README_zh.md) |
+| [Pika Flex 1.0](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/loras) + [Character Swap v1.5](https://huggingface.co/akatz-ai/MiniMax-H3-Character-Swap-LoRA) | [MiniMax-H3 动作迁移与人物替换](scripts/minimax_h3/README_zh.md#视频编辑) |
 | [SenseNova-Realita-V1.0](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)（RefA2AV 和 RefA2V） | [推理脚本与权重](scripts/minimax_h3_causal/README_zh.md) |
 | TaoMate-H3（自回归 T2AV） | [推理脚本](scripts/taomate_h3/run_t2av_3step.sh) |
 | StreamRender-H3（自回归 RefV2V） | [推理脚本](scripts/streamrender_h3/run_refv2v_2step.sh) |
