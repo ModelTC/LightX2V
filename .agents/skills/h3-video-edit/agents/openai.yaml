@@ -1,0 +1,4 @@
+interface:
+  display_name: "H3 Character Swap and Motion Transfer Prompts"
+  short_description: "Write H3 prompts for character swaps and motion transfer"
+  default_prompt: "Use $h3-video-edit to write English motion transfer prompts for the two people in my photo. Keep the photo's setting and follow the video's movements across each window."

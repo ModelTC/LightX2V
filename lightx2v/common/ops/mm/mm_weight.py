@@ -253,13 +253,18 @@ class MMWeightTemplate(CoreOpStatistics, metaclass=ABCMeta):
     @auxiliary_gemm
     def apply_lora(self, input_tensor):
         with torch.autocast(device_type=input_tensor.device.type, enabled=False):
-            h = torch.mm(input_tensor.to(self.lora_down.dtype), self.lora_down.t())
-            out = torch.mm(h, self.lora_up.t())
-            return self.lora_strength * self.lora_scale * out
+            return torch.mm(self._lora_down(input_tensor), self.lora_up.t())
 
     def add_lora(self, output, input_tensor):
-        # Keep the base GEMM output contract, including for quantized kernels.
-        return (output + self.apply_lora(input_tensor)).to(output.dtype)
+        if output.ndim != 2 or output.stride(-1) != 1 or output.dtype != self.lora_up.dtype:
+            return (output + self.apply_lora(input_tensor)).to(output.dtype)
+        with torch.autocast(device_type=input_tensor.device.type, enabled=False):
+            h = self._lora_down(input_tensor)
+            up = self.lora_up.t()
+            # Avoid full-buffer writebacks when Inductor functionalizes mutations of views.
+            if torch.compiler.is_compiling():
+                return torch.addmm(output, h, up)
+            return output.addmm_(h, up)
 
     def _get_lora_target_device(self):
         if hasattr(self, "weight") and self.weight is not None:
@@ -282,6 +287,22 @@ class MMWeightTemplate(CoreOpStatistics, metaclass=ABCMeta):
                 self.bias_diff = weight_dict[self.bias_diff_name]
                 logger.debug(f"Register Diff to {self.bias_name}")
 
+    def _set_lora_scale(self, alpha, strength, *, update=False):
+        self.lora_strength = strength
+        if alpha is None:
+            if hasattr(self, "lora_alpha"):
+                del self.lora_alpha
+            self.lora_scale = torch.tensor(1.0, device=self.lora_down.device)
+            return
+
+        rank = self.lora_down.shape[0]
+        if update and hasattr(self, "lora_alpha"):
+            self.lora_alpha.copy_(alpha)
+            self.lora_scale.copy_(self.lora_alpha / rank)
+        else:
+            self.lora_alpha = alpha.to(self.lora_down.device)
+            self.lora_scale = self.lora_alpha / rank
+
     def register_lora(self, weight_dict, lora_strength=1):
         if not self.lazy_load or self.create_cuda_buffer or self.create_cpu_buffer:
             if self.lora_down_name in weight_dict:
@@ -289,13 +310,8 @@ class MMWeightTemplate(CoreOpStatistics, metaclass=ABCMeta):
                 target_device = self._get_lora_target_device()
                 self.lora_down = weight_dict[self.lora_down_name].to(target_device)
                 self.lora_up = weight_dict[self.lora_up_name].to(target_device)
-                self.lora_strength = lora_strength
-                if self.lora_alpha_name in weight_dict:
-                    self.lora_alpha = weight_dict[self.lora_alpha_name].to(target_device)
-                    self.lora_scale = self.lora_alpha / self.lora_down.shape[0]
-                else:
-                    self.lora_scale = torch.tensor(1.0, device=target_device)
-                logger.debug(f"Register LoRA to {self.weight_name} with lora_scale={self.lora_scale}")
+                self._set_lora_scale(weight_dict.get(self.lora_alpha_name), lora_strength)
+                logger.debug("Register LoRA to {} with lora_scale={}", self.weight_name, self.lora_scale)
 
     def update_lora(self, weight_dict, lora_strength=1):
         if not self.lazy_load or self.create_cuda_buffer or self.create_cpu_buffer:
@@ -308,12 +324,7 @@ class MMWeightTemplate(CoreOpStatistics, metaclass=ABCMeta):
                 target_device = self.lora_down.device
                 self.lora_down.copy_(weight_dict[self.lora_down_name].to(target_device))
                 self.lora_up.copy_(weight_dict[self.lora_up_name].to(target_device))
-                self.lora_strength = lora_strength
-                if self.lora_alpha_name in weight_dict:
-                    self.lora_alpha.copy_(weight_dict[self.lora_alpha_name].to(target_device))
-                    self.lora_scale.copy_(self.lora_alpha / self.lora_down.shape[0])
-                else:
-                    self.lora_scale = torch.tensor(1.0, device=target_device)
+                self._set_lora_scale(weight_dict.get(self.lora_alpha_name), lora_strength, update=True)
                 logger.debug(f"Update LoRA to {self.weight_name}")
 
     def remove_lora(self):
@@ -332,7 +343,9 @@ class MMWeightTemplate(CoreOpStatistics, metaclass=ABCMeta):
         return state_dict(self, self.base_attrs, self.lora_attrs, destination)
 
     def load_state_dict(self, destination, block_index, adapter_block_index=None):
-        return load_state_dict(self, self.base_attrs, self.lora_attrs, destination, block_index, adapter_block_index)
+        load_state_dict(self, self.base_attrs, self.lora_attrs, destination, block_index, adapter_block_index)
+        if self.has_lora_branch and hasattr(self, "lora_alpha"):
+            self.lora_scale = self.lora_alpha / self.lora_down.shape[0]
 
     def load_lora_state_dict_from_disk(self, block_index):
         self.lora_alpha_name = resolve_block_name(self.lora_alpha_name, block_index)

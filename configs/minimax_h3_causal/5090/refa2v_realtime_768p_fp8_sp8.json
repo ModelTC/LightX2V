@@ -15,6 +15,7 @@
   "vae_rgb_pinned_memory": true,
   "video_streaming_encode": true,
   "vae_stitch_preallocate": true,
+  "vae_encode_parallel": true,
   "vae_decode_parallel": true,
   "vae_decode_overlap": true,
   "reference_image_resize_mode": "crop",
