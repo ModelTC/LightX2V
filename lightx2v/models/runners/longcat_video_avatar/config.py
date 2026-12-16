@@ -29,10 +29,9 @@ def load_config(deployment_config):
 
     nag_defaults = {
         "enable_nag": False,
-        "nag_negative_prompt": "字幕",
-        "nag_scale": 11.0,
-        "nag_tau": 2.5,
-        "nag_alpha": 0.4,
+        "nag_scale": 16.0,
+        "nag_tau": 3.5,
+        "nag_alpha": 0.65,
         "nag_sigma_end": 0.9,
     }
     model_config.update(
@@ -49,8 +48,9 @@ def load_config(deployment_config):
         request_defaults={"num_frames": 93, **nag_defaults},
     )
     config = merge_config(model_config, deployment_config)
-    for name in nag_defaults:
-        if config["request_defaults"][name] is None:
+    defaults = config["request_defaults"]
+    for name in (*nag_defaults, "nag_negative_prompt"):
+        if name in defaults and defaults[name] is None:
             raise ValueError(f"request_defaults.{name} cannot be null")
     _validate_config(config)
     return config

@@ -34,7 +34,7 @@ class NAGRuntimeState:
     active_steps: tuple[bool, ...]
 
 
-def resolve_nag_request(input_info, defaults) -> NAGRequest | None:
+def resolve_nag_request(input_info, defaults, *, default_prompt: str) -> NAGRequest | None:
     """Apply the deployment's guidance settings when this request enables NAG."""
     if not input_info.enable_nag:
         return None
@@ -43,7 +43,7 @@ def resolve_nag_request(input_info, defaults) -> NAGRequest | None:
     if nag.scale == 1 or nag.alpha == 0:
         logger.info("NAG with nag_scale=1 or nag_alpha=0 returns the positive branch, so the negative branch is skipped")
         return None
-    return NAGRequest(defaults["nag_negative_prompt"].strip(), nag)
+    return NAGRequest(defaults.get("nag_negative_prompt", default_prompt).strip(), nag)
 
 
 def log_nag_schedule(config: NAGConfig, sigmas: Tensor, active: tuple[bool, ...]):

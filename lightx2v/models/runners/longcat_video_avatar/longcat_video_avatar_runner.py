@@ -30,6 +30,11 @@ OVERLAP_FRAMES = 13
 
 @RUNNER_REGISTER("longcat_video_avatar")
 class LongCatVideoAvatarRunner(DefaultRunner):
+    _NAG_PROMPTS = {
+        1: "White Chinese subtitles appear at the bottom of the screen.",
+        2: "Two people talking to each other. White Chinese subtitles appear at the bottom of the screen.",
+    }
+
     # Height, width, reference image, speaker count. A single continuation covers later segments.
     _WARMUP_SHAPES = ((480, 832, False, 1), (480, 832, True, 1), (512, 768, True, 2))
     _WARMUP_PROMPTS = (
@@ -108,7 +113,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
         world_size = dist.get_world_size() if dist.is_initialized() else int(os.environ.get("WORLD_SIZE", 1))
         if world_size != (config.get("parallel") or {}).get("seq_p_size", 1):
             raise ValueError("Launch one process per device configured for LongCat sequence parallelism")
-        self._nag_context = None
+        self._nag_contexts = {}
         self.model = LongCatVideoAvatarModel(config, self.init_device)
         self.spatial_alignment = tuple(stride * parts for stride, parts in zip(self._spatial_token_size(), self.model.spatial_split))
         self.vae = WanVAE(
@@ -381,20 +386,20 @@ class LongCatVideoAvatarRunner(DefaultRunner):
         self.video_writer = None
         result_chunks = []
         self.check_stop()
-        nag = resolve_nag_request(input_info, self.config["request_defaults"])
+        nag = resolve_nag_request(input_info, self.config["request_defaults"], default_prompt=self._NAG_PROMPTS[len(input_info.audio_path)])
         encoded = self._run_and_broadcast(self.run_input_encoder)
         text = self._encode_text() if self.text_tp_group is not None else encoded
         projected_text = self.model.pre_infer.project_text(text.pop("text"))
         nag_state = None
         if nag is not None:
-            if self._nag_context is None:
+            if nag.prompt not in self._nag_contexts:
                 # Finish T5 tensor-parallel collectives before entering the rank-0 broadcast path.
                 nag_text = self.text_encoder.infer([nag.prompt])[0] if self.text_tp_group is not None else None
-                self._nag_context = self._run_and_broadcast(self._project_nag_context, nag.prompt, nag_text)["nag_context"]
+                self._nag_contexts[nag.prompt] = self._run_and_broadcast(self._project_nag_context, nag.prompt, nag_text)["nag_context"]
             nag_config = nag.config
             sigmas = self.scheduler.sigmas[: self.scheduler.infer_steps]
             active_steps = nag_config.active_steps(sigmas)
-            nag_state = NAGRuntimeState(nag_config, self._nag_context, active_steps)
+            nag_state = NAGRuntimeState(nag_config, self._nag_contexts[nag.prompt], active_steps)
             log_nag_schedule(nag_config, sigmas, active_steps)
         audio = encoded["audio"]
         radius = self.config["audio_window"] // 2
