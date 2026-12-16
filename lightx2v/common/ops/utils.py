@@ -10,7 +10,7 @@ from lightx2v.common.offload.block_layout import BlockLoadContext
 from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
 from lightx2v.utils.envs import *
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.offload import copy_to_cpu, get_transposed_weight_copy
+from lightx2v_platform.ops.offload import copy_block_weight, copy_to_cpu, get_transposed_weight_copy
 
 
 def resolve_block_name(name, block_index, adapter_block_index=None, is_post_adapter=False):
@@ -372,7 +372,8 @@ def load_state_dict(cls, base_attrs, lora_attrs, destination, block_index, adapt
         cuda_buffer_attr = f"{attr_name}_cuda_buffer"
         if actual_name in destination:
             if hasattr(cls, cuda_buffer_attr):
-                setattr(cls, attr_name, getattr(cls, cuda_buffer_attr).copy_(destination[actual_name], non_blocking=True))
+                buffer = getattr(cls, cuda_buffer_attr)
+                setattr(cls, attr_name, copy_block_weight(buffer, destination[actual_name], non_blocking=True))
         else:
             setattr(cls, attr_name, None)
     # Lora

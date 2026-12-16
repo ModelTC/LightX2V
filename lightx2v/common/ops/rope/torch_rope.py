@@ -4,6 +4,7 @@ import torch
 
 from lightx2v.common.magi_custom_op_mode import use_magi_custom_ops
 from lightx2v.utils.registry_factory import ROPE_REGISTER
+from lightx2v_platform.base import global_var
 
 try:
     from magi_compiler import magi_register_custom_op
@@ -137,9 +138,13 @@ class TorchRealRope(RopeTemplate):
             first_out = first * cos - second * sin
             second_out = first * sin + second * cos
             if self.layout == "interleaved":
-                output = torch.empty_like(x_float)
-                output[..., 0::2] = first_out
-                output[..., 1::2] = second_out
+                if global_var.PLATFORM == "ascend_npu" and x.device.type == "npu":
+                    # Interleave in one pass to avoid two strided ViewCopy kernels on Ascend.
+                    output = torch.stack((first_out, second_out), dim=-1).flatten(-2)
+                else:
+                    output = torch.empty_like(x_float)
+                    output[..., 0::2] = first_out
+                    output[..., 1::2] = second_out
             else:
                 output = torch.cat((first_out, second_out), dim=-1)
         else:

@@ -33,6 +33,15 @@ def copy_to_cpu(destination, source, non_blocking=False):
     return destination.copy_(source, non_blocking=non_blocking)
 
 
+def copy_block_weight(destination, source, non_blocking=False):
+    """Copy into an existing block slot without replacing its storage."""
+    platform = PLATFORM_DEVICE_REGISTER[global_var.PLATFORM]
+    copy = getattr(platform, "copy_block_weight", None)
+    if copy is not None:
+        return copy(destination, source, non_blocking=non_blocking)
+    return destination.copy_(source, non_blocking=non_blocking)
+
+
 def get_transposed_weight_copy():
     """Optional H2D override for a transposed view of a contiguous CPU matrix."""
     platform = PLATFORM_DEVICE_REGISTER[global_var.PLATFORM]

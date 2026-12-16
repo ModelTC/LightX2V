@@ -47,6 +47,7 @@ _SDPA = {
     "aten::_scaled_dot_product_cudnn_attention",
 }
 _MLU_XFORMERS = "xformers_cutlass::efficient_attention_forward_cutlass"
+_NPU_FUSION_ATTENTION = "npu::npu_fusion_attention"
 _MLU_SAGE = "lightx2v::mlu_sage_attention"
 _MLU_FLASH = {"torch_mlu_ops::aot_flash_attention", "torch_mlu_ops::flash_attention"}
 _FLASH = _MLU_FLASH | {_MLU_SAGE, "flash_attn::_flash_attn_forward", "flash_attn::_flash_attn_varlen_forward", "flash_attn_3::_flash_attn_forward"}
@@ -72,6 +73,24 @@ def _mlu_xformers_pairs(q, k, options):
     if options.get("window_left", -1) >= 0 or options.get("window_right", -1) >= 0:
         return None
     return _dense_pairs(q, k, options.get("is_causal", False), flash=True, bottom_right=not options.get("is_topleft", False))
+
+
+def _npu_fusion_attention_pairs(q, k, options):
+    if options.get("sparse_mode", 0) or any(options.get(key) is not None for key in ("atten_mask", "padding_mask", "prefix")):
+        return None
+    layout = options.get("input_layout")
+    q_ends = options.get("actual_seq_qlen")
+    k_ends = options.get("actual_seq_kvlen")
+    if layout == "BNSD" and not q_ends and not k_ends:
+        return _dense_pairs(q, k, causal=False, flash=False, bottom_right=False)
+    if layout != "TND" or not q_ends or not k_ends or len(q_ends) != len(k_ends):
+        return None
+    # TND provides cumulative end offsets as host integers, without a leading zero.
+    pairs = q_start = k_start = 0
+    for q_end, k_end in zip(q_ends, k_ends):
+        pairs += (q_end - q_start) * (k_end - k_start)
+        q_start, k_start = q_end, k_end
+    return q.shape[1] * pairs
 
 
 def _attention_pairs(q, k, options, flash):
@@ -177,7 +196,7 @@ class _OpsCounter(TorchDispatchMode):
             transposed = name in ("aten::convolution", "aten::_convolution", "aten::convolution_overrideable") and args[6]
             elements = x.numel() if transposed else result.numel()
             self.add("conv", x.dtype, weight.dtype, None, convolution_flops(elements, weight.shape))
-        elif name in _SDPA or name in _FLASH or (self.device.type == "mlu" and name == _MLU_XFORMERS):
+        elif name in _SDPA or name in _FLASH or (self.device.type == "mlu" and name == _MLU_XFORMERS) or (self.device.type == "npu" and name == _NPU_FUSION_ATTENTION):
             q, k, v = args[:3]
             options = {field.name: value for field, value in zip(func._schema.arguments, args)}
             options.update(kwargs)
@@ -194,6 +213,8 @@ class _OpsCounter(TorchDispatchMode):
                 options["cu_seqlens_k"] = options.get("cu_seq_lens_kv")
             if name == _MLU_XFORMERS:
                 pairs = _mlu_xformers_pairs(q, k, options)
+            elif name == _NPU_FUSION_ATTENTION:
+                pairs = _npu_fusion_attention_pairs(q, k, options)
             else:
                 pairs = _attention_pairs(q, k, options, name in _FLASH)
             if pairs is None:

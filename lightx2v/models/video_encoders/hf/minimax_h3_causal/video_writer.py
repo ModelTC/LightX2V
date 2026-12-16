@@ -57,7 +57,12 @@ class MiniMaxH3StreamingVideoWriter:
                     return
         frames = rgb.shape[2]
         output = self.buffers[index][:, :, :frames]
-        output.copy_(rgb)
+        if rgb.device.type == "npu":
+            # Ascend D2H copy_ can ignore the host channels_last_3d strides and
+            # write planar bytes. Copy contiguous [B, F, H, W, RGB] on both sides.
+            output.permute(0, 2, 3, 4, 1).copy_(rgb.permute(0, 2, 3, 4, 1).contiguous())
+        else:
+            output.copy_(rgb)
         if self.on_rgb_ready is not None:
             # The callback borrows this slot synchronously. A consumer retaining
             # RGB after returning must copy it before the encoder reuses the slot.
