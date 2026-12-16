@@ -27,8 +27,8 @@ Use `--model_cls minimax_h3_edit` for editing and select the required `edit_mode
 | `remake` | `remake_swap.json` or `remake_edit.json` | `i2av` or `fl2av` | Supply an edited first frame and a prompt. The swap adapter changes the character, and the edit adapter changes the scene or object. Add an edited last frame to control the ending. Both use FL2V Turbo v1.2. |
 | `swap` | `head_swap.json` | `ref2av` | Supply the driving video and a portrait of the replacement head. The output retains the driving clip's soundtrack for the rendered duration. Uses Ref2V Turbo Fusion v1.0. |
 | `removal` | `person_removal.json` | `ref2av` | Supply a 24 fps guide with the person covered in solid green and a clean first frame. The output reconstructs the masked area and has a silent audio track. Uses Ref2V Turbo Fusion v1.0. |
-| `motion_transfer` | `motion_transfer.json` | `ref2av` | Supply the original driving video and a target image. Keep the character and scene from the image. Uses Pika Flex at strength 1.0. |
-| `character_swap` | `character_swap.json` | `ref2av` | Supply the original driving video and one or more character images. Replace the full character while keeping the source scene and camera. Uses Pika Flex at 1.0 and Character Swap v1.5 at 0.5. |
+| `motion_transfer` | `motion_transfer.json` | `ref2av` | Keep the characters and scene from the reference image. Transfer the driving video's actions and timing. |
+| `character_swap` | `character_swap.json` | `ref2av` | Replace the full characters using one or more reference images. Keep the driving video's scene, camera motion and timing. |
 
 For person removal, the guide and clean first frame must have the same dimensions, both divisible by 32. The runner processes longer guides in overlapping 22-frame windows and trims the result to the input length. Set `--num_frames` to limit the output length.
 
@@ -66,7 +66,7 @@ The Remake script defaults to `remake_swap.json` and `--task i2av`. Select `rema
 
 **Pika 6-step editing**
 
-Keep the original `transformer_ref` shards and index, and download the hybrid base and adapters below. The Character Swap adapter is used by `character_swap.json` only. The config lists the adapters and strengths in `premerged_loras`. For each preset, run the preparation command once to merge these adapters into a BF16 transformer and generate the AdaLN cache. To run motion transfer, set `preset` to the path of `motion_transfer.json`.
+Motion transfer and character swap share the FL2VA + Ref2VA hybrid base with Pika Flex 1.0 (strength 1.0) and Character Swap v1.5 (strength 0.5). Keep the native `transformer_ref` shards and index. Run the preparation command once with either preset to merge `premerged_loras` into `editing/character_swap_pika6_bf16.safetensors` and build the shared AdaLN cache.
 
 ```bash
 hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
@@ -76,15 +76,20 @@ hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
 hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
   --local-dir "$H3_MODEL_PATH/loras"
 
-preset=configs/minimax_h3/editing/character_swap.json
+mode=character_swap  # or motion_transfer
+preset="configs/minimax_h3/editing/$mode.json"
 export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
 python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$preset"
 python -m lightx2v.infer --model_cls minimax_h3_edit --model-variant ref2av --task ref2av \
   --model_path "$H3_MODEL_PATH" --config_json "$preset" \
-  --video_path driving.mp4 --image_path character.png --save_result_path edit.mp4 --seed 42
+  --video_path driving.mp4 --image_path character.png --save_result_path "$mode.mp4"
 ```
 
-For multiple characters, pass `--image_path first.png second.png` and use `--prompt` to map each `<Picture N>` to a character. HTTP requests use an array of image paths and a `video_path` array containing one source clip.
+Both presets process the full driving video at 24 fps with seed 42 and keep its soundtrack. H3 fits the source aspect ratio to a 768p canvas aligned to 32 pixels. Use `--size 768 1344` to set height and width explicitly or `--num_frames 240` to limit the edit to the first 10 seconds.
+
+While more than 141 frames remain, the runner processes 124 frames and advances by 119. Each subsequent window reuses the last five generated frames as two video latents. The runner trims the overlap and any padding from the final window.
+
+For multiple characters, pass `--image_path first.png second.png` and map each `<Picture N>` to a character in `--prompt`. A single prompt applies to all windows. To override it, pass one complete prompt per window in order, e.g. `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"` for 240 frames. HTTP accepts arrays for `image_path`, `video_path` (one clip) and optional `window_prompts`. See the [H3 video editing skill](../../.agents/skills/h3-video-edit/SKILL.md) for examples.
 
 **HTTP service**
 

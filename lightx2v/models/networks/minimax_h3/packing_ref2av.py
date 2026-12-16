@@ -28,6 +28,7 @@ from .packing import (
     resolve_canvas_size,
 )
 
+REFERENCE_OVERLAP = 5
 REFERENCE_IMAGE_SHORT_EDGE = 2048
 REFERENCE_IMAGE_RESIZE_MODES = ("match", "max", "diffusers", "crop")
 DEFAULT_REFERENCE_IMAGE_RESIZE_MODE = "diffusers"

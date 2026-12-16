@@ -23,6 +23,9 @@ _GUIDE_ARGUMENTS = {
 
 
 _REFERENCE_EDIT_ARGUMENTS = {
+    "window_prompts": Argument(type=list[str], help="One complete prompt per window, in playback order. Overrides the shared prompt."),
+    "num_frames": Argument(type=int, ge=1, help="Limit the edit to this many frames at 24 fps. Omit to edit the full video."),
+    "size": Argument(input_info_default=[], type=list[int], help="Output height and width. Defaults to the 768p H3 canvas for the source aspect ratio."),
     "image_path": Argument(input_info_default=[], type=list[str], help="Reference images, in the prompt's Picture order."),
     "video_path": Argument(input_info_default=[], type=list[str], help="One unprocessed source video."),
     "audio_path": Argument(input_info_default=[], type=list[str], help="Optional reference audio paths."),

@@ -27,8 +27,8 @@
 | `remake` | `remake_swap.json` 或 `remake_edit.json` | `i2av` 或 `fl2av` | 输入改好的首帧和提示词，可提供尾帧控制结尾。角色替换用 swap LoRA，场景或物体编辑用 edit LoRA，两者都搭配 FL2V Turbo v1.2。 |
 | `swap` | `head_swap.json` | `ref2av` | 输入驱动视频和目标人像，替换头部，保留对应时长的驱动视频原声。使用 Ref2V Turbo Fusion v1.0。 |
 | `removal` | `person_removal.json` | `ref2av` | 输入用纯绿色遮住待移除人物的 24 fps 视频，以及一张已去人、补好背景的干净首帧。输出补全遮挡区域，音轨静音。使用 Ref2V Turbo Fusion v1.0。 |
-| `motion_transfer` | `motion_transfer.json` | `ref2av` | 输入原始驱动视频和目标图，保留目标图的人物和场景。Pika Flex 1.0。 |
-| `character_swap` | `character_swap.json` | `ref2av` | 输入原始驱动视频和一张或多张角色图，替换整个人物，保留原视频场景和运镜。Pika Flex 1.0 + Character Swap v1.5 0.5。 |
+| `motion_transfer` | `motion_transfer.json` | `ref2av` | 保留参考图中的人物和场景，迁移驱动视频的动作和节奏。 |
+| `character_swap` | `character_swap.json` | `ref2av` | 用一张或多张参考图替换整个人物，保留驱动视频的场景、运镜和节奏。 |
 
 人物移除要求引导视频与干净首帧尺寸一致，宽、高均为 32 的倍数。长视频按 22 帧的重叠窗口处理，拼接后还原输入时长，也可用 `--num_frames` 限制长度。
 
@@ -66,7 +66,7 @@ Remake 示例默认用 `remake_swap.json` 和 `--task i2av`。编辑场景或物
 
 **Pika 6 步编辑**
 
-保留原生 `transformer_ref` 分片及其索引，并下载下面的混合底模和 LoRA。Character Swap LoRA 仅供 `character_swap.json` 使用。配置的 `premerged_loras` 记录准备权重时的 LoRA 和强度。每种模式首次运行前，准备命令会将所选 LoRA 合并到 BF16 Transformer 并生成 AdaLN 缓存。切换动作迁移时，将 `preset` 改成 `motion_transfer.json` 的路径。
+动作迁移和人物替换共用 FL2VA + Ref2VA 混合底模、Pika Flex 1.0（强度 1.0）和 Character Swap v1.5（强度 0.5）。保留原生 `transformer_ref` 分片和索引。任选一份配置执行一次准备命令，即可将 `premerged_loras` 合并到 `editing/character_swap_pika6_bf16.safetensors` 并生成共用的 AdaLN 缓存。
 
 ```bash
 hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
@@ -76,15 +76,20 @@ hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
 hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
   --local-dir "$H3_MODEL_PATH/loras"
 
-preset=configs/minimax_h3/editing/character_swap.json
+mode=character_swap  # 或 motion_transfer
+preset="configs/minimax_h3/editing/$mode.json"
 export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
 python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$preset"
 python -m lightx2v.infer --model_cls minimax_h3_edit --model-variant ref2av --task ref2av \
   --model_path "$H3_MODEL_PATH" --config_json "$preset" \
-  --video_path driving.mp4 --image_path character.png --save_result_path edit.mp4 --seed 42
+  --video_path driving.mp4 --image_path character.png --save_result_path "$mode.mp4"
 ```
 
-多人换人可传 `--image_path first.png second.png`，并通过 `--prompt` 指定 `<Picture 1>`、`<Picture 2>` 各自对应的角色。HTTP 请求使用图片路径数组和包含一个源视频的 `video_path` 数组。
+两种模式默认以 24 fps 处理整段驱动视频，保留原声，种子为 42。H3 按驱动视频的宽高比选择 768p 画布，宽高对齐到 32 的倍数。可用 `--size 768 1344` 显式指定高和宽，或用 `--num_frames 240` 只处理前 10 秒。
+
+剩余超过 141 帧时，每窗生成 124 帧，前进 119 帧。续窗复用上一窗末尾 5 帧对应的两个视频 latent。拼接时自动去掉重叠帧和尾窗补帧。
+
+多人场景可传 `--image_path first.png second.png`，在 `--prompt` 中指定每个 `<Picture N>` 对应的角色。默认每窗共用一条提示词。分窗时可用 `--window_prompts` 覆盖它，按顺序为每窗提供一条完整提示词。例如 240 帧用 `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"`。HTTP 请求中的 `image_path`、`video_path`（仅一个视频）和可选的 `window_prompts` 均为数组。更多示例见[人物替换和动作迁移技能](../../.agents/skills/h3-video-edit/SKILL.md)。
 
 **HTTP 服务**
 

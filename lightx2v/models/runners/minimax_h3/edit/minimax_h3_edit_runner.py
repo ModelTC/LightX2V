@@ -1,4 +1,6 @@
 import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -10,10 +12,13 @@ from loguru import logger
 from lightx2v.models.networks.minimax_h3.packing import CANVAS_MULTIPLE, FPS, FRAMES_PER_CHUNK, LATENTS_PER_CHUNK, MAX_PIXELS, audio_latent_num_frames, validate_t2av_geometry
 from lightx2v.models.networks.minimax_h3.packing_ref2av import MiniMaxH3PreparedReference, decode_reference_audio, decode_reference_video, prepare_reference_waveform, resample_reference_frames
 from lightx2v.models.runners.minimax_h3.edit.config import REFERENCE_EDIT_MODES
+from lightx2v.models.runners.minimax_h3.edit.reference import iter_reference_requests, prepare_reference_edit
 from lightx2v.models.runners.minimax_h3.edit.request_spec import MAX_GUIDE_FRAMES
 from lightx2v.models.runners.minimax_h3.minimax_h3_runner import MiniMaxH3Runner
-from lightx2v.models.schedulers.minimax_h3.edit.scheduler import WINDOW_FRAMES, H3HeadSwapScheduler, H3PersonRemovalScheduler
+from lightx2v.models.schedulers.minimax_h3.edit.scheduler import WINDOW_FRAMES, H3HeadSwapScheduler, H3PersonRemovalScheduler, H3ReferenceEditScheduler
+from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
 from lightx2v.utils.image_io import load_rgb_image
+from lightx2v.utils.ltx2_media_io import encode_video
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
 from lightx2v.utils.utils import resize_resampling_frames
@@ -42,6 +47,8 @@ class MiniMaxH3EditRunner(MiniMaxH3Runner):
             self.scheduler = H3HeadSwapScheduler(self.config)
         elif self.edit_mode == "removal":
             self.scheduler = H3PersonRemovalScheduler(self.config)
+        elif self.edit_mode in REFERENCE_EDIT_MODES:
+            self.scheduler = H3ReferenceEditScheduler(self.config)
         else:
             super().init_scheduler()
 
@@ -50,6 +57,8 @@ class MiniMaxH3EditRunner(MiniMaxH3Runner):
             return self._prepare_swap_inputs()
         if self.edit_mode == "removal":
             return self._prepare_removal_inputs()
+        if self.edit_mode in REFERENCE_EDIT_MODES and self.input_info.video_path:
+            return prepare_reference_edit(self.input_info, self.audio_vae.sampling_rate)
         inputs = super()._run_input_encoder_local_h3()
         if self.edit_mode == "remake":
             inputs.update(self._prepare_remake_audio())
@@ -283,7 +292,75 @@ class MiniMaxH3EditRunner(MiniMaxH3Runner):
             return self.inputs["soundtrack"]
         return super().decode_output_audio(audio_rows)
 
+    def _reference_windows(self, request, source):
+        windows = source["windows"]
+        history = None
+        try:
+            requests = iter_reference_requests(request, rate=self.audio_vae.sampling_rate, **source)
+            for index, (window, current) in enumerate(zip(windows, requests)):
+                logger.info(f"H3 {self.edit_mode} window {index + 1}/{len(windows)}: start={window.start}, frames={window.length}, trim={window.trim}, keep={window.keep}, size={current.size}")
+                self.input_info = current
+                self.inputs = super()._run_input_encoder_local_h3()
+                self.inputs["soundtrack"] = current.video_path[0].waveform
+                if history is not None:
+                    self.condition_video_latents.append(history)
+                video, _ = self.run_denoising_window()
+                history = self.scheduler.video_tail() if index + 1 < len(windows) else None
+                self.scheduler.clear()
+                self.clear_conditioning_state()
+                self.inputs = {}
+                if video is not None:
+                    yield video[:, :, window.trim : window.trim + window.keep]
+                    del video
+        finally:
+            self.input_info = request
+
+    def process_images_after_vae_decoder(self):
+        if self.edit_mode not in REFERENCE_EDIT_MODES:
+            return super().process_images_after_vae_decoder()
+
+        request = self.input_info
+        windows = self.inputs["windows"]
+        rate = self.audio_vae.sampling_rate
+        if request.return_result_tensor:
+            result = None
+            count = sum(window.keep for window in windows)
+            offset = 0
+            for chunk in self.gen_video:
+                if result is None:
+                    result = torch.empty(1, count, 3, *chunk.shape[-2:], dtype=chunk.dtype, device="cpu")
+                result[:, offset : offset + chunk.shape[2]].copy_(chunk.transpose(1, 2))
+                offset += chunk.shape[2]
+            if result is not None:
+                audio = self.gen_audio if self.gen_audio is not None else torch.zeros(2, round(count * rate / FPS))
+                return {"video": result, "audio": audio.unsqueeze(0), "sampling_rate": rate}
+        elif request.save_result_path and (not dist.is_initialized() or dist.get_rank() == 0):
+            target = Path(request.save_result_path)
+            if target.suffix.lower() != ".mp4":
+                raise ValueError("MiniMax-H3 save_result_path must end in .mp4")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            audio = Audio(waveform=self.gen_audio, sampling_rate=rate) if self.gen_audio is not None else None
+            with TemporaryDirectory(dir=target.parent) as directory:
+                output = Path(directory) / target.name
+                encode_video(
+                    video=(self._video_to_uint8_frames(chunk) for chunk in self.gen_video),
+                    fps=FPS,
+                    audio=audio,
+                    output_path=str(output),
+                    video_chunks_number=len(windows),
+                    video_codec_options=self.config.get("video_codec_options"),
+                )
+                output.replace(target)
+            logger.info(f"MiniMax-H3 output saved to {target}")
+        else:
+            # Non-writing ranks still participate in parallel denoising and VAE decode.
+            for _ in self.gen_video:
+                pass
+        return {"video": None, "audio": None}
+
     def _generate_video_audio(self):
+        if self.edit_mode in REFERENCE_EDIT_MODES:
+            return self._reference_windows(self.input_info, self.inputs), self.inputs["soundtrack"]
         if self.edit_mode != "removal":
             return super()._generate_video_audio()
 

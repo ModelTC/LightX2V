@@ -10,7 +10,7 @@
   "adaln_cache_dir": "adaln",
   "text_encoder_cpu_offload": true,
   "text_encoder_offload_granularity": "block",
-  "vae_cpu_offload": true,
+  "vae_cpu_offload": false,
   "reference_image_resize_mode": "match",
   "attn_type": "flash_attn3",
   "rms_type": "torch_native",
@@ -30,15 +30,11 @@
     0.0
   ],
   "request_defaults": {
-    "num_frames": 124,
-    "size": [
-      960,
-      544
-    ],
+    "seed": 42,
     "prompt": "Replace the original subject in <Video 1> with the subject from <Picture 1>. Preserve the original scene, camera, actions and timing."
   },
   "text_encoder_load_on_init": false,
-  "text_encoder_release_block_offload_buffers": true,
+  "text_encoder_release_block_offload_buffers": false,
   "hybrid_checkpoint": "editing/minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
   "dit_original_ckpt": "editing/character_swap_pika6_bf16.safetensors",
   "premerged_loras": [

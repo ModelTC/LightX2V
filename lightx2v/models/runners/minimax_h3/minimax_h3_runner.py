@@ -408,6 +408,9 @@ class MiniMaxH3Runner(DefaultRunner):
                 continue
             if kind == "video":
                 video = entry["video"]
+                if isinstance(video, MiniMaxH3PreparedReference):
+                    references.append(video)
+                    continue
                 soundtrack = None
                 if isinstance(video, (str, os.PathLike)):
                     frames, fps, decoded_soundtrack = decode_reference_video(video)

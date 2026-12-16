@@ -4,7 +4,18 @@ from dataclasses import replace
 
 import torch
 
-from lightx2v.models.networks.minimax_h3.packing import AUDIO_CHANNELS, CANVAS_MULTIPLE, FRAMES_PER_CHUNK, KEYFRAME_NOISE_AUG, LATENTS_PER_CHUNK, audio_latent_num_frames, patchify_video_latents
+from lightx2v.models.networks.minimax_h3.packing import (
+    AUDIO_CHANNELS,
+    CANVAS_MULTIPLE,
+    FRAMES_PER_CHUNK,
+    KEYFRAME_NOISE_AUG,
+    LATENTS_PER_CHUNK,
+    audio_latent_num_frames,
+    patchify_video_latents,
+    unpatchify_video_tokens,
+    video_latent_num_frames,
+)
+from lightx2v.models.networks.minimax_h3.packing_ref2av import REFERENCE_OVERLAP
 from lightx2v.models.schedulers.minimax_h3.scheduler import MiniMaxH3Scheduler, _layout_to_device
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -36,6 +47,37 @@ class _GuideScheduler(MiniMaxH3Scheduler):
         self.layout = _layout_to_device(self.layout_cpu, AI_DEVICE)
         self.num_condition_video_rows = self.layout.num_condition_video_rows
         self.num_condition_audio_rows = self.layout.num_condition_audio_rows
+
+
+_HISTORY_LATENTS = video_latent_num_frames(REFERENCE_OVERLAP)
+
+
+class H3ReferenceEditScheduler(_GuideScheduler):
+    """Anchor the previous window's tail at the start of the next target."""
+
+    def prepare(self, **kwargs):
+        super().prepare(**kwargs)
+        layout = self.layout_cpu
+        # History is encoded as an extra condition, without another prompt reference.
+        added = len(self.video_latents) - len(layout.video_indices)
+        if added:
+            video = layout.video_indices[layout.num_condition_video_rows :]
+            audio = layout.audio_indices[layout.num_condition_audio_rows :]
+            if added != _HISTORY_LATENTS * (len(video) // self.num_latent_frames):
+                raise ValueError("Unexpected H3 reference history shape")
+            self.insert_guides(int(audio[0]), video[:added], audio[:0])
+
+    def video_tail(self):
+        rows = (len(self.video_latents) - self.num_condition_video_rows) // self.num_latent_frames
+        tail = unpatchify_video_tokens(
+            self.video_latents[-_HISTORY_LATENTS * rows :],
+            _HISTORY_LATENTS,
+            self.latent_height,
+            self.latent_width,
+            channels=int(self.config.get("in_channels", 24)),
+            patch_size=tuple(self.config["patch_size"]),
+        )
+        return tail.detach().clone()
 
 
 class H3HeadSwapScheduler(_GuideScheduler):
