@@ -18,7 +18,6 @@ from loguru import logger
 from .config import BilibiliConfig
 from .logging_utils import log_preview
 
-
 SONG_MODEL = "YingMusic"
 SONG_TIMEOUT = 600
 MAX_SONG_BYTES = 512 * 1024 * 1024
@@ -136,7 +135,9 @@ class ImageTaskClient:
                 logger.debug(
                     "{} LightX2V 任务状态 | task_id={} | status={} | elapsed={:.1f}s",
                     "[Bili][点歌]" if song_file else "[Bili][图片]",
-                    log_preview(task_id, self.config), log_preview(status, self.config), now - started,
+                    log_preview(task_id, self.config),
+                    log_preview(status, self.config),
+                    now - started,
                 )
                 last_status_log = now
             if status == "SUCCEED":
@@ -230,7 +231,11 @@ class ImageTaskClient:
 
         song_file = log_preview(source.name, self.config)
         url = await self.task_result_url(
-            api=self._m2m_api, output_name="output_audio", song_file=song_file, data_factory=upload, timeout=SONG_TIMEOUT,
+            api=self._m2m_api,
+            output_name="output_audio",
+            song_file=song_file,
+            data_factory=upload,
+            timeout=SONG_TIMEOUT,
             headers={"Content-Type": "application/json", "Content-Length": str(length)},
         )
         async with self._request("GET", url, api=self._m2m_api, timeout=SONG_TIMEOUT) as response:

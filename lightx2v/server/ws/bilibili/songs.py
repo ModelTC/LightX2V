@@ -22,13 +22,17 @@ from .config import require_musicdl_python
 from .logging_utils import log_preview
 from .musicdl_worker import DOWNLOAD_MARKER, MUSIC_SOURCES
 
-
 _MUSICDL_WORKER = Path(__file__).with_name("musicdl_worker.py").resolve()
 _MUSICDL_TIMEOUT = 20  # Per source, including search and download.
 _MUSICDL_LOG_INTERVAL = 10
 _AUDIO_FORMATS = {
-    "wav": ".wav", "mp3": ".mp3", "flac": ".flac", "mov": ".m4a",
-    "ogg": ".ogg", "aac": ".aac", "matroska": ".mka",
+    "wav": ".wav",
+    "mp3": ".mp3",
+    "flac": ".flac",
+    "mov": ".m4a",
+    "ogg": ".ogg",
+    "aac": ".aac",
+    "matroska": ".mka",
 }
 _AUDIO_SUFFIXES = set(_AUDIO_FORMATS.values()) | {".opus", ".mp4", ".webm"}
 _REFERENCE_SECONDS = 15
@@ -172,10 +176,28 @@ class SongService:
 
 async def decode_song(path: Path, sample_rate: int, chunk_bytes: int) -> AsyncIterator[bytes]:
     process = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
-        "-format_whitelist", "wav,mp3,flac,mov,ogg,aac,matroska", "-i", str(path),
-        "-map", "0:a:0", "-ac", "1", "-ar", str(sample_rate), "-f", "s16le", "pipe:1",
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=chunk_bytes,
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-format_whitelist",
+        "wav,mp3,flac,mov,ogg,aac,matroska",
+        "-i",
+        str(path),
+        "-map",
+        "0:a:0",
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-f",
+        "s16le",
+        "pipe:1",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        limit=chunk_bytes,
     )
     try:
         # Pre-read two model chunks before opening the live audio segment.
@@ -252,10 +274,22 @@ async def probe_audio_file(path: Path) -> tuple[float, str]:
 async def _probe_audio_details(path: Path) -> tuple[float, str, str]:
     """Read duration, container extension and codec from the first audio stream."""
     proc = await asyncio.create_subprocess_exec(
-        "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
-        "-format_whitelist", "wav,mp3,flac,mov,ogg,aac,matroska", "-select_streams", "a:0", "-show_entries",
-        "stream=codec_type,codec_name:format=duration,format_name", "-of", "json", str(path.resolve()),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        "ffprobe",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-format_whitelist",
+        "wav,mp3,flac,mov,ogg,aac,matroska",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=codec_type,codec_name:format=duration,format_name",
+        "-of",
+        "json",
+        str(path.resolve()),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
     try:
         output, _ = await proc.communicate()
@@ -288,10 +322,28 @@ async def cache_mp3(source: Path, destination: Path) -> float:
 
     with _atomic_output(destination) as tmp:
         proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file,pipe",
-            "-format_whitelist", "wav,mp3,flac,mov,ogg,aac,matroska", "-i", str(source),
-            "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3", str(tmp),
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-format_whitelist",
+            "wav,mp3,flac,mov,ogg,aac,matroska",
+            "-i",
+            str(source),
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "libmp3lame",
+            "-q:a",
+            "2",
+            "-f",
+            "mp3",
+            str(tmp),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         try:
             status = await proc.wait()
@@ -451,14 +503,19 @@ def _download_key(*parts):
 
 
 async def _run_musicdl_source(directory, title, artist, source):
-    keep = {"PATH", "LANG", "LANGUAGE", "TZ", "LD_LIBRARY_PATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-            "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"}
+    keep = {"PATH", "LANG", "LANGUAGE", "TZ", "LD_LIBRARY_PATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"}
     env = {k: v for k, v in os.environ.items() if k.upper() in keep or k.startswith("LC_")}
     env.update(HOME=str(directory), TMPDIR=str(directory))
     try:
         proc = await asyncio.create_subprocess_exec(
-            require_musicdl_python(), _MUSICDL_WORKER, cwd=directory, env=env, start_new_session=True,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            require_musicdl_python(),
+            _MUSICDL_WORKER,
+            cwd=directory,
+            env=env,
+            start_new_session=True,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
         )
     except (OSError, ValueError):
         raise SongUnavailable("musicdl 的运行环境还没准备好。") from None

@@ -2,15 +2,14 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import resource
 import signal
 import sys
 import tempfile
 import unicodedata
+from pathlib import Path
 from urllib.parse import urlsplit
-
 
 MAX_FILE_BYTES = 512 * 1024 * 1024
 RANGE_BYTES = 512 * 1024
@@ -36,9 +35,7 @@ def _error(reason):
 
 def _query_text(value):
     # musicdl incorporates the search keyword into a working directory name.
-    return isinstance(value, str) and len(value) <= 160 and not any(
-        char in "/\\" or unicodedata.category(char) == "Cc" for char in unicodedata.normalize("NFKC", value)
-    )
+    return isinstance(value, str) and len(value) <= 160 and not any(char in "/\\" or unicodedata.category(char) == "Cc" for char in unicodedata.normalize("NFKC", value))
 
 
 def _read_range(provider, song, start, expected_total, validator):
@@ -50,8 +47,11 @@ def _read_range(provider, song, start, expected_total, validator):
     for attempt in range(2):
         try:
             response = provider.get(
-                song.download_url, headers=headers, cookies=song.default_download_cookies or provider.default_download_cookies,
-                stream=True, timeout=(8, 20),
+                song.download_url,
+                headers=headers,
+                cookies=song.default_download_cookies or provider.default_download_cookies,
+                stream=True,
+                timeout=(8, 20),
             )
             if response is None:
                 raise OSError("range request failed")
@@ -139,13 +139,11 @@ def _fetch_sources(title, artist, search_only, client_type, root, sources):
     client = client_type(
         music_sources=list(sources),
         clients_threadings={source: 1 for source in sources},
-        init_music_clients_cfg={
-            source: {"work_dir": str(root / source), "max_retries": 1, "search_size_per_source": 1}
-            for source in sources
-        },
+        init_music_clients_cfg={source: {"work_dir": str(root / source), "max_retries": 1, "search_size_per_source": 1} for source in sources},
     )
     # musicdl reports some HTTP failures through the logger and returns an empty list.
     failures = []
+
     def mark_failure(*args, **kwargs):
         failures.append(True)
 
@@ -158,13 +156,8 @@ def _fetch_sources(title, artist, search_only, client_type, root, sources):
     if search_only:
         if not candidates and failures:
             return _error("search")
-        return {"status": "ok", "candidates": [
-            {"source": source, "title": song.song_name, "artist": song.singers} for source, song in candidates
-        ]}
-    matches = [
-        (source, song) for source, song in candidates if _key(song.song_name or "") == _key(title)
-        and (not artist or _key(song.singers or "") == _key(artist))
-    ]
+        return {"status": "ok", "candidates": [{"source": source, "title": song.song_name, "artist": song.singers} for source, song in candidates]}
+    matches = [(source, song) for source, song in candidates if _key(song.song_name or "") == _key(title) and (not artist or _key(song.singers or "") == _key(artist))]
     if not matches:
         return _error("search") if failures else {"status": "missing"}
 
@@ -184,8 +177,7 @@ def _fetch_sources(title, artist, search_only, client_type, root, sources):
                 native_ok = False
             if native_ok or _download_ranges(client.music_clients[source], song, path, size):
                 path.replace(root / "audio")
-                return {"status": "ok", "source": source, "id": str(song.identifier), "artist": song.singers or "",
-                        "path": "audio", "ext": path.suffix.lstrip(".").lower()}
+                return {"status": "ok", "source": source, "id": str(song.identifier), "artist": song.singers or "", "path": "audio", "ext": path.suffix.lstrip(".").lower()}
         except Exception:
             continue
     return _error("download")

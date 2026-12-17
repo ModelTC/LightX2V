@@ -82,10 +82,7 @@ def _try_recv(ws, chunks, size, timeout=0.01):
             return "stop_speaking"
     elif which == "video":
         chunks.append(msg.video)
-        print(
-            f"video seq={msg.video.sequence} audio={len(msg.video.audio_data)} video={len(msg.video.video_data)} "
-            f"{received_at} wait_ms={(recv_ns - start_ns) / 1e6:.2f}"
-        )
+        print(f"video seq={msg.video.sequence} audio={len(msg.video.audio_data)} video={len(msg.video.video_data)} {received_at} wait_ms={(recv_ns - start_ns) / 1e6:.2f}")
         if msg.video.video_data and msg.video.audio_data:
             return "media"
     return ""
