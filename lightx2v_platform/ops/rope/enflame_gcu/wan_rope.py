@@ -1,3 +1,5 @@
+from threading import local
+
 import torch
 
 from lightx2v_platform.ops.rope.rope_template import RopeTemplate
@@ -10,6 +12,40 @@ class GcuWanRope(RopeTemplate):
         super().__init__(layout=layout, compute_dtype=compute_dtype)
         if layout != "interleaved":
             raise ValueError("GcuWanRope only supports interleaved layout.")
+        self._scratch = local()
+
+    def _scratch_key(self, device):
+        if torch.is_grad_enabled() or torch._dynamo.is_compiling():
+            return None
+        if device.type == "cpu":
+            return device, None, torch.is_inference_mode_enabled()
+        if device.type != "gcu":
+            return None
+
+        backend = getattr(torch, "gcu", None)
+        current_stream = getattr(backend, "current_stream", None)
+        if current_stream is None:
+            return None
+        is_capturing = getattr(backend, "is_current_stream_capturing", None)
+        with backend.device(device):
+            if is_capturing is not None and is_capturing():
+                return None
+            stream = current_stream()
+        return device, stream, torch.is_inference_mode_enabled()
+
+    def _as_float32(self, x, scratch_key):
+        if scratch_key is None or x.dtype == torch.float32:
+            return x.to(torch.float32)
+        scratch = getattr(self._scratch, "buffer", None)
+        if getattr(self._scratch, "key", None) != scratch_key or scratch is None or scratch.shape != x.shape:
+            self._scratch.key = scratch_key
+            scratch = self._scratch.buffer = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+        return scratch.copy_(x)
+
+    def _rotate(self, x, seq_len, heads, cos, sin, scratch_key):
+        pairs = self._as_float32(x[:seq_len], scratch_key).reshape(seq_len, heads, -1, 2)
+        real, imag = pairs[..., 0], pairs[..., 1]
+        return torch.stack([real * cos - imag * sin, real * sin + imag * cos], dim=-1).flatten(2)
 
     def apply(self, xq: torch.Tensor, xk: torch.Tensor, cos_sin_cache: torch.Tensor):
         """
@@ -29,17 +65,11 @@ class GcuWanRope(RopeTemplate):
         n = xq.size(1)
         seq_len = cos_sin_cache.size(0)
 
-        xq_seq = xq[:seq_len].to(torch.float32).reshape(seq_len, n, -1, 2)
-        xk_seq = xk[:seq_len].to(torch.float32).reshape(seq_len, n, -1, 2)
-        # Apply rotary embedding using real arithmetic
-        cos = cos_sin_cache.real
-        sin = cos_sin_cache.imag
-        xq_real = xq_seq[..., 0]
-        xq_imag = xq_seq[..., 1]
-        xk_real = xk_seq[..., 0]
-        xk_imag = xk_seq[..., 1]
-        xq_rotated = torch.stack([xq_real * cos - xq_imag * sin, xq_real * sin + xq_imag * cos], dim=-1).flatten(2)
-        xk_rotated = torch.stack([xk_real * cos - xk_imag * sin, xk_real * sin + xk_imag * cos], dim=-1).flatten(2)
+        scratch_key = self._scratch_key(xq.device) if xq.device == xk.device else None
+        cos, sin = cos_sin_cache.real, cos_sin_cache.imag
+        # Each rotation materializes its own result before the next one reuses the scratch.
+        xq_rotated = self._rotate(xq, seq_len, n, cos, sin, scratch_key)
+        xk_rotated = self._rotate(xk, seq_len, n, cos, sin, scratch_key)
 
         # Concatenate rotated part with remaining part if any
         if xq.size(0) > seq_len:
