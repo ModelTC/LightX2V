@@ -3,11 +3,12 @@ AMD ROCm Device implementation for LightX2V.
 
 AMD ROCm provides CUDA-compatible APIs through HIP (Heterogeneous-computing Interface for Portability).
 This module handles AMD-specific optimizations including:
-- Disabling cudnn for faster VAE convolution
+- Disabling cudnn by default, with opt-in MIOpen VAE Conv3D
 - sgl_kernel compatibility layer using aiter library (optional; only for the aiter-backed GEMM/RMSNorm path)
 - A single fp8-triton GEMM config on RDNA4 (gfx1200/gfx1201)
 """
 
+import os
 import sys
 from functools import cache
 
@@ -28,6 +29,12 @@ git clone --recursive --branch {AITER_COMMIT} {AITER_REPO} /tmp/aiter &&
 cd /tmp/aiter &&
 AITER_USE_SYSTEM_TRITON=1 pip install --no-build-isolation -e .
 """.strip()
+
+VAE_CONV3D_BACKEND_ENV = "LIGHTX2V_VAE_CONV3D_BACKEND"
+
+
+def _use_miopen_vae_conv3d():
+    return os.environ.get(VAE_CONV3D_BACKEND_ENV, "").strip().lower() == "miopen"
 
 
 @cache
@@ -101,15 +108,23 @@ class AmdRocmDevice:
         Initialize AMD ROCm optimizations.
 
         This is called from lightx2v_platform.set_ai_device when platform is amd_rocm.
-        1. Disable cudnn for faster VAE convolution
+        1. Configure the cuDNN-compatible MIOpen backend for VAE convolution
         2. Inject aiter as sgl_kernel compatibility layer (optional; only the
            aiter-backed GEMM/RMSNorm path needs it)
         """
         logger.info("AMD ROCm platform detected, initializing optimizations...")
 
-        # Disable cudnn for faster VAE conv computation
-        torch.backends.cudnn.enabled = False
-        logger.info("  - cudnn disabled for faster VAE convolution")
+        if _use_miopen_vae_conv3d():
+            # PyTorch exposes MIOpen through its cuDNN-compatible backend on ROCm.
+            # Use the underlying setter to override LightX2V's process-wide default.
+            torch._C._set_cudnn_enabled(True)
+            logger.info("  - MIOpen enabled for VAE Conv3D")
+            if not os.environ.get("MIOPEN_USER_DB_PATH"):
+                logger.warning("MIOPEN_USER_DB_PATH is unset; MIOpen tuning results will use its default user database location")
+        else:
+            # Disable cudnn for faster VAE conv computation
+            torch.backends.cudnn.enabled = False
+            logger.info("  - cudnn disabled for faster VAE convolution")
 
         # Inject aiter as sgl_kernel compatibility layer when available. Optional:
         # torch-native paths (torch._scaled_mm / torch._int_mm fp8/int8 GEMM,
@@ -161,6 +176,7 @@ __all__ = [
     "AITER_REPO",
     "AITER_COMMIT",
     "AITER_INSTALL_CMD",
+    "VAE_CONV3D_BACKEND_ENV",
     "AiterSglKernelCompat",
     "AmdRocmDevice",
 ]
