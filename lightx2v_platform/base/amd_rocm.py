@@ -3,9 +3,10 @@ AMD ROCm Device implementation for LightX2V.
 
 AMD ROCm provides CUDA-compatible APIs through HIP (Heterogeneous-computing Interface for Portability).
 This module handles AMD-specific optimizations including:
-- Disabling cudnn for faster VAE convolution
+- Disabling cudnn by default, with opt-in MIOpen VAE Conv3D
 """
 
+import os
 from functools import cache
 
 import torch
@@ -25,6 +26,12 @@ git clone --recursive --branch {AITER_COMMIT} {AITER_REPO} /tmp/aiter &&
 cd /tmp/aiter &&
 AITER_USE_SYSTEM_TRITON=1 pip install --no-build-isolation -e .
 """.strip()
+
+VAE_CONV3D_BACKEND_ENV = "LIGHTX2V_VAE_CONV3D_BACKEND"
+
+
+def _use_miopen_vae_conv3d():
+    return os.environ.get(VAE_CONV3D_BACKEND_ENV, "").strip().lower() == "miopen"
 
 
 @cache
@@ -52,9 +59,17 @@ class AmdRocmDevice:
         """
         logger.info("AMD ROCm platform detected, initializing optimizations...")
 
-        # Disable cudnn for faster VAE conv computation
-        torch.backends.cudnn.enabled = False
-        logger.info("  - cudnn disabled for faster VAE convolution")
+        if _use_miopen_vae_conv3d():
+            # PyTorch exposes MIOpen through its cuDNN-compatible backend on ROCm.
+            # Use the underlying setter to override LightX2V's process-wide default.
+            torch._C._set_cudnn_enabled(True)
+            logger.info("  - MIOpen enabled for VAE Conv3D")
+            if not os.environ.get("MIOPEN_USER_DB_PATH"):
+                logger.warning("MIOPEN_USER_DB_PATH is unset; MIOpen tuning results will use its default user database location")
+        else:
+            # Disable cudnn for faster VAE conv computation
+            torch.backends.cudnn.enabled = False
+            logger.info("  - cudnn disabled for faster VAE convolution")
 
     @staticmethod
     def is_available() -> bool:
@@ -80,5 +95,6 @@ __all__ = [
     "AITER_REPO",
     "AITER_COMMIT",
     "AITER_INSTALL_CMD",
+    "VAE_CONV3D_BACKEND_ENV",
     "AmdRocmDevice",
 ]
