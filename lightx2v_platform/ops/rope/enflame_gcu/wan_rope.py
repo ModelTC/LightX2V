@@ -5,6 +5,9 @@ import torch
 from lightx2v_platform.ops.rope.rope_template import RopeTemplate
 from lightx2v_platform.registry_factory import PLATFORM_ROPE_REGISTER
 
+# Wan constructs one RoPE object per block. Keep one slot per thread across blocks.
+_scratch = local()
+
 
 @PLATFORM_ROPE_REGISTER("gcu_wan_rope")
 class GcuWanRope(RopeTemplate):
@@ -12,7 +15,6 @@ class GcuWanRope(RopeTemplate):
         super().__init__(layout=layout, compute_dtype=compute_dtype)
         if layout != "interleaved":
             raise ValueError("GcuWanRope only supports interleaved layout.")
-        self._scratch = local()
 
     def _scratch_key(self, device):
         if torch.is_grad_enabled() or torch._dynamo.is_compiling():
@@ -36,10 +38,11 @@ class GcuWanRope(RopeTemplate):
     def _as_float32(self, x, scratch_key):
         if scratch_key is None or x.dtype == torch.float32:
             return x.to(torch.float32)
-        scratch = getattr(self._scratch, "buffer", None)
-        if getattr(self._scratch, "key", None) != scratch_key or scratch is None or scratch.shape != x.shape:
-            self._scratch.key = scratch_key
-            scratch = self._scratch.buffer = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+        key = (*scratch_key, x.shape)
+        cached_key, scratch = getattr(_scratch, "entry", (None, None))
+        if cached_key != key:
+            scratch = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+            _scratch.entry = key, scratch
         return scratch.copy_(x)
 
     def _rotate(self, x, seq_len, heads, cos, sin, scratch_key):
