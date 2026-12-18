@@ -387,8 +387,7 @@ class Flux2Runner(DefaultRunner):
             "3:2": [1216, 832],
             "2:3": [832, 1216],
         }
-        as_maps = self.config.get("aspect_ratios", {})
-        as_maps.update(default_aspect_ratios)
+        as_maps = {**default_aspect_ratios, **self.config.get("aspect_ratios", {})}
         max_size = self.config.get("max_custom_size", 1664)
         min_size = self.config.get("min_custom_size", 256)
 
