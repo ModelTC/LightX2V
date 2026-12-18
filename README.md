@@ -48,6 +48,8 @@ We thank the following community developers for their contributions to LightX2V:
 
 ## :fire: Latest News
 
+- **December 18, 2026:** 🚀 LightX2V now supports text-to-image inference with [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) and [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT). [Try it out](scripts/moss_image/README.md)!
+
 - **December 10, 2026:** 🚀 LightX2V now supports [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0). The model animates a reference image with speech generated in a reference voice or with an existing audio track. [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) and [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) weights are available. See the [SenseNova-Realita guide](scripts/minimax_h3_causal/README.md).
 
 - **November 11, 2026:** 🚀 We now support [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) for text-to-image generation and reference-image generation/editing with one or multiple reference images. We support TP/SP parallelism and CPU offload. See the [usage guide](scripts/minimax_h3_image/README.md) for CLI and serving examples.
@@ -234,11 +236,12 @@ LightX2V supports image, video, and world models and provides quantized weights,
 
 <details>
 <summary><strong>🎨 Image Generation &amp; Editing</strong><br><br>
-<a href="scripts/minimax_h3_image/README.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README.md">Z-Image</a> · <a href="scripts/longcat/README.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
+<a href="scripts/moss_image/README.md">MOSS-Image</a> · <a href="scripts/minimax_h3_image/README.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README.md">Z-Image</a> · <a href="scripts/longcat/README.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
 </summary>
 
 | Models / Variants and Weights | Guides / Scripts |
 | --- | --- |
+| [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) / [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) (text-to-image) | [Guide](scripts/moss_image/README.md) |
 | [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) (text-to-image and reference-image generation/editing) | [Guide](scripts/minimax_h3_image/README.md) |
 | [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) / [Qwen-Image-2512](https://huggingface.co/Qwen/Qwen-Image-2512) | [Guide](scripts/qwen_image/README.md) |
 | [Qwen-Image-Edit](https://huggingface.co/Qwen/Qwen-Image-Edit) / [2509](https://huggingface.co/Qwen/Qwen-Image-Edit-2509) / [2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) | [Guide](scripts/qwen_image/README.md) |

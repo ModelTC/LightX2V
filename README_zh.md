@@ -48,6 +48,8 @@ pre-commit run --all-files
 
 ## :fire: 最新动态
 
+- **2026年12月18日：** 🚀 LightX2V 现已支持 [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) 和 [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) 的文生图推理，[快来试试吧](scripts/moss_image/README_zh.md)！
+
 - **2026年12月10日：** 🚀 LightX2V 现已支持 [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0)。支持让参考图中的人物用参考音色说出台词，也可用已有音频驱动人物说话。提供 [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) 和 [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) 量化权重。详见 [SenseNova-Realita 使用说明](scripts/minimax_h3_causal/README_zh.md)。
 
 - **2026年11月11日：** 🚀 我们现已支持 [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)，支持文生图和单张／多张参考图生成与编辑，支持 TP／SP 并行和 CPU offload。离线推理和服务化示例详见 [使用说明](scripts/minimax_h3_image/README_zh.md)。
@@ -234,11 +236,12 @@ LightX2V 支持多种图像、视频与世界模型，并提供量化权重、�
 
 <details>
 <summary><strong>🎨 图像生成与编辑</strong><br><br>
-<a href="scripts/minimax_h3_image/README_zh.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README_zh.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README_zh.md">Z-Image</a> · <a href="scripts/longcat/README_zh.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
+<a href="scripts/moss_image/README_zh.md">MOSS-Image</a> · <a href="scripts/minimax_h3_image/README_zh.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README_zh.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README_zh.md">Z-Image</a> · <a href="scripts/longcat/README_zh.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
 </summary>
 
 | 模型 / 变体与权重 | 使用指南 / 脚本 |
 | --- | --- |
+| [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) / [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT)（文生图） | [使用指南](scripts/moss_image/README_zh.md) |
 | [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)（文生图、参考图生成与编辑） | [使用指南](scripts/minimax_h3_image/README_zh.md) |
 | [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) / [Qwen-Image-2512](https://huggingface.co/Qwen/Qwen-Image-2512) | [使用指南](scripts/qwen_image/README_zh.md) |
 | [Qwen-Image-Edit](https://huggingface.co/Qwen/Qwen-Image-Edit) / [2509](https://huggingface.co/Qwen/Qwen-Image-Edit-2509) / [2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) | [使用指南](scripts/qwen_image/README_zh.md) |
