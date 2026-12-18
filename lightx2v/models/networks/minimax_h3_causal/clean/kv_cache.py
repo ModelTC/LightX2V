@@ -34,8 +34,9 @@ class MiniMaxH3CleanKVCache:
         self._prefix_lengths: torch.Tensor | None = None
         self._entry_key: "CleanCacheKey" | None = None
         self._persist = False
-        self._chunk_rows = max(plan.chunk_row_slice(index).stop - plan.chunk_row_slice(index).start for index in range(plan.num_chunks))
-        num_chunk_slots = plan.policy.sink_chunk_num + plan.policy.latest_chunk_num
+        self._chunk_rows = plan.max_chunk_rows
+        latest_slots = max(plan.policy.latest_chunk_num, 2) if plan.live_stream else plan.policy.latest_chunk_num
+        num_chunk_slots = plan.policy.sink_chunk_num + latest_slots
         self._slot_keys: list[CleanCacheKey | None] = [None] * num_chunk_slots
         self._chunk_slot = 0
         self._chunk_storage = [None] * num_blocks
