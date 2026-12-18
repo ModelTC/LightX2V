@@ -111,11 +111,15 @@ class LingBotVideoQwen3VLTextEncoder:
             self.text_encoder.to(AI_DEVICE)
         device = self._device()
         inputs = self._build_prompt_inputs(prompt, images=images).to(device)
-        outputs = self.text_encoder(
+        # Prompt encoding needs no vocabulary logits or decoding cache.
+        need_intermediate = self.hidden_state_skip_layer != 0
+        outputs = self.text_encoder.model(
             **inputs,
-            output_hidden_states=self.hidden_state_skip_layer is not None,
+            use_cache=False,
+            output_hidden_states=need_intermediate,
+            return_dict=True,
         )
-        if self.hidden_state_skip_layer is not None:
+        if need_intermediate:
             prompt_embeds = outputs.hidden_states[-(self.hidden_state_skip_layer + 1)]
         else:
             prompt_embeds = outputs.last_hidden_state
