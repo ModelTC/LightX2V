@@ -14,7 +14,17 @@ from urllib.parse import urlsplit
 MAX_FILE_BYTES = 512 * 1024 * 1024
 RANGE_BYTES = 512 * 1024
 DOWNLOAD_MARKER = ".downloading"
-MUSIC_SOURCES = ("MiguMusicClient", "BodianMusicClient", "KuwoMusicClient")
+DOMESTIC_MUSIC_SOURCES = ("MiguMusicClient", "BodianMusicClient", "KuwoMusicClient")
+MUSIC_SOURCES = (*DOMESTIC_MUSIC_SOURCES, "JooxMusicClient")
+
+
+def default_music_sources(title: str) -> tuple[str, ...]:
+    # Kana or Hangul can occur alongside Han characters; digits and punctuation do not identify a language.
+    letters = [unicodedata.name(ch, "") for ch in unicodedata.normalize("NFKC", title) if ch.isalpha()]
+    has_kana_or_hangul = any(name.startswith(("HIRAGANA ", "KATAKANA ", "HANGUL ")) for name in letters)
+    if has_kana_or_hangul or (letters and all(name.startswith("LATIN ") for name in letters)):
+        return MUSIC_SOURCES
+    return DOMESTIC_MUSIC_SOURCES
 
 
 def _limit_file_size(limit):
@@ -112,11 +122,12 @@ def fetch(request, client_type, root):
     title, artist = request.get("title"), request.get("artist") or ""
     if not _query_text(title) or not _key(title) or not _query_text(artist):
         return _error("invalid_query")
-    sources = MUSIC_SOURCES
     if "source" in request:
         if request["source"] not in MUSIC_SOURCES:
             return _error("invalid_source")
         sources = (request["source"],)
+    else:
+        sources = default_music_sources(title)
 
     search_only = request.get("search_only", False)
     # Browsing lists candidates from every requested source; playback tries one at a time.

@@ -20,7 +20,7 @@ from loguru import logger
 
 from .config import require_musicdl_python
 from .logging_utils import log_preview
-from .musicdl_worker import DOWNLOAD_MARKER, MUSIC_SOURCES
+from .musicdl_worker import DOWNLOAD_MARKER, MUSIC_SOURCES, default_music_sources
 
 _MUSICDL_WORKER = Path(__file__).with_name("musicdl_worker.py").resolve()
 _MUSICDL_TIMEOUT = 20  # Per source, including search and download.
@@ -63,8 +63,7 @@ class SongService:
             return None
         config = self.config
         rate = config.tts_sample_rate
-        voice = _key("volc-tts-reference-v1", config.tts_url, config.tts_voice, config.tts_resource_id, rate, _REFERENCE_TEXT)
-        path = self.root / "voices" / (voice + ".wav")
+        path = self.root / "voices" / f"{_cache_name(config.tts_voice)}.wav"
         async with _cache_lock(path):
             if await asyncio.to_thread(_valid_reference, path, rate):
                 return path
@@ -555,7 +554,7 @@ async def _run_musicdl(directory, title, artist, source=None):
     if source is not None and source not in MUSIC_SOURCES:
         raise SongUnavailable("不支持的曲源。")
     failure = None
-    for current in (source,) if source else MUSIC_SOURCES:
+    for current in (source,) if source else default_music_sources(title):
         started = time.monotonic()
         logger.info("[Bili][点歌] musicdl 尝试曲源 | source={} | timeout={}s", current, _MUSICDL_TIMEOUT)
         # A timed-out worker may leave partial audio and a download marker behind.
