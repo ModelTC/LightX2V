@@ -20,8 +20,8 @@ def main() -> None:
     parser.add_argument(
         "--prompt",
         default=(
-            "[Shot 1] A fixed camera frames <Subject 1> as in the reference image. She faces the camera with a relaxed posture "
-            "and an attentive gaze. Her appearance, the background, and the lighting stay consistent throughout the shot."
+            "[Shot 1] A fixed camera frames <Subject 1> as in the reference image. <Subject 1> faces the camera with a relaxed posture and an attentive gaze. "
+            "The appearance of <Subject 1>, the background, and the lighting match the reference throughout the shot."
         ),
     )
     parser.add_argument("--prompt_file", help="UTF-8 file containing the H3 visual prompt")
@@ -49,8 +49,8 @@ def main() -> None:
         # RefA2V 在音频接收结束且被 Reader 取完后、RefA2AV 在台词结束后恢复此 motion。
         # RefA2V 可通过 speaking_prompt 自定义说话动作，不需要台词或 <Audio 1>。
         "idle_prompt": (
-            "[Shot 1] <Subject 1> looks quietly toward the camera. Her lips rest lightly together at their natural width, "
-            "with the corners relaxed. Her jaw stays still and this resting mouth shape holds throughout the shot. She blinks occasionally."
+            "[Shot 1] <Subject 1> looks quietly toward the camera with the same features and proportions as in <Picture 1>. "
+            "The mouth stays gently closed in a natural resting position throughout the shot."
         ),
         # overlay 模式将文字直接叠加在推流画面上。
         "padding_config": {

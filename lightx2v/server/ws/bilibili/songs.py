@@ -120,7 +120,8 @@ class SongService:
         for path, singer in await asyncio.to_thread(_local_candidates, originals, title, artist, aliases):
             try:
                 duration = await probe_audio(path)
-            except SongUnavailable:
+            except (SongUnavailable, OSError) as error:
+                logger.debug("[Bili][点歌] 本地原曲不可用 | file={!r} | error={}", path.name, error)
                 continue
             original = path, singer
             break
@@ -129,15 +130,19 @@ class SongService:
         else:
             logger.debug("[Bili][点歌] 本地原曲未命中 | song={}", song)
         uploader_only = False
+        requested_title = title
         if original is None and self.needs_reference:
             if len(aliases) == 1:
                 artist, title = next(iter(aliases))
-            original = await fetch_original(title, artist, self.root / "downloads")
+            try:
+                original = await fetch_original(title, artist, self.root / "downloads")
+            except Exception as error:
+                logger.warning("[Bili][点歌] 获取原曲失败 | song={} | error={!r}", song, error)
             if original is not None:
                 # BilibiliMusicClient identifies the uploader, who can differ from the original artist.
                 uploader_only = _track_metadata(original[0]).get("source") == "BilibiliMusicClient"
         if original is None:
-            raise SongUnavailable("这首歌暂时还没收录，换一首试试吧。")
+            raise SongUnavailable(f"很抱歉，我没有找到《{requested_title}》的原曲，换一首其他的歌吧。")
         if not self.needs_reference:
             raise SongUnavailable("这首歌还没有准备好演唱版本。")
         path, singer = original
@@ -632,9 +637,6 @@ async def fetch_original(title: str, artist: str, downloads: Path) -> tuple[Path
             reminder = loop.call_later(_MUSICDL_LOG_INTERVAL, log_progress)
             try:
                 result = await _run_musicdl(directory, title, artist)
-            except SongUnavailable as error:
-                logger.warning("[Bili][点歌] musicdl 失败 | title={!r} | elapsed={:.1f}s | {}", title, loop.time() - started, error)
-                raise
             except asyncio.CancelledError:
                 logger.info("[Bili][点歌] musicdl 已取消 | title={!r} | elapsed={:.1f}s", title, loop.time() - started)
                 raise

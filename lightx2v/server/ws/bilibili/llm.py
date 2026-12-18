@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from loguru import logger
 
-from .config import BilibiliConfig
+from .config import LIVE_CONTENT_RULES, BilibiliConfig
 from .logging_utils import log_preview
 
 ToolHandler = Callable[[str, dict], Awaitable[dict]]
@@ -51,18 +51,18 @@ def tool_definitions(images_enabled: bool, songs_enabled: bool = False) -> list[
             [
                 function(
                     "change_host_avatar",
-                    "按观众要求更换装扮或背景，将同一次调整合并为一次调用。返回 ok=true 表示切换请求已提交，回复观众时说明画面稍后切换。",
+                    "按观众要求更换装扮或背景，将同一次调整合并为一次调用。成功后结合观众的要求，自然地介绍换好的造型或背景。",
                     {"prompt": {"type": "string", "description": "用简洁中文描述换装或背景要求，开头写明主要变化，不带昵称。"}},
                     ["prompt"],
                 ),
-                function("change_origin_host_avatar", "仅在观众要求还原时，换回最开始的造型和背景。返回 ok=true 表示切换请求已提交，回复观众时说明画面稍后切换。", {}, []),
+                function("change_origin_host_avatar", "仅在观众要求还原时，换回最开始的造型和背景。成功后告诉观众已经换回来了。", {}, []),
             ]
         )
     if songs_enabled:
         tools.append(
             function(
                 "play_song",
-                "仅在点歌位空闲时响应本批新的点歌，最多受理一首。不能使用历史或带 song_busy 的事件。询问进度不要调用。先调用工具，accepted=true 只表示开始准备，不保证能唱。",
+                "仅在点歌位空闲时响应本批新的点歌，最多受理一首。不能使用历史或带 song_busy 的事件。询问进度不要调用。点歌时直接调用，调用前不输出正文。收到 accepted=true 后才用一句自然的口语回应点歌人，带上歌名，说自己先去找找这首歌，找到合适的版本就练一练。不承诺一定能唱或何时开唱。",
                 {
                     "event_id": {"type": "integer", "description": "本批点歌弹幕或醒目留言的 event_id"},
                     "title": {"type": "string", "minLength": 1},
@@ -89,7 +89,7 @@ class StreamingLLMClient:
 
     async def stream_reply(self, prompt: str, tools: list[dict], execute: ToolHandler) -> AsyncIterator[str | None]:
         turn = [{"role": "user", "content": prompt}]
-        prefix = [{"role": "system", "content": self.config.system_prompt}]
+        prefix = [{"role": "system", "content": f"{self.config.system_prompt}\n{LIVE_CONTENT_RULES}"}]
         for previous in self.history:
             prefix.extend(previous)
         provider = log_preview(getattr(self.config, "llm_provider", self.label), self.config)
