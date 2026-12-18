@@ -248,7 +248,8 @@ def encode_video(
     _, height, width, _ = first_chunk.shape
 
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    with av.open(output_path, mode="w") as container:
+    options = {"movflags": "+faststart"} if Path(output_path).suffix.lower() == ".mp4" else {}
+    with av.open(output_path, mode="w", container_options=options) as container:
         stream = add_x264_stream(container, fps, width, height, video_codec_options)
 
         if audio is not None:

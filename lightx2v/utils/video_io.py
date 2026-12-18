@@ -1,6 +1,7 @@
 """Shared H.264 output settings and FFmpeg RGB frame writer."""
 
 import subprocess
+from pathlib import Path
 
 import numpy as np
 from loguru import logger
@@ -26,7 +27,9 @@ def write_rgb_video(frames: np.ndarray, output_path: str, fps: float, *, ffmpeg_
     raw_input = ["-f", "rawvideo", "-s", f"{width}x{height}", "-pix_fmt", "rgb24", "-r", str(fps), "-threads", "4", "-i", "pipe:0"]
     command = [ffmpeg_exe, "-y", "-loglevel", "error", *raw_input]
     if audio_path is not None:
-        command.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-t", str(len(frames) / fps), "-movflags", "+faststart"])
+        command.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-t", str(len(frames) / fps)])
+    if audio_path is not None or Path(output_path).suffix.lower() == ".mp4":
+        command.extend(["-movflags", "+faststart"])
     command.extend([*codec, output_path])
     with subprocess.Popen(command, stdin=subprocess.PIPE) as process:
         for frame in frames:
