@@ -89,7 +89,7 @@ class DynamicSparseAttnWeight(AttnWeightTemplate):
             return facts
         q, k, v = (arguments[name] for name in ("q", "k", "v"))
         # Use the sparsity that initialized the production router; avoid a keep-to-sparsity-to-keep rounding cycle.
-        facts = self.compute_sparse_stats_from_sparsity(q, k, v, self.sparsity_ratio, self.BLKQ, self.BLKK, min_blocks=0 if self.operator == "triton_ar" else 1, layout="SHD")
+        facts = self.compute_sparse_stats_from_sparsity(q, k, v, self.sparsity_ratio, self.BLKQ, self.BLKK, min_blocks=1, layout="SHD")
         facts["shape"] = {"q": list(q.shape), "k": list(k.shape), "v": list(v.shape), "layout": "SHD"}
         facts["sparse"].update(method="SLA", backend=self.operator)
         return facts
