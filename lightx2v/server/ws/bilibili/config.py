@@ -121,12 +121,7 @@ class BilibiliConfig:
     max_reply_chars: int = 240
     silence_seconds: float = 30.0
     start_prompt: str = "直播刚开始，请简短地打个招呼，邀请观众发送弹幕。"
-    silence_prompt: str = (
-        "这会儿没有新弹幕，自己挑个感兴趣的小话题随口聊几句。可以聊音乐，比如一位歌手的故事、一首歌的歌词、歌曲的故事等；"
-        "也可以聊生活，比如生活小窍门、雨天的街声，或其他日常小发现。话题不限，参考最近几轮，换个新角度。"
-        "抓住一个具体细节，说说它为什么有意思，再自然收住。整段在120字以内，不必凑满，也别编造人物轶事。"
-        "用陈述句自然收尾，不向观众提问、催弹幕或假设有人在场。避开刚聊过的内容和开头，不主动调用工具。"
-    )
+    silence_prompt: str = "目前没有新的弹幕，请用一句简短的话主动发起互动。"
     image_base_url: str = ""
     image_api_key: str = field(default="", repr=False)
     image_model: str = "Qwen-Image-Edit-2511"
