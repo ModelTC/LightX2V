@@ -13,6 +13,7 @@ Supported formats:
 
 import re
 from enum import Enum
+from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -176,6 +177,38 @@ class LoRAPatternMatcher:
             "mid_key": mid_key,
             "alpha": alpha,
         }
+
+
+@lru_cache(maxsize=4)
+def dynamic_lora_key_map(keys: tuple[str, ...]) -> dict[str, str]:
+    """Map runtime names to checkpoint keys. Lazy blocks reuse the names, never the tensors."""
+    patterns = LoRAPatternMatcher().patterns
+    standard = patterns[LoRAFormat.STANDARD]
+    aliases = {}
+    for fmt in (LoRAFormat.DIFFUSERS_V2, LoRAFormat.QWEN, LoRAFormat.MOCHI):
+        pattern = patterns[fmt]
+        aliases[pattern.down_suffix] = (standard.down_suffix, pattern.up_suffix)
+        aliases[pattern.up_suffix] = (standard.up_suffix, pattern.down_suffix)
+
+    sources = {}
+    available = set(keys)
+    for key in keys:
+        name = key
+        for suffix, (target, partner) in aliases.items():
+            if key.endswith(suffix):
+                base = key.removesuffix(suffix)
+                if base + partner not in available:
+                    raise ValueError(f"Missing LoRA tensor {base + partner} for {key}")
+                name = base + target
+                break
+        for prefix in ("diffusion_model.", "transformer.", "model.diffusion_model."):
+            if name.startswith(prefix):
+                name = name.removeprefix(prefix)
+                break
+        if name in sources:
+            raise ValueError(f"Duplicate LoRA key {name}: {sources[name]} and {key}")
+        sources[name] = key
+    return sources
 
 
 class LoRALoader:

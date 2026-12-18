@@ -25,6 +25,7 @@ from lightx2v.utils.envs import *
 from lightx2v.utils.ggml_tensor import GGMLTensor
 from lightx2v.utils.ggml_tensor import dequantize_tensor as gguf_dequantize_tensor
 from lightx2v.utils.global_paras import CALIB
+from lightx2v.utils.lora_loader import dynamic_lora_key_map
 from lightx2v.utils.quant_utils import FloatQuantizer, IntegerQuantizer
 from lightx2v.utils.registry_factory import MM_WEIGHT_REGISTER
 from lightx2v_platform.ops.offload.weight_storage import FloatingWeightStorage, StorageDescription, WeightStorage, require_dtype
@@ -357,9 +358,13 @@ class MMWeightTemplate(CoreOpStatistics, metaclass=ABCMeta):
         self.weight_diff_name = resolve_block_name(self.weight_diff_name, block_index)
         self.bias_diff_name = resolve_block_name(self.bias_diff_name, block_index)
         with safe_open(self.lora_path, framework="pt", device="cpu") as lora_load_file:
+            keys = tuple(lora_load_file.keys())
+            sources = dynamic_lora_key_map(keys)
             for lora_attr, lora_attr_name in self.lora_attrs.items():
-                if getattr(self, lora_attr_name) in lora_load_file.keys():
-                    setattr(self, lora_attr, getattr(self, lora_attr).copy_(lora_load_file.get_tensor(getattr(self, lora_attr_name)), non_blocking=True))
+                name = getattr(self, lora_attr_name)
+                key = sources.get(name, name)
+                if key in keys:
+                    getattr(self, lora_attr).copy_(lora_load_file.get_tensor(key), non_blocking=True)
 
     def to_cuda(self, non_blocking=False):
         move_attr_to_cuda(self, self.base_attrs, self.lora_attrs, non_blocking)
