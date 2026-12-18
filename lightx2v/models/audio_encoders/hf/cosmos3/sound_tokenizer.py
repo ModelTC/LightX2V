@@ -7,6 +7,8 @@ import torch.nn as nn
 from safetensors import safe_open
 from torch.nn.utils import weight_norm
 
+from lightx2v.models.audio_encoders.hf.snake_kernel import snake
+
 
 class Snake1d(nn.Module):
     def __init__(self, hidden_dim, logscale=True):
@@ -16,12 +18,7 @@ class Snake1d(nn.Module):
         self.logscale = logscale
 
     def forward(self, hidden_states):
-        shape = hidden_states.shape
-        alpha = self.alpha if not self.logscale else torch.exp(self.alpha)
-        beta = self.beta if not self.logscale else torch.exp(self.beta)
-        hidden_states = hidden_states.reshape(shape[0], shape[1], -1)
-        hidden_states = hidden_states + (beta + 1e-9).reciprocal() * torch.sin(alpha * hidden_states).pow(2)
-        return hidden_states.reshape(shape)
+        return snake(hidden_states, self.alpha, self.beta, logscale=self.logscale)
 
 
 class Cosmos3AudioResidualUnit(nn.Module):
