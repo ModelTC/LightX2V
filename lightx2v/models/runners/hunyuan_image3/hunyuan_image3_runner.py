@@ -13,6 +13,7 @@ import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 from safetensors import safe_open
+from torch.overrides import TorchFunctionMode
 from tqdm.auto import tqdm
 from transformers import GenerationConfig
 
@@ -29,6 +30,7 @@ from lightx2v.utils.image_io import save_image
 from lightx2v.utils.input_info import ImageState
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
+from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,33 @@ class HunyuanImage3TextGenerationPlan:
     first_bot_task: str
     stage_transitions: list[tuple[int, list[int]]]
     final_stop_tokens: list[int]
+
+
+class _RemapCudaDeviceMode(TorchFunctionMode):
+    """Redirect hardcoded CUDA device factory calls (upstream VAE __init__) to another device."""
+
+    def __init__(self, device):
+        super().__init__()
+        self.device = torch.device(device)
+
+    @staticmethod
+    def _is_cuda_device(device) -> bool:
+        if isinstance(device, torch.device):
+            return device.type == "cuda"
+        if isinstance(device, str):
+            return device == "cuda" or device.startswith("cuda:")
+        return False
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if kwargs and self._is_cuda_device(kwargs.get("device")):
+            kwargs = dict(kwargs)
+            kwargs["device"] = self.device
+        return func(*args, **(kwargs or {}))
+
+
+def _device_autocast(device, dtype):
+    enabled = device.type == AI_DEVICE and dtype != torch.float32
+    return torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled)
 
 
 @RUNNER_REGISTER("hunyuan_image3")
@@ -256,7 +285,12 @@ class HunyuanImage3Runner(DefaultRunner):
 
     def _load_vae_decoder(self):
         logger.info("Loading HunyuanImage3 VAE weights")
-        vae = self.hunyuan_vae_cls.from_config(self.hunyuan_config.vae)
+        vae_device = self._vae_device()
+        if vae_device.type == "cuda":
+            vae = self.hunyuan_vae_cls.from_config(self.hunyuan_config.vae)
+        else:
+            with _RemapCudaDeviceMode(vae_device):
+                vae = self.hunyuan_vae_cls.from_config(self.hunyuan_config.vae)
         vae.eval()
         for param in vae.parameters():
             param.requires_grad = False
@@ -773,7 +807,8 @@ class HunyuanImage3Runner(DefaultRunner):
         if self.config.get("cfg_distilled", False):
             model_inputs["guidance"] = torch.tensor([1000.0 * guidance_scale], device=latent_model_input.device, dtype=torch.bfloat16)
         if self.config.get("use_meanflow", False):
-            raise NotImplementedError("HunyuanImage3 native meanflow sampling is not implemented yet.")
+            timestep_r = (self.scheduler.sigmas[step_index + 1] * 1000).to(device=latent_model_input.device, dtype=torch.float32)
+            model_inputs["timesteps_r"] = timestep_r.repeat(latent_model_input.shape[0])
         return model_inputs
 
     def _attach_tokenizer_cond_masks(self, cond_inputs, tokenizer_output, device):
@@ -1025,7 +1060,7 @@ class HunyuanImage3Runner(DefaultRunner):
                         model_inputs = self._build_text_model_inputs(input_ids, tokenizer_output, rope_image_info=rope_image_info)
                     else:
                         model_inputs = self._build_text_model_inputs(input_ids, tokenizer_output, cond_inputs=cond_inputs, rope_image_info=rope_image_info)
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                with _device_autocast(device, torch.bfloat16):
                     if graph_controller.enabled:
                         pre_infer_out = self.model.prepare_ar_pre_infer(model_inputs)
                         if not first_cache_step and graph_controller.is_target_decode(pre_infer_out):
@@ -1178,7 +1213,7 @@ class HunyuanImage3Runner(DefaultRunner):
         vae_device = self._vae_device()
         image_tensor = image_tensor.unsqueeze(0).to(vae_device)
         autocast_dtype = getattr(torch, self.hunyuan_config.vae_autocast_dtype, torch.float16)
-        with torch.autocast(device_type="cuda", dtype=autocast_dtype, enabled=vae_device.type == "cuda" and autocast_dtype != torch.float32):
+        with _device_autocast(vae_device, autocast_dtype):
             encoded = vae.encode(image_tensor)
             latents = encoded if torch.is_tensor(encoded) else encoded.latent_dist.sample(generator)
             if hasattr(vae.config, "shift_factor") and vae.config.shift_factor:
@@ -1251,7 +1286,7 @@ class HunyuanImage3Runner(DefaultRunner):
                     "spatial_shapes": torch.stack([vit_image.vision_encoder_kwargs["spatial_shapes"] for vit_image in vit_images], dim=0).to(vision_device),
                     "attention_mask": torch.stack([vit_image.vision_encoder_kwargs["pixel_attention_mask"] for vit_image in vit_images], dim=0).to(vision_device),
                 }
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=vision_device.type == "cuda"):
+            with _device_autocast(vision_device, torch.bfloat16):
                 image_embeds = self.vision_model(pixel_values, **image_kwargs).last_hidden_state
                 image_embeds = self.vision_aligner(image_embeds)
             cond_vit_embeds.append(image_embeds.to(self._pipeline_latent_device(), dtype=torch.bfloat16))
@@ -1361,7 +1396,7 @@ class HunyuanImage3Runner(DefaultRunner):
                         kv_states[1],
                         guidance_scale,
                     )
-                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=latents.device.type == "cuda"):
+                    with _device_autocast(latents.device, torch.bfloat16):
                         prediction = self.model.infer_cfg_serial(cond_model_inputs, uncond_model_inputs)["diffusion_prediction"].to(latents.device)
 
                 elif cfg_mode == "batch":
@@ -1388,11 +1423,7 @@ class HunyuanImage3Runner(DefaultRunner):
                         taylor_cache_dic["current_step"] = step_index
                         model_inputs["cache_dic"] = taylor_cache_dic
 
-                    with torch.autocast(
-                        device_type="cuda",
-                        dtype=torch.bfloat16,
-                        enabled=latents.device.type == "cuda",
-                    ):
+                    with _device_autocast(latents.device, torch.bfloat16):
                         prediction = self.model.infer(model_inputs)["diffusion_prediction"].to(latents.device)
 
                     # Transformer 返回 batch=2 prediction，
@@ -1433,11 +1464,7 @@ class HunyuanImage3Runner(DefaultRunner):
                         taylor_cache_dic["current_step"] = step_index
                         model_inputs["cache_dic"] = taylor_cache_dic
 
-                    with torch.autocast(
-                        device_type="cuda",
-                        dtype=torch.bfloat16,
-                        enabled=latents.device.type == "cuda",
-                    ):
+                    with _device_autocast(latents.device, torch.bfloat16):
                         prediction = self.model.infer(model_inputs)["diffusion_prediction"].to(latents.device)
 
                     # CFG parallel 不需要在 runner 中 chunk/combine。
@@ -1470,7 +1497,7 @@ class HunyuanImage3Runner(DefaultRunner):
             latents = latents.unsqueeze(2)
 
         autocast_dtype = getattr(torch, self.hunyuan_config.vae_autocast_dtype, torch.float16)
-        with torch.autocast(device_type="cuda", dtype=autocast_dtype, enabled=vae_device.type == "cuda" and autocast_dtype != torch.float32):
+        with _device_autocast(vae_device, autocast_dtype):
             image = vae.decode(latents, return_dict=False, generator=generator)[0]
         if hasattr(vae, "ffactor_temporal"):
             image = image.squeeze(2)
