@@ -159,8 +159,8 @@ def fused_rmsnorm_modulate(
         frame_seqlen = L // num_frames
 
         # Reshape to [B*F, C] for easier indexing
-        scale_2d = scale.squeeze(2).reshape(-1, C).contiguous()
-        shift_2d = shift.squeeze(2).reshape(-1, C).contiguous()
+        scale_2d = scale.squeeze(2).expand(B, num_frames, C).reshape(-1, C).contiguous()
+        shift_2d = shift.squeeze(2).expand(B, num_frames, C).reshape(-1, C).contiguous()
         stride_scale_row = 0
         stride_shift_row = 0
     else:
