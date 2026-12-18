@@ -1,0 +1,21 @@
+{
+    "infer_steps": 8,
+    "flow_shift": 3,
+    "sample_guide_scale": 2.5,
+    "request_defaults": {
+        "size": [
+            1024,
+            1024
+        ]
+    },
+    "moe_backend": "torch_grouped_mm",
+    "attn_impl": "torch_sdpa",
+    "bot_task": "recaption",
+    "text_do_sample": false,
+    "cpu_offload": true,
+    "offload_granularity": "block",
+    "parallel": {
+        "pipeline_parallel": false,
+        "tensor_p_size": 8
+    }
+}
