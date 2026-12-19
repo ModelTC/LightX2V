@@ -426,10 +426,7 @@ class LoRALoader:
 
             try:
                 lora_diff = lora_weights[diff_key].to(param.device, param.dtype if lora_dtype is None else lora_dtype)
-                if alpha is not None:
-                    lora_delta = lora_diff * alpha * (float(strength) if strength is not None else 1.0)
-                else:
-                    lora_delta = lora_diff * (float(strength) if strength is not None else 1.0)
+                lora_delta = lora_diff * (float(strength) if strength is not None else 1.0)
                 param.data.copy_(param.data + lora_delta)
                 applied_count += 1
             except Exception as e:
