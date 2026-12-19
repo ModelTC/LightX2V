@@ -71,7 +71,7 @@ def save_videos_grid(videos: torch.Tensor, path: str, rescale=False, n_rows=1, f
         x = (x * 255).to(torch.uint8).cpu().numpy()
         outputs.append(x)
 
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     _save_video_imageio(path, outputs, fps)
 
 
