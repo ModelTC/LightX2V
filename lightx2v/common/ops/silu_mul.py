@@ -39,6 +39,6 @@ def fused_silu_mul(gate, value):
 
 def silu_mul(gate, value):
     # The Triton exponential matches eager SiLU after BF16 rounding.
-    if gate.is_cuda and gate.dtype == torch.bfloat16 and triton is not None:
+    if gate.device.type != "cpu" and gate.dtype == torch.bfloat16 and triton is not None:
         return fused_silu_mul(gate, value)
     return value * F.silu(gate)
