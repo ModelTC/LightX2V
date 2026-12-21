@@ -73,7 +73,7 @@ class MiniMaxH3StreamingVideoWriter:
     def consume(self):
         try:
             self.temporary_path.parent.mkdir(parents=True, exist_ok=True)
-            with av.open(str(self.temporary_path), mode="w") as container:
+            with av.open(str(self.temporary_path), mode="w", container_options={"movflags": "+faststart"}) as container:
                 height, width = self.buffers[0].shape[-2:]
                 stream = add_x264_stream(container, self.fps, width, height, self.video_codec_options)
                 # MP4 streams must exist before the first video packet is muxed.
