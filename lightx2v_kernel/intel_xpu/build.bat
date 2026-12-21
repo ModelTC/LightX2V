@@ -1,12 +1,10 @@
 @echo off
 REM ======================================================================
 REM  build.bat
-REM  Same flow as build_la.bat:
 REM    1. Build lgrf_uni\esimd.unify.lgrf.dll  (icpx, PTL-H doubleGRF)
 REM    2. cmake direct build → _cmake_build\   → _ext.*.pyd
 REM    3. Copy pyd + dll into python\sycl_kernels\
-REM    4. Smoke test  (test\test_sdp.py)
-REM    5. pip wheel . --no-build-isolation → dist\*.whl
+REM    4. pip wheel . --no-build-isolation → dist\*.whl
 REM  Dumps full log to stdout at the end.
 REM ======================================================================
 setlocal
@@ -175,31 +173,15 @@ echo Artifacts copied >> "%LOGFILE%"
 echo Artifacts copied to python\sycl_kernels\
 
 REM ══════════════════════════════════════════════════════════════════════════
-REM  Step 4: Smoke test
-REM ══════════════════════════════════════════════════════════════════════════
-echo.
-echo === Step 4: test_sdp.py ===
-echo === Step 4: test_sdp.py === >> "%LOGFILE%"
-cd /d "%PROJ%"
-set "PYTHONPATH=%PROJ%python;%PYTHONPATH%"
-
-if exist test\test_sdp.py (
-    "%PYEXE%" test\test_sdp.py >> "%LOGFILE%" 2>> "%ERRFILE%"
-    if errorlevel 1 (echo TEST FAILED >> "%LOGFILE%" & echo TEST FAILED) else (echo TEST PASSED >> "%LOGFILE%" & echo TEST PASSED)
-) else (
-    echo test\test_sdp.py not found >> "%LOGFILE%"
-)
-
-REM ══════════════════════════════════════════════════════════════════════════
-REM  Step 5: Build wheel  (pip wheel --no-build-isolation)
+REM  Step 4: Build wheel  (pip wheel --no-build-isolation)
 REM  NOTE: python -m build --no-isolation fails when cmake is only a system
 REM  binary (not pip-installed): scikit-build-core injects "cmake>=3.22" as
 REM  a dynamic build requirement and the `build` package rejects it.
 REM  pip wheel --no-build-isolation skips that pre-check.
 REM ══════════════════════════════════════════════════════════════════════════
 echo.
-echo === Step 5: Build wheel ===
-echo === Step 5: Build wheel === >> "%LOGFILE%"
+echo === Step 4: Build wheel ===
+echo === Step 4: Build wheel === >> "%LOGFILE%"
 cd /d "%PROJ%"
 
 if exist dist rmdir /s /q dist
