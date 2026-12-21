@@ -10,7 +10,7 @@ except ImportError:
 
 
 def indexed_affine(x, scale, bias, indices, *, modulate):
-    if x.is_cuda and triton is not None:
+    if x.device.type != "cpu" and triton is not None:
         return _indexed_affine_cuda(x, scale, bias, indices, modulate)
     scale = scale.index_select(0, indices)
     if modulate:
@@ -54,14 +54,14 @@ if triton is not None:
         product = (x * factor).to(PRODUCT_DTYPE).to(tl.float32)
         tl.store(Out + row * WIDTH + col, product + bias, mask)
 
-    @torch.library.custom_op("lightx2v::indexed_affine", mutates_args=(), device_types="cuda")
+    @torch.library.custom_op("lightx2v::indexed_affine", mutates_args=(), device_types=("cuda", "xpu"))
     def _indexed_affine_cuda(x: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor, indices: torch.Tensor, modulate: bool) -> torch.Tensor:
         out = _affine_output(x, scale, bias, indices, modulate)
         rows, width = x.shape
         if out.numel():
             block = min(2048, triton.next_power_of_2(width))
             product_dtype = _PRODUCT_DTYPES[torch.promote_types(x.dtype, scale.dtype)]
-            with torch.cuda.device(x.device):
+            with torch.get_device_module(x.device).device(x.device):
                 _indexed_affine_kernel[(rows, triton.cdiv(width, block))](
                     x, scale, bias, indices, out, width, x.stride(), scale.stride(), bias.stride(), indices.stride(0), product_dtype, modulate, block, enable_fp_fusion=False
                 )

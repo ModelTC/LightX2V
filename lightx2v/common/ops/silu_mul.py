@@ -37,6 +37,6 @@ def fused_silu_mul(gate, value):
 
 
 def silu_mul(gate, value):
-    if gate.is_cuda and gate.dtype == torch.bfloat16 and triton is not None:
+    if gate.device.type != "cpu" and gate.dtype == torch.bfloat16 and triton is not None:
         return fused_silu_mul(gate, value)
     return value * F.silu(gate)
