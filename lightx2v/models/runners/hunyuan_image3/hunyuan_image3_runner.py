@@ -41,24 +41,14 @@ class HunyuanImage3TextGenerationPlan:
 
 
 class _RemapCudaDeviceMode(TorchFunctionMode):
-    """Redirect hardcoded CUDA device factory calls (upstream VAE __init__) to another device."""
+    """Redirect the upstream VAE's hardcoded CUDA allocation for empty_cache."""
 
     def __init__(self, device):
-        super().__init__()
-        self.device = torch.device(device)
-
-    @staticmethod
-    def _is_cuda_device(device) -> bool:
-        if isinstance(device, torch.device):
-            return device.type == "cuda"
-        if isinstance(device, str):
-            return device == "cuda" or device.startswith("cuda:")
-        return False
+        self.device = device
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
-        if kwargs and self._is_cuda_device(kwargs.get("device")):
-            kwargs = dict(kwargs)
-            kwargs["device"] = self.device
+        if func is torch.empty and kwargs and kwargs.get("device") == "cuda":
+            kwargs = {**kwargs, "device": self.device}
         return func(*args, **(kwargs or {}))
 
 
@@ -286,6 +276,7 @@ class HunyuanImage3Runner(DefaultRunner):
     def _load_vae_decoder(self):
         logger.info("Loading HunyuanImage3 VAE weights")
         vae_device = self._vae_device()
+        # TODO: Remove this branch and _RemapCudaDeviceMode once Tencent's AutoencoderKLConv3D stops hardcoding device="cuda" for empty_cache.
         if vae_device.type == "cuda":
             vae = self.hunyuan_vae_cls.from_config(self.hunyuan_config.vae)
         else:
@@ -312,7 +303,7 @@ class HunyuanImage3Runner(DefaultRunner):
             raise RuntimeError(f"HunyuanImage3 VAE weights are incomplete; missing {len(missing)} keys, first key: {missing[0]}")
 
         vae_dtype = getattr(torch, self.hunyuan_config.vae_dtype, torch.float32)
-        return vae.to(device=self._vae_device(), dtype=vae_dtype)
+        return vae.to(device=vae_device, dtype=vae_dtype)
 
     def _load_prefixed_module_weights(self, module, prefix):
         loaded_keys = set()
@@ -807,8 +798,7 @@ class HunyuanImage3Runner(DefaultRunner):
         if self.config.get("cfg_distilled", False):
             model_inputs["guidance"] = torch.tensor([1000.0 * guidance_scale], device=latent_model_input.device, dtype=torch.bfloat16)
         if self.config.get("use_meanflow", False):
-            timestep_r = (self.scheduler.sigmas[step_index + 1] * 1000).to(device=latent_model_input.device, dtype=torch.float32)
-            model_inputs["timesteps_r"] = timestep_r.repeat(latent_model_input.shape[0])
+            model_inputs["timesteps_r"] = self.scheduler.timesteps_r[step_index].repeat(latent_model_input.shape[0])
         return model_inputs
 
     def _attach_tokenizer_cond_masks(self, cond_inputs, tokenizer_output, device):
