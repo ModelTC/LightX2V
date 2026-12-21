@@ -71,9 +71,6 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
             )
             use_ipc = self.ulysses_kwargs["a2a_backend"] == "cuda_ipc"
             self.fuse_ipc_qkv = use_ipc and cuda_bf16 and self.use_fused_qkv_norm_rope and self.qkv_norm_rope_type == "triton" and config.get("rope_compute_dtype", "fp32") == "bf16"
-            if use_ipc and config.get("use_compile", False):
-                # Keep peer writes and cross-stream synchronization outside the compiled projections.
-                self._parallel_attention = torch.compiler.disable(self._parallel_attention)
         else:
             self.seq_p_group = None
         self.infer_func = self.infer_without_offload

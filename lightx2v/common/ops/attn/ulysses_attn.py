@@ -113,11 +113,7 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         if a2a_backend is None:
             a2a_backend = self.default_a2a_backend
         if a2a_backend == "cuda_ipc":
-            from .ulysses_ipc import UlyssesIPC
-
-            self.ipc = UlyssesIPC.shared(seq_p_group, q, k, head_parallel_group_size, aux_k, quant_scheme)
-            attend = partial(self._run_attention, attention_module, attention_kwargs=attention_kwargs, valid_seq_len=valid_seq_len)
-            output = self.ipc.apply(q, k, v, attend, qkv_transform, getattr(attention_module, "supports_strided_qkv", False))
+            output = self._apply_ipc(q, k, v, attention_module, attention_kwargs, valid_seq_len, seq_p_group, head_parallel_group_size, aux_k, quant_scheme, qkv_transform)
             return output, None
 
         if prepost_backend is None:
@@ -148,6 +144,15 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         if head_parallel:
             return self._apply_head_pipeline(head_group_size=head_parallel_group_size, **common_args)
         return self._apply_bulk(**common_args)
+
+    # Workspace lookup, peer writes and stream barriers must run together outside Dynamo.
+    @torch.compiler.disable
+    def _apply_ipc(self, q, k, v, attention_module, attention_kwargs, valid_seq_len, seq_p_group, group_size, aux_k, quant_scheme, qkv_transform):
+        from .ulysses_ipc import UlyssesIPC
+
+        self.ipc = UlyssesIPC.shared(seq_p_group, q, k, group_size, aux_k, quant_scheme)
+        attend = partial(self._run_attention, attention_module, attention_kwargs=attention_kwargs, valid_seq_len=valid_seq_len)
+        return self.ipc.apply(q, k, v, attend, qkv_transform, getattr(attention_module, "supports_strided_qkv", False))
 
     @staticmethod
     def _apply_bulk(
