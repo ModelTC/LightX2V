@@ -64,6 +64,16 @@ bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 
 基础配置使用 SageAttention2 和 SGL；注意力、量化和并行配置须与设备及已安装算子匹配。
 
+### Intel XPU
+
+以上脚本默认面向 NVIDIA。在 Intel XPU 上运行前需导出平台与卡号掩码，并选用 `configs/platforms/intel_xpu/` 下的配置：
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_t2av_xpu.sh
+```
+
+该脚本设置 `PLATFORM=intel_xpu` 和 `ZE_AFFINITY_MASK`，使用 `configs/platforms/intel_xpu/minimax_h3_t2av.json`，其中选择了 XPU 的 RMSNorm、RoPE 和 QKV-norm-rope 算子。生成 AdaLN 缓存时须使用相同的 `PLATFORM` 与 `--config_json`，否则缓存不匹配。
+
 通过 `--config_json` 选择配置，下表列出 `configs/minimax_h3/` 中的代表配置。单卡使用对应任务脚本；SP、TP 和混合并行参考 `run_minimax_h3_t2av_parallel.sh`，其他任务同步设置分支、任务及输入。
 
 | `configs/minimax_h3/` 下的配置 | 运行方式 |

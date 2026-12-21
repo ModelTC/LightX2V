@@ -64,6 +64,16 @@ bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 
 The ordinary config uses SageAttention2 and SGL kernels. Select a config whose attention, quantization, and parallel settings match your installed kernels and devices.
 
+### Intel XPU
+
+The scripts above assume NVIDIA. On Intel XPU, export the platform and card mask before running, and pick a config from `configs/platforms/intel_xpu/`:
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_t2av_xpu.sh
+```
+
+The script sets `PLATFORM=intel_xpu` and `ZE_AFFINITY_MASK`, and uses `configs/platforms/intel_xpu/minimax_h3_t2av.json`, which selects the XPU RMSNorm, RoPE, and QKV-norm-rope operators. Generate the AdaLN cache with the same `PLATFORM` and `--config_json` so the cache matches.
+
 Select a config through `--config_json`; the table lists representative configs under `configs/minimax_h3/`. For one GPU, use the matching task script; for SP, TP, or mixed parallelism, use `run_minimax_h3_t2av_parallel.sh` as a reference and adjust the variant, task, and inputs for other tasks.
 
 | Configuration under `configs/minimax_h3/` | Mode |
