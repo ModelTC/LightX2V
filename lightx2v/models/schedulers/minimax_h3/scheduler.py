@@ -1,5 +1,6 @@
 import math
 from dataclasses import replace
+from functools import cached_property
 
 import torch
 from loguru import logger
@@ -35,10 +36,10 @@ def _make_schedule(infer_steps: int, shift: float, device, distilled_sigma_value
             raise ValueError("distilled_sigma_values must contain infer_steps + 1 nodes")
         if not torch.isfinite(base).all() or base[0] != 1 or base[-1] != 0 or not torch.all(base[:-1] > base[1:]):
             raise ValueError("distilled_sigma_values must strictly descend from 1 to 0")
-    sigmas = shift * base / (1.0 + (shift - 1.0) * base)
-    sigmas = sigmas.float().to(device)
+    sigmas = (shift * base / (1.0 + (shift - 1.0) * base)).float()
     if not torch.all(sigmas[:-1] > sigmas[1:]):
         raise ValueError("MiniMax-H3 sigmas collapse after shifting to FP32")
+    sigmas = sigmas.to(device)
     return sigmas, 1.0 - sigmas[:-1]
 
 
@@ -58,7 +59,6 @@ class MiniMaxH3Scheduler(BaseScheduler):
 
     def __init__(self, config):
         super().__init__(config)
-        infer_steps = int(config["infer_steps"])
         self.video_shift = float(config.get("video_flow_shift", 12.0))
         self.audio_shift = float(config.get("audio_flow_shift", 3.0))
         self.scheduler_type = config.get("scheduler_type", "reference_blend")
@@ -67,20 +67,14 @@ class MiniMaxH3Scheduler(BaseScheduler):
         sigmas = config.get("distilled_sigma_values")
         if self.scheduler_type == "lcm" and sigmas is None:
             raise ValueError("MiniMax-H3 lcm requires distilled_sigma_values")
-        self.video_sigmas, self.video_timesteps = _make_schedule(infer_steps, self.video_shift, AI_DEVICE, sigmas)
-        self.audio_sigmas, self.audio_timesteps = _make_schedule(infer_steps, self.audio_shift, AI_DEVICE, sigmas)
-        if self.video_timesteps.numel() != self.audio_timesteps.numel():
-            raise ValueError("video and audio schedules collapsed to different step counts")
-        self.infer_steps = int(self.video_timesteps.numel())
-        self.start_step_index = 0
-        self.draft_steps = None
-        self.is_warmup_step = False
-        self.video_latents = None
-        self.audio_latents = None
-        self.video_noise_pred = None
-        self.audio_noise_pred = None
-        self.layout = None
-        self.layout_cpu = None
+        self.video_sigmas, self.video_timesteps = _make_schedule(self.infer_steps, self.video_shift, AI_DEVICE, sigmas)
+        self.audio_sigmas, self.audio_timesteps = _make_schedule(self.infer_steps, self.audio_shift, AI_DEVICE, sigmas)
+        self.clear()
+
+    @cached_property
+    def _timesteps_cpu(self):
+        # Subclasses can replace the schedules after super().__init__.
+        return list(zip(self.video_timesteps.tolist(), self.audio_timesteps.tolist()))
 
     def prepare(
         self,
@@ -99,13 +93,13 @@ class MiniMaxH3Scheduler(BaseScheduler):
         resample_start_step: int = 1,
         draft_steps: int | None = None,
     ):
+        self.clear()
         validate_t2av_geometry(num_frames, height, width)
         latent_frames = video_latent_num_frames(num_frames)
         latent_height = height // int(self.config.get("vae_spatial_scale_factor", 16))
         latent_width = width // int(self.config.get("vae_spatial_scale_factor", 16))
         num_audio_latents = audio_latent_num_frames(num_frames)
         patch_size = tuple(self.config.get("patch_size", (1, 2, 2)))
-        self.start_step_index = 0
         self.draft_steps = validate_draft_steps(draft_steps, self.infer_steps)
         if self.draft_steps is not None and (source_video_latents is not None or source_audio_latents is not None):
             raise ValueError("MiniMax-H3 draft_steps cannot be combined with regeneration source latents")
@@ -120,15 +114,17 @@ class MiniMaxH3Scheduler(BaseScheduler):
             )
             self.start_step_index = validate_resample_start_step(resample_start_step, self.infer_steps)
             index = self.start_step_index
+            video_sigma = float(self.video_sigmas[index])
+            audio_sigma = float(self.audio_sigmas[index])
             resampling_metadata = {
                 "mode": "suffix",
                 "start_step_index": index,
                 "remaining_steps": self.infer_steps - index,
                 "q": 1.0 - index / self.infer_steps,
-                "video_sigma": float(self.video_sigmas[index]),
-                "audio_sigma": float(self.audio_sigmas[index]),
-                "video_timestep": 1.0 - float(self.video_sigmas[index]),
-                "audio_timestep": 1.0 - float(self.audio_sigmas[index]),
+                "video_sigma": video_sigma,
+                "audio_sigma": audio_sigma,
+                "video_timestep": 1.0 - video_sigma,
+                "audio_timestep": 1.0 - audio_sigma,
             }
             logger.info(f"MiniMax-H3 regeneration schedule: {resampling_metadata}")
 
@@ -153,18 +149,10 @@ class MiniMaxH3Scheduler(BaseScheduler):
             if lcm:
                 external_shape = (clean.shape[0], clean.shape[2], clean.shape[1], clean.shape[3], clean.shape[4])
                 noise = torch.randn(external_shape, generator=condition_generator, device=AI_DEVICE, dtype=torch.float32).permute(0, 2, 1, 3, 4)
-                noise_rows = patchify_video_latents(noise, patch_size)
-                condition_video_rows.append(KEYFRAME_NOISE_AUG * clean_rows + (1.0 - KEYFRAME_NOISE_AUG) * noise_rows)
-                continue
-            noise = torch.randn(clean.shape, generator=self.generator, device="cpu", dtype=torch.float32)
+            else:
+                noise = torch.randn(clean.shape, generator=condition_generator, device="cpu", dtype=torch.float32)
             noise_rows = patchify_video_latents(noise.to(AI_DEVICE), patch_size)
-            # Match Diffusers' ``scheduler.scale_noise`` exactly: the
-            # conditioning VAE rows are moved first and mixed on the execution
-            # device, with the scalar represented in the sample dtype.  Doing
-            # this FP32 operation on CPU differs by an ulp on CUDA and that
-            # perturbation is amplified by the 48-layer denoiser.
-            timestep = torch.tensor(KEYFRAME_NOISE_AUG, dtype=clean_rows.dtype, device=clean_rows.device)
-            condition_video_rows.append(timestep * clean_rows + (1.0 - timestep) * noise_rows)
+            condition_video_rows.append(KEYFRAME_NOISE_AUG * clean_rows + (1.0 - KEYFRAME_NOISE_AUG) * noise_rows)
 
         if not lcm:
             video_noise = torch.randn(
@@ -206,17 +194,15 @@ class MiniMaxH3Scheduler(BaseScheduler):
         self.num_condition_video_rows = self.layout_cpu.num_condition_video_rows
         self.num_condition_audio_rows = self.layout_cpu.num_condition_audio_rows
         self.step_index = self.start_step_index
-        self.video_noise_pred = None
-        self.audio_noise_pred = None
 
     def step_pre(self, step_index, *, warmup=False):
         self.step_index = int(step_index)
         self.is_warmup_step = warmup
-        video_timestep = float(self.video_timesteps[self.step_index])
-        audio_timestep = float(self.audio_timesteps[self.step_index])
+        self.video_noise_pred = self.audio_noise_pred = None
+        video_timestep, audio_timestep = self._timesteps_cpu[self.step_index]
         unique, inverse = build_row_timesteps(self.layout_cpu, video_timestep, audio_timestep)
         self.unique_timesteps_cpu = unique
-        self.unique_timesteps = unique.to(AI_DEVICE)
+        self.unique_timesteps = None if self.config.get("use_adaln_cache", False) else unique.to(AI_DEVICE)
         self.timestep_indices = inverse.to(AI_DEVICE)
 
     def _lcm_noise(self, generator):
@@ -289,6 +275,9 @@ class MiniMaxH3Scheduler(BaseScheduler):
         condition_audio_rows = self.layout.num_condition_audio_rows
         self.video_latents[condition_video_rows:] = flow_predict_clean(self.video_latents[condition_video_rows:], self.video_noise_pred[condition_video_rows:], self.video_sigmas[self.step_index])
         self.audio_latents[condition_audio_rows:] = flow_predict_clean(self.audio_latents[condition_audio_rows:], self.audio_noise_pred[condition_audio_rows:], self.audio_sigmas[self.step_index])
+        video_sigmas = self.video_sigmas.tolist()
+        audio_sigmas = self.audio_sigmas.tolist()
+        video_timestep, audio_timestep = self._timesteps_cpu[self.step_index]
         draft_metadata = {
             "mode": "prefix_velocity_projection",
             "formula": "x_clean_hat = x_sigma + sigma * velocity_dataward",
@@ -298,12 +287,12 @@ class MiniMaxH3Scheduler(BaseScheduler):
             "original_infer_steps": self.infer_steps,
             "model_evaluations": self.draft_steps,
             "last_step_index": self.step_index,
-            "video_sigma": float(self.video_sigmas[self.step_index]),
-            "audio_sigma": float(self.audio_sigmas[self.step_index]),
-            "video_timestep": float(self.video_timesteps[self.step_index]),
-            "audio_timestep": float(self.audio_timesteps[self.step_index]),
-            "original_video_sigmas": self.video_sigmas.detach().cpu().tolist(),
-            "original_audio_sigmas": self.audio_sigmas.detach().cpu().tolist(),
+            "video_sigma": video_sigmas[self.step_index],
+            "audio_sigma": audio_sigmas[self.step_index],
+            "video_timestep": video_timestep,
+            "audio_timestep": audio_timestep,
+            "original_video_sigmas": video_sigmas,
+            "original_audio_sigmas": audio_sigmas,
         }
         logger.info(f"MiniMax-H3 draft clean estimate: {draft_metadata}")
 
@@ -312,17 +301,12 @@ class MiniMaxH3Scheduler(BaseScheduler):
         self.step_index = 0
         self.draft_steps = None
         self.is_warmup_step = False
-        for name in (
-            "video_latents",
-            "audio_latents",
-            "video_noise_pred",
-            "audio_noise_pred",
-            "layout",
-            "layout_cpu",
-            "unique_timesteps_cpu",
-            "unique_timesteps",
-            "timestep_indices",
-        ):
-            setattr(self, name, None)
-        self.generator = None
-        self.renoise_generator = None
+        self.generator = self.renoise_generator = None
+        self.video_latents = self.audio_latents = None
+        self.video_noise_pred = self.audio_noise_pred = None
+        self.layout = self.layout_cpu = None
+        self.input_shard = None
+        self.refined_text_embeds = None
+        self.rotary_emb = None
+        self.unique_timesteps = self.unique_timesteps_cpu = None
+        self.timestep_indices = None

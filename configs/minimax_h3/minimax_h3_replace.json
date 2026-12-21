@@ -10,25 +10,15 @@
   "adaln_cache_dir": "adaln",
   "text_encoder_cpu_offload": true,
   "text_encoder_offload_granularity": "block",
-  "vae_cpu_offload": false,
   "reference_image_resize_mode": "match",
   "attn_type": "flash_attn3",
   "rms_type": "torch_native",
   "rope_type": "torch_real_rope",
   "feature_caching": "NoCaching",
-  "use_compile": false,
   "video_flow_shift": 12.0,
   "audio_flow_shift": 3.0,
   "scheduler_type": "lcm",
-  "distilled_sigma_values": [
-    1.0,
-    0.75,
-    0.5,
-    0.25,
-    0.1,
-    0.04,
-    0.0
-  ],
+  "distilled_sigma_values": [1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0],
   "request_defaults": {
     "seed": 42,
     "prompt": "Replace the original subject in <Video 1> with the subject from <Picture 1>. Preserve the original scene, camera, actions and timing."

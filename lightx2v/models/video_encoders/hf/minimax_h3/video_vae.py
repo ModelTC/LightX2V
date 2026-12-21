@@ -118,9 +118,12 @@ class _SwiGLU(nn.Module):
     def __init__(self, dim_in: int, dim_out: int, bias: bool = True) -> None:
         super().__init__()
         self.proj = nn.Linear(dim_in, dim_out * 2, bias=bias)
+        self.fused_silu_mul = None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states, gate = self.proj(hidden_states).chunk(2, dim=-1)
+        if self.fused_silu_mul is not None:
+            return self.fused_silu_mul(gate.flatten(0, 1), hidden_states.flatten(0, 1)).view_as(hidden_states)
         return hidden_states * F.silu(gate)
 
 
@@ -353,6 +356,7 @@ class MiniMaxH3VideoAttention(nn.Module):
         super().__init__()
         self.heads = heads
         self.dim_head = dim_head
+        self.fused_qk_norm_rope = None
         self.inner_dim = heads * dim_head
         self.sensitive_layer_dtype = sensitive_layer_dtype
         self.calculate = ATTN_WEIGHT_REGISTER[attn_type]()
@@ -414,20 +418,16 @@ class MiniMaxH3VideoAttention(nn.Module):
         key = key.unflatten(2, (self.heads, self.dim_head))
         value = value.unflatten(2, (self.heads, self.dim_head))
 
-        infer_dtype = query.dtype
-        if self.sensitive_layer_dtype != infer_dtype:
-            query = query.to(self.sensitive_layer_dtype)
-            key = key.to(self.sensitive_layer_dtype)
-        query = self.norm_q(query)
-        key = self.norm_k(key)
-        if self.sensitive_layer_dtype != infer_dtype:
-            query = query.to(infer_dtype)
-            key = key.to(infer_dtype)
-
-        if rotary_emb is not None:
-            cos, sin = (value.to(query.dtype) for value in rotary_emb)
-            query = self._apply_rotary(query, cos, sin)
-            key = self._apply_rotary(key, cos, sin)
+        if self.fused_qk_norm_rope is not None and rotary_emb is not None:
+            self.fused_qk_norm_rope(query, key, rotary_emb, self.norm_q.eps)
+        else:
+            infer_dtype = query.dtype
+            query = self.norm_q(query.to(self.sensitive_layer_dtype)).to(infer_dtype)
+            key = self.norm_k(key.to(self.sensitive_layer_dtype)).to(infer_dtype)
+            if rotary_emb is not None:
+                cos, sin = (value.to(query.dtype) for value in rotary_emb)
+                query = self._apply_rotary(query, cos, sin)
+                key = self._apply_rotary(key, cos, sin)
 
         hidden_states = self.calculate.apply(
             query,
@@ -470,26 +470,18 @@ class MiniMaxH3VideoTransformerBlock(nn.Module):
         self.ff = _FeedForward(dim, mult=ffn_mult, bias=bias)
         self.scale2 = nn.Parameter(torch.zeros(dim))
 
+    def _residual(self, x, update, scale):
+        return x + update.to(self.sensitive_layer_dtype) * scale
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        norm_hidden_states = self.norm1(hidden_states)
-        if self.sensitive_layer_dtype != self.infer_dtype:
-            norm_hidden_states = norm_hidden_states.to(self.infer_dtype)
-        attention_output = self.attn(norm_hidden_states, rotary_emb)
-        if self.sensitive_layer_dtype != self.infer_dtype:
-            attention_output = attention_output.to(self.sensitive_layer_dtype)
-        hidden_states = hidden_states + attention_output * self.scale1
-
-        norm_hidden_states = self.norm2(hidden_states)
-        if self.sensitive_layer_dtype != self.infer_dtype:
-            norm_hidden_states = norm_hidden_states.to(self.infer_dtype)
-        feed_forward_output = self.ff(norm_hidden_states)
-        if self.sensitive_layer_dtype != self.infer_dtype:
-            feed_forward_output = feed_forward_output.to(self.sensitive_layer_dtype)
-        return hidden_states + feed_forward_output * self.scale2
+        attention = self.attn(self.norm1(hidden_states).to(self.infer_dtype), rotary_emb)
+        hidden_states = self._residual(hidden_states, attention, self.scale1)
+        update = self.ff(self.norm2(hidden_states).to(self.infer_dtype))
+        return self._residual(hidden_states, update, self.scale2)
 
 
 class MiniMaxH3VideoViTDecoder3d(nn.Module):
@@ -525,6 +517,7 @@ class MiniMaxH3VideoViTDecoder3d(nn.Module):
         self.use_compile = use_compile
         self.compiled_blocks = {}
         self.block_offload_runner = None
+        self.fused_add_norm = None
 
         self.rope = MiniMaxH3VideoRotaryPosEmbed(int(attention_head_dim * rope_dim_ratio), theta=rope_theta)
         self.proj_in = nn.Linear(in_channels, dim)
@@ -546,6 +539,19 @@ class MiniMaxH3VideoViTDecoder3d(nn.Module):
         )
         self.norm_out = nn.LayerNorm(dim, elementwise_affine=True, eps=norm_eps)
         self.proj_out = nn.Linear(dim, out_channels * patch_size_t * patch_size * patch_size)
+
+    def _run_fused_blocks(self, hidden, rotary_emb):
+        # Carry the next sublayer's normalized input across block boundaries.
+        blocks = self.transformer_blocks
+        normed = blocks[0].norm1(hidden).to(self.infer_dtype)
+        for i, block in enumerate(blocks):
+            update = block.attn(normed, rotary_emb)
+            hidden, normed = self.fused_add_norm(hidden, update, block.scale1, block.norm2)
+            update = block.ff(normed)
+            if i + 1 == len(blocks):
+                # The decoder ends in LayerNorm, not RMSNorm.
+                return block._residual(hidden, update, block.scale2)
+            hidden, normed = self.fused_add_norm(hidden, update, block.scale2, blocks[i + 1].norm1)
 
     def _run_block(
         self,
@@ -584,6 +590,8 @@ class MiniMaxH3VideoViTDecoder3d(nn.Module):
         block_offload = self.block_offload_runner
         if block_offload is not None:
             hidden_states = block_offload.infer(hidden_states, rotary_emb)
+        elif self.fused_add_norm is not None:
+            hidden_states = self._run_fused_blocks(hidden_states, rotary_emb)
         else:
             for block_index, block in enumerate(self.transformer_blocks):
                 hidden_states = self._run_block(block_index, block, hidden_states, rotary_emb)
@@ -637,6 +645,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         self.cpu_offload = cpu_offload
         self.quant_scheme = quant_scheme
         self.decode_parallel = False
+        self.decode_tile_batch_size = 1
         self.decode_group = None
         self.encode_parallel = False
         self.stitch_preallocate = False
@@ -700,7 +709,6 @@ class MiniMaxH3VideoVAE(nn.Module):
             0,
         )
 
-        self.use_slicing = False
         self.use_tiling = True
         self._use_channels_last_encoder_input = False
         self.tile_sample_min_height = 256
@@ -950,6 +958,7 @@ class MiniMaxH3VideoVAE(nn.Module):
             if offload_granularity == "block":
                 model.decoder.block_offload_runner = VideoVAEDecoderOffload(model.decoder.transformer_blocks, model.execution_device, shared=shared_cpu_config is not None or bool(cpu_weight_store))
             model._cpu_weight_sources = ModuleCPUWeights(model)
+        model._configure_decoder_fusion()
         if not cpu_offload:
             model.to(model.execution_device)
         if use_compile:
@@ -992,8 +1001,33 @@ class MiniMaxH3VideoVAE(nn.Module):
     def to_cpu(self):
         self.offload()
 
-    def enable_decode_parallel(self, group=None) -> None:
+    def _configure_decoder_fusion(self) -> None:
+        decoder = self.decoder
+        blocks = decoder.transformer_blocks
+        if self.execution_device.type != "cuda" or torch.version.cuda is None or decoder.use_compile or not blocks:
+            return
+        if self.sensitive_layer_dtype != torch.float32 or self.quant_scheme is not None:
+            return
+        from lightx2v.models.networks.minimax_h3.infer import fused_qkv
+
+        if fused_qkv.triton is None:
+            return
+        from lightx2v.common.ops.silu_mul import fused_silu_mul
+
+        qk_norm_rope = fused_qkv.apply_vae_qk_norm_rope_ if 0 < decoder.rope.dim <= blocks[0].attn.dim_head else None
+        for block in blocks:
+            block.attn.fused_qk_norm_rope = qk_norm_rope
+            block.ff.net[0].fused_silu_mul = fused_silu_mul
+
+        if decoder.proj_in.out_features == 2048 and decoder.block_offload_runner is None:
+            from lightx2v.common.ops.norm.scaled_add_rms_norm import scaled_add_rms_norm
+
+            decoder.fused_add_norm = scaled_add_rms_norm
+
+    def enable_decode_parallel(self, group=None, *, tile_batch_size: int = 1) -> None:
         """Enable tiled decoding on every rank, optionally reusing a full-world group."""
+        if type(tile_batch_size) is not int or tile_batch_size < 1:
+            raise ValueError("vae_decode_tile_batch_size must be a positive integer")
         if not self.use_tiling:
             raise RuntimeError("MiniMax-H3 VAE decode parallel requires tiling")
         if not dist.is_initialized() or dist.get_world_size() <= 1:
@@ -1003,6 +1037,7 @@ class MiniMaxH3VideoVAE(nn.Module):
             raise ValueError("MiniMax-H3 VAE decode group must contain all ranks in global order")
         self.decode_group = dist.new_group() if group is None else group
         dist.all_reduce(torch.zeros(1, device=self.execution_device), group=self.decode_group)
+        self.decode_tile_batch_size = tile_batch_size
         self.decode_parallel = True
 
     def enable_encode_parallel(self) -> None:
@@ -1019,9 +1054,9 @@ class MiniMaxH3VideoVAE(nn.Module):
         if tile_size >= length:
             return [0], [length], []
 
-        num_tiles = math.ceil(length / tile_size)
-        while tile_size * num_tiles - min_overlap * (num_tiles - 1) - length < 0:
-            num_tiles += 1
+        if not 0 <= min_overlap < tile_size:
+            raise ValueError(f"Tile overlap must be nonnegative and smaller than the tile size, got {min_overlap=} and {tile_size=}")
+        num_tiles = 1 + math.ceil((length - tile_size) / (tile_size - min_overlap))
 
         overlaps = [min_overlap] * (num_tiles - 1)
         remaining = tile_size * num_tiles - sum(overlaps) - length
@@ -1293,11 +1328,8 @@ class MiniMaxH3VideoVAE(nn.Module):
     @staticmethod
     def _balanced_task_counts(num_tasks: int, world_size: int) -> list[int]:
         """Return balanced contiguous task counts for all ranks."""
-        base_count, remainder = divmod(num_tasks, world_size)
-        task_counts = [base_count] * world_size
-        for rank in range(remainder):
-            task_counts[rank] += 1
-        return task_counts
+        base, remainder = divmod(num_tasks, world_size)
+        return [base + 1] * remainder + [base] * (world_size - remainder)
 
     @staticmethod
     def _gather_tiles(local_tiles: list[torch.Tensor], task_counts: list[int], group=None) -> list[torch.Tensor] | None:
@@ -1308,9 +1340,12 @@ class MiniMaxH3VideoVAE(nn.Module):
         if rank != 0:
             if not local_tiles:
                 return None
-            # Match the receive buffers even when tile outputs are channels-last.
-            local_tile_batch = torch.stack(local_tiles).contiguous()
-            send_op = dist.P2POp(dist.isend, local_tile_batch, 0, group=group)
+            # Match the receiver's [tiles, batch, ...] layout without copying a packed batch.
+            if len(local_tiles) == 1:
+                local_tile_batch = local_tiles[0].unflatten(0, (task_counts[rank], -1))
+            else:
+                local_tile_batch = torch.stack(local_tiles)
+            send_op = dist.P2POp(dist.isend, local_tile_batch.contiguous(), 0, group=group)
             for request in dist.batch_isend_irecv([send_op]):
                 request.wait()
             return None
@@ -1335,13 +1370,25 @@ class MiniMaxH3VideoVAE(nn.Module):
     def decode_spatial_tiles(self, clip: torch.Tensor, layout: _SpatialTileLayout) -> torch.Tensor | None:
         """Decode one temporal window and stitch its tiles on the output rank."""
         tiles = layout.tiles(clip)
+        rank = dist.get_rank() if self.decode_parallel else 0
         if self.decode_parallel:
-            rank = dist.get_rank()
             counts = self._balanced_task_counts(len(tiles), dist.get_world_size())
+            # Rank 0 also stitches every window, copies RGB and handles audio.
+            # Give it the smaller batch, keeping one local tile for the gather.
+            if 0 < counts[-1] < counts[0]:
+                counts[0], counts[-1] = counts[-1], counts[0]
             start = sum(counts[:rank])
             tiles = tiles[start : start + counts[rank]]
 
-        decoded = [self.decoder(self.post_quant_conv(tile)) for tile in tiles]
+        decoded = []
+        for start in range(0, len(tiles), self.decode_tile_batch_size):
+            batch = tiles[start : start + self.decode_tile_batch_size]
+            inputs = batch[0] if len(batch) == 1 else torch.cat(batch)
+            output = self.decoder(self.post_quant_conv(inputs))
+            if rank != 0 and len(batch) == len(tiles):
+                decoded.append(output)
+            else:
+                decoded.extend(output.chunk(len(batch)))
         if self.decode_parallel:
             decoded = self._gather_tiles(decoded, counts, self.decode_group)
             if decoded is None:

@@ -16,7 +16,7 @@ from lightx2v.models.networks.minimax_h3.base_model import MiniMaxH3BaseModel
 from lightx2v.models.networks.minimax_h3.infer.offload import MiniMaxH3MpsOffloadTransformerInfer, MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import validate_minimax_h3_residency_config
 from lightx2v.models.networks.minimax_h3.infer.post_infer import MiniMaxH3PostInfer
-from lightx2v.models.networks.minimax_h3.infer.pre_infer import MiniMaxH3PreInfer
+from lightx2v.models.networks.minimax_h3.infer.pre_infer import MiniMaxH3AVPreInfer
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
 from lightx2v.models.networks.minimax_h3.lora import cached_modulation_shapes, read_lora_pairs
 from lightx2v.models.networks.minimax_h3.parallel import split_tensor_parallel_weight, tensor_parallel_split_type
@@ -560,7 +560,7 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
         caching = self.config.get("feature_caching", "NoCaching")
         if caching not in ("NoCaching", "DPCache"):
             raise NotImplementedError("MiniMax-H3 feature caching is not implemented")
-        self.pre_infer_class = MiniMaxH3PreInfer
+        self.pre_infer_class = MiniMaxH3AVPreInfer
         if self.config.get("dit_disk_streaming", False):
             if caching != "NoCaching":
                 raise NotImplementedError("MiniMax-H3 feature caching is not implemented for disk streaming")
