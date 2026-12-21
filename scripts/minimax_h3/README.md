@@ -134,7 +134,7 @@ bash scripts/minimax_h3/run_minimax_h3_fl2av.sh
 bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 ```
 
-The ordinary config uses SageAttention2 and SGL kernels. Select a config whose attention, quantization, and parallel settings match your installed kernels and devices.
+The single-GPU BF16 config uses SageAttention2 and SGL kernels. The 29-step BF16 parallel configs below use FlashAttention 3 for DiT and VAE decoding. SP4 keeps the VAE on the GPUs. TP2 and TP2 × SP2 offload the VAE to the CPU. CUDA IPC requires peer access between all GPUs in each sequence-parallel group on the same host.
 
 Select a config through `--config_json`; the table lists representative configs under `configs/minimax_h3/`. For one GPU, use the matching task script; for SP, TP, or mixed parallelism, use `run_minimax_h3_t2av_parallel.sh` as a reference and adjust the variant, task, and inputs for other tasks.
 
@@ -143,9 +143,9 @@ Select a config through `--config_json`; the table lists representative configs 
 | `minimax_h3.json` | Single-GPU BF16 |
 | `minimax_h3_compile.json` | Compile with startup warmup |
 | `minimax_h3_block_offload.json` | Single-GPU BF16 block offload |
-| `minimax_h3_sp.json` | SP4 |
+| `minimax_h3_sp.json` | SP4 with CUDA IPC |
 | `minimax_h3_tp.json` | TP2 |
-| `minimax_h3_tp_sp.json` | TP2 × SP2 |
+| `minimax_h3_tp_sp.json` | TP2 × SP2 with CUDA IPC |
 | `fp8/minimax_h3.json` | Single-GPU DiT FP8 |
 | `distill/4steps/minimax_h3_bf16_4step.json` | Single-GPU BF16, 4-step LoRA |
 | `distill/4steps/minimax_h3_fp8_4step.json` | SP4, FP8 + 4-step LoRA |

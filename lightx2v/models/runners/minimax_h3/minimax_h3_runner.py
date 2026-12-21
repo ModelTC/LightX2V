@@ -329,8 +329,9 @@ class MiniMaxH3Runner(DefaultRunner):
         if self.config.get("vae_decode_parallel", False):
             world_size = dist.get_world_size() if dist.is_initialized() else 1
             if world_size > 1:
-                video_vae.enable_decode_parallel()
-                logger.info(f"MiniMax-H3 VAE spatiotemporal tile parallelism enabled over {world_size} ranks")
+                tile_batch_size = self.config.get("vae_decode_tile_batch_size", 1)
+                video_vae.enable_decode_parallel(tile_batch_size=tile_batch_size)
+                logger.info(f"MiniMax-H3 VAE tile parallelism enabled over {world_size} ranks, up to {tile_batch_size} tiles per decoder call")
             else:
                 logger.info("MiniMax-H3 VAE spatiotemporal tile parallelism disabled for single-rank inference")
         audio_vae = MiniMaxH3AudioVAE.from_pretrained(self.config["model_path"], device=AI_DEVICE, cpu_offload=cpu_offload, cpu_weight_store=self.config.get("cpu_weight_store"))
@@ -710,7 +711,7 @@ class MiniMaxH3Runner(DefaultRunner):
                 self.request_num_frames,
                 int(self.config.get("fps", 24)),
                 audio_sampling_rate=self.audio_vae.sampling_rate,
-                pinned_memory=self.config.get("vae_rgb_pinned_memory", False),
+                pinned_memory=self.config.get("vae_rgb_pinned_memory", AI_DEVICE == "cuda"),
                 video_codec_options=self.config.get("video_codec_options", DEFAULT_X264_OPTIONS),
             )
 
@@ -735,14 +736,21 @@ class MiniMaxH3Runner(DefaultRunner):
         self.set_vae_decode_tile_shape()
 
         self.init_video_writer(self.input_info.save_result_path)
+        # Overlap AAC encoding with the other ranks' video tiles.
+        audio = None
+        if self.video_writer is not None and self.video_vae.decode_parallel and not self.video_vae.cpu_offload:
+            audio = self.decode_output_audio(audio_rows)
+            self.video_writer.audio = self._writer_audio(audio)
         with ProfilingContext4DebugL1("Run Video VAE Decoder"):
             video = self.video_vae.decode(video_latents, output_writer=self.video_writer)
-        audio = None
-        if not self.video_vae.decode_parallel or is_main_process():
-            with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
-                audio = self.decode_output_audio(audio_rows)
+        if audio is None and (not self.video_vae.decode_parallel or is_main_process()):
+            audio = self.decode_output_audio(audio_rows)
         return video, audio
 
+    def _writer_audio(self, audio):
+        return Audio(waveform=audio[0].float().cpu(), sampling_rate=self.audio_vae.sampling_rate)
+
+    @ProfilingContext4DebugL1("Run Audio VAE Decoder")
     def decode_output_audio(self, audio_rows):
         latents = unpack_audio_tokens(audio_rows, self.scheduler.num_audio_latents)
         return self.audio_vae.decode(latents)
@@ -762,9 +770,10 @@ class MiniMaxH3Runner(DefaultRunner):
                     self.video_writer.write(self.video_vae.rgb_to_uint8(chunk))
 
         if self.video_writer is not None:
-            audio = Audio(waveform=self.gen_audio[0].float().cpu(), sampling_rate=self.audio_vae.sampling_rate)
+            if self.video_writer.audio is None:
+                self.video_writer.audio = self._writer_audio(self.gen_audio)
             with ProfilingContext4DebugL2("Finish Audio-Video Output"):
-                self.video_writer.finish(audio)
+                self.video_writer.finish()
             logger.info("Video saved to {}", self.video_writer.output_path)
         return {"video": None, "audio": None}
 

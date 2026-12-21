@@ -26,6 +26,7 @@ class MiniMaxH3PreInferOutput:
     text_indices: torch.Tensor
     norm_out_modulation: torch.Tensor | None = None
     sequence_parallel_state: MiniMaxH3SequenceParallelState | None = None
+    cu_seqlens: torch.Tensor | None = None
 
 
 @dataclass
