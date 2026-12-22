@@ -29,7 +29,8 @@ class WanStepDistillScheduler(WanScheduler):
     def set_denoising_timesteps(self, device: Union[str, torch.device] = None):
         sigma_start = self.sigma_min + (self.sigma_max - self.sigma_min)
         self.sigmas = torch.linspace(sigma_start, self.sigma_min, self.num_train_timesteps + 1)[:-1]
-        self.sigmas = self.sample_shift * self.sigmas / (1 + (self.sample_shift - 1) * self.sigmas)
+        shift = getattr(getattr(self, "input_info", None), "sample_shift", self.sample_shift)
+        self.sigmas = shift * self.sigmas / (1 + (shift - 1) * self.sigmas)
         self.timesteps = self.sigmas * self.num_train_timesteps
 
         self.denoising_step_index = [self.num_train_timesteps - x for x in self.denoising_step_list]

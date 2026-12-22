@@ -1188,18 +1188,24 @@ class Wan22MoeRunner(WanRunner):
     _SUPPORTS_GENERIC_WARMUP = True
 
     def get_supported_tasks(self):
-        if self.config.get("flf2v_sample_shift") is None:
-            return super().get_supported_tasks()
-        if self.config["task"] != "i2v" or self.config.get("use_image_encoder", True) or self.config.get("distill_method") != "dmd2":
-            raise ValueError("flf2v_sample_shift requires DMD2 i2v with use_image_encoder=false")
-        return ("i2v", "flf2v")
+        if (
+            self.config["task"] == "i2v"
+            and self.config.get("distill_method") == "dmd2"
+            and not self.config.get("use_image_encoder", True)
+            and not self.config.get("enable_reuse")
+            and not self.config.get("disagg_mode")
+        ):
+            return ("i2v", "flf2v")
+        return super().get_supported_tasks()
+
+    def prepare_request(self, request_data):
+        if request_data.get("task") is None:
+            request_data = dict(request_data, task=self.config["task"])
+        return super().prepare_request(request_data)
 
     def run_input_encoder(self):
-        # Single-task runners bind their encoder directly in init_modules.
         if self.input_info.task == "flf2v":
-            self.scheduler.sample_shift = self.config["flf2v_sample_shift"]
             return self._run_input_encoder_local_flf2v()
-        self.scheduler.sample_shift = self.config["sample_shift"]
         return self._run_input_encoder_local_i2v()
 
     def __init__(self, config):
