@@ -15,15 +15,11 @@
   "rms_type": "sgl-kernel",
   "rope_type": "minimax_h3_triton_rope",
   "feature_caching": "NoCaching",
-  "use_compile": false,
   "video_flow_shift": 12,
   "audio_flow_shift": 3,
   "vae_spatial_scale_factor": 16,
   "request_defaults": {
     "num_frames": 124,
-    "size": [
-      768,
-      1344
-    ]
+    "size": [768, 1344]
   }
 }

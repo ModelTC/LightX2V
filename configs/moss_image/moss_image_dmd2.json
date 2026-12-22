@@ -1,0 +1,11 @@
+{
+  "infer_steps": 8,
+  "sample_guide_scale": 1.0,
+  "use_compile": true,
+  "warmup": true,
+  "latent_dtype": "bf16",
+  "lora_configs": [
+    {"path": "models/MOSS-Image-SFT-TurboLoRA/model-8steps-dmd2.safetensors", "strength": 1.0}
+  ],
+  "request_defaults": {"size": [2048, 2048]}
+}

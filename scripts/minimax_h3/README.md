@@ -18,9 +18,81 @@ Download Diffusers-format weights from the official Hugging Face repository [Min
 
 Set `--model-variant` at startup: `fl2av` supports the first four tasks in the table; `ref2av` supports reference generation. Select the request's `task`; switching base tasks requires no reload. Both variants can share an inference JSON, but LoRA and quantized weights must match the variant.
 
+## Video editing
+
+Choose the scene you want to keep, then use the matching `--model_cls` and JSON. Both models take one driving video and one or more reference images for the `ref2av` task.
+
+| Model and config | Result | Example script |
+| --- | --- | --- |
+| [`minimax_h3_animate`](../../configs/minimax_h3/minimax_h3_animate.json) | **Motion transfer** keeps the people and setting from the image and follows the actions, timing and interactions in the video. | [Animate](run_minimax_h3_animate.sh) |
+| [`minimax_h3_replace`](../../configs/minimax_h3/minimax_h3_replace.json) | **Character replacement** replaces selected people with the pictured characters and keeps the video's setting, camera moves and performance. | [Replace](run_minimax_h3_replace.sh) |
+
+### Prepare the shared weights
+
+Both models use the FL2VA + Ref2VA hybrid with Pika Flex 1.0 at strength 1.0 and Character Swap v1.5 at 0.5, sampled in six LCM steps. Keep the native H3 `transformer_ref` shards and index. Run these commands once from the repository root to merge the LoRAs and build the shared AdaLN cache.
+
+```bash
+export H3_MODEL_PATH=/path/to/MiniMax-H3
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+
+hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
+  --local-dir "$H3_MODEL_PATH/editing"
+hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH"
+hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" \
+  --config_json configs/minimax_h3/minimax_h3_animate.json
+```
+
+### Run an edit
+
+This example keeps the scene from the image. To keep the video's scene and replace its characters, set `model=minimax_h3_replace`.
+
+```bash
+model=minimax_h3_animate
+python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "configs/minimax_h3/$model.json" \
+  --video_path driving.mp4 --image_path character.png --save_result_path "$model.mp4"
+```
+
+You can also use the example scripts with the same input arguments. Set `H3_MODEL_PATH` as above.
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_animate.sh --video_path driving.mp4 --image_path character.png --save_result_path animate.mp4
+bash scripts/minimax_h3/run_minimax_h3_replace.sh --video_path driving.mp4 --image_path character.png --save_result_path replace.mp4
+```
+
+By default, both models edit the full video at 24 fps with seed 42 and keep its soundtrack. H3 fits the driving video's aspect ratio to a 768p canvas with dimensions divisible by 32. Set the height and width with `--size 768 1344` or limit the edit to the first ten seconds with `--num_frames 240`.
+
+While more than 141 frames remain, H3 processes 124 frames and advances by 119. The next window reuses the last five generated frames as two video latents. The runner trims the overlap and any final padding.
+
+For multiple characters, pass `--image_path first.png second.png` and assign `<Picture 1>` and `<Picture 2>` to their roles in `--prompt`. One prompt applies to all windows by default. To describe actions separately, provide one complete prompt per window in playback order, e.g. `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"` for 240 frames. See the [prompt writing guide](../../.agents/skills/h3-video-edit/SKILL.md).
+
+### HTTP service
+
+Start the server in the same shell where you prepared the weights. This example serves character replacement.
+
+```bash
+model=minimax_h3_replace
+python -m lightx2v.server --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "configs/minimax_h3/$model.json" \
+  --host 127.0.0.1 --port 8000
+```
+
+From a second shell, submit paths the server can read. Use arrays for `image_path`, `video_path` and optional `window_prompts`.
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/tasks/video/ -H 'Content-Type: application/json' \
+  -d '{"video_path":["/data/driving.mp4"],"image_path":["/data/character.png"],"save_result_path":"replace.mp4"}'
+```
+
+Poll `GET /v1/tasks/{task_id}/status` and download the MP4 from `GET /v1/tasks/{task_id}/result`.
+
 ## AdaLN cache
 
-The AdaLN cache stores reusable computation results to avoid repeating work during inference. **Example configs already enable caching. Generate the cache before your first inference run or server startup; skip this step if a matching cache exists.**
+The preparation command above builds the cache for both editing models. For standard `minimax_h3` inference or serving, follow the steps below if you need a new cache.
 
 1. **Check the cache settings.** Keep these fields in your inference JSON (already included in the example configs):
 
@@ -62,7 +134,7 @@ bash scripts/minimax_h3/run_minimax_h3_fl2av.sh
 bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 ```
 
-The ordinary config uses SageAttention2 and SGL kernels. Select a config whose attention, quantization, and parallel settings match your installed kernels and devices.
+The single-GPU BF16 config uses SageAttention2 and SGL kernels. The 29-step BF16 parallel configs below use FlashAttention 3 for DiT and VAE decoding. SP4 keeps the VAE on the GPUs. TP2 and TP2 × SP2 offload the VAE to the CPU. CUDA IPC requires peer access between all GPUs in each sequence-parallel group on the same host.
 
 Select a config through `--config_json`; the table lists representative configs under `configs/minimax_h3/`. For one GPU, use the matching task script; for SP, TP, or mixed parallelism, use `run_minimax_h3_t2av_parallel.sh` as a reference and adjust the variant, task, and inputs for other tasks.
 
@@ -71,9 +143,9 @@ Select a config through `--config_json`; the table lists representative configs 
 | `minimax_h3.json` | Single-GPU BF16 |
 | `minimax_h3_compile.json` | Compile with startup warmup |
 | `minimax_h3_block_offload.json` | Single-GPU BF16 block offload |
-| `minimax_h3_sp.json` | SP4 |
+| `minimax_h3_sp.json` | SP4 with CUDA IPC |
 | `minimax_h3_tp.json` | TP2 |
-| `minimax_h3_tp_sp.json` | TP2 × SP2 |
+| `minimax_h3_tp_sp.json` | TP2 × SP2 with CUDA IPC |
 | `fp8/minimax_h3.json` | Single-GPU DiT FP8 |
 | `distill/4steps/minimax_h3_bf16_4step.json` | Single-GPU BF16, 4-step LoRA |
 | `distill/4steps/minimax_h3_fp8_4step.json` | SP4, FP8 + 4-step LoRA |
@@ -321,6 +393,6 @@ python scripts/minimax_h3/server/post_ref2av.py
 ## Request and startup settings
 
 - **Startup and requests**: set model paths, variant, weights/LoRA, kernels, offload, parallelism, compile, and warmup at startup. Pass `prompt`, media paths, `seed`, and the output path through Python, CLI, or POST.
-- **Output settings**: The JSON `request_defaults` object provides defaults for `num_frames` and `size`; requests can override them. `size` is `[height, width]`, with both dimensions divisible by 32. Frame counts round up to `17*n+5` (e.g. 125 → 141). The aligned count must be 22–362 frames. Output is MP4 with 24 FPS video and 32 kHz stereo audio.
+- **Output settings**: The JSON `request_defaults` object provides defaults for `num_frames` and `size`; requests can override them. `size` is `[height, width]`, with both dimensions divisible by 32. For standard `minimax_h3` generation, frame counts round up to `17*n+5` (e.g. 125 → 141). The aligned count must be 22–362 frames. Output is MP4 with 24 FPS video and 32 kHz stereo audio.
 - **Random seed**: an omitted or `null` `seed` uses 42. You can specify any non-negative integer, including 0.
 - **Saving results**: CLI skips saving when no output path is supplied. For service requests, prefer a relative `save_result_path` such as `./minimax_h3_t2av.mp4`, resolved under the service output directory. Omitted or `null` paths skip saving; saved results can be downloaded.

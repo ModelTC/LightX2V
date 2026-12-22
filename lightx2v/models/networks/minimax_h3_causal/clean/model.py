@@ -43,8 +43,9 @@ class MiniMaxH3CleanPreInfer(MiniMaxH3PreInfer):
 class MiniMaxH3CleanTransformerInfer(MiniMaxH3TransformerInfer):
     def __init__(self, config):
         super().__init__(config)
-        self.fp8_communication = self.seq_p_group is not None and self.seq_p_quant_scheme is not None
-        if self.fp8_communication and (self.seq_p_quant_scheme != "fp8" or self.seq_p_prepost_backend != "triton" or not self.seq_p_tensor_fusion):
+        parallel = self.ulysses_kwargs if self.seq_p_group is not None else {}
+        self.fp8_communication = parallel.get("quant_scheme") is not None
+        if self.fp8_communication and (parallel["quant_scheme"] != "fp8" or parallel["prepost_backend"] != "triton" or not parallel["tensor_fusion"]):
             raise ValueError("CleanAR quantized communication requires FP8, Triton pre/post and seq_p_tensor_fusion=true")
         if self.fp8_communication and config.get("rms_type", "torch_native") != "torch_native":
             raise ValueError("CleanAR fused FP8 exchange requires torch_native Q/K RMSNorm")

@@ -90,7 +90,7 @@ class StreamRenderH3TransformerInfer(H3AutoregressiveTransformerInferMixin, Mini
     def _attention(self, weights, hidden_states, pre_infer_out):
         q, k, v = self._prepare_qkv(weights, hidden_states, pre_infer_out.rotary_emb)
         if self.seq_p_group is not None:
-            if self.seq_p_tensor_fusion:
+            if self.ulysses_kwargs["tensor_fusion"]:
                 q, k, v = all2all_seq2head_qkv(q, k, v, self.seq_p_group)
             else:
                 q, k, v = (all2all_seq2head(tensor, self.seq_p_group) for tensor in (q, k, v))
