@@ -19,7 +19,7 @@ from lightx2v.utils.image_io import save_image
 from lightx2v.utils.input_info import ImageState
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import save_to_video
+from lightx2v.utils.utils import is_main_process, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -326,10 +326,9 @@ class LingBotVideoRunner(DefaultRunner):
         return self.vae.decode(latents, self.input_info)
 
     def _save_outputs(self, outputs, input_info):
-        if input_info.return_result_tensor or not input_info.save_result_path:
+        if input_info.return_result_tensor or not input_info.save_result_path or not is_main_process():
             return
         save_result_path = input_info.save_result_path
-        os.makedirs(os.path.dirname(os.path.abspath(save_result_path)), exist_ok=True)
         if input_info.task == "t2i":
             method = self.config.get("save_image_method", "opencv")
             with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {save_result_path}", time_unit="ms"):

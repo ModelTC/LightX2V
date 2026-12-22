@@ -6,11 +6,14 @@ import random
 import shutil
 import subprocess
 import tempfile
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from dataclasses import replace
+from uuid import uuid4
 
 import imageio_ffmpeg as ffmpeg
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 import torchvision.transforms.functional as TF
 from PIL import Image
@@ -28,9 +31,9 @@ from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, save_to_video, wan_vae_to_comfy
+from lightx2v.utils.utils import get_rank_and_world_size, is_main_process, wan_vae_to_comfy
 from lightx2v.utils.va_controller import VAController
-from lightx2v.utils.video_io import x264_ffmpeg_args
+from lightx2v.utils.video_io import atomic_video_output, resolve_video_output_path, write_muxed_mp4, write_rgb_video, x264_ffmpeg_args
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -44,11 +47,6 @@ try:
     import pyloudnorm as pyln
 except ImportError:
     pyln = None
-
-try:
-    import soundfile as sf
-except ImportError:
-    sf = None
 
 try:
     from decord import VideoReader, cpu
@@ -106,6 +104,29 @@ def _is_video(path):
     return os.path.splitext(path)[1].lower() in VID_EXTENSIONS
 
 
+@contextmanager
+def _sync_segment_errors():
+    """Propagate local decode and recording failures before the next collective or file publication."""
+    _, world_size = get_rank_and_world_size()
+    if world_size == 1:
+        yield
+        return
+
+    errors = [None] * world_size
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        dist.all_gather_object(errors, error)
+
+    for rank, detail in enumerate(errors):
+        if detail is not None:
+            raise RuntimeError(f"InfiniteTalk failed on rank {rank}: {detail}")
+
+
 @RUNNER_REGISTER("infinitetalk")
 class InfiniteTalkRunner(WanRunner):
     input_info_state = WanAudioState
@@ -124,7 +145,6 @@ class InfiniteTalkRunner(WanRunner):
         self.audio_sample_rate = int(self.config.get("audio_sample_rate", 16000))
         self.target_fps = int(self.config.get("fps", 25))
         self.adapter_mode = self.config.get("infinitetalk_mode", "single")
-        self.video_audio_path = None
         self.video_audio_array = None
         self.cond_video_temp_path = None
         self.cond_video_duration = None
@@ -137,7 +157,6 @@ class InfiniteTalkRunner(WanRunner):
         self.cond_frame_cache = {}
         self.cond_video_fps = None
         self.cond_video_frame_count = None
-        self.stream_saved_video_needs_audio_remux = False
 
     def init_scheduler(self):
         self.scheduler = InfiniteTalkScheduler(self.config)
@@ -202,11 +221,11 @@ class InfiniteTalkRunner(WanRunner):
         # Reuse the static-frame cache without reading a user image or applying resolution buckets.
         self.cond_file_path = self.cond_static_image_path = ""
         self.cond_static_image = Image.new("RGB", (width, height), color=0)
-        human_num = 2 if self.config.get("infinitetalk_mode", "single") == "multi" else 1
+        human_num = 2 if self.adapter_mode == "multi" else 1
         silence = np.zeros(math.ceil(2 * num_frames * self.audio_sample_rate / self.target_fps), dtype=np.float32)
         self.inputs = {
             "text_encoder_output": self.run_text_encoder(self.input_info),
-            "full_audio_embs": [self._load_or_encode_audio(silence) for _ in range(human_num)],
+            "full_audio_embs": [self.audio_encoder.infer(silence) for _ in range(human_num)],
             "human_num": human_num,
         }
 
@@ -404,7 +423,7 @@ class InfiniteTalkRunner(WanRunner):
 
         if self.adapter_mode == "multi" and len(cond_audio) == 1 and (mask_files or bbox):
             existing_person = next(iter(cond_audio))
-            dummy_person = "person2" if existing_person == "person1" and "person2" not in cond_audio else f"{existing_person}_dummy"
+            dummy_person = "person2" if existing_person == "person1" else f"{existing_person}_dummy"
             cond_audio[dummy_person] = "None"
             bbox[dummy_person] = [0, 0, 2, 2]
             logger.info("InfiniteTalk multi mode added dummy silent person for single masked talk_object input.")
@@ -424,28 +443,11 @@ class InfiniteTalkRunner(WanRunner):
     def _extract_audio_from_video(self, filename):
         audio_dir = self.config.get("audio_save_dir", os.path.join(os.getcwd(), "save_results", "infinitetalk_audio"))
         os.makedirs(audio_dir, exist_ok=True)
-        raw_audio_path = os.path.join(audio_dir, os.path.splitext(os.path.basename(filename))[0] + "_raw.wav")
-        cmd = [
-            ffmpeg.get_ffmpeg_exe(),
-            "-y",
-            "-i",
-            str(filename),
-            "-vn",
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            str(self.audio_sample_rate),
-            "-ac",
-            "2",
-            raw_audio_path,
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        audio = self._load_audio_array(raw_audio_path)
-        try:
-            os.remove(raw_audio_path)
-        except OSError:
-            pass
-        return audio
+        with tempfile.TemporaryDirectory(prefix="infinitetalk-", dir=audio_dir) as directory:
+            raw_audio_path = os.path.join(directory, "audio.wav")
+            cmd = [ffmpeg.get_ffmpeg_exe(), "-y", "-i", str(filename), "-vn", "-acodec", "pcm_s16le", "-ar", str(self.audio_sample_rate), "-ac", "2", raw_audio_path]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return self._load_audio_array(raw_audio_path)
 
     def _load_audio_array(self, audio_path):
         if _is_video(audio_path):
@@ -461,30 +463,6 @@ class InfiniteTalkRunner(WanRunner):
             audio_tensor = F.interpolate(audio_tensor.view(1, 1, -1), size=target_len, mode="linear", align_corners=True).view(-1)
         return self._loudness_norm(audio_tensor.cpu().numpy(), self.audio_sample_rate)
 
-    def _audio_prepare_single(self, audio_path):
-        return self._load_audio_array(audio_path)
-
-    def _audio_prepare_multi(self, left_path, right_path, audio_type):
-        if not (left_path == "None" or right_path == "None"):
-            speech1 = self._audio_prepare_single(left_path)
-            speech2 = self._audio_prepare_single(right_path)
-        elif left_path == "None":
-            speech2 = self._audio_prepare_single(right_path)
-            speech1 = np.zeros(speech2.shape[0], dtype=speech2.dtype)
-        else:
-            speech1 = self._audio_prepare_single(left_path)
-            speech2 = np.zeros(speech1.shape[0], dtype=speech1.dtype)
-
-        if audio_type == "para":
-            new_speech1 = speech1
-            new_speech2 = speech2
-        elif audio_type == "add":
-            new_speech1 = np.concatenate([speech1[: speech1.shape[0]], np.zeros(speech2.shape[0], dtype=speech1.dtype)])
-            new_speech2 = np.concatenate([np.zeros(speech1.shape[0], dtype=speech2.dtype), speech2[: speech2.shape[0]]])
-        else:
-            raise ValueError(f"Unsupported InfiniteTalk audio_type: {audio_type}")
-        return new_speech1, new_speech2, new_speech1 + new_speech2
-
     @staticmethod
     def _pad_audio_array(audio_array, target_len):
         if audio_array.shape[0] >= target_len:
@@ -493,7 +471,7 @@ class InfiniteTalkRunner(WanRunner):
         return np.concatenate([audio_array, padding])
 
     def _audio_prepare_many(self, audio_paths, audio_type):
-        speeches = [None if audio_path == "None" else self._audio_prepare_single(audio_path) for audio_path in audio_paths]
+        speeches = [None if audio_path == "None" else self._load_audio_array(audio_path) for audio_path in audio_paths]
         available_speeches = [speech for speech in speeches if speech is not None]
 
         if not available_speeches:
@@ -519,30 +497,6 @@ class InfiniteTalkRunner(WanRunner):
 
         return prepared, np.sum(np.stack(prepared, axis=0), axis=0)
 
-    def _write_sum_audio(self, input_data, audio_arrays):
-        self.video_audio_array = np.asarray(audio_arrays, dtype=np.float32)
-        if sf is not None:
-            fd, audio_path = tempfile.mkstemp(prefix="infinitetalk_sum_", suffix=".wav")
-            os.close(fd)
-            sf.write(audio_path, audio_arrays, self.audio_sample_rate)
-            self.video_audio_path = audio_path
-        else:
-            logger.warning("soundfile is unavailable; generated video will be saved without muxed audio.")
-            self.video_audio_path = None
-
-    def _remove_video_audio_path(self):
-        audio_path = self.video_audio_path
-        self.video_audio_path = None
-        if audio_path and os.path.isfile(audio_path):
-            basename = os.path.basename(audio_path)
-            if not (basename.startswith("infinitetalk_sum_") and basename.endswith(".wav")):
-                logger.warning(f"Skip removing unexpected InfiniteTalk temp audio path: {audio_path}")
-                return
-            try:
-                os.remove(audio_path)
-            except OSError as exc:
-                logger.warning(f"Failed to remove temporary audio file {audio_path}: {exc}")
-
     def _remove_cond_video_temp_path(self):
         cond_video_temp_path = self.cond_video_temp_path
         self.cond_video_temp_path = None
@@ -551,13 +505,6 @@ class InfiniteTalkRunner(WanRunner):
                 os.remove(cond_video_temp_path)
             except OSError as exc:
                 logger.warning(f"Failed to remove temporary cond_video file {cond_video_temp_path}: {exc}")
-
-    def _load_or_encode_audio(self, audio_path_or_array):
-        if isinstance(audio_path_or_array, np.ndarray):
-            return self.audio_encoder.infer(audio_path_or_array)
-        if str(audio_path_or_array).endswith((".pt", ".pth")):
-            return torch.load(audio_path_or_array, map_location="cpu")
-        return self.audio_encoder.infer(self._audio_prepare_single(audio_path_or_array))
 
     @staticmethod
     def _get_video_codec(video_path):
@@ -618,21 +565,18 @@ class InfiniteTalkRunner(WanRunner):
 
     @ProfilingContext4DebugL2("Run Audio Encoder")
     def _prepare_audio_embeddings(self, input_data):
-        cond_audio = input_data["cond_audio"]
-        audio_items = self._sorted_person_items(cond_audio)
-        if len(audio_items) > 1:
-            audio_type = input_data.get("audio_type", "para")
-            audio_paths = [path for _, path in audio_items]
-            speeches, sum_speech = self._audio_prepare_many(audio_paths, audio_type)
-            self._write_sum_audio(input_data, sum_speech)
-            return [self._load_or_encode_audio(speech) for speech in speeches]
-
-        speech = self._audio_prepare_single(audio_items[0][1])
-        self._write_sum_audio(input_data, speech)
-        return [self._load_or_encode_audio(speech)]
+        audio_paths = [path for _, path in self._sorted_person_items(input_data["cond_audio"])]
+        if len(audio_paths) == 1:
+            mixed_audio = self._load_audio_array(audio_paths[0])
+            speeches = [mixed_audio]
+        else:
+            speeches, mixed_audio = self._audio_prepare_many(audio_paths, input_data.get("audio_type", "para"))
+        self.video_audio_array = np.asarray(mixed_audio, dtype=np.float32)
+        return [self.audio_encoder.infer(track) for track in speeches]
 
     def reuse_key(self):
         return {
+            "adapter_mode": self.adapter_mode,
             "prompt": self.input_info.prompt,
             "negative_prompt": self.input_info.negative_prompt,
             "cond_audio": self.input_data["cond_audio"],
@@ -652,7 +596,7 @@ class InfiniteTalkRunner(WanRunner):
         cached = self.load_reuse_state(map_location="cpu")
         inputs = cached["inputs"]
         inputs["text_encoder_output"] = {name: value.to(AI_DEVICE) if value is not None else None for name, value in inputs["text_encoder_output"].items()}
-        self._write_sum_audio(self.input_data, cached["video_audio_array"].numpy())
+        self.video_audio_array = cached["video_audio_array"].numpy()
         logger.info("[Reuse] Loaded InfiniteTalk input encoder output from disk")
         return inputs
 
@@ -672,16 +616,12 @@ class InfiniteTalkRunner(WanRunner):
 
     def prepare_reuse_output(self):
         super().prepare_reuse_output()
-        if self.final_result_path is None:
-            return
-
-        output_stem, output_ext = os.path.splitext(self.final_result_path)
-        self.work_result_path = f"{output_stem}.infinitetalk-work{output_ext or '.mp4'}"
-        self.input_info.save_result_path = self.work_result_path
+        if self.final_result_path is not None and is_main_process():
+            self.work_result_path = self.final_result_path.with_name(f".infinitetalk-{uuid4().hex}.mp4")
 
     def stage_reuse_cache(self):
         super().stage_reuse_cache()
-        if self.reuse_cache_dir is None or not self.reuse or not is_main_process():
+        if not is_main_process():
             return
 
         for boundary_idx in range(self.reuse_prefix_segments):
@@ -700,8 +640,6 @@ class InfiniteTalkRunner(WanRunner):
         torch.save(latent_motion_frames.detach().cpu(), path)
 
     def merge_reused_video(self):
-        output_stem, output_ext = os.path.splitext(self.final_result_path)
-        merged_video_path = f"{output_stem}.infinitetalk-merged{output_ext or '.mp4'}"
         prefix_frames = self.reuse_prefix_frame_count()
         filter_graph = ";".join(
             [
@@ -710,7 +648,7 @@ class InfiniteTalkRunner(WanRunner):
                 "[prefix][suffix]concat=n=2:v=1:a=0[video]",
             ]
         )
-        try:
+        with atomic_video_output(self.work_result_path) as merged_video_path:
             subprocess.run(
                 [
                     ffmpeg.get_ffmpeg_exe(),
@@ -740,13 +678,9 @@ class InfiniteTalkRunner(WanRunner):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            os.replace(merged_video_path, self.work_result_path)
-        finally:
-            if os.path.exists(merged_video_path):
-                os.remove(merged_video_path)
 
     def commit_reuse_result(self):
-        if self.reuse_cache_dir is not None and self.reuse_prefix_segments and is_main_process():
+        if self.reuse_prefix_segments and is_main_process():
             self.merge_reused_video()
         super().commit_reuse_result()
 
@@ -1148,46 +1082,18 @@ class InfiniteTalkRunner(WanRunner):
         self._run_dit_clip(self.dit_inputs)
         return self.scheduler.latents
 
-    def _should_stream_save_video(self):
-        return bool(self.config.get("stream_save_video", True) and not self.input_info.return_result_tensor and getattr(self.input_info, "save_result_path", None))
-
-    def _init_stream_video_controller(self):
-        if not self.stream_save_video:
-            return
-        self.va_controller = VAController(self)
-        logger.info(f"init va_recorder: {self.va_controller.recorder} and va_reader: {self.va_controller.reader}")
-
-    def _get_audio_segment(self, start_frame, frame_count):
-        audio_sample_start = int(round(start_frame * self.audio_sample_rate / self.target_fps))
-        audio_sample_end = int(round((start_frame + frame_count) * self.audio_sample_rate / self.target_fps))
-        audio_sample_count = max(audio_sample_end - audio_sample_start, 0)
-        if audio_sample_count == 0:
-            return torch.zeros(0, dtype=torch.float32)
-
-        if self.video_audio_array is None:
-            return torch.zeros(audio_sample_count, dtype=torch.float32)
-
-        audio = self.video_audio_array.reshape(-1)
-        audio_seg = audio[audio_sample_start : min(audio_sample_end, audio.shape[0])]
-        if audio_seg.shape[0] < audio_sample_count:
-            audio_seg = np.pad(audio_seg, (0, audio_sample_count - audio_seg.shape[0]))
-        return torch.from_numpy(audio_seg.astype(np.float32, copy=False))
-
     def _publish_video_segment(self, videos, start_frame):
-        if self.va_controller is None or self.va_controller.recorder is None:
+        if self.va_controller.recorder is None:
             return
         frame_count = videos.shape[2]
-        if frame_count <= 0:
-            return
-        video_seg = videos[:, :, :frame_count].to(torch.float32)
-        comfy_video = wan_vae_to_comfy(video_seg.cpu())
-        audio_seg = self._get_audio_segment(start_frame, frame_count)
-        self.va_controller.pub_livestream(
-            comfy_video,
-            audio_seg,
-            video_seg.cpu(),
-            valid_duration=frame_count / self.target_fps,
-        )
+        start = round(start_frame * self.audio_sample_rate / self.target_fps)
+        end = round((start_frame + frame_count) * self.audio_sample_rate / self.target_fps)
+        audio = self._pad_audio_array(self.video_audio_array[start:end], end - start)
+
+        # In-place normalization must leave the next segment's motion frames unchanged.
+        video = videos.to(torch.float32, copy=True)
+        frames = wan_vae_to_comfy(video)
+        self.va_controller.pub_livestream(frames, torch.from_numpy(audio), video, valid_duration=frame_count / self.target_fps)
 
     @ProfilingContext4DebugL1(
         "End run segment",
@@ -1197,20 +1103,12 @@ class InfiniteTalkRunner(WanRunner):
     )
     def end_run_segment(self, segment_idx, latents):
         videos = self.run_vae_decoder(latents).cpu()
-        if self.is_first_segment:
-            output_videos = videos
-            output_start_frame = 0
+        overlap = 0 if self.is_first_segment else self.current_motion_frames_num
+        output_videos = videos[:, :, overlap : self.expected_frames - self.audio_start_idx]
+        if self.stream_save_video:
+            self._publish_video_segment(output_videos, self.audio_start_idx + overlap)
         else:
-            output_videos = videos[:, :, self.current_motion_frames_num :]
-            output_start_frame = self.audio_start_idx + self.current_motion_frames_num
-
-        valid_frames = min(output_videos.shape[2], max(self.expected_frames - output_start_frame, 0))
-        if valid_frames > 0:
-            output_videos = output_videos[:, :, :valid_frames]
-            if self.stream_save_video:
-                self._publish_video_segment(output_videos, output_start_frame)
-            else:
-                self.gen_video_list.append(output_videos)
+            self.gen_video_list.append(output_videos)
 
         if segment_idx < self.video_segment_num - 1:
             self.cond_frame = videos[:, :, -self.motion_frame :].to(torch.float32).to(AI_DEVICE)
@@ -1223,15 +1121,84 @@ class InfiniteTalkRunner(WanRunner):
 
     @ProfilingContext4DebugL2("Run DiT + decode")
     def run_main(self):
-        self.stream_save_video = self._should_stream_save_video()
         self.init_run()
         self.get_video_segment_num()
         if self.reuse_prefix_segments >= self.video_segment_num:
             raise ValueError(f"reuse_prefix_segments must be smaller than the video segment count ({self.video_segment_num})")
 
         self.stage_reuse_cache()
-        self._init_stream_video_controller()
+        output_path = self.work_result_path or self.get_local_output_path()
+        if self.stream_save_video:
+            with self._video_output(output_path) as video_path:
+                self._record_segments(video_path)
+        else:
+            self._run_segments()
+            if self.input_info.return_result_tensor:
+                return {"video": self._collect_video_frames()}
+            if output_path and is_main_process():
+                with self._video_output(output_path) as video_path:
+                    frames = self._collect_video_frames()
+                    write_rgb_video((frames * 255).to(torch.uint8).numpy(), video_path, self.target_fps, ffmpeg_exe=ffmpeg.get_ffmpeg_exe())
+        return {"video": None}
 
+    @contextmanager
+    def _video_output(self, output_path):
+        if not output_path:
+            yield None
+            return
+
+        with ExitStack() as stack:
+            temporary = None
+            video_path = None
+            try:
+                if is_main_process():
+                    temporary = stack.enter_context(atomic_video_output(output_path))
+                    video_path = temporary if self.reuse_prefix_segments else temporary.with_name("video.mp4")
+            finally:
+                # A failed setup must still wake ranks waiting for the recorder path.
+                if self.stream_save_video and dist.is_initialized():
+                    paths = [video_path]
+                    dist.broadcast_object_list(paths, src=0)
+                    video_path = paths[0]
+            if video_path is None:
+                raise RuntimeError(f"Rank 0 failed to prepare InfiniteTalk output: {output_path}")
+
+            yield video_path
+            if temporary is not None and not self.reuse_prefix_segments:
+                self._mux_audio(video_path, temporary)
+
+    @ProfilingContext4DebugL1("Process after vae decoder")
+    def _collect_video_frames(self):
+        return wan_vae_to_comfy(torch.cat(self.gen_video_list, dim=2).float())
+
+    def _record_segments(self, video_path):
+        # Only one rank initializes the recorder, before the first segment's collectives.
+        with _sync_segment_errors():
+            input_info = self.input_info
+            if video_path is not None:
+                self.input_info = replace(input_info, save_result_path=str(video_path))
+            try:
+                controller = VAController(self)
+            finally:
+                self.input_info = input_info
+
+        with _sync_segment_errors():
+            self.va_controller = controller
+            local_recorder = controller.recorder if video_path is not None else None
+            try:
+                self._run_segments()
+            finally:
+                # clear() waits for FFmpeg and releases the recorder's process handle.
+                process = local_recorder.ffmpeg_process if local_recorder is not None else None
+                controller.clear()
+                self.va_controller = None
+
+            if local_recorder is not None:
+                returncode = process.returncode if process is not None else None
+                if returncode != 0:
+                    raise RuntimeError(f"InfiniteTalk recording failed (FFmpeg exit code: {returncode})")
+
+    def _run_segments(self):
         start_segment = self.reuse_prefix_segments
         if start_segment:
             if _is_video(self.cond_file_path):
@@ -1245,165 +1212,40 @@ class InfiniteTalkRunner(WanRunner):
                 self.init_run_segment(segment_idx)
                 latents = self.run_segment(segment_idx)
                 self.check_stop()
-                self.end_run_segment(segment_idx, latents)
+                # The last recorded segment is checked together with recorder shutdown.
+                last_recorded_segment = self.stream_save_video and segment_idx == self.video_segment_num - 1
+                with nullcontext() if last_recorded_segment else _sync_segment_errors():
+                    self.end_run_segment(segment_idx, latents)
 
-        if self.stream_save_video:
-            return self.process_images_after_vae_decoder()
+    def _mux_audio(self, video_path, output_path):
+        audio_paths = [path for path in self.input_data["cond_audio"].values() if path != "None"]
+        if len(audio_paths) == 1 and os.path.isfile(audio_paths[0]):
+            audio_path = audio_paths[0]
+        else:
+            import soundfile as sf
 
-        suffix_frames = self.expected_frames - self.reuse_prefix_frame_count()
-        self.gen_video = torch.cat(self.gen_video_list, dim=2)[:, :, :suffix_frames].to(torch.float32)
-        return self.process_images_after_vae_decoder()
+            audio_path = output_path.with_name("audio.wav")
+            sf.write(audio_path, self.video_audio_array, self.audio_sample_rate)
 
-    @ProfilingContext4DebugL1("Process after vae decoder")
-    def process_images_after_vae_decoder(self):
-        if self.stream_save_video:
-            if self.input_info.save_result_path is not None and is_main_process():
-                self.stream_saved_video_needs_audio_remux = not self.reuse_prefix_segments
-                logger.info(f"Video saved to {self.input_info.save_result_path}")
-            return {"video": None}
-
-        return_result_tensor = self.input_info.return_result_tensor
-        save_result = self.input_info.save_result_path is not None
-        main_process = is_main_process()
-
-        should_process = return_result_tensor or (save_result and main_process)
-        if not should_process:
-            self.gen_video_final = None
-            return {"video": None}
-
-        self.gen_video_final = wan_vae_to_comfy(self.gen_video)
-        if return_result_tensor:
-            self.gen_video_final = self.gen_video_final.cpu()
-            return {"video": self.gen_video_final}
-
-        # Reaching here means should_process was true because this is the main
-        # process and a save path was provided.
-        out_path = self.input_info.save_result_path
-        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-        logger.info(f"Saving InfiniteTalk video to {out_path}")
-        save_to_video(self.gen_video_final, out_path, fps=self.target_fps, method="ffmpeg")
-        if self.reuse_prefix_segments:
-            logger.info(f"[Reuse] Saved regenerated InfiniteTalk suffix to {out_path}")
-            return {"video": None}
-        audio_input = getattr(self.input_info, "audio_path", None) or get_input_value(self.config, "audio_path", "")
-        mux_audio = self._resolve_mux_audio_path()
-        if not mux_audio or not os.path.isfile(mux_audio):
-            self._remove_video_audio_path()
-            raise FileNotFoundError(f"InfiniteTalk mux audio is unavailable for audio input: {audio_input}")
-        try:
-            logger.info(f"Muxing InfiniteTalk audio {mux_audio} into {out_path}")
-            self._mux_audio(out_path, mux_audio)
-        finally:
-            self._remove_video_audio_path()
-        logger.info(f"Video saved to {out_path}")
-        return {"video": None}
-
-    def _resolve_mux_audio_path(self):
-        input_data = getattr(self, "input_data", {})
-        cond_audio = input_data.get("cond_audio", {}) if isinstance(input_data, dict) else {}
-        person_count = len(cond_audio) if isinstance(cond_audio, dict) else 0
-        audio_input = self.input_info.audio_path
-        if person_count <= 1 and audio_input:
-            original_audio = audio_input[0]
-            if os.path.isfile(original_audio):
-                return original_audio
-        return self.video_audio_path
-
-    @staticmethod
-    def _is_same_file(path_a, path_b):
-        try:
-            return os.path.samefile(path_a, path_b)
-        except OSError:
-            return os.path.abspath(path_a) == os.path.abspath(path_b)
-
-    @staticmethod
-    def _mux_audio(video_path, audio_path, timeout=600):
-        if InfiniteTalkRunner._is_same_file(video_path, audio_path):
-            logger.warning(f"Skip audio mux because audio path is the output video itself: {audio_path}")
-            return
-
-        tmp_path = video_path + ".tmp.mp4"
-        base_cmd = [
-            ffmpeg.get_ffmpeg_exe(),
-            "-y",
-            "-i",
-            video_path,
-            "-i",
-            audio_path,
-            "-c:v",
-            "copy",
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-shortest",
-        ]
-        cmd = [
-            *base_cmd,
-            "-c:a",
-            "copy",
-            tmp_path,
-        ]
-        try:
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
-            if res.returncode != 0:
-                # Fallback to aac re-encoding (e.g. for WAV/PCM inputs)
-                cmd = [
-                    *base_cmd,
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    tmp_path,
-                ]
-                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
-            os.replace(tmp_path, video_path)
-            logger.info(f"Muxed audio from {audio_path}")
-        except subprocess.TimeoutExpired as exc:
-            logger.error(f"Audio mux timed out after {timeout}s: {audio_path}")
-            raise RuntimeError(f"Audio mux timed out after {timeout}s: {audio_path}") from exc
-        except Exception as exc:
-            logger.error(f"Audio mux failed: {exc}")
-            raise
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        write_muxed_mp4(video_path, audio_path, output_path, audio_map="1:a:0", timeout=600)
+        logger.info(f"Muxed audio from {audio_path}")
 
     def end_run(self):
-        try:
-            if self.va_controller is not None:
-                self.va_controller.clear()
-                self.va_controller = None
-            if self.stream_saved_video_needs_audio_remux:
-                out_path = self.input_info.save_result_path
-                mux_audio = self._resolve_mux_audio_path()
-                if not mux_audio or not os.path.isfile(mux_audio):
-                    audio_input = getattr(self.input_info, "audio_path", None) or get_input_value(self.config, "audio_path", "")
-                    raise FileNotFoundError(f"InfiniteTalk mux audio is unavailable for audio input: {audio_input}")
-                if not os.path.isfile(out_path):
-                    raise FileNotFoundError(f"InfiniteTalk stream video is unavailable for audio mux: {out_path}")
-                logger.info(f"Muxing InfiniteTalk stream audio {mux_audio} into {out_path}")
-                self._mux_audio(out_path, mux_audio)
-        finally:
-            self.stream_saved_video_needs_audio_remux = False
-            self._remove_video_audio_path()
-            self._clear_cond_frame_source()
-            self._remove_cond_video_temp_path()
-            self.video_audio_array = None
-            self.stream_save_video = False
-            self.inputs = None
-            self.dit_inputs = None
-            self.cond_image = None
-            self._condition_encoder_cache = None
-            self.cond_frame = None
-            self.full_audio_embs = None
-            self.gen_video_list = None
-            self.gen_video = None
-            self.gen_video_final = None
-            self.scheduler.clear()
-            self.model.pre_infer.clear_request_rope_cache()
-            torch.cuda.empty_cache()
-            gc.collect()
+        self._clear_cond_frame_source()
+        self._remove_cond_video_temp_path()
+        self.video_audio_array = None
+        self.stream_save_video = False
+        self.inputs = None
+        self.dit_inputs = None
+        self.cond_image = None
+        self._condition_encoder_cache = None
+        self.cond_frame = None
+        self.full_audio_embs = None
+        self.gen_video_list = None
+        self.scheduler.clear()
+        self.model.pre_infer.clear_request_rope_cache()
+        torch.cuda.empty_cache()
+        gc.collect()
 
     @ProfilingContext4DebugL1(
         "RUN pipeline",
@@ -1415,12 +1257,25 @@ class InfiniteTalkRunner(WanRunner):
         if GET_RECORDER_MODE():
             monitor_cli.lightx2v_worker_request_count.inc()
         self.input_info = input_info
-        self.stream_saved_video_needs_audio_remux = False
+        input_data = self._load_input_data()
+        output_path = self.get_local_output_path()
+        save_video = bool(input_info.save_result_path and not input_info.return_result_tensor)
+        self.stream_save_video = save_video and self.config.get("stream_save_video", True)
+        if output_path:
+            if not output_path.lower().endswith(".mp4"):
+                raise ValueError("InfiniteTalk local output requires an .mp4 path")
+            output = resolve_video_output_path(output_path)
+            if output.is_file():
+                for source in (input_data["cond_video"], *input_info.audio_path, *input_data["cond_audio"].values()):
+                    if os.path.isfile(source) and output.samefile(source):
+                        raise ValueError(f"InfiniteTalk output would overwrite input: {source}")
+        elif save_video and not self.stream_save_video:
+            raise ValueError("InfiniteTalk remote output requires stream_save_video=true")
         self.prepare_reuse_output()
 
         try:
             try:
-                self._prepare_input_data(self._load_input_data())
+                self._prepare_input_data(input_data)
                 self.inputs = self.load_reused_inputs() if self.reuse else self.run_input_encoder()
                 result = self.run_main()
             finally:
@@ -1429,9 +1284,6 @@ class InfiniteTalkRunner(WanRunner):
         except Exception:
             self.discard_reuse_result()
             raise
-        finally:
-            if self.final_result_path is not None:
-                self.input_info.save_result_path = self.final_result_path
         if GET_RECORDER_MODE():
             monitor_cli.lightx2v_worker_request_success.inc()
         return result

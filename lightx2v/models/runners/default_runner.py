@@ -2,6 +2,7 @@ import gc
 import json
 import os
 import shutil
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -17,6 +18,7 @@ from lightx2v.utils.input_info import ShapeState
 from lightx2v.utils.profiler import *
 from lightx2v.utils.request_defaults import get_input_value
 from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_image, save_to_video, wan_vae_to_comfy
+from lightx2v.utils.video_io import publish_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -73,6 +75,12 @@ class DefaultRunner(BaseRunner):
             self.reuse_inputs_path(self.reuse_cache_stage_dir),
         )
 
+    def get_local_output_path(self):
+        path = self.input_info.save_result_path
+        if self.input_info.return_result_tensor or not path or path.startswith(("http://", "https://", "rtmp://")):
+            return None
+        return path
+
     def prepare_reuse_output(self):
         self.reuse_cache_dir = None
         self.reuse_cache_stage_dir = None
@@ -80,17 +88,16 @@ class DefaultRunner(BaseRunner):
         self.previous_result_path = None
         self.work_result_path = None
 
-        output_path = self.input_info.save_result_path
-        local_output = bool(output_path) and not output_path.startswith(("http://", "https://", "rtmp://"))
-        reuse_cache_enabled = self.enable_reuse and local_output and not self.input_info.return_result_tensor
-        if self.reuse and not reuse_cache_enabled:
-            raise ValueError(f"{type(self).__name__} reuse requires a local output and return_result_tensor=false")
-        if not reuse_cache_enabled:
+        if not self.enable_reuse:
             return
 
-        self.final_result_path = os.path.abspath(os.path.expanduser(output_path))
-        self.reuse_cache_dir = os.path.abspath(os.path.expanduser(self.reuse_cache_path))
-        self.reuse_cache_stage_dir = f"{self.reuse_cache_dir}.tmp"
+        output_path = self.get_local_output_path()
+        if output_path is not None:
+            self.final_result_path = Path(output_path).resolve()
+            self.reuse_cache_dir = os.path.abspath(os.path.expanduser(self.reuse_cache_path))
+            self.reuse_cache_stage_dir = f"{self.reuse_cache_dir}.tmp"
+        elif self.reuse:
+            raise ValueError(f"{type(self).__name__} reuse requires a local output and return_result_tensor=false")
 
     def stage_reuse_cache(self):
         if self.reuse_cache_dir is None:
@@ -115,7 +122,7 @@ class DefaultRunner(BaseRunner):
         if is_main_process():
             with open(os.path.join(self.reuse_cache_stage_dir, "manifest.json"), "w", encoding="utf-8") as f:
                 json.dump(
-                    {"reuse_key": self.reuse_key(), "result_path": self.final_result_path},
+                    {"reuse_key": self.reuse_key(), "result_path": str(self.final_result_path)},
                     f,
                     ensure_ascii=False,
                     sort_keys=True,
@@ -133,7 +140,7 @@ class DefaultRunner(BaseRunner):
         try:
             os.replace(self.reuse_cache_stage_dir, self.reuse_cache_dir)
             if self.work_result_path is not None:
-                os.replace(self.work_result_path, self.final_result_path)
+                publish_video(self.work_result_path, self.final_result_path)
         except Exception:
             shutil.rmtree(self.reuse_cache_dir, ignore_errors=True)
             if cache_backed_up:
@@ -146,8 +153,8 @@ class DefaultRunner(BaseRunner):
             return
         if self.reuse_cache_stage_dir:
             shutil.rmtree(self.reuse_cache_stage_dir, ignore_errors=True)
-        if self.work_result_path and os.path.exists(self.work_result_path):
-            os.remove(self.work_result_path)
+        if self.work_result_path is not None:
+            self.work_result_path.unlink(missing_ok=True)
 
     def warmup(self):
         if not self.config.get("warmup", False):

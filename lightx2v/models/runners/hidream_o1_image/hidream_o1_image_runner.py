@@ -17,6 +17,7 @@ from lightx2v.utils.input_info import ImageState
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.utils.utils import is_main_process
 
 
 def _get_tokenizer(processor):
@@ -260,7 +261,7 @@ class HidreamO1ImageRunner(DefaultRunner):
         if self.input_info.return_result_tensor:
             self.end_run()
             return {"images": [image]}
-        if save_result_path:
+        if save_result_path and is_main_process():
             method = self.config.get("save_image_method", "opencv")
             with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {save_result_path}", time_unit="ms"):
                 pixels = (image.detach().cpu().float().numpy() * 255).clip(0, 255).round().astype(np.uint8)
