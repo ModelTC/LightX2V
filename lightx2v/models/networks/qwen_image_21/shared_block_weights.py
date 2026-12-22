@@ -72,8 +72,8 @@ class QwenImage21SharedBlockAdapter:
             raise ValueError("Qwen-Image-2.1 shared CPU weights currently require DTYPE=BF16")
         scheme = self.config.get("dit_quant_scheme", "Default")
         if self.quantized:
-            if scheme not in ("fp8-sgl", "fp8-f16-accum") or not self.config.get("dit_quantized_ckpt"):
-                raise ValueError("Qwen-Image-2.1 shared FP8 weights require fp8-sgl or fp8-f16-accum and dit_quantized_ckpt")
+            if scheme not in ("fp8-sgl", "fp8-f16-accum", "fp8-iluvatar") or not self.config.get("dit_quantized_ckpt"):
+                raise ValueError("Qwen-Image-2.1 shared FP8 weights require fp8-sgl, fp8-f16-accum or fp8-iluvatar and dit_quantized_ckpt")
         elif scheme != "Default":
             raise ValueError("dit_quant_scheme requires dit_quantized=true")
 

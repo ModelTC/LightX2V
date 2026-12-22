@@ -139,6 +139,10 @@ def load_text_encoder(
             linear_cls = Q8FQuantLinearInt8
         elif text_encoder_quant_scheme == "fp8-q8f":
             linear_cls = Q8FQuantLinearFp8
+        elif text_encoder_quant_scheme == "fp8-iluvatar":
+            from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearFp8 as linear_cls
+        elif text_encoder_quant_scheme == "int8-iluvatar":
+            from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearInt8 as linear_cls
         else:
             NotImplementedError(f"Unsupported Qwen25_vl quant scheme: {text_encoder_quant_scheme}")
 

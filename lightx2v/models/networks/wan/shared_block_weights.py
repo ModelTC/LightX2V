@@ -94,6 +94,7 @@ _QUANT_SCALE_FP32_SCHEMES = frozenset(
         "fp8-pertensor",
         "int8-rocm",
         "fp8-musa",
+        "fp8-iluvatar",
     }
 )
 _QUANT_BIAS_FP32_SCHEMES = frozenset({"fp8-q8f", "int8-q8f", "fp8-triton", "int8-triton"})

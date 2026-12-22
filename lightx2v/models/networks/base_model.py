@@ -174,6 +174,7 @@ class BaseTransformerModel(ABC):
             "int8-metax",
             "fp8-intel-xpu",
             "int8-intel-xpu",
+            "fp8-iluvatar",
             "int8-iluvatar",
         ]
 

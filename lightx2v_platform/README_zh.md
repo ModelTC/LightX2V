@@ -14,7 +14,7 @@
 - 摩尔线程 MUSA
 - 燧原 Enflame S60 (GCU)
 - Intel XPU
-- 天数智芯 iluvatar
+- 天数智芯 Iluvatar CoreX
 - 平头哥 PPU
 - 苹果 MPS
 - 壁仞 SUPA

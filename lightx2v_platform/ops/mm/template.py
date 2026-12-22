@@ -67,6 +67,9 @@ class MMWeightTemplate(metaclass=ABCMeta):
         self.config = {}
         self.lora_prefix = lora_prefix
         self.lora_path = lora_path
+        # Platform MM weights have no LoRA branch; model code reads this flag
+        # directly (e.g. MiniMaxH3 project_fused_qkv / transformer_infer).
+        self.has_lora_branch = False
 
     @abstractmethod
     def load(self, weight_dict):

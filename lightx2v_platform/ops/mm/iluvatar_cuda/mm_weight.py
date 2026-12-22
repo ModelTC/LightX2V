@@ -1,12 +1,13 @@
 import torch
 
 from lightx2v.utils.quant_utils import IntegerQuantizer
-from lightx2v_platform.ops.mm.template import MMWeightQuantTemplate
+from lightx2v_platform.ops.mm.iluvatar_cuda.fp8 import fp8_linear_iluvatar
+from lightx2v_platform.ops.mm.template import MMWeightPerChannelQuantTemplate, MMWeightQuantTemplate
 from lightx2v_platform.registry_factory import PLATFORM_MM_WEIGHT_REGISTER
 
 try:
     import ixformer.inference.functions as ixf
-except ImportError:
+except (ImportError, OSError):
     ixf = None
 
 
@@ -98,3 +99,64 @@ class MMWeightWint8channelAint8channeldynamicIluvatar(MMWeightQuantTemplate):
         if squeeze_output:
             output = output.unsqueeze(0)
         return output
+
+
+@PLATFORM_MM_WEIGHT_REGISTER("fp8-iluvatar")
+class MMWeightWfp8channelAfp8tokendynamicIluvatar(MMWeightPerChannelQuantTemplate):
+    """W8A8 FP8 linear with per-channel weights and per-token activations."""
+
+    checkpoint_dtype = torch.float8_e4m3fn
+
+    def __init__(
+        self,
+        weight_name,
+        bias_name=None,
+        create_cuda_buffer=False,
+        create_cpu_buffer=False,
+        lazy_load=False,
+        lazy_load_file=None,
+        is_post_adapter=False,
+        lora_prefix="diffusion_model.blocks",
+        lora_path="",
+    ):
+        super().__init__(
+            weight_name,
+            bias_name,
+            create_cuda_buffer,
+            create_cpu_buffer,
+            lazy_load,
+            lazy_load_file,
+            is_post_adapter,
+            lora_prefix,
+            lora_path,
+        )
+        self.load_func = self.load_fp8_perchannel_sym
+        self.weight_need_transpose = False
+
+    def apply(self, input_tensor):
+        weight = getattr(self, "weight", None)
+        if weight is None:
+            weight = getattr(self, "pin_weight", None)
+        if weight is None:
+            raise RuntimeError(f"FP8 weight is not loaded for {self.weight_name!r}.")
+
+        weight_scale = getattr(self, "weight_scale", None)
+        if weight_scale is None:
+            weight_scale = getattr(self, "pin_weight_scale", None)
+        if weight_scale is None:
+            raise RuntimeError(f"FP8 weight scale is not loaded for {self.weight_name!r}.")
+
+        # With CPU block offload, MMWeightQuantTemplate keeps only the pinned
+        # tensors until to_cuda() is called.  Support that layout as well as a
+        # resident/device copy.
+        bias = self._get_actual_bias()
+        if bias is None:
+            bias = getattr(self, "pin_bias", None)
+
+        return fp8_linear_iluvatar(
+            input_tensor,
+            weight,
+            weight_scale,
+            bias=bias,
+            out_dtype=input_tensor.dtype,
+        )

@@ -53,8 +53,8 @@ def _validate_config(config):
         raise ValueError("mix_steps must be an integer in [1, 8]")
     if type(mix_alpha) not in (int, float) or not 0 <= mix_alpha <= 1:
         raise ValueError("mix_alpha must be a number in [0, 1]")
-    if config.get("dit_quantized") and (config.get("dit_quant_scheme") != "fp8-sgl" or not config.get("dit_quantized_ckpt") or not config.get("premerge_lora")):
-        raise ValueError("LongCat FP8 requires dit_quant_scheme=fp8-sgl, dit_quantized_ckpt and premerge_lora=true")
+    if config.get("dit_quantized") and (config.get("dit_quant_scheme") not in ("fp8-sgl", "fp8-iluvatar") or not config.get("dit_quantized_ckpt") or not config.get("premerge_lora")):
+        raise ValueError("LongCat FP8 requires dit_quant_scheme in ('fp8-sgl', 'fp8-iluvatar'), dit_quantized_ckpt and premerge_lora=true")
     for key in ("enable_cfg", "t5_quantized", "cpu_offload", "lazy_load", "unload_modules", "lora_configs", "model_variant"):
         if config.get(key):
             raise ValueError(f"LongCat-Video-Avatar distillation does not support {key}")
@@ -70,5 +70,5 @@ def _validate_config(config):
         raise ValueError("LongCat-Video-Avatar sequence parallelism requires parallel.seq_p_attn_type=ulysses")
     if parallel.get("seq_p_nvlink") and parallel.get("seq_p_quant_scheme") is not None:
         raise ValueError("LongCat-Video-Avatar quantized Ulysses communication requires seq_p_nvlink=false")
-    if config["attn_type"] not in ("flash_attn2", "flash_attn3", "sage_attn2"):
-        raise ValueError("LongCat-Video-Avatar attn_type must be flash_attn2, flash_attn3 or sage_attn2")
+    if config["attn_type"] not in ("flash_attn2", "flash_attn3", "sage_attn2", "iluvatar_flash_attn"):
+        raise ValueError("LongCat-Video-Avatar attn_type must be flash_attn2, flash_attn3, sage_attn2 or iluvatar_flash_attn")

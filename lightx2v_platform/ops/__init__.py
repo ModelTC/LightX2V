@@ -54,6 +54,7 @@ elif PLATFORM == "intel_xpu":
 elif PLATFORM == "iluvatar_cuda":
     from .attn.iluvatar_cuda import *
     from .mm.iluvatar_cuda import *
+    from .moe.iluvatar_cuda import *
     from .norm.iluvatar_cuda import *
     from .rope.iluvatar_cuda import *
 elif PLATFORM == "musa":

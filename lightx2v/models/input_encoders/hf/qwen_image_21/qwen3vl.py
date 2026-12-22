@@ -236,8 +236,8 @@ class QwenImage21TextEncoder(WeightModule):
         quantized = bool(config.get("text_encoder_quantized", False))
         quant_scheme = config.get("text_encoder_quant_scheme", "Default")
         if quantized:
-            if quant_scheme != "fp8-sgl":
-                raise ValueError("Qwen-Image-2.1 QwenVL quantization supports only text_encoder_quant_scheme='fp8-sgl'")
+            if quant_scheme not in ("fp8-sgl", "fp8-iluvatar"):
+                raise ValueError("Qwen-Image-2.1 QwenVL quantization supports only text_encoder_quant_scheme in ('fp8-sgl', 'fp8-iluvatar')")
             if not config.get("text_encoder_quantized_ckpt"):
                 raise ValueError("Qwen-Image-2.1 quantized QwenVL requires text_encoder_quantized_ckpt")
         elif quant_scheme != "Default":

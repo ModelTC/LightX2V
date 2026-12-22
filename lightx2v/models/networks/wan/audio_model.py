@@ -29,7 +29,7 @@ class WanAudioModel(WanModel):
     def _load_adapter_ckpt(self):
         if self.config.get("adapter_model_path", None) is None:
             if self.config.get("adapter_quantized", False):
-                if self.config.get("adapter_quant_scheme", None) in ["fp8", "fp8-q8f", "fp8-vllm", "fp8-sgl", "fp8-torchao", "fp8-triton", "fp8-musa"]:
+                if self.config.get("adapter_quant_scheme", None) in ["fp8", "fp8-q8f", "fp8-vllm", "fp8-sgl", "fp8-torchao", "fp8-triton", "fp8-musa", "fp8-iluvatar"]:
                     adapter_model_name = "audio_adapter_model_fp8.safetensors"
                 elif self.config.get("adapter_quant_scheme", None) in [
                     "int8",
