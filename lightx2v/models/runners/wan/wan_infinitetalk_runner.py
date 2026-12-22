@@ -123,6 +123,7 @@ class InfiniteTalkRunner(WanRunner):
         assert self.config["task"] == "s2v", "InfiniteTalk runner expects task=s2v"
         self.audio_sample_rate = int(self.config.get("audio_sample_rate", 16000))
         self.target_fps = int(self.config.get("fps", 25))
+        self.adapter_mode = self.config.get("infinitetalk_mode", "single")
         self.video_audio_path = None
         self.video_audio_array = None
         self.cond_video_temp_path = None
@@ -247,9 +248,20 @@ class InfiniteTalkRunner(WanRunner):
     def init_modules(self):
         logger.info("Initializing InfiniteTalk runner modules...")
         self.load_model()
+        if path := self.config.get("multi_adapter_path", None):
+            if self.adapter_mode != "single":
+                raise ValueError("multi_adapter_path requires a single base adapter")
+            self.model.cache_multi_adapter(path)
         self.model.set_scheduler(self.scheduler)
         self.run_input_encoder = self._run_input_encoder_local_s2v
         self.config.lock()
+
+    def switch_adapter(self, mode):
+        if self.adapter_mode == mode:
+            return
+        self.model.switch_adapter(mode)
+        self.adapter_mode = mode
+        logger.info(f"InfiniteTalk switched to {mode} adapter")
 
     @ProfilingContext4DebugL2("Load models")
     def load_model(self):
@@ -390,7 +402,7 @@ class InfiniteTalkRunner(WanRunner):
             if person_bbox:
                 bbox[person_name] = person_bbox
 
-        if self.config.get("infinitetalk_mode") == "multi" and len(cond_audio) == 1 and (mask_files or bbox):
+        if self.adapter_mode == "multi" and len(cond_audio) == 1 and (mask_files or bbox):
             existing_person = next(iter(cond_audio))
             dummy_person = "person2" if existing_person == "person1" and "person2" not in cond_audio else f"{existing_person}_dummy"
             cond_audio[dummy_person] = "None"
