@@ -32,7 +32,7 @@ from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.input_info import SRState
 from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_image
+from lightx2v.utils.utils import is_main_process, mux_audio_from_video
 
 
 @RUNNER_REGISTER("swiftvr")
@@ -348,11 +348,10 @@ class SwiftVRRunner(DefaultRunner):
         video = self.preprocess_frames(frames, output_height, output_width)
         restored = self.restorer.restore_chunk(video, chunk, clip_latents)[..., :output_height, :output_width]
         del video
-        images = restored[0].permute(0, 2, 3, 1).contiguous()
         if input_info.return_result_tensor:
-            images = images.to(device="cpu", dtype=torch.float32)
+            images = restored[0].permute(0, 2, 3, 1).contiguous().to(device="cpu", dtype=torch.float32)
         else:
-            save_to_image(images, output_path, method=self.config.get("save_image_method", "opencv"))
+            self.save_image_tensor(restored[0, 0], output_path)
             images = None
 
         elapsed = time.perf_counter() - started_at

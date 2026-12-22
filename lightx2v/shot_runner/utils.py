@@ -91,9 +91,6 @@ def merge_and_save_clips(video_clips, audio_clips, fps, sample_rate, output_path
 
     frames = video[0].permute(1, 2, 3, 0).cpu().numpy()
     frames = (frames * 127.5 + 127.5).astype(np.uint8)
-    height, width = frames.shape[1:3]
-    if height % 2 or width % 2:
-        frames = np.pad(frames, ((0, 0), (0, height % 2), (0, width % 2), (0, 0)))
 
     with atomic_video_output(output_path) as temporary:
         video_path = temporary.parent / "video.mp4"

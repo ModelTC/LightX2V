@@ -503,7 +503,7 @@ class LingbotVARunner(WanStreamingVAERunnerMixin, Wan22DenseRunner):
             raise ValueError("LingBot-VA requires save_result_path from input_info.")
         if is_main_process():
             action_path = Path(video_path).with_suffix(".actions.npy")
-            save_to_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10), method=self.config.get("save_video_method", "imageio"))
+            save_to_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10))
             np.save(action_path, self.pred_action.flatten(1).numpy())
             self.record_output("video", video_path)
             self.record_output("action", action_path)

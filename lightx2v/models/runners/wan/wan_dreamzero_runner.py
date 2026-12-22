@@ -684,7 +684,7 @@ class WanDreamZeroRunner(WanStreamingVAERunnerMixin, WanRunner):
         if not video_path:
             raise ValueError("DreamZero requires save_result_path from input_info.")
         if is_main_process():
-            save_to_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10), method=self.config.get("save_video_method", "imageio"))
+            save_to_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10))
             action_path = self.input_info.save_action_path
             if action_path:
                 if not action_path.endswith(".npy"):

@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
-import cv2
 import imageio
 import imageio_ffmpeg as ffmpeg
 import numpy as np
@@ -18,16 +17,11 @@ from loguru import logger
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms.functional import resize
 
-from lightx2v.utils.image_io import save_image
 from lightx2v.utils.model_paths import find_torch_model_path  # noqa: F401
-from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.video_io import atomic_video_output, write_muxed_mp4, write_rgb_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
-
-# ImageIO's FFmpeg writer does not report the encoder's exit status.
-FFMPEG_VIDEO_EXTENSIONS = {".avi", ".h264", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm", ".wmv"}
 
 
 def is_main_process():
@@ -154,7 +148,8 @@ def save_to_video(
         images: RGB [N, H, W, C] tensor, uint8 pixels or floats in [0, 1]
         output_path: Path to save the video
         fps: Frames per second
-        method: "imageio" or "ffmpeg". Video formats backed by FFmpeg use it directly.
+        method: "imageio" uses ImageIO for image formats. "ffmpeg" forces FFmpeg.
+            Video files always use FFmpeg directly to check the encoder's exit status.
         lossless: Whether to use lossless encoding with FFmpeg
         output_pix_fmt: Pixel format for FFmpeg output
         audio_path: Optional audio to mux with method="ffmpeg"
@@ -168,23 +163,12 @@ def save_to_video(
     with atomic_video_output(output_path) as temporary:
         pixels = images if images.dtype == torch.uint8 else (images * 255).clamp_(0, 255).to(torch.uint8)
         frames = pixels.cpu().numpy()
-        if method == "ffmpeg" or temporary.suffix.lower() in FFMPEG_VIDEO_EXTENSIONS:
-            write_rgb_video(frames, temporary, fps, ffmpeg_exe=ffmpeg.get_ffmpeg_exe(), lossless=lossless, output_pix_fmt=output_pix_fmt or "yuv420p", audio_path=audio_path)
+        image_format = Image.registered_extensions().get(temporary.suffix.lower())
+        # Pillow also registers read-only video formats such as MPEG.
+        if method == "imageio" and image_format in Image.SAVE:
+            imageio.mimsave(temporary, frames, duration=round(1000 / fps))
         else:
-            imageio.mimsave(temporary, frames, fps=fps)
-
-
-def save_to_image(images: torch.Tensor, output_path: str, method: str = "opencv") -> None:
-    """Save the first frame of ComfyUI tensor ``[N, H, W, C]`` (values in ``[0, 1]``) as a static image.
-
-    Used for ``task=sr`` when conditioning comes from ``image_path`` only (no ``video_path``).
-    """
-    assert images.dim() == 4 and images.shape[-1] == 3, "Input must be [N, H, W, C] with C=3"
-    with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {output_path}", time_unit="ms"):
-        frame = images[0].clamp(0, 1).to(device="cpu", dtype=torch.float32).numpy()
-        pixels = (frame * 255.0).round().astype(np.uint8)
-        image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-        save_image(image, output_path, method)
+            write_rgb_video(frames, temporary, fps, ffmpeg_exe=ffmpeg.get_ffmpeg_exe(), lossless=lossless, output_pix_fmt=output_pix_fmt or "yuv420p", audio_path=audio_path)
 
 
 def mux_audio_from_video(

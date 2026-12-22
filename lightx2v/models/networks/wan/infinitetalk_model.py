@@ -15,6 +15,8 @@ from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 
+torch_device_module = getattr(torch, AI_DEVICE)
+
 
 class WanInfiniteTalkModel(WanModel):
     pre_weight_class = WanInfiniteTalkPreWeights
@@ -93,7 +95,7 @@ class WanInfiniteTalkModel(WanModel):
         weights = self._adapters[mode]
         for key, target in self._adapter_targets.items():
             target.copy_(weights[key], non_blocking=True)
-        torch.cuda.synchronize()
+        torch_device_module.synchronize()
         if self.cpu_offload and self.offload_granularity == "block":
             self.transformer_infer.offload_manager.need_init_first_buffer = True
 

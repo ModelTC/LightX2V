@@ -14,10 +14,11 @@ from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
 from lightx2v.utils.global_paras import CALIB
+from lightx2v.utils.image_io import save_rgb_image
 from lightx2v.utils.input_info import ShapeState
 from lightx2v.utils.profiler import *
 from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_image, save_to_video, wan_vae_to_comfy
+from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_video, wan_vae_to_comfy
 from lightx2v.utils.video_io import publish_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -487,6 +488,19 @@ class DefaultRunner(BaseRunner):
     def get_output_fps(self):
         return getattr(self.input_info, "output_fps", None) or self.config.get("fps", 16)
 
+    def save_image_tensor(self, image: torch.Tensor, output_path: str | Path, *, channels_first: bool = True):
+        """Save one RGB(A) image (CHW by default, HWC if channels_first=False), either uint8 or normalized to [0, 1]."""
+        method = self.config.get("save_image_method", "opencv")
+        with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {output_path}", time_unit="ms"):
+            pixels = image.detach()
+            if channels_first:
+                pixels = pixels.permute(1, 2, 0)
+            if pixels.is_floating_point():
+                # Use a private buffer so in-place conversion leaves the decoder output intact.
+                pixels = pixels.to(dtype=torch.float32, copy=True, memory_format=torch.contiguous_format)
+                pixels = pixels.mul_(255).round_().clamp_(0, 255).to(torch.uint8)
+            save_rgb_image(pixels.cpu().numpy(), output_path, method)
+
     def process_images_after_vae_decoder(self):
         return_result_tensor = self.input_info.return_result_tensor
         save_result = self.input_info.save_result_path is not None
@@ -515,7 +529,7 @@ class DefaultRunner(BaseRunner):
 
         if sr_from_image_only:
             logger.info("🖼 Start to save SR image (image_path input, no video_path) 🖼")
-            save_to_image(self.gen_video_final, out_path, method=self.config.get("save_image_method", "opencv"))
+            self.save_image_tensor(self.gen_video_final[0], out_path, channels_first=False)
             logger.info(f"✅ Image saved successfully to: {out_path} ✅")
         else:
             logger.info(f"🎬 Start to save video 🎬")
