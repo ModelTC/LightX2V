@@ -364,11 +364,34 @@ class FlashInferFusedMoE(FusedMoETemplate):
 
 
 @lru_cache(maxsize=None)
-def _validate_multi_micro_device(device_index: int) -> None:
-    capability = torch.cuda.get_device_capability(device_index)
-    if capability != (9, 0):
-        name = torch.cuda.get_device_name(device_index)
-        raise RuntimeError(f"lightx2v_multi_micro_fused_moe only supports SM90 Hopper GPUs; device cuda:{device_index} is {name!r} with capability {capability}")
+def is_hopper_sm90_device(device: torch.device) -> bool:
+    """Return True when *device* is a CUDA Hopper (SM90) GPU.
+
+    Hopper-only kernels (``multi_micro`` / ``grouped_mm``) use this to decide
+    support outside the kernel entry, and it never touches CUDA on other
+    devices so it is safe to call on Intel XPU or CPU.
+    """
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return torch.cuda.get_device_capability(index) == (9, 0)
+
+
+def _validate_multi_micro_device(device: torch.device) -> None:
+    if is_hopper_sm90_device(device):
+        return
+    if device.type == "cuda" and torch.cuda.is_available():
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        name = torch.cuda.get_device_name(index)
+        capability = torch.cuda.get_device_capability(index)
+        detail = f"{name!r} with capability {capability}"
+    else:
+        detail = f"device {device}"
+    raise RuntimeError(
+        f"lightx2v_multi_micro_fused_moe only supports SM90 Hopper GPUs; got {detail}. "
+        "Select moe_backend='torch_expert_loop' for other devices."
+    )
 
 
 def _require_multi_micro_tensor(
@@ -413,7 +436,7 @@ def _validate_multi_micro_inputs(
         raise ValueError("input must be contiguous")
 
     device = input.device
-    _validate_multi_micro_device(device.index if device.index is not None else torch.cuda.current_device())
+    _validate_multi_micro_device(device)
     num_tokens = input.shape[0]
     _require_multi_micro_tensor(
         token_selected_experts,
@@ -1121,6 +1144,33 @@ def _validate_packed_local_experts(
             raise TypeError(f"{name} and expert weights must have the same dtype")
 
 
+# MoE backends whose kernels only exist for CUDA. On other devices the factory
+# falls back to the generic torch implementation instead of failing in a kernel.
+_CUDA_ONLY_MOE_BACKENDS = frozenset({"flashinfer", "multi_micro", "torch_grouped_mm"})
+_GENERIC_MOE_BACKEND = "torch_expert_loop"
+
+
+def resolve_moe_backend(backend: str, device: torch.device | str) -> str:
+    """Return the MoE backend that can actually execute on *device*.
+
+    CUDA-only backends (``flashinfer``, ``multi_micro``, ``torch_grouped_mm``)
+    fall back to ``torch_expert_loop`` on non-CUDA devices. Platform-registered
+    backends (e.g. ``npu_grouped_mm``) are returned unchanged so platform
+    dispatch still applies.
+    """
+    device = torch.device(device)
+    if device.type != "cuda" and backend in _CUDA_ONLY_MOE_BACKENDS:
+        return _GENERIC_MOE_BACKEND
+    return backend
+
+
+def _expert_weight_device(fc1_weight: torch.Tensor | Sequence[torch.Tensor]) -> torch.device:
+    if torch.is_tensor(fc1_weight):
+        return fc1_weight.device
+    first = next(iter(fc1_weight), None)
+    return first.device if first is not None else torch.device("cpu")
+
+
 def create_local_fused_moe(
     backend: Literal["flashinfer", "npu_grouped_mm", "metax_mctlass_moe", "torch_grouped_mm", "torch_expert_loop"],
     fc1_weight: torch.Tensor | Sequence[torch.Tensor],
@@ -1131,6 +1181,7 @@ def create_local_fused_moe(
     tune_max_num_tokens: int = 8192,
     fc1_gate_weight: torch.Tensor | Sequence[torch.Tensor] | None = None,
 ) -> FusedMoETemplate:
+    backend = resolve_moe_backend(backend, _expert_weight_device(fc1_weight))
     if backend in {"torch_expert_loop", "torch_grouped_mm"}:
         return FUSED_MOE_REGISTER[backend](
             fc1_weight,
@@ -1188,5 +1239,7 @@ __all__ = [
     "TorchExpertLoopFusedMoE",
     "TorchGroupedMMFusedMoE",
     "create_local_fused_moe",
+    "is_hopper_sm90_device",
     "lightx2v_multi_micro_fused_moe",
+    "resolve_moe_backend",
 ]
