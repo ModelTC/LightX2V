@@ -16,7 +16,7 @@ def fp8_packet_layout(rows: int, dim: int) -> tuple[int, int]:
 
 # The FP8 and FP32 views share storage. Keep them inside custom ops so
 # torch.compile cannot functionalize them into independent output buffers.
-@torch.library.custom_op("lightx2v::h3_causal_exchange_qkv_fp8", mutates_args=(), device_types="cuda")
+@torch.library.custom_op("lightx2v::h3_causal_exchange_qkv_fp8", mutates_args=(), device_types=("cuda", "xpu"))
 def exchange_qkv_fp8(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor, eps: float, group_name: str, size: int) -> torch.Tensor:
     """Normalize Q/K with a shared epsilon, then pack and exchange FP8 QKV."""
     import triton
@@ -117,7 +117,7 @@ class FP8QKV(NamedTuple):
         return tuple(value[:length] for value in outputs)
 
 
-@torch.library.custom_op("lightx2v::h3_causal_exchange_output_fp8", mutates_args=(), device_types="cuda")
+@torch.library.custom_op("lightx2v::h3_causal_exchange_output_fp8", mutates_args=(), device_types=("cuda", "xpu"))
 def exchange_output_fp8(value: torch.Tensor, group_name: str, size: int) -> torch.Tensor:
     import triton
 

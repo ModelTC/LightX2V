@@ -46,7 +46,7 @@ def _validate_inputs(value, gate, qmax):
     validate_fp8_f16_accum_qmax(qmax)
 
 
-@torch.library.custom_op("lightx2v::fused_swiglu_quant_fp8_f16_accum", mutates_args=(), device_types="cuda")
+@torch.library.custom_op("lightx2v::fused_swiglu_quant_fp8_f16_accum", mutates_args=(), device_types=("cuda", "xpu"))
 def fused_swiglu_quant_fp8_f16_accum(value: torch.Tensor, gate: torch.Tensor, qmax: float) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize SwiGLU output without materializing its BF16/FP16 tensor."""
     _validate_inputs(value, gate, qmax)
