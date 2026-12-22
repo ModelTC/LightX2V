@@ -107,7 +107,7 @@ class DynamicSparseAttnWeight(AttnWeightTemplate):
             raise ValueError(f"dynamic sparse attention sparsity_ratio must be in [0, 1), got {self.sparsity_ratio}")
 
         self.topk = 1 - self.sparsity_ratio
-        self.arch = get_cuda_arch(torch.cuda.current_device()) if torch.cuda.is_available() else None
+        self.arch = get_cuda_arch()
 
         if self.operator == "triton":
             from .kernels.sla_kernel import _attention
