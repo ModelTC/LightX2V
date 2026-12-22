@@ -2,6 +2,7 @@ import os
 import random
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Optional
 
 import cv2
@@ -20,10 +21,13 @@ from torchvision.transforms.functional import resize
 from lightx2v.utils.image_io import save_image
 from lightx2v.utils.model_paths import find_torch_model_path  # noqa: F401
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
-from lightx2v.utils.video_io import write_rgb_video, x264_ffmpeg_args
+from lightx2v.utils.video_io import atomic_video_output, write_muxed_mp4, write_rgb_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
+
+# ImageIO's FFmpeg writer does not report the encoder's exit status.
+FFMPEG_VIDEO_EXTENSIONS = {".avi", ".h264", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm", ".wmv"}
 
 
 def is_main_process():
@@ -40,11 +44,6 @@ def seed_all(seed):
         torch_device_module.manual_seed_all(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
-
-
-def _save_video_imageio(path, frames, fps):
-    options = {"quality": None, "output_params": x264_ffmpeg_args()} if os.path.splitext(path)[1].lower() == ".mp4" else {}
-    imageio.mimsave(path, frames, fps=fps, **options)
 
 
 def vae_to_comfyui_image(vae_output: torch.Tensor) -> torch.Tensor:
@@ -141,7 +140,7 @@ def wan_vae_to_comfy(vae_output: torch.Tensor) -> torch.Tensor:
 
 def save_to_video(
     images: torch.Tensor,
-    output_path: str,
+    output_path: str | Path,
     fps: float = 24.0,
     method: str = "imageio",
     lossless: bool = False,
@@ -155,28 +154,24 @@ def save_to_video(
         images: RGB [N, H, W, C] tensor, uint8 pixels or floats in [0, 1]
         output_path: Path to save the video
         fps: Frames per second
-        method: Save method - "imageio" or "ffmpeg"
-        lossless: Whether to use lossless encoding (ffmpeg method only)
-        output_pix_fmt: Pixel format for output (ffmpeg method only)
-        audio_path: Optional audio to mux during ffmpeg encoding
+        method: "imageio" or "ffmpeg". Video formats backed by FFmpeg use it directly.
+        lossless: Whether to use lossless encoding with FFmpeg
+        output_pix_fmt: Pixel format for FFmpeg output
+        audio_path: Optional audio to mux with method="ffmpeg"
     """
     assert images.dim() == 4 and images.shape[-1] == 3, "Input must be [N, H, W, C] with C=3"
-
-    # Ensure output directory exists
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-
-    if method == "imageio":
-        if audio_path is not None:
-            raise ValueError("Muxing audio requires the ffmpeg method")
-        frames = (images if images.dtype == torch.uint8 else (images * 255).to(torch.uint8)).cpu().numpy()
-        _save_video_imageio(output_path, frames, fps)
-
-    elif method == "ffmpeg":
-        pixels = images if images.dtype == torch.uint8 else (images * 255).clamp(0, 255).to(torch.uint8)
-        write_rgb_video(pixels.cpu().numpy(), output_path, fps, ffmpeg_exe=ffmpeg.get_ffmpeg_exe(), lossless=lossless, output_pix_fmt=output_pix_fmt or "yuv420p", audio_path=audio_path)
-
-    else:
+    if method not in ("imageio", "ffmpeg"):
         raise ValueError(f"Unknown save method: {method}")
+    if method == "imageio" and audio_path is not None:
+        raise ValueError("Muxing audio requires the ffmpeg method")
+
+    with atomic_video_output(output_path) as temporary:
+        pixels = images if images.dtype == torch.uint8 else (images * 255).clamp_(0, 255).to(torch.uint8)
+        frames = pixels.cpu().numpy()
+        if method == "ffmpeg" or temporary.suffix.lower() in FFMPEG_VIDEO_EXTENSIONS:
+            write_rgb_video(frames, temporary, fps, ffmpeg_exe=ffmpeg.get_ffmpeg_exe(), lossless=lossless, output_pix_fmt=output_pix_fmt or "yuv420p", audio_path=audio_path)
+        else:
+            imageio.mimsave(temporary, frames, fps=fps)
 
 
 def save_to_image(images: torch.Tensor, output_path: str, method: str = "opencv") -> None:
@@ -194,11 +189,13 @@ def save_to_image(images: torch.Tensor, output_path: str, method: str = "opencv"
 
 def mux_audio_from_video(
     source_video_path: str,
-    target_video_path: str,
+    target_video_path: str | Path,
     output_path: Optional[str] = None,
     prefer_copy: bool = True,
     trim_to_shortest: bool = True,
-) -> Optional[str]:
+    *,
+    select_default_audio: bool = False,
+) -> str | Path | None:
     """Mux audio from source_video_path into target_video_path.
 
     Args:
@@ -207,65 +204,24 @@ def mux_audio_from_video(
         output_path: Optional output path. Defaults to target_video_path (in-place replace).
         prefer_copy: If True, try stream copy for audio first, then fallback to AAC re-encode.
         trim_to_shortest: End the output when its shortest stream ends.
+        select_default_audio: Let FFmpeg choose one audio stream instead of copying all tracks.
 
     Returns:
-        The output path on success, or None on failure.
+        The output path on success, or None when optional audio cannot be muxed.
     """
-    if not os.path.exists(source_video_path):
-        logger.warning(f"Source video not found, skip audio mux: {source_video_path}")
-        return None
-    if not os.path.exists(target_video_path):
-        logger.warning(f"Target video not found, skip audio mux: {target_video_path}")
-        return None
+    for path in (source_video_path, target_video_path):
+        if not os.path.isfile(path):
+            logger.warning(f"File not found, skip audio mux: {path}")
+            return None
 
-    ffmpeg_exe = ffmpeg.get_ffmpeg_exe()
     output_path = output_path or target_video_path
-    # Ensure temp file has a standard extension so ffmpeg can infer format
-    tmp_path = f"{output_path}.tmp.mp4"
-
-    if os.path.exists(tmp_path):
-        os.remove(tmp_path)
-
-    def _run_mux(audio_codec: str, extra_args: Optional[list] = None) -> subprocess.CompletedProcess:
-        cmd = [
-            ffmpeg_exe,
-            "-y",
-            "-i",
-            target_video_path,
-            "-i",
-            source_video_path,
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a?",
-            "-c:v",
-            "copy",
-            "-c:a",
-            audio_codec,
-        ]
-        if trim_to_shortest:
-            cmd.append("-shortest")
-        # Be explicit about container format in case ffmpeg can't infer it
-        cmd += ["-movflags", "+faststart", "-f", "mp4"]
-        if extra_args:
-            cmd += extra_args
-        cmd.append(tmp_path)
-        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    result = _run_mux("copy") if prefer_copy else _run_mux("aac", ["-b:a", "192k"])
-
-    if result.returncode != 0 and prefer_copy:
-        # Fallback to AAC re-encode if stream copy fails
-        result = _run_mux("aac", ["-b:a", "192k"])
-
-    if result.returncode != 0:
-        stderr = result.stderr.decode(errors="ignore") if result.stderr else "Unknown error"
-        logger.warning(f"Audio mux failed, keep silent video. Error: {stderr}")
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    audio_map = None if select_default_audio else "1:a?"
+    try:
+        with atomic_video_output(output_path) as temporary:
+            write_muxed_mp4(target_video_path, source_video_path, temporary, audio_map=audio_map, prefer_copy=prefer_copy, trim_to_shortest=trim_to_shortest)
+    except subprocess.CalledProcessError as exc:
+        logger.warning("Audio mux failed, keeping original video: {}", exc.stderr.decode(errors="replace"))
         return None
-
-    os.replace(tmp_path, output_path)
     return output_path
 
 

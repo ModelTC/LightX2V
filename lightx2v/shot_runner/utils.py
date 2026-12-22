@@ -1,14 +1,12 @@
-import os
 import subprocess
-from typing import Optional
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 import torchaudio as ta
-from loguru import logger
 
-from lightx2v.utils.video_io import write_rgb_video
+from lightx2v.utils.utils import is_main_process
+from lightx2v.utils.video_io import atomic_video_output, write_rgb_video
 
 
 class SlidingWindowReader:
@@ -85,40 +83,23 @@ class RS2V_SlidingWindowReader:
         return frame, pad_len
 
 
-def save_to_video(gen_lvideo, out_path, target_fps):
-    frames = gen_lvideo[0].permute(1, 2, 3, 0).cpu().numpy()
+def merge_and_save_clips(video_clips, audio_clips, fps, sample_rate, output_path):
+    video = torch.cat(video_clips, dim=2).float().clamp_(-1, 1)
+    audio = torch.cat(audio_clips).float()
+    if not output_path or not is_main_process():
+        return video, audio
+
+    frames = video[0].permute(1, 2, 3, 0).cpu().numpy()
     frames = (frames * 127.5 + 127.5).astype(np.uint8)
     height, width = frames.shape[1:3]
     if height % 2 or width % 2:
         frames = np.pad(frames, ((0, 0), (0, height % 2), (0, width % 2), (0, 0)))
-    write_rgb_video(frames, out_path, target_fps, ffmpeg_exe="ffmpeg")
 
-
-def save_audio(
-    audio_array,
-    audio_name: str,
-    video_name: str,
-    sr: int = 16000,
-    output_path: Optional[str] = None,
-):
-    logger.info(f"Saving audio to {audio_name} type: {type(audio_array)}")
-
-    ta.save(
-        audio_name,
-        torch.tensor(audio_array[None]),
-        sample_rate=sr,
-    )
-
-    if output_path is None:
-        out_video = f"{video_name[:-4]}_with_audio.mp4"
-    else:
-        out_video = output_path
-
-    parent_dir = os.path.dirname(out_video)
-    if parent_dir and not os.path.exists(parent_dir):
-        os.makedirs(parent_dir, exist_ok=True)
-
-    video_options = ["-c:v", "copy"] if os.path.splitext(out_video)[1].lower() == ".mp4" else []
-    subprocess.run(["ffmpeg", "-y", "-i", video_name, "-i", audio_name, *video_options, out_video], check=True)
-
-    return out_video
+    with atomic_video_output(output_path) as temporary:
+        video_path = temporary.parent / "video.mp4"
+        audio_path = temporary.parent / "audio.wav"
+        write_rgb_video(frames, video_path, fps, ffmpeg_exe="ffmpeg")
+        ta.save(str(audio_path), audio.unsqueeze(0), sample_rate=sample_rate)
+        video_options = ["-c:v", "copy"] if temporary.suffix.lower() == ".mp4" else []
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", video_path, "-i", audio_path, *video_options, temporary], check=True)
+    return video, audio
