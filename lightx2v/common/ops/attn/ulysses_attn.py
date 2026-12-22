@@ -377,8 +377,8 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         a2a_name = self.default_a2a_backend if a2a_backend is None else a2a_backend
         is_gqa = q.shape[1] != k.shape[1]
         if prepost_name == "triton":
-            if q.device.type != "cuda":
-                raise ValueError("prepost_backend='triton' requires CUDA tensors.")
+            if q.device.type not in ("cuda", "xpu"):
+                raise ValueError("prepost_backend='triton' requires CUDA or XPU tensors.")
             if is_gqa:
                 raise ValueError("prepost_backend='triton' does not support GQA; select prepost_backend='torch'.")
             if quant_scheme == "fp4":

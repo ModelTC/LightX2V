@@ -3,7 +3,6 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
@@ -18,10 +17,10 @@ def _upsample_snake_kernel(x, up_filter, alpha, beta, output, length, channels: 
         sample = tl.load(x + row * length + index, mask=(t < 2 * length) & ((pos & 1) == 0), other=0)
         value += sample * tl.load(up_filter + k)
     value *= 2.0
-    alpha_value = libdevice.exp(tl.load(alpha + row % channels))
-    beta_value = libdevice.exp(tl.load(beta + row % channels))
-    sine = libdevice.sin(alpha_value * value)
-    value += libdevice.rcp_rn(beta_value + 1.0e-9) * (sine * sine)
+    alpha_value = tl.math.exp(tl.load(alpha + row % channels))
+    beta_value = tl.math.exp(tl.load(beta + row % channels))
+    sine = tl.math.sin(alpha_value * value)
+    value += tl.math.div_rn(1.0, beta_value + 1.0e-9) * (sine * sine)
     tl.store(output + row * (2 * length) + t, value, mask=t < 2 * length)
 
 
@@ -49,7 +48,7 @@ def anti_alias_activation(hidden_states, up_filter, down_filter, alpha, beta):
     batch, channels, length = hidden_states.shape
     upsampled = hidden_states.new_empty((batch, channels, 2 * length))
     output = torch.empty_like(hidden_states)
-    with torch.cuda.device(hidden_states.device):
+    with torch.get_device_module(hidden_states.device).device(hidden_states.device):
         _upsample_snake_kernel[(triton.cdiv(2 * length, 256), batch * channels)](hidden_states, up_filter, alpha, beta, upsampled, length, channels, 256, enable_fp_fusion=False)
         _downsample_kernel[(triton.cdiv(length, 256), batch * channels)](upsampled, down_filter, output, length, 256, enable_fp_fusion=False)
     return output

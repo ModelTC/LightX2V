@@ -3,7 +3,6 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
@@ -37,7 +36,12 @@ def _rgb(
     value = (value * scale).to(SENSITIVE).to(tl.float32)
     value = (value + mean).to(SENSITIVE).to(tl.float32)
     value = tl.minimum(tl.maximum(value, 0.0), 1.0)
-    value = libdevice.nearbyint(value * 255.0)
+    scaled = value * 255.0
+    lower = tl.math.floor(scaled)
+    fraction = scaled - lower
+    # Round half to even, matching libdevice.nearbyint without a CUDA-only symbol.
+    round_up = (fraction > 0.5) | ((fraction == 0.5) & ((lower.to(tl.int32) & 1) == 1))
+    value = tl.where(round_up, lower + 1.0, lower)
     tl.store(OUT + i, value.to(tl.uint8), i < N)
 
 

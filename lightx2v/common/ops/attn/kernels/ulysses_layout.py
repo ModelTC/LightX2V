@@ -13,7 +13,6 @@ The public pre/post wrappers each launch one Triton kernel on the hot path.
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 # Validation and launch-shape helpers
 
@@ -24,10 +23,10 @@ def _unsupported(message):
     raise NotImplementedError(f"Ulysses Triton pre/post {message}. {_TORCH_PREPOST_HINT}")
 
 
-def _check_cuda_contiguous(*tensors):
+def _check_triton_contiguous(*tensors):
     for tensor in tensors:
-        if not tensor.is_cuda:
-            _unsupported(f"layout kernels require CUDA tensors, got device={tensor.device}")
+        if tensor.device.type not in ("cuda", "xpu"):
+            _unsupported(f"layout kernels require CUDA or XPU tensors, got device={tensor.device}")
         if not tensor.is_contiguous():
             _unsupported("layout kernels require contiguous tensors")
 
@@ -83,7 +82,7 @@ def _fp8_split_layout(payload_shape, scale_shape, name="fp8 split"):
 
 def _check_fp8_split(payload, scale, payload_shape, scale_shape, scale_dtype=torch.float32, name="fp8 split"):
     """Validate separate FP8 payload and FP32 scale tensors used by post kernels."""
-    _check_cuda_contiguous(payload, scale)
+    _check_triton_contiguous(payload, scale)
     if payload.dtype != torch.float8_e4m3fn:
         raise ValueError(f"{name}: payload dtype must be torch.float8_e4m3fn, got {payload.dtype}.")
     if scale.dtype != scale_dtype:
@@ -397,8 +396,8 @@ def _qkv_pre_fp8_kernel(
     if q_weight is not None:
         qw = tl.load(q_weight + cols, col_mask, 0).to(tl.float32)
         kw = tl.load(k_weight + cols, col_mask, 0).to(tl.float32)
-        q_rms = libdevice.rsqrt(tl.sum(q_vals * q_vals, axis=1) / hidden_dims + eps)
-        k_rms = libdevice.rsqrt(tl.sum(k_vals * k_vals, axis=1) / hidden_dims + eps)
+        q_rms = tl.math.rsqrt(tl.sum(q_vals * q_vals, axis=1) / hidden_dims + eps)
+        k_rms = tl.math.rsqrt(tl.sum(k_vals * k_vals, axis=1) / hidden_dims + eps)
         # Preserve the RMSNorm output rounding before communication quantization.
         q_vals = (q_vals * q_rms[:, None] * qw[None, :]).to(q.dtype.element_ty).to(tl.float32)
         k_vals = (k_vals * k_rms[:, None] * kw[None, :]).to(k.dtype.element_ty).to(tl.float32)
@@ -691,7 +690,7 @@ def qkv_pre(q, k, v, world_size, block_size=None, head_index=None):
     all-to-all split is already contiguous for one destination rank. ``H_out``
     is ``H/W`` for bulk execution and one when ``head_index`` selects a lane.
     """
-    _check_cuda_contiguous(q, k, v)
+    _check_triton_contiguous(q, k, v)
     if q.shape != k.shape or q.shape != v.shape:
         raise ValueError(f"q/k/v must have the same shape for qkv fusion, got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}.")
     local_len, heads, hidden_dims = q.shape
@@ -728,7 +727,7 @@ def qkv_post(qkv, q_source, k_source, v_source, cur_rank, aux_len, main_first, q
     ``q_only=True`` keeps q main-only while joining the auxiliary region to k/v.
     Separate Triton kernels preserve the simpler hot path for each output contract.
     """
-    _check_cuda_contiguous(qkv, q_source, k_source, v_source)
+    _check_triton_contiguous(qkv, q_source, k_source, v_source)
     world_size, main_local_len, qkv_count, shard_heads, hidden_dims = qkv.shape
     if qkv_count != 3:
         raise ValueError(f"qkv fused buffer must have qkv dimension == 3, got qkv_count={qkv_count}.")
@@ -819,7 +818,7 @@ def attn_pre(attn, local_len, world_size, shard_heads, hidden_dims, block_size=N
     ``attn`` is the local-head attention result ``[W * S_local, H/W * D]``.
     Rows are grouped by source rank and emitted as ``[W, H/W, S_local, D]``.
     """
-    _check_cuda_contiguous(attn)
+    _check_triton_contiguous(attn)
     _check_hidden_dims(hidden_dims, "fused attn pre path")
 
     out = torch.empty((world_size, shard_heads, local_len, hidden_dims), device=attn.device, dtype=attn.dtype)
@@ -843,7 +842,7 @@ def attn_pre(attn, local_len, world_size, shard_heads, hidden_dims, block_size=N
 
 def attn_post(attn, block_size=None):
     """Finish the second all-to-all and return ``[S_local, H * D]``."""
-    _check_cuda_contiguous(attn)
+    _check_triton_contiguous(attn)
     world_size, shard_heads, local_len, hidden_dims = attn.shape
     _check_hidden_dims(hidden_dims, "fused attn post path")
 
@@ -876,7 +875,7 @@ def qkv_pre_fp8(q, k, v, world_size, head_index=None):
     the faster legacy NCCL shape: one all-to-all for FP8 payload and one for
     FP32 per-row scale.
     """
-    _check_cuda_contiguous(q, k, v)
+    _check_triton_contiguous(q, k, v)
     if q.shape != k.shape or q.shape != v.shape:
         raise ValueError(f"q/k/v must have the same shape for qkv fusion, got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}.")
     local_len, heads, hidden_dims = q.shape
@@ -933,7 +932,7 @@ def qkv_post_fp8(
     head_index=None,
 ):
     """FP8 version of ``qkv_post`` for separate payload/scale tensors."""
-    _check_cuda_contiguous(payload, scale, q_source, k_source, v_source)
+    _check_triton_contiguous(payload, scale, q_source, k_source, v_source)
     world_size, main_local_len, qkv_count, shard_heads, hidden_dims = payload_shape
     if qkv_count != 3:
         raise ValueError(f"qkv fused buffer must have qkv dimension == 3, got qkv_count={qkv_count}.")
@@ -1032,7 +1031,7 @@ def qkv_post_fp8(
 
 def attn_pre_fp8(attn, local_len, world_size, shard_heads, hidden_dims):
     """FP8 version of ``attn_pre`` with fused layout+quantization."""
-    _check_cuda_contiguous(attn)
+    _check_triton_contiguous(attn)
     _check_hidden_dims(hidden_dims, "fused attn fp8 pre path")
 
     payload_shape = (world_size, shard_heads, local_len, hidden_dims)
@@ -1065,7 +1064,7 @@ def attn_pre_fp8(attn, local_len, world_size, shard_heads, hidden_dims):
 
 def attn_post_fp8(payload, scale, payload_shape, scale_shape, output_dtype, block_size=None):
     """FP8 version of ``attn_post`` for separate payload/scale tensors."""
-    _check_cuda_contiguous(payload, scale)
+    _check_triton_contiguous(payload, scale)
     world_size, shard_heads, local_len, hidden_dims = payload_shape
     if tuple(scale_shape) != (world_size, shard_heads, local_len, 1):
         raise ValueError("attn scale shape does not match payload shape.")

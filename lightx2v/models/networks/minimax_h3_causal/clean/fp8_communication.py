@@ -123,7 +123,7 @@ def exchange_output_fp8(value: torch.Tensor, group_name: str, size: int) -> torc
 
     from lightx2v.common.ops.attn.kernels import ulysses_layout as kernels
 
-    kernels._check_cuda_contiguous(value)
+    kernels._check_triton_contiguous(value)
     length, shard_heads, dim = value.shape
     kernels._check_hidden_dims(dim, "packed attention fp8 path")
     # Match the tail padding applied before sequence sharding, without a copy.
