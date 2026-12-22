@@ -43,7 +43,7 @@ def _attn_fwd(
     q = tl.load(Q_ptrs, mask=offs_m[:, None] < L, other=0.0)
     for block_idx in tl.range(topk):
         idx_n = tl.load(LUT_ptr + block_idx)
-        n_mask = offs_n < L - idx_n * BLOCK_N
+        n_mask = (idx_n >= 0) & (offs_n < L - idx_n * BLOCK_N)
 
         k = tl.load(
             K_ptrs + idx_n * BLOCK_N * D,
@@ -51,8 +51,7 @@ def _attn_fwd(
             other=0.0,
         )
         qk = tl.dot(q, k) * (qk_scale * 1.4426950408889634)  # = 1 / ln(2)
-        if L - idx_n * BLOCK_N < BLOCK_N:
-            qk = tl.where(n_mask[None, :], qk, float("-inf"))
+        qk = tl.where(n_mask[None, :], qk, float("-inf"))
 
         v = tl.load(
             V_ptrs + idx_n * BLOCK_N * D,
@@ -61,21 +60,25 @@ def _attn_fwd(
         )
         local_m = tl.max(qk, 1)
         new_m = tl.maximum(m_i, local_m)
-        qk = qk - new_m[:, None]
+        has_valid = new_m != float("-inf")
+        safe_new_m = tl.where(has_valid, new_m, 0.0)
+        qk = qk - safe_new_m[:, None]
 
-        p = tl.math.exp2(qk)
+        p = tl.where(has_valid[:, None], tl.math.exp2(qk), 0.0)
         l_ij = tl.sum(p, 1)
-        alpha = tl.math.exp2(m_i - new_m)
+        alpha = tl.where(has_valid, tl.math.exp2(m_i - safe_new_m), 0.0)
         o_s = o_s * alpha[:, None]
         o_s += tl.dot(p.to(v.dtype), v)
 
         l_i = l_i * alpha + l_ij
         m_i = new_m
 
-    o_s = o_s / l_i[:, None]
+    valid_l = l_i > 0.0
+    safe_l = tl.where(valid_l, l_i, 1.0)
+    o_s = tl.where(valid_l[:, None], o_s / safe_l[:, None], 0.0)
     tl.store(OS_ptrs, o_s.to(OS.type.element_ty), mask=offs_m[:, None] < L)
 
-    m_i += tl.math.log2(l_i)
+    m_i = tl.where(valid_l, m_i + tl.math.log2(safe_l), float("-inf"))
     tl.store(LSE_ptrs, m_i, mask=offs_m < L)
 
 
@@ -98,8 +101,8 @@ def _attn_bwd_preprocess(
     offs_m = idx_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, D)
 
-    o_s = tl.load(OS + offs_m[:, None] * D + offs_d[None, :], mask=offs_m[:, None] < L)
-    do_s = tl.load(DOS + offs_m[:, None] * D + offs_d[None, :], mask=offs_m[:, None] < L)
+    o_s = tl.load(OS + offs_m[:, None] * D + offs_d[None, :], mask=offs_m[:, None] < L, other=0.0)
+    do_s = tl.load(DOS + offs_m[:, None] * D + offs_d[None, :], mask=offs_m[:, None] < L, other=0.0)
 
     delta_s = tl.sum(o_s * do_s, axis=1).to(DELTAS.type.element_ty)
     tl.store(DELTAS + offs_m, delta_s, mask=offs_m < L)
@@ -145,21 +148,21 @@ def _attn_bwd_dq(
     LUT_ptr = LUT + lut_offset
 
     # load Q, DOS, DOL, LSE, DELTA, S: they stay in SRAM throughout the inner loop.
-    q = tl.load(Q_ptrs, mask=offs_m[:, None] < L)
-    do_s = tl.load(DOS_ptrs, mask=offs_m[:, None] < L)
-    delta_s = tl.load(DELTAS_ptrs, mask=offs_m < L)
+    q = tl.load(Q_ptrs, mask=offs_m[:, None] < L, other=0.0)
+    do_s = tl.load(DOS_ptrs, mask=offs_m[:, None] < L, other=0.0)
+    delta_s = tl.load(DELTAS_ptrs, mask=offs_m < L, other=0.0)
     lse = tl.load(LSE_ptrs, mask=offs_m < L, other=float("inf"))
 
     dq = tl.zeros([BLOCK_M, D], dtype=tl.float32)
     for block_idx in tl.range(topk, num_stages=2):
         idx_n = tl.load(LUT_ptr + block_idx)
-        n_mask = offs_n < L - idx_n * BLOCK_N
+        n_mask = (idx_n >= 0) & (offs_n < L - idx_n * BLOCK_N)
 
-        k = tl.load(K_ptrs + idx_n * BLOCK_N * D, mask=n_mask[:, None])
-        v = tl.load(V_ptrs + idx_n * BLOCK_N * D, mask=n_mask[:, None])
+        k = tl.load(K_ptrs + idx_n * BLOCK_N * D, mask=n_mask[:, None], other=0.0)
+        v = tl.load(V_ptrs + idx_n * BLOCK_N * D, mask=n_mask[:, None], other=0.0)
         qk = tl.dot(q, k.T) * (qk_scale * 1.4426950408889634)  # = 1 / ln(2)
         p = tl.math.exp2(qk - lse[:, None])
-        p = tl.where(n_mask[None, :], p, 0.0)
+        p = tl.where(n_mask[None, :] & (lse[:, None] != float("-inf")), p, 0.0)
 
         # Compute dP and dS.
         dp = tl.dot(do_s, v.T).to(tl.float32)
@@ -213,8 +216,8 @@ def _attn_bwd_dkdv(
     KBID_ptr = KBID + kbid_offset + idx_n
 
     # load K, V and CK: they stay in SRAM throughout the inner loop.
-    k = tl.load(K_ptrs, mask=offs_n[:, None] < L)
-    v = tl.load(V_ptrs, mask=offs_n[:, None] < L)
+    k = tl.load(K_ptrs, mask=offs_n[:, None] < L, other=0.0)
+    v = tl.load(V_ptrs, mask=offs_n[:, None] < L, other=0.0)
 
     dk = tl.zeros([BLOCK_N, D], dtype=tl.float32)
     dv = tl.zeros([BLOCK_N, D], dtype=tl.float32)
@@ -222,16 +225,16 @@ def _attn_bwd_dkdv(
         kbid = tl.load(KBID_ptr)
         if kbid == 1:
             m_mask = offs_m < L - idx_m
-            q = tl.load(Q_ptrs, mask=m_mask[:, None])
+            q = tl.load(Q_ptrs, mask=m_mask[:, None], other=0.0)
             lse = tl.load(LSE_ptrs, mask=m_mask, other=float("inf"))
             qkT = tl.dot(k, q.T) * (qk_scale * 1.4426950408889634)  # = 1 / ln(2)
             pT = tl.math.exp2(qkT - lse[None, :])
-            pT = tl.where(offs_n[:, None] < L, pT, 0.0)
+            pT = tl.where((offs_n[:, None] < L) & (lse[None, :] != float("-inf")), pT, 0.0)
 
-            do = tl.load(DOS_ptrs, mask=m_mask[:, None])
+            do = tl.load(DOS_ptrs, mask=m_mask[:, None], other=0.0)
             # Compute dV.
             dv += tl.dot(pT.to(do.dtype), do)
-            delta = tl.load(DELTAS_ptrs, mask=m_mask)
+            delta = tl.load(DELTAS_ptrs, mask=m_mask, other=0.0)
             # Compute dP and dS.
             dpT = tl.dot(v, tl.trans(do))
             dsT = pT * (dpT - delta[None, :])
