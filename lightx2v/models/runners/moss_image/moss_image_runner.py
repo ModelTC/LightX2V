@@ -3,7 +3,6 @@ from contextlib import contextmanager
 
 import torch
 import torch.nn.functional as F
-from PIL import Image
 from diffusers import AutoencoderKLFlux2
 from loguru import logger
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -14,7 +13,6 @@ from lightx2v.models.networks.moss_image.model import MossImageModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.moss_image.scheduler import MossImageScheduler
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
-from lightx2v.utils.image_io import save_image
 from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.utils import is_main_process
@@ -128,9 +126,6 @@ class MossImageRunner(DefaultRunner):
         if input_info.return_result_tensor:
             return {"images": images}
         if is_main_process() and input_info.save_result_path:
-            pixels = images[0].permute(1, 2, 0).mul(255).round().byte().cpu().numpy()
-            method = self.config.get("save_image_method", "pil")
-            image = Image.fromarray(pixels) if method == "pil" else pixels[:, :, ::-1]
-            save_image(image, input_info.save_result_path, method)
+            self.save_image_tensor(images[0], input_info.save_result_path)
             self.record_output("image", input_info.save_result_path)
         return {"images": None}

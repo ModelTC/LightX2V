@@ -1116,7 +1116,7 @@ class InfiniteTalkRunner(WanRunner):
                 self.cond_image = self._prepare_cond_image(self._segment_start_frame(segment_idx + 1))
 
         del videos
-        torch.cuda.empty_cache()
+        torch_device_module.empty_cache()
         gc.collect()
 
     @ProfilingContext4DebugL2("Run DiT + decode")
@@ -1244,7 +1244,7 @@ class InfiniteTalkRunner(WanRunner):
         self.gen_video_list = None
         self.scheduler.clear()
         self.model.pre_infer.clear_request_rope_cache()
-        torch.cuda.empty_cache()
+        torch_device_module.empty_cache()
         gc.collect()
 
     @ProfilingContext4DebugL1(
@@ -1266,7 +1266,7 @@ class InfiniteTalkRunner(WanRunner):
                 raise ValueError("InfiniteTalk local output requires an .mp4 path")
             output = resolve_video_output_path(output_path)
             if output.is_file():
-                for source in (input_data["cond_video"], *input_info.audio_path, *input_data["cond_audio"].values()):
+                for source in (input_data["cond_video"], *input_data["cond_audio"].values()):
                     if os.path.isfile(source) and output.samefile(source):
                         raise ValueError(f"InfiniteTalk output would overwrite input: {source}")
         elif save_video and not self.stream_save_video:

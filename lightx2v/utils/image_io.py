@@ -1,5 +1,6 @@
-"""Read reference images and write prepared PIL images or OpenCV arrays."""
+"""Read reference images and save RGB pixels, PIL images or OpenCV arrays."""
 
+import os
 from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
@@ -55,6 +56,29 @@ def prepare_opencv_image(image: np.ndarray, suffix: str, quality: int | None) ->
         # Preserve the high bits for the 8-bit JPEG and WebP encoders.
         image = (image >> 8).astype(np.uint8)
     return image, params
+
+
+def resolve_image_output_path(output_path: str | Path, index: int | None = None) -> Path:
+    """Default to PNG and number only the filename, preserving the parent directory."""
+    path = Path(output_path)
+    # Path strips trailing separators, so "results/" could overwrite "results.png".
+    if path.name != os.path.basename(output_path) or path.is_dir():
+        raise IsADirectoryError(output_path)
+    if not path.suffix:
+        path = path.with_suffix(".png")
+    if index is not None:
+        path = path.with_stem(f"{path.stem}_{index:05d}")
+    return path
+
+
+def save_rgb_image(pixels: np.ndarray, output_path: str | Path, method: str = "opencv") -> None:
+    """Save uint8 RGB or RGBA pixels with the selected encoder."""
+    if method == "pil":
+        image = Image.fromarray(pixels)
+    else:
+        conversion = cv2.COLOR_RGBA2BGRA if pixels.shape[-1] == 4 else cv2.COLOR_RGB2BGR
+        image = cv2.cvtColor(pixels, conversion)
+    save_image(image, output_path, method)
 
 
 def save_image(image: Image.Image | np.ndarray, output_path: str | Path, method: str = "opencv", *, quality: int | None = None) -> None:
