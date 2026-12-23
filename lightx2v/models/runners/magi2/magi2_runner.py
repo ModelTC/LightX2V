@@ -87,6 +87,10 @@ class Magi2Runner(Magi2BaseRunner):
         self.audio_vae: Magi2EarVAE | None = None
         self.scheduler: Magi2EulerScheduler | None = None
 
+    @property
+    def _is_turbo_decode_rank(self) -> bool:
+        return self.is_main_process or bool(self.config.get("vae_decode_parallel", True))
+
     def init_scheduler(self) -> None:
         self.scheduler = Magi2EulerScheduler(self.config)
         if self.model is not None:
@@ -124,7 +128,7 @@ class Magi2Runner(Magi2BaseRunner):
                 cpu_offload=vae_offload,
             )
 
-        if self.config.get("use_turbo_vae", True) and (self.is_main_process or self.config.get("vae_decode_parallel", True)):
+        if self.config.get("use_turbo_vae", True) and self._is_turbo_decode_rank:
             self.turbo_vae = load_magi2_turbo_vae(
                 component_path=self.config["turbo_vae_ckpt"],
                 device=self.device,
@@ -196,8 +200,10 @@ class Magi2Runner(Magi2BaseRunner):
         audio_shift = float(input_info.audio_shift)
         seed = int(input_info.seed)
         video_decoder = input_info.video_decoder
-        if video_decoder == "turbo" and self.turbo_vae is None:
-            raise ValueError("video_decoder='turbo' requested, but TurboVAE was not loaded at startup")
+        if video_decoder == "turbo":
+            # Reject a disabled decoder on every rank before entering the encoder collectives.
+            if not self.config.get("use_turbo_vae", True) or (self._is_turbo_decode_rank and self.turbo_vae is None):
+                raise ValueError("video_decoder='turbo' requested, but TurboVAE was not loaded at startup")
 
         groups = parse_groups(input_info.reference_groups)
         image_input = getattr(input_info, "image_path", "")
@@ -301,7 +307,7 @@ class Magi2Runner(Magi2BaseRunner):
         ):
             with ProfilingContext4DebugL1("Run Video VAE Decoder"):
                 if video_decoder == "turbo":
-                    if not self.config.get("vae_decode_parallel", True) and not self.is_main_process:
+                    if not self._is_turbo_decode_rank:
                         frames_thwc = None
                     else:
                         assert self.turbo_vae is not None
