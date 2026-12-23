@@ -75,6 +75,15 @@ WAN_AUDIO = RequestSpec(
     context=dict(VIDEO, video_path=Argument(input_info_default=""), pose_video_path=Argument(input_info_default="")),
 )
 
+
+class Wan22MoeSpec(RequestSpec):
+    def get_arguments(self, config, task):
+        args = super().get_arguments(config, task)
+        if task in ("i2v", "flf2v") and config.get("distill_method") == "dmd2":
+            args["sample_shift"] = Argument(type=float, cli=False, server=False, gt=0)
+        return args
+
+
 WAN = RequestSpec(
     {
         "t2v": VIDEO,
@@ -201,7 +210,7 @@ SPECS = {
         },
         context=VIDEO | REPLACEMENT,
     ),
-    "wan2.2_moe": WAN,
+    "wan2.2_moe": Wan22MoeSpec(WAN.tasks),
     "wan2.2_moe_vace": WAN_VACE,
     "wan2.2_s2v": RequestSpec(
         {
