@@ -62,10 +62,10 @@ def load_config(deployment_config: dict) -> dict:
         "enable_cfg": True,
         "use_compile": True,
         "warmup": True,
-        "magi2_overlap_ep": True,
+        "overlap_ep": True,
         "cpu_offload_block_contiguous": False,
-        "magi2_resident_budget_gb": 24.0,
-        "magi2_block_resident_gb": 0.0,
+        "pre_post_resident": True,
+        "first_block_resident": True,
         "request_defaults": {
             "seed": 42,
             "negative_prompt": MAGI2_NEGATIVE_PROMPT,

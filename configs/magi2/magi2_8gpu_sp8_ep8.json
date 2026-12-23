@@ -4,7 +4,7 @@
   "text_encoder_cpu_offload": true,
   "vae_cpu_offload": false,
   "cpu_offload": false,
-  "magi2_overlap_ep": true,
+  "overlap_ep": true,
   "use_compile": true,
   "warmup": true,
   "ep_size": 8,

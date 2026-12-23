@@ -16,11 +16,11 @@ from lightx2v.common.ops.utils import create_pin_tensor
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.magi2.checkpoint_io import (
     Magi2ExpertShard,
-    plan_block_offload_residency,
     stream_magi2_units,
 )
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.weights.common import expand_modality_weights
+from lightx2v.utils.memory import maybe_empty_cache
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -129,13 +129,13 @@ class Magi2BaseModel(BaseTransformerModel):
             self._check_arch_config(self.arch_config, model_path)
 
         self.shard = self._build_expert_shard()
-        self.pin_cpu_weights = bool(config.get("magi2_pin_cpu_weights", True))
+        self.pin_cpu_weights = bool(config.get("pin_cpu_weights", True))
         self.cpu_offload_block_contiguous = bool(config.get("cpu_offload_block_contiguous", False))
         self.resident_block_indices: frozenset[int] = frozenset()
         self.adapters_on_device: bool = False
         self._on_gpu: bool = False
         self.transformer_infer = None
-        self._plan_residency(initially_on_cpu=initially_on_cpu, has_in_memory_dict=weight_dict is not None)
+        self._plan_residency(initially_on_cpu=initially_on_cpu)
 
         self._init_infer_class()
         self._init_weights(weight_dict=weight_dict)
@@ -151,8 +151,8 @@ class Magi2BaseModel(BaseTransformerModel):
             allow_compile=True,
         )
         if self.config.get("cpu_offload_block_contiguous", False):
-            if not self.config.get("magi2_pin_cpu_weights", True):
-                raise ValueError("MAGI-2 contiguous block offload requires magi2_pin_cpu_weights=True")
+            if not self.config.get("pin_cpu_weights", True):
+                raise ValueError("MAGI-2 contiguous block offload requires pin_cpu_weights=True")
             if self.config.get("dit_quantized", False):
                 raise ValueError("MAGI-2 contiguous block offload does not support dit_quantized")
 
@@ -174,25 +174,16 @@ class Magi2BaseModel(BaseTransformerModel):
             num_experts=self.arch_config.moe_num_experts,
         )
 
-    def _residency_plan_spec(self):
-        """Return (key_fn, is_fp32_fn, ep_suffixes) for header-only residency planning."""
-        raise NotImplementedError
-
-    def _plan_residency(self, *, initially_on_cpu: bool | None, has_in_memory_dict: bool) -> None:
-        block_resident_gb = float(self.config.get("magi2_block_resident_gb", 0.0)) if (self.cpu_offload and self.offload_granularity == "block") else 0.0
-        if block_resident_gb > 0.0 and not has_in_memory_dict:
-            key_fn, is_fp32_fn, ep_suffixes = self._residency_plan_spec()
-            self.resident_block_indices, self.adapters_on_device = plan_block_offload_residency(
-                checkpoint_dir=self.model_path,
-                arch_config=self.arch_config,
-                shard=self.shard,
-                key_fn=key_fn,
-                is_fp32_fn=is_fp32_fn,
-                ep_suffixes=ep_suffixes,
-                budget_gb=block_resident_gb,
-                param_dtype=self.param_dtype,
-                pin_cpu_weights=self.pin_cpu_weights,
-            )
+    def _plan_residency(self, *, initially_on_cpu: bool | None) -> None:
+        block_offload = self.cpu_offload and self.offload_granularity == "block"
+        if block_offload:
+            pre_post = self.config.get("pre_post_resident", True)
+            first_block = self.config.get("first_block_resident", True)
+            if not isinstance(pre_post, bool) or not isinstance(first_block, bool):
+                raise ValueError("pre_post_resident and first_block_resident must be booleans")
+            self.adapters_on_device = pre_post
+            self.resident_block_indices = frozenset({0}) if first_block else frozenset()
+            logger.info(f"[magi2] {self._model_label} block offload: pre/post resident={pre_post}, resident blocks={sorted(self.resident_block_indices)}")
         elif not self.cpu_offload:
             self.resident_block_indices = frozenset(range(self.arch_config.num_layers))
             self.adapters_on_device = True
@@ -208,11 +199,11 @@ class Magi2BaseModel(BaseTransformerModel):
                 self._initially_on_cpu = False
         else:
             self._initially_on_cpu = bool(initially_on_cpu)
-            if self._initially_on_cpu and not (self.cpu_offload and self.offload_granularity == "block"):
+            if self._initially_on_cpu and not block_offload:
                 self.resident_block_indices = frozenset()
                 self.adapters_on_device = False
 
-        self._use_hybrid = self.cpu_offload and self.offload_granularity == "block" and (self.adapters_on_device or bool(self.resident_block_indices))
+        self._use_hybrid = block_offload and (self.adapters_on_device or bool(self.resident_block_indices))
         self._on_gpu = not self._initially_on_cpu
 
     def _build_weight_containers(self) -> None:
@@ -267,6 +258,14 @@ class Magi2BaseModel(BaseTransformerModel):
         self.pre_weight.load(weight_dict)
         self.transformer_weights.blocks.load(weight_dict)
         self.post_weight.load(weight_dict)
+
+        # Unlike streaming checkpoints, in-memory CPU weights are not placed per unit before loading.
+        if self._use_hybrid:
+            if self.adapters_on_device:
+                _move_weight_module_to_device(self.pre_weight, self.device)
+                _move_weight_module_to_device(self.post_weight, self.device)
+            for idx in self.resident_block_indices:
+                _move_weight_module_to_device(self.transformer_weights.blocks[idx], self.device)
 
     def _load_contiguous_streamed_block(
         self,
@@ -324,7 +323,7 @@ class Magi2BaseModel(BaseTransformerModel):
             resident_block_indices=self.resident_block_indices if self._use_hybrid else None,
             adapters_on_device=self.adapters_on_device if self._use_hybrid else None,
             pin_cpu=self.pin_cpu_weights,
-            max_workers=int(self.config.get("magi2_load_workers", 8)),
+            max_workers=int(self.config.get("load_workers", 8)),
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)
@@ -417,7 +416,7 @@ class Magi2BaseModel(BaseTransformerModel):
                 torch_device_module.synchronize(self.device)
                 _offload_weight_module_to_cpu(self.pre_weight, pin_memory=self.pin_cpu_weights)
                 _offload_weight_module_to_cpu(self.post_weight, pin_memory=self.pin_cpu_weights)
-                torch_device_module.empty_cache()
+                maybe_empty_cache(self.config)
 
         if self.cpu_offload and not self._on_gpu:
             self.load_to_device()

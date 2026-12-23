@@ -9,10 +9,7 @@ import torch.distributed as dist
 from lightx2v.models.networks.magi2.arch_config import Magi2PreviewArchConfig
 from lightx2v.models.networks.magi2.base_model import Magi2BaseModel
 from lightx2v.models.networks.magi2.checkpoint_io import (
-    _PREVIEW_EP_SHARD_SUFFIXES,
     check_magi2_preview_arch,
-    is_preview_fp32_key,
-    map_preview_key,
     resolve_preview_arch_config,
 )
 from lightx2v.models.networks.magi2.infer.offload.transformer_infer import Magi2PreviewOffloadTransformerInfer
@@ -68,9 +65,6 @@ class Magi2PreviewModel(Magi2BaseModel):
 
     def _check_arch_config(self, arch_config: Magi2PreviewArchConfig, model_path: str) -> None:
         check_magi2_preview_arch(arch_config, model_path)
-
-    def _residency_plan_spec(self):
-        return map_preview_key, is_preview_fp32_key, _PREVIEW_EP_SHARD_SUFFIXES
 
     def _init_infer_class(self) -> None:
         self.pre_infer_class = Magi2PreviewPreInfer

@@ -74,7 +74,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self.sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
         self.sp_rank = 0 if sp_group is None else dist.get_rank(sp_group)
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
-        self.overlap_ep = bool(config.get("magi2_overlap_ep", True))
+        self.overlap_ep = bool(config.get("overlap_ep", True))
         self.mm_indices = frozenset(arch.mm_layers)
         self.head_dim = arch.head_dim
         self.num_heads = arch.num_attention_heads

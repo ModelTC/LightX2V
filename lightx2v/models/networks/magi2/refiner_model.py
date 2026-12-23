@@ -11,8 +11,6 @@ from lightx2v.models.networks.magi2.base_model import Magi2BaseModel
 from lightx2v.models.networks.magi2.checkpoint_io import (
     Magi2ExpertShard,
     check_magi2_preview_arch,
-    is_preview_fp32_key,
-    map_refiner_key,
 )
 from lightx2v.models.networks.magi2.infer.offload.transformer_infer import Magi2RefinerOffloadTransformerInfer
 from lightx2v.models.networks.magi2.infer.post_infer import Magi2PreviewPostInfer
@@ -72,9 +70,6 @@ class Magi2RefinerModel(Magi2BaseModel):
 
     def _build_expert_shard(self) -> Magi2ExpertShard:
         return Magi2ExpertShard.from_group(ep_group=None, num_heads=1, num_experts=1)
-
-    def _residency_plan_spec(self):
-        return map_refiner_key, is_preview_fp32_key, ()
 
     def _init_infer_class(self) -> None:
         self.pre_infer_class = Magi2PreviewPreInfer

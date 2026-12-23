@@ -172,7 +172,7 @@ class _Magi2TwoFamilyTransformerWeights(WeightModule):
         self.mm_offload_indices: list[int] = []
         self.main_offload_indices: list[int] = []
 
-        if config.get("cpu_offload", False) and config.get("offload_granularity", "model") == "block":
+        if config.get("cpu_offload", False) and config.get("offload_granularity", "block") == "block":
             contiguous = bool(config.get("cpu_offload_block_contiguous", False))
             self.mm_offload_indices = sorted(i for i in range(arch.num_layers) if i in self.mm_indices and i not in self.resident_block_indices)
             self.main_offload_indices = sorted(i for i in range(arch.num_layers) if i not in self.mm_indices and i not in self.resident_block_indices)

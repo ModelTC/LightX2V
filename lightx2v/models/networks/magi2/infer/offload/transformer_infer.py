@@ -20,7 +20,7 @@ class _Magi2TwoFamilyOffloadMixin:
     """Schedules resident and offloaded MM/Main WeightModule blocks via LightX2V EventSlotWeightAsyncStreamManager."""
 
     def _init_offload_state(self, config: dict) -> None:
-        self.offload_granularity = config.get("offload_granularity", "model")
+        self.offload_granularity = config.get("offload_granularity", "block")
         self.load_stream = None
         self.compute_stream = None
         self._family_managers: list[tuple[list[int], EventSlotWeightAsyncStreamManager]] = []

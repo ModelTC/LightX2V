@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Safetensors inspection, arch resolution, residency planning, and per-unit EP streaming loader for MAGI-2."""
+"""Safetensors inspection, arch resolution, and per-unit EP streaming loader for MAGI-2."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
 import torch
 import torch.distributed as dist
@@ -92,7 +92,7 @@ class Magi2ExpertShard:
 
 
 class _UnpinnedCPUWeightMap(SharedWeightViewMap):
-    """Mapping passed to WeightModule.load() when magi2_pin_cpu_weights=False to avoid pinning CPU tensors."""
+    """Mapping passed to WeightModule.load() when pin_cpu_weights=False to avoid pinning CPU tensors."""
 
     def __init__(self, data: dict[str, torch.Tensor]) -> None:
         self._data = data
@@ -224,7 +224,7 @@ def resolve_magi2_arch_config(checkpoint_dir: str, config: dict | None = None) -
     valid_fields = {f.name for f in fields(Magi2ArchConfig)}
     kwargs: dict[str, Any] = {k: v for k, v in inferred.items() if k in valid_fields}
 
-    arch_json = (config or {}).get("magi2_arch_json")
+    arch_json = (config or {}).get("arch_json")
     if arch_json and os.path.isfile(arch_json):
         with open(arch_json, encoding="utf-8") as f:
             meta = json.load(f)
@@ -237,7 +237,7 @@ def resolve_magi2_arch_config(checkpoint_dir: str, config: dict | None = None) -
         if "route_scale" in moe_meta:
             kwargs["moe_route_scale"] = float(moe_meta["route_scale"])
 
-    overrides = (config or {}).get("magi2_arch_overrides") or {}
+    overrides = (config or {}).get("arch_overrides") or {}
     for k, v in overrides.items():
         if k in valid_fields:
             kwargs[k] = tuple(v) if k in ("mm_layers", "moe_layers", "vae_stride") and isinstance(v, list) else v
@@ -364,8 +364,8 @@ def infer_magi2_preview_arch(shapes: dict[str, tuple[int, ...]]) -> dict[str, An
 
 def load_magi2_resized_meta(checkpoint_dir: str, config: dict | None = None) -> dict[str, Any]:
     candidates: list[str] = []
-    if config and config.get("magi2_arch_json"):
-        candidates.append(str(config["magi2_arch_json"]))
+    if config and config.get("arch_json"):
+        candidates.append(str(config["arch_json"]))
     candidates.append(os.path.join(os.path.dirname(os.path.abspath(checkpoint_dir)), "magi2_preview_resized.json"))
     for path in candidates:
         if path and os.path.isfile(path):
@@ -401,7 +401,7 @@ def resolve_preview_arch_config(checkpoint_dir: str, config: dict | None = None)
         kwargs.setdefault("moe_top_k", 8)
         kwargs.setdefault("moe_route_scale", 5.16)
 
-    overrides = (config or {}).get("magi2_arch_overrides") or {}
+    overrides = (config or {}).get("arch_overrides") or {}
     for k, v in overrides.items():
         if k in valid_fields:
             kwargs[k] = tuple(v) if k in ("mm_layers", "vae_stride") and isinstance(v, list) else v
@@ -543,94 +543,6 @@ def _read_rows(handle, name: str, *, row_range: tuple[int, int] | None) -> torch
     if end > total_rows:
         raise ValueError(f"{name}: expert shard rows [{start}, {end}) exceed {total_rows}; ep_size mismatches checkpoint")
     return view[start:end]
-
-
-def plan_block_offload_residency(
-    *,
-    checkpoint_dir: str,
-    arch_config: Magi2ArchConfig | Magi2PreviewArchConfig | Magi2RefinerArchConfig,
-    shard: Magi2ExpertShard,
-    key_fn: Callable[[str], str | None],
-    is_fp32_fn: Callable[[str], bool],
-    ep_suffixes: tuple[str, ...],
-    budget_gb: float,
-    param_dtype: torch.dtype,
-    pin_cpu_weights: bool,
-) -> tuple[frozenset[int], bool]:
-    """Compute resident block set + adapter residency directly from safetensors headers (0 bytes loaded)."""
-    budget_bytes = int(budget_gb * (1024**3))
-    if budget_bytes <= 0:
-        return frozenset(), False
-
-    shapes = checkpoint_shapes(checkpoint_dir)
-    unit_bytes: dict[str, int] = defaultdict(int)
-    for src_name, shape in shapes.items():
-        tgt = key_fn(src_name)
-        if not tgt:
-            continue
-        numel = 1
-        for dim in shape:
-            numel *= dim
-        if shard.ep_size > 1 and tgt.endswith(ep_suffixes):
-            numel //= shard.ep_size
-        elem_size = 4 if is_fp32_fn(tgt) else param_dtype.itemsize
-        unit_bytes[unit_key(tgt)] += numel * elem_size
-
-    adapter_bytes = unit_bytes.get("pre_adapter", 0) + unit_bytes.get("post_adapter", 0)
-    if adapter_bytes > budget_bytes:
-        return frozenset(), False
-
-    remaining = budget_bytes - adapter_bytes
-    num_layers = arch_config.num_layers
-    mm_set = set(arch_config.mm_layers)
-    mm_list = sorted(i for i in range(num_layers) if i in mm_set)
-    main_list = sorted(i for i in range(num_layers) if i not in mm_set)
-    block_bytes = {i: unit_bytes.get(f"blocks.{i}", 0) for i in range(num_layers)}
-
-    resident: set[int] = set()
-    if mm_list:
-        all_mm = sum(block_bytes[i] for i in mm_list)
-        if all_mm <= remaining:
-            resident.update(mm_list)
-            remaining -= all_mm
-        else:
-            mm_slot = 2 * block_bytes[mm_list[0]]
-            if mm_slot <= remaining:
-                remaining -= mm_slot
-                for i in mm_list:
-                    if block_bytes[i] <= remaining:
-                        resident.add(i)
-                        remaining -= block_bytes[i]
-
-    if main_list:
-        all_main = sum(block_bytes[i] for i in main_list)
-        if all_main <= remaining:
-            resident.update(main_list)
-            remaining -= all_main
-        else:
-            main_unit = block_bytes[main_list[0]]
-            main_slot = 2 * main_unit
-            if main_slot <= remaining and main_unit > 0:
-                remaining -= main_slot
-                n_res = min(len(main_list), remaining // main_unit)
-                if n_res > 0:
-                    for k in range(n_res):
-                        resident.add(main_list[k * len(main_list) // n_res])
-                    remaining -= n_res * main_unit
-
-    mm_off = [i for i in mm_list if i not in resident]
-    main_off = [i for i in main_list if i not in resident]
-    slot_bytes = (2 * block_bytes[mm_off[0]] if mm_off else 0) + (2 * block_bytes[main_off[0]] if main_off else 0)
-    res_bytes = adapter_bytes + sum(block_bytes[i] for i in resident)
-    off_bytes = sum(block_bytes[i] for i in range(num_layers) if i not in resident)
-    cpu_kind = "pinned CPU" if pin_cpu_weights else "CPU"
-    logger.info(
-        f"[magi2] hybrid block offload plan (budget={budget_gb:.1f} GiB): "
-        f"resident={len(resident)}/{num_layers} blocks ({res_bytes / (1024**3):.2f} GiB + "
-        f"{slot_bytes / (1024**3):.2f} GiB slots), offloaded={num_layers - len(resident)} blocks "
-        f"({off_bytes / (1024**3):.2f} GiB {cpu_kind})"
-    )
-    return frozenset(resident), True
 
 
 def stream_magi2_units(
