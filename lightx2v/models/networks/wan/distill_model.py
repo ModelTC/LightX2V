@@ -26,6 +26,8 @@ class WanDistillModel(WanModel):
         ckpt_path = os.path.join(self.model_path, "distill_model.pt")
         if self.config.get("dit_original_ckpt") or self.config.get("transformer_model_path") or not os.path.exists(ckpt_path):
             return super()._load_ckpt(unified_dtype, sensitive_layer)
+        if self.config.get("cpu_weight_store"):
+            return self._attach_store_ckpt(ckpt_path)
 
         logger.info(f"Loading weights from {ckpt_path}")
         weight_dict = torch.load(ckpt_path, map_location="cpu", weights_only=True)

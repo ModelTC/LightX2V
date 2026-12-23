@@ -317,7 +317,7 @@ stateDiagram-v2
 |----------|--------|-------------|
 | `/v1/tasks/` | POST | Submit image, video or action tasks |
 | `/v1/tasks/form` | POST | Upload files and submit a task |
-| `/v1/tasks/sync` | POST | Generate an image synchronously; return PNG or a presigned upload receipt |
+| `/v1/tasks/sync` | POST | Generate an image and return its encoded bytes or a presigned upload receipt |
 | `/v1/tasks/video` | POST | Create video generation task |
 | `/v1/tasks/video/form` | POST | Create video task with form data |
 | `/v1/tasks/image` | POST | Create image generation task |
@@ -349,7 +349,9 @@ stateDiagram-v2
 
 Submit image, video and action requests through `POST /v1/tasks/`, or upload files with `POST /v1/tasks/form`. Each task can produce multiple named artifacts. The server uses the runner's actual result records; Specs contain only tasks and input arguments.
 
-Use `POST /v1/tasks/sync` to wait for image generation and receive PNG bytes. This endpoint currently supports image output and uses the same Spec-generated request body as the asynchronous endpoint. Multi-task services require `task` in the request; single-task services omit it. Query parameters `timeout_seconds` and `poll_interval_seconds` default to `600` and `0.5`. Supplying `presigned_url` uploads the PNG to that URL and returns a JSON receipt instead. The legacy `/v1/tasks/image/sync` uses the same handler.
+Use `POST /v1/tasks/sync` to wait for image generation and receive the encoded bytes. When the request omits `save_result_path`, the server uses `request_defaults.save_result_path`. The effective suffix selects PNG (`.png` or no suffix), JPEG (`.jpg` or `.jpeg`) or WebP (`.webp`). Other suffixes return HTTP 400 before the task is queued. MiniMax-H3-Image accepts `quality` for JPEG and WebP (integer 0–100). When both the request and deployment omit quality, OpenCV uses quality 95 for JPEG and lossless encoding for WebP. Supplying `presigned_url` uploads the encoded image with its media type and returns a JSON receipt.
+
+The synchronous endpoint uses the same Spec-generated request body as the asynchronous endpoint. Multi-task services require `task` in the request. Single-task services omit it. Query parameters `timeout_seconds` and `poll_interval_seconds` default to `600` and `0.5`. The legacy `/v1/tasks/image/sync` uses the same handler.
 
 Legacy `/v1/tasks/image/`, `/v1/tasks/video/`, their form endpoints, `/v1/tasks/image/sync`, and OpenAI image APIs remain compatible. They call the same internal submission and generation services. A legacy image/video request fails after execution if the required artifact was not produced.
 
@@ -359,7 +361,7 @@ Model inference fields are declared once in each model's `request_spec.py` Spec.
 
 To add an inference parameter, declare an `Argument` in the model's Spec, add it to the model's `InputInfo` if needed, and implement its use in the runner. JSON and form endpoints pick it up automatically; the OpenAI image adapter also reuses these fields while keeping its own protocol conventions.
 
-Asynchronous tasks receive an output path automatically when no path is configured or supplied. `save_result_path` remains the primary artifact path. Synchronous image APIs keep PNG results in memory.
+Asynchronous tasks receive an output path automatically when no path is configured or supplied. `save_result_path` remains the primary artifact path. Synchronous image APIs keep the encoded image in memory.
 
 `GET /v1/tasks/{task_id}/results` returns a list of `name`, `type`, `media_type` and `url` records. Download one through `GET /v1/tasks/{task_id}/results/{name}`. DreamZero, Cosmos3 joint modes, Motus and LingBot-VA can expose video and action under one task ID. Action files retain the runner's NPY or JSON format. The legacy singular `/result` endpoint keeps its primary-file behavior and output-directory restriction. In-memory result URLs return HTTP 410 after cache eviction.
 

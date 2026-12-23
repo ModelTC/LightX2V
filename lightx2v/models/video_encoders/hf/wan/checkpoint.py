@@ -1,3 +1,7 @@
+import torch
+
+from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
+
 _VAE_MODULE_NAMES = {
     "conv_in": "conv1",
     "norm_out": "head.0",
@@ -39,3 +43,18 @@ def _native_key(key):
 def remap_diffusers_wan_vae_weights(state):
     """Translate the Diffusers Wan 2.1 VAE layout to native checkpoint names."""
     return {_native_key(key): value for key, value in state.items()}
+
+
+def wan_vae_store_layout():
+    if not GET_USE_CHANNELS_LAST_3D():
+        return None
+    from lightx2v.common.offload.cpu_weight_store import WeightLayout
+    from lightx2v.common.offload.shared_pinned_arena import SharedWeightManifest
+
+    def manifest(metadata, signature):
+        for key, tensor in metadata.items():
+            if key.endswith(".weight") and tensor.ndim == 5:
+                metadata[key] = tensor.to(memory_format=torch.channels_last_3d)
+        return SharedWeightManifest.from_tensors(metadata, signature, alignment=4096, preserve_strides=True)
+
+    return WeightLayout("wan-vae-channels-last-3d-v1", manifest)

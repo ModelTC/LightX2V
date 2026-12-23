@@ -34,11 +34,11 @@ def _unsupported(message):
     raise NotImplementedError(f"Ulysses Triton pre/post {message}. {_TORCH_PREPOST_HINT}")
 
 
-def _check_cuda_contiguous(*tensors):
+def _check_cuda_layout(*tensors, allow_strided=False):
     for tensor in tensors:
         if not tensor.is_cuda:
             _unsupported(f"layout kernels require CUDA tensors, got device={tensor.device}")
-        if not tensor.is_contiguous():
+        if not allow_strided and not tensor.is_contiguous():
             _unsupported("layout kernels require contiguous tensors")
 
 
@@ -93,7 +93,7 @@ def _fp8_split_layout(payload_shape, scale_shape, name="fp8 split"):
 
 def _check_fp8_split(payload, scale, payload_shape, scale_shape, scale_dtype=torch.float32, name="fp8 split"):
     """Validate separate FP8 payload and FP32 scale tensors used by post kernels."""
-    _check_cuda_contiguous(payload, scale)
+    _check_cuda_layout(payload, scale)
     if payload.dtype != torch.float8_e4m3fn:
         raise ValueError(f"{name}: payload dtype must be torch.float8_e4m3fn, got {payload.dtype}.")
     if scale.dtype != scale_dtype:
@@ -109,6 +109,13 @@ def _check_fp8_split(payload, scale, payload_shape, scale_shape, scale_dtype=tor
 
 
 @triton.jit
+def load_qkv_tile(x, token, head, channel, mask, stride: tl.constexpr):
+    # Widen each index before multiplying by a potentially large view stride.
+    offsets = token.to(tl.int64) * stride[0] + head.to(tl.int64) * stride[1] + channel.to(tl.int64) * stride[2]
+    return tl.load(x + offsets, mask=mask, other=0.0)
+
+
+@triton.jit
 def _qkv_pre_kernel(
     q,
     k,
@@ -118,7 +125,9 @@ def _qkv_pre_kernel(
     local_len: tl.constexpr,
     shard_heads: tl.constexpr,
     hidden_dims: tl.constexpr,
-    full_heads: tl.constexpr,
+    q_stride: tl.constexpr,
+    k_stride: tl.constexpr,
+    v_stride: tl.constexpr,
     head_offset: tl.constexpr,
     head_stride: tl.constexpr,
     block_m: tl.constexpr,
@@ -140,13 +149,12 @@ def _qkv_pre_kernel(
     s = row_in_rank // shard_heads
 
     src_head = head_offset + rank * head_stride + h
-    src_offsets = (s[:, None] * full_heads + src_head[:, None]) * hidden_dims + cols[None, :]
 
     q_row = s * 3 * shard_heads + h
     out_base = rank[:, None] * (local_len * 3 * shard_heads * hidden_dims) + q_row[:, None] * hidden_dims + cols[None, :]
-    tl.store(out + out_base, tl.load(q + src_offsets, mask=mask), mask=mask)
-    tl.store(out + out_base + shard_heads * hidden_dims, tl.load(k + src_offsets, mask=mask), mask=mask)
-    tl.store(out + out_base + 2 * shard_heads * hidden_dims, tl.load(v + src_offsets, mask=mask), mask=mask)
+    tl.store(out + out_base, load_qkv_tile(q, s[:, None], src_head[:, None], cols[None, :], mask, q_stride), mask=mask)
+    tl.store(out + out_base + shard_heads * hidden_dims, load_qkv_tile(k, s[:, None], src_head[:, None], cols[None, :], mask, k_stride), mask=mask)
+    tl.store(out + out_base + 2 * shard_heads * hidden_dims, load_qkv_tile(v, s[:, None], src_head[:, None], cols[None, :], mask, v_stride), mask=mask)
 
 
 @triton.jit
@@ -164,7 +172,9 @@ def _qkv_post_kernel(
     world_size: tl.constexpr,
     shard_heads: tl.constexpr,
     hidden_dims: tl.constexpr,
-    full_heads: tl.constexpr,
+    q_stride: tl.constexpr,
+    k_stride: tl.constexpr,
+    v_stride: tl.constexpr,
     head_offset: tl.constexpr,
     head_stride: tl.constexpr,
     main_first: tl.constexpr,
@@ -200,7 +210,6 @@ def _qkv_post_kernel(
     qkv_base = ((main_rank[:, None] * local_main_len + main_s[:, None]) * 3 * shard_heads + h[:, None]) * hidden_dims + cols[None, :]
 
     source_head = head_offset + cur_rank * head_stride + h
-    aux_base = (aux_s[:, None] * full_heads + source_head[:, None]) * hidden_dims + cols[None, :]
 
     main_mask = mask & is_main[:, None]
     q_main = tl.load(qkv + qkv_base, mask=main_mask, other=0.0)
@@ -208,9 +217,9 @@ def _qkv_post_kernel(
     v_main = tl.load(qkv + qkv_base + 2 * shard_heads * hidden_dims, mask=main_mask, other=0.0)
 
     aux_mask = mask & ~is_main[:, None]
-    q_aux = tl.load(q_source + aux_base, mask=aux_mask, other=0.0)
-    k_aux = tl.load(k_source + aux_base, mask=aux_mask, other=0.0)
-    v_aux = tl.load(v_source + aux_base, mask=aux_mask, other=0.0)
+    q_aux = load_qkv_tile(q_source, aux_s[:, None], source_head[:, None], cols[None, :], aux_mask, q_stride)
+    k_aux = load_qkv_tile(k_source, aux_s[:, None], source_head[:, None], cols[None, :], aux_mask, k_stride)
+    v_aux = load_qkv_tile(v_source, aux_s[:, None], source_head[:, None], cols[None, :], aux_mask, v_stride)
 
     out_offsets = rows[:, None] * hidden_dims + cols[None, :]
     tl.store(out_q + out_offsets, q_main + q_aux, mask=mask)
@@ -233,7 +242,8 @@ def _qonly_qkv_post_kernel(
     world_size: tl.constexpr,
     shard_heads: tl.constexpr,
     hidden_dims: tl.constexpr,
-    full_heads: tl.constexpr,
+    k_stride: tl.constexpr,
+    v_stride: tl.constexpr,
     head_offset: tl.constexpr,
     head_stride: tl.constexpr,
     main_first: tl.constexpr,
@@ -281,10 +291,9 @@ def _qonly_qkv_post_kernel(
     v_main = tl.load(qkv + v_main_base, mask=main_mask, other=0.0)
 
     source_head = head_offset + cur_rank * head_stride + h
-    aux_base = (aux_s[:, None] * full_heads + source_head[:, None]) * hidden_dims + cols[None, :]
     aux_mask = mask & is_kv_row[:, None] & ~is_main[:, None]
-    k_aux = tl.load(k_source + aux_base, mask=aux_mask, other=0.0)
-    v_aux = tl.load(v_source + aux_base, mask=aux_mask, other=0.0)
+    k_aux = load_qkv_tile(k_source, aux_s[:, None], source_head[:, None], cols[None, :], aux_mask, k_stride)
+    v_aux = load_qkv_tile(v_source, aux_s[:, None], source_head[:, None], cols[None, :], aux_mask, v_stride)
 
     kv_offsets = rows[:, None] * hidden_dims + cols[None, :]
     kv_mask = mask & is_kv_row[:, None]
@@ -395,14 +404,9 @@ def _qkv_pre_fp8_kernel(
     s = row_in_rank // shard_heads
 
     src_head = head_offset + rank * head_stride + h
-    # Fused projections expose Q/K/V as strided views of the same allocation.
-    q_offsets = s[:, None] * q_stride[0] + src_head[:, None] * q_stride[1] + cols[None, :] * q_stride[2]
-    k_offsets = s[:, None] * k_stride[0] + src_head[:, None] * k_stride[1] + cols[None, :] * k_stride[2]
-    v_offsets = s[:, None] * v_stride[0] + src_head[:, None] * v_stride[1] + cols[None, :] * v_stride[2]
-
-    q_vals = tl.load(q + q_offsets, mask=mask, other=0.0).to(tl.float32)
-    k_vals = tl.load(k + k_offsets, mask=mask, other=0.0).to(tl.float32)
-    v_vals = tl.load(v + v_offsets, mask=mask, other=0.0).to(tl.float32)
+    q_vals = load_qkv_tile(q, s[:, None], src_head[:, None], cols[None, :], mask, q_stride).to(tl.float32)
+    k_vals = load_qkv_tile(k, s[:, None], src_head[:, None], cols[None, :], mask, k_stride).to(tl.float32)
+    v_vals = load_qkv_tile(v, s[:, None], src_head[:, None], cols[None, :], mask, v_stride).to(tl.float32)
 
     if q_weight is not None:
         qw = tl.load(q_weight + cols, col_mask, 0).to(tl.float32)
@@ -451,7 +455,9 @@ def _qkv_post_fp8_kernel(
     world_size: tl.constexpr,
     shard_heads: tl.constexpr,
     hidden_dims: tl.constexpr,
-    full_heads: tl.constexpr,
+    q_stride: tl.constexpr,
+    k_stride: tl.constexpr,
+    v_stride: tl.constexpr,
     head_offset: tl.constexpr,
     head_stride: tl.constexpr,
     payload_elems_per_rank: tl.constexpr,
@@ -507,11 +513,10 @@ def _qkv_post_fp8_kernel(
     v_main = tl.load(payload_fp8 + v_payload, mask=main_mask, other=0.0).to(tl.float32) * v_scale
 
     source_head = head_offset + cur_rank * head_stride + h
-    aux_base = (aux_s[:, None] * full_heads + source_head[:, None]) * hidden_dims + cols[None, :]
     aux_mask = mask & ~is_main[:, None]
-    q_aux = tl.load(q_source + aux_base, mask=aux_mask, other=0.0).to(tl.float32)
-    k_aux = tl.load(k_source + aux_base, mask=aux_mask, other=0.0).to(tl.float32)
-    v_aux = tl.load(v_source + aux_base, mask=aux_mask, other=0.0).to(tl.float32)
+    q_aux = load_qkv_tile(q_source, aux_s[:, None], source_head[:, None], cols[None, :], aux_mask, q_stride).to(tl.float32)
+    k_aux = load_qkv_tile(k_source, aux_s[:, None], source_head[:, None], cols[None, :], aux_mask, k_stride).to(tl.float32)
+    v_aux = load_qkv_tile(v_source, aux_s[:, None], source_head[:, None], cols[None, :], aux_mask, v_stride).to(tl.float32)
 
     out_offsets = rows[:, None] * hidden_dims + cols[None, :]
     tl.store(out_q + out_offsets, q_main + q_aux, mask=mask)
@@ -535,7 +540,8 @@ def _qonly_qkv_post_fp8_kernel(
     world_size: tl.constexpr,
     shard_heads: tl.constexpr,
     hidden_dims: tl.constexpr,
-    full_heads: tl.constexpr,
+    k_stride: tl.constexpr,
+    v_stride: tl.constexpr,
     head_offset: tl.constexpr,
     head_stride: tl.constexpr,
     payload_elems_per_rank: tl.constexpr,
@@ -595,10 +601,9 @@ def _qonly_qkv_post_fp8_kernel(
     v_main = tl.load(payload_fp8 + v_payload, mask=main_mask, other=0.0).to(tl.float32) * v_scale
 
     source_head = head_offset + cur_rank * head_stride + h
-    aux_base = (aux_s[:, None] * full_heads + source_head[:, None]) * hidden_dims + cols[None, :]
     aux_mask = mask & is_kv_row[:, None] & ~is_main[:, None]
-    k_aux = tl.load(k_source + aux_base, mask=aux_mask, other=0.0).to(tl.float32)
-    v_aux = tl.load(v_source + aux_base, mask=aux_mask, other=0.0).to(tl.float32)
+    k_aux = load_qkv_tile(k_source, aux_s[:, None], source_head[:, None], cols[None, :], aux_mask, k_stride).to(tl.float32)
+    v_aux = load_qkv_tile(v_source, aux_s[:, None], source_head[:, None], cols[None, :], aux_mask, v_stride).to(tl.float32)
 
     kv_offsets = rows[:, None] * hidden_dims + cols[None, :]
     kv_mask = mask & is_kv_row[:, None]
@@ -701,7 +706,7 @@ def qkv_pre(q, k, v, world_size, block_size=None, head_index=None):
     all-to-all split is already contiguous for one destination rank. ``H_out``
     is ``H/W`` for bulk execution and one when ``head_index`` selects a lane.
     """
-    _check_cuda_contiguous(q, k, v)
+    _check_cuda_layout(q, k, v, allow_strided=True)
     if q.shape != k.shape or q.shape != v.shape:
         raise ValueError(f"q/k/v must have the same shape for qkv fusion, got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}.")
     local_len, heads, hidden_dims = q.shape
@@ -722,7 +727,9 @@ def qkv_pre(q, k, v, world_size, block_size=None, head_index=None):
         local_len,
         shard_heads,
         hidden_dims,
-        heads,
+        q.stride(),
+        k.stride(),
+        v.stride(),
         head_offset,
         head_stride,
         block_m,
@@ -738,7 +745,8 @@ def qkv_post(qkv, q_source, k_source, v_source, cur_rank, aux_len, main_first, q
     ``q_only=True`` keeps q main-only while joining the auxiliary region to k/v.
     Separate Triton kernels preserve the simpler hot path for each output contract.
     """
-    _check_cuda_contiguous(qkv, q_source, k_source, v_source)
+    _check_cuda_layout(qkv)
+    _check_cuda_layout(q_source, k_source, v_source, allow_strided=True)
     world_size, main_local_len, qkv_count, shard_heads, hidden_dims = qkv.shape
     if qkv_count != 3:
         raise ValueError(f"qkv fused buffer must have qkv dimension == 3, got qkv_count={qkv_count}.")
@@ -782,7 +790,8 @@ def qkv_post(qkv, q_source, k_source, v_source, cur_rank, aux_len, main_first, q
             world_size,
             shard_heads,
             hidden_dims,
-            full_heads,
+            k_source.stride(),
+            v_source.stride(),
             head_offset,
             head_stride,
             main_first,
@@ -812,7 +821,9 @@ def qkv_post(qkv, q_source, k_source, v_source, cur_rank, aux_len, main_first, q
         world_size,
         shard_heads,
         hidden_dims,
-        full_heads,
+        q_source.stride(),
+        k_source.stride(),
+        v_source.stride(),
         head_offset,
         head_stride,
         main_first,
@@ -829,7 +840,7 @@ def attn_pre(attn, local_len, world_size, shard_heads, hidden_dims, block_size=N
     ``attn`` is the local-head attention result ``[W * S_local, H/W * D]``.
     Rows are grouped by source rank and emitted as ``[W, H/W, S_local, D]``.
     """
-    _check_cuda_contiguous(attn)
+    _check_cuda_layout(attn)
     _check_hidden_dims(hidden_dims, "fused attn pre path")
 
     out = torch.empty((world_size, shard_heads, local_len, hidden_dims), device=attn.device, dtype=attn.dtype)
@@ -853,7 +864,7 @@ def attn_pre(attn, local_len, world_size, shard_heads, hidden_dims, block_size=N
 
 def attn_post(attn, block_size=None):
     """Finish the second all-to-all and return ``[S_local, H * D]``."""
-    _check_cuda_contiguous(attn)
+    _check_cuda_layout(attn)
     world_size, shard_heads, local_len, hidden_dims = attn.shape
     _check_hidden_dims(hidden_dims, "fused attn post path")
 
@@ -886,7 +897,7 @@ def qkv_pre_fp8(q, k, v, world_size, head_index=None):
     the faster legacy NCCL shape: one all-to-all for FP8 payload and one for
     FP32 per-row scale.
     """
-    _check_cuda_contiguous(q, k, v)
+    _check_cuda_layout(q, k, v, allow_strided=True)
     if q.shape != k.shape or q.shape != v.shape:
         raise ValueError(f"q/k/v must have the same shape for qkv fusion, got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}.")
     local_len, heads, hidden_dims = q.shape
@@ -943,7 +954,7 @@ def qkv_post_fp8(
     head_index=None,
 ):
     """FP8 version of ``qkv_post`` for separate payload/scale tensors."""
-    _check_cuda_contiguous(payload, scale, q_source, k_source, v_source)
+    _check_cuda_layout(q_source, k_source, v_source, allow_strided=True)
     world_size, main_local_len, qkv_count, shard_heads, hidden_dims = payload_shape
     if qkv_count != 3:
         raise ValueError(f"qkv fused buffer must have qkv dimension == 3, got qkv_count={qkv_count}.")
@@ -992,7 +1003,8 @@ def qkv_post_fp8(
             world_size,
             shard_heads,
             hidden_dims,
-            full_heads,
+            k_source.stride(),
+            v_source.stride(),
             head_offset,
             head_stride,
             payload_elems_per_rank,
@@ -1026,7 +1038,9 @@ def qkv_post_fp8(
         world_size,
         shard_heads,
         hidden_dims,
-        full_heads,
+        q_source.stride(),
+        k_source.stride(),
+        v_source.stride(),
         head_offset,
         head_stride,
         payload_elems_per_rank,
@@ -1042,7 +1056,7 @@ def qkv_post_fp8(
 
 def attn_pre_fp8(attn, local_len, world_size, shard_heads, hidden_dims):
     """FP8 version of ``attn_pre`` with fused layout+quantization."""
-    _check_cuda_contiguous(attn)
+    _check_cuda_layout(attn)
     _check_hidden_dims(hidden_dims, "fused attn fp8 pre path")
 
     payload_shape = (world_size, shard_heads, local_len, hidden_dims)
@@ -1075,7 +1089,7 @@ def attn_pre_fp8(attn, local_len, world_size, shard_heads, hidden_dims):
 
 def attn_post_fp8(payload, scale, payload_shape, scale_shape, output_dtype, block_size=None):
     """FP8 version of ``attn_post`` for separate payload/scale tensors."""
-    _check_cuda_contiguous(payload, scale)
+    _check_cuda_layout(payload, scale)
     world_size, shard_heads, local_len, hidden_dims = payload_shape
     if tuple(scale_shape) != (world_size, shard_heads, local_len, 1):
         raise ValueError("attn scale shape does not match payload shape.")

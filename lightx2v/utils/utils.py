@@ -2,26 +2,23 @@ import os
 import random
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Optional
 
-import cv2
 import imageio
 import imageio_ffmpeg as ffmpeg
 import numpy as np
 import safetensors
 import torch
 import torch.distributed as dist
-import torchvision
 import torchvision.transforms.functional as TF
 from PIL import Image
-from einops import rearrange
 from loguru import logger
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms.functional import resize
 
-from lightx2v.utils.image_io import save_image
 from lightx2v.utils.model_paths import find_torch_model_path  # noqa: F401
-from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
+from lightx2v.utils.video_io import atomic_video_output, write_muxed_mp4, write_rgb_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -41,80 +38,6 @@ def seed_all(seed):
         torch_device_module.manual_seed_all(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
-
-
-def save_videos_grid(videos: torch.Tensor, path: str, rescale=False, n_rows=1, fps=24):
-    """save videos by video tensor
-       copy from https://github.com/guoyww/AnimateDiff/blob/e92bd5671ba62c0d774a32951453e328018b7c5b/animatediff/utils/util.py#L61
-
-    Args:
-        videos (torch.Tensor): video tensor predicted by the model
-        path (str): path to save video
-        rescale (bool, optional): rescale the video tensor from [-1, 1] to  . Defaults to False.
-        n_rows (int, optional): Defaults to 1.
-        fps (int, optional): video save fps. Defaults to 8.
-    """
-    videos = rearrange(videos, "b c t h w -> t b c h w")
-    outputs = []
-    for x in videos:
-        x = torchvision.utils.make_grid(x, nrow=n_rows)
-        x = x.transpose(0, 1).transpose(1, 2).squeeze(-1)
-        if rescale:
-            x = (x + 1.0) / 2.0  # -1,1 -> 0,1
-        x = torch.clamp(x, 0, 1)
-        x = (x * 255).to(torch.uint8).cpu().numpy()
-        outputs.append(x)
-
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    imageio.mimsave(path, outputs, fps=fps)
-
-
-def cache_video(
-    tensor,
-    save_file: str,
-    fps=30,
-    suffix=".mp4",
-    nrow=8,
-    normalize=True,
-    value_range=(-1, 1),
-    retry=5,
-):
-    save_dir = os.path.dirname(save_file)
-    try:
-        if not os.path.exists(save_dir):
-            os.makedirs(save_dir, exist_ok=True)
-    except Exception as e:
-        logger.error(f"Failed to create directory: {save_dir}, error: {e}")
-        return None
-
-    cache_file = save_file
-
-    # save to cache
-    error = None
-    for _ in range(retry):
-        try:
-            # preprocess
-            tensor = tensor.clamp(min(value_range), max(value_range))  # type: ignore
-            tensor = torch.stack(
-                [torchvision.utils.make_grid(u, nrow=nrow, normalize=normalize, value_range=value_range) for u in tensor.unbind(2)],
-                dim=1,
-            ).permute(1, 2, 3, 0)
-            tensor = (tensor * 255).type(torch.uint8).cpu()
-
-            # write video
-            writer = imageio.get_writer(cache_file, fps=fps, codec="libx264", quality=8)
-            for frame in tensor.numpy():
-                writer.append_data(frame)
-            writer.close()
-            del tensor
-            torch.cuda.empty_cache()
-            return cache_file
-        except Exception as e:
-            error = e
-            continue
-    else:
-        logger.info(f"cache_video failed, error: {error}", flush=True)
-        return None
 
 
 def vae_to_comfyui_image(vae_output: torch.Tensor) -> torch.Tensor:
@@ -209,169 +132,54 @@ def wan_vae_to_comfy(vae_output: torch.Tensor) -> torch.Tensor:
         return vae_output.permute(0, 2, 3, 1)
 
 
-def diffusers_vae_to_comfy(vae_output: torch.Tensor) -> torch.Tensor:
-    """
-    Convert Diffusers VAE decoder output to ComfyUI Image format
-    Image processor for VAE, return tensor in range [0, 1] when do_denormalize is True.
-
-    ref: https://github.com/huggingface/diffusers/blob/main/src/diffusers/image_processor.py#L744
-
-    """
-    return vae_output.permute(0, 2, 3, 1).cpu()
-
-
 def save_to_video(
     images: torch.Tensor,
-    output_path: str,
+    output_path: str | Path,
     fps: float = 24.0,
     method: str = "imageio",
     lossless: bool = False,
     output_pix_fmt: Optional[str] = "yuv420p",
+    audio_path: Optional[str] = None,
 ) -> None:
     """
     Save ComfyUI Image tensor to video file
 
     Args:
-        images: ComfyUI Image tensor [N, H, W, C] in range [0, 1]
+        images: RGB [N, H, W, C] tensor, uint8 pixels or floats in [0, 1]
         output_path: Path to save the video
         fps: Frames per second
-        method: Save method - "imageio" or "ffmpeg"
-        lossless: Whether to use lossless encoding (ffmpeg method only)
-        output_pix_fmt: Pixel format for output (ffmpeg method only)
+        method: "imageio" uses ImageIO for image formats. "ffmpeg" forces FFmpeg.
+            Video files always use FFmpeg directly to check the encoder's exit status.
+        lossless: Whether to use lossless encoding with FFmpeg
+        output_pix_fmt: Pixel format for FFmpeg output
+        audio_path: Optional audio to mux with method="ffmpeg"
     """
     assert images.dim() == 4 and images.shape[-1] == 3, "Input must be [N, H, W, C] with C=3"
-
-    # Ensure output directory exists
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-
-    if method == "imageio":
-        # Convert to uint8
-        frames = (images * 255).to(torch.uint8).cpu().numpy()
-        imageio.mimsave(output_path, frames, fps=fps)  # type: ignore
-
-    elif method == "ffmpeg":
-        # Convert to numpy and scale to [0, 255]
-        frames = (images * 255).clamp(0, 255).to(torch.uint8).cpu().numpy()
-
-        # Convert RGB to BGR for OpenCV/FFmpeg
-        frames = frames[..., ::-1].copy()
-
-        N, height, width, _ = frames.shape
-
-        # Get ffmpeg executable from imageio_ffmpeg
-        ffmpeg_exe = ffmpeg.get_ffmpeg_exe()
-        out_pix = output_pix_fmt or "yuv420p"
-        if out_pix == "yuv420p" and (width % 2 or height % 2):
-            # yuv420p requires even dimensions.  Keep the actual raw-frame
-            # geometry (changing only ``-s`` corrupts frame boundaries) and
-            # use the same unsampled fallback MoviePy selects for odd output.
-            logger.warning(
-                "Video size {}x{} is odd; using yuv444p instead of yuv420p to preserve the exact crop.",
-                width,
-                height,
-            )
-            out_pix = "yuv444p"
-
-        if lossless:
-            command = [
-                ffmpeg_exe,
-                "-y",  # Overwrite output file if it exists
-                "-f",
-                "rawvideo",
-                "-s",
-                f"{int(width)}x{int(height)}",
-                "-pix_fmt",
-                "bgr24",
-                "-r",
-                f"{fps}",
-                "-loglevel",
-                "error",
-                "-threads",
-                "4",
-                "-i",
-                "-",  # Input from pipe
-                "-vcodec",
-                "libx264rgb",
-                "-crf",
-                "0",
-                "-an",  # No audio
-                output_path,
-            ]
-        else:
-            command = [
-                ffmpeg_exe,
-                "-y",  # Overwrite output file if it exists
-                "-f",
-                "rawvideo",
-                "-s",
-                f"{int(width)}x{int(height)}",
-                "-pix_fmt",
-                "bgr24",
-                "-r",
-                f"{fps}",
-                "-loglevel",
-                "error",
-                "-threads",
-                "4",
-                "-i",
-                "-",  # Input from pipe
-                "-vcodec",
-                "libx264",
-                "-pix_fmt",
-                out_pix,
-                "-an",  # No audio
-                output_path,
-            ]
-
-        # Run FFmpeg (stderr to DEVNULL: avoids pipe buffer deadlock; no need to capture for errors)
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-
-        if process.stdin is None:
-            raise BrokenPipeError("No stdin buffer received.")
-
-        # Write frames to FFmpeg
-        for frame in frames:
-            # Pad frame if needed
-            if frame.shape[0] < height or frame.shape[1] < width:
-                padded = np.zeros((height, width, 3), dtype=np.uint8)
-                padded[: frame.shape[0], : frame.shape[1]] = frame
-                frame = padded
-            process.stdin.write(frame.tobytes())
-
-        process.stdin.close()
-        process.wait()
-
-        if process.returncode != 0:
-            raise RuntimeError("FFmpeg failed.")
-
-    else:
+    if method not in ("imageio", "ffmpeg"):
         raise ValueError(f"Unknown save method: {method}")
+    if method == "imageio" and audio_path is not None:
+        raise ValueError("Muxing audio requires the ffmpeg method")
 
-
-def save_to_image(images: torch.Tensor, output_path: str, method: str = "opencv") -> None:
-    """Save the first frame of ComfyUI tensor ``[N, H, W, C]`` (values in ``[0, 1]``) as a static image.
-
-    Used for ``task=sr`` when conditioning comes from ``image_path`` only (no ``video_path``).
-    """
-    assert images.dim() == 4 and images.shape[-1] == 3, "Input must be [N, H, W, C] with C=3"
-    with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {output_path}", time_unit="ms"):
-        frame = images[0].clamp(0, 1).to(device="cpu", dtype=torch.float32).numpy()
-        pixels = (frame * 255.0).round().astype(np.uint8)
-        image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-        save_image(image, output_path, method)
+    with atomic_video_output(output_path) as temporary:
+        pixels = images if images.dtype == torch.uint8 else (images * 255).clamp_(0, 255).to(torch.uint8)
+        frames = pixels.cpu().numpy()
+        image_format = Image.registered_extensions().get(temporary.suffix.lower())
+        # Pillow also registers read-only video formats such as MPEG.
+        if method == "imageio" and image_format in Image.SAVE:
+            imageio.mimsave(temporary, frames, duration=round(1000 / fps))
+        else:
+            write_rgb_video(frames, temporary, fps, ffmpeg_exe=ffmpeg.get_ffmpeg_exe(), lossless=lossless, output_pix_fmt=output_pix_fmt or "yuv420p", audio_path=audio_path)
 
 
 def mux_audio_from_video(
     source_video_path: str,
-    target_video_path: str,
+    target_video_path: str | Path,
     output_path: Optional[str] = None,
     prefer_copy: bool = True,
     trim_to_shortest: bool = True,
-) -> Optional[str]:
+    *,
+    select_default_audio: bool = False,
+) -> str | Path | None:
     """Mux audio from source_video_path into target_video_path.
 
     Args:
@@ -380,65 +188,24 @@ def mux_audio_from_video(
         output_path: Optional output path. Defaults to target_video_path (in-place replace).
         prefer_copy: If True, try stream copy for audio first, then fallback to AAC re-encode.
         trim_to_shortest: End the output when its shortest stream ends.
+        select_default_audio: Let FFmpeg choose one audio stream instead of copying all tracks.
 
     Returns:
-        The output path on success, or None on failure.
+        The output path on success, or None when optional audio cannot be muxed.
     """
-    if not os.path.exists(source_video_path):
-        logger.warning(f"Source video not found, skip audio mux: {source_video_path}")
-        return None
-    if not os.path.exists(target_video_path):
-        logger.warning(f"Target video not found, skip audio mux: {target_video_path}")
-        return None
+    for path in (source_video_path, target_video_path):
+        if not os.path.isfile(path):
+            logger.warning(f"File not found, skip audio mux: {path}")
+            return None
 
-    ffmpeg_exe = ffmpeg.get_ffmpeg_exe()
     output_path = output_path or target_video_path
-    # Ensure temp file has a standard extension so ffmpeg can infer format
-    tmp_path = f"{output_path}.tmp.mp4"
-
-    if os.path.exists(tmp_path):
-        os.remove(tmp_path)
-
-    def _run_mux(audio_codec: str, extra_args: Optional[list] = None) -> subprocess.CompletedProcess:
-        cmd = [
-            ffmpeg_exe,
-            "-y",
-            "-i",
-            target_video_path,
-            "-i",
-            source_video_path,
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a?",
-            "-c:v",
-            "copy",
-            "-c:a",
-            audio_codec,
-        ]
-        if trim_to_shortest:
-            cmd.append("-shortest")
-        # Be explicit about container format in case ffmpeg can't infer it
-        cmd += ["-movflags", "+faststart", "-f", "mp4"]
-        if extra_args:
-            cmd += extra_args
-        cmd.append(tmp_path)
-        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    result = _run_mux("copy") if prefer_copy else _run_mux("aac", ["-b:a", "192k"])
-
-    if result.returncode != 0 and prefer_copy:
-        # Fallback to AAC re-encode if stream copy fails
-        result = _run_mux("aac", ["-b:a", "192k"])
-
-    if result.returncode != 0:
-        stderr = result.stderr.decode(errors="ignore") if result.stderr else "Unknown error"
-        logger.warning(f"Audio mux failed, keep silent video. Error: {stderr}")
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    audio_map = None if select_default_audio else "1:a?"
+    try:
+        with atomic_video_output(output_path) as temporary:
+            write_muxed_mp4(target_video_path, source_video_path, temporary, audio_map=audio_map, prefer_copy=prefer_copy, trim_to_shortest=trim_to_shortest)
+    except subprocess.CalledProcessError as exc:
+        logger.warning("Audio mux failed, keeping original video: {}", exc.stderr.decode(errors="replace"))
         return None
-
-    os.replace(tmp_path, output_path)
     return output_path
 
 

@@ -10,6 +10,8 @@ Offload reduces GPU weight residency by moving weights between GPU, CPU memory, 
 | `offload_granularity: "block"` | Transfer transformer blocks as needed |
 | `offload_granularity: "phase"` | Offload and prefetch weights for the self-attention, cross-attention, and FFN phases within each transformer block |
 | `t5_cpu_offload` | Offload the Wan T5 encoder |
+| `text_encoder_resident_blocks` | With Wan T5 or MiniMax-H3 text encoder block offload enabled, keep this many transformer blocks on the GPU between calls. The default of 0 streams all blocks. |
+| `text_encoder_release_block_offload_buffers` | Set to `true` to release cached encoder layers after each call and reload them on the next one. MiniMax-H3 also releases its staging buffers. |
 | `clip_cpu_offload` | Offload the CLIP encoder for variants that use it |
 | `lazy_load` | Enable disk-backed loading in supported configurations |
 | `num_disk_workers` | Disk-loading worker count when lazy loading is enabled |

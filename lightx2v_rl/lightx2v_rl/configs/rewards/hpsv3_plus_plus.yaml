@@ -1,0 +1,10 @@
+inherits: base
+algorithm:
+  reward_advantage:
+    weights:
+      hpsv3_plus_plus_raw: ${reward.custom_reward_function.reward_kwargs.weights.hpsv3_plus_plus}
+reward:
+  custom_reward_function:
+    reward_kwargs:
+      weights:
+        hpsv3_plus_plus: 1.0

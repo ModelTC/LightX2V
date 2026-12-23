@@ -191,8 +191,9 @@ class QwenImage21TransformerModel(BaseTransformerModel):
             preview = ", ".join(misplaced[:4])
             raise RuntimeError(f"Qwen-Image-2.1 checkpoint tensors were not loaded on {load_device}: {preview}")
 
-    @staticmethod
-    def _checkpoint_dtype(key, tensor, unified_dtype, sensitive_layer, quantized):
+    def _checkpoint_dtype(self, key, tensor, unified_dtype, sensitive_layer, quantized):
+        if quantized and self._keep_fp32_weight_scale(key):
+            return torch.float32
         if not tensor.is_floating_point():
             return None
         if quantized and tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):

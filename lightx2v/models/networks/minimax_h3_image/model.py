@@ -7,11 +7,11 @@ import torch.distributed as dist
 from loguru import logger
 from safetensors import safe_open
 
-from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.minimax_h3.adaln_cache import validate_adaln_cache_config
+from lightx2v.models.networks.minimax_h3.base_model import MiniMaxH3BaseModel
 from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import MiniMaxH3OffloadTransformerInfer, validate_minimax_h3_residency_config
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
-from lightx2v.models.networks.minimax_h3.parallel import gather_packed_sequence, shard_full_packed_sequence, split_tensor_parallel_weight
+from lightx2v.models.networks.minimax_h3.parallel import split_tensor_parallel_weight
 from lightx2v.models.networks.minimax_h3.weights.transformer_weights import MiniMaxH3TransformerWeights
 from lightx2v.models.networks.minimax_h3_image.checkpoint import convert_pdd_heads, convert_transformer_tensor
 from lightx2v.models.networks.minimax_h3_image.infer import MiniMaxH3ImagePostInfer, MiniMaxH3ImagePreInfer
@@ -20,7 +20,7 @@ from lightx2v.utils.envs import GET_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
-class MiniMaxH3ImageModel(BaseTransformerModel):
+class MiniMaxH3ImageModel(MiniMaxH3BaseModel):
     pre_weight_class = MiniMaxH3ImagePreWeights
     transformer_weight_class = MiniMaxH3TransformerWeights
     post_weight_class = MiniMaxH3ImagePostWeights
@@ -175,25 +175,6 @@ class MiniMaxH3ImageModel(BaseTransformerModel):
                 local_weights[name] = tensor.to(device=target_device)
         logger.info("MiniMax-H3-Image rank {} loaded TP shard {}/{} from rank 0", rank, self.tp_rank, self.tp_size)
         return local_weights
-
-    @torch.no_grad()
-    def _infer_cond_uncond(self, inputs, infer_condition=True):
-        if not infer_condition:
-            raise ValueError("MiniMax-H3-Image has no unconditional branch")
-        prompt_embeds = inputs["text_encoder_output"]["prompt_embeds"]
-        pre = self.pre_infer.infer(self.pre_weight, prompt_embeds)
-        if self.seq_p_group is not None:
-            pre = self._seq_parallel_pre_process(pre)
-        hidden_states = self.transformer_infer.infer(self.transformer_weights, pre)
-        if self.seq_p_group is not None:
-            hidden_states = self._seq_parallel_post_process(hidden_states, pre)
-        return self.post_infer.infer(self.post_weight, hidden_states, pre)
-
-    def _seq_parallel_pre_process(self, pre_infer_out):
-        return shard_full_packed_sequence(pre_infer_out, self.seq_p_group)
-
-    def _seq_parallel_post_process(self, output, pre_infer_out):
-        return gather_packed_sequence(output, pre_infer_out, self.seq_p_group)
 
     def to_cpu(self):
         if not self.block_offload:

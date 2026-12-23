@@ -8,14 +8,14 @@ import torchaudio as ta
 from loguru import logger
 
 from lightx2v.shot_runner.shot_base import ClipConfig, ShotPipeline, load_clip_configs
-from lightx2v.shot_runner.utils import RS2V_SlidingWindowReader, save_audio, save_to_video
+from lightx2v.shot_runner.utils import RS2V_SlidingWindowReader, merge_and_save_clips
 from lightx2v.utils.audio_io import load_audio_file
 from lightx2v.utils.cli import build_cli_inputs
 from lightx2v.utils.input_info import calculate_num_frames_from_duration
 from lightx2v.utils.parallel import init_parallel
 from lightx2v.utils.profiler import *
 from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, seed_all, vae_to_comfyui_image, vae_to_comfyui_image_inplace
+from lightx2v.utils.utils import seed_all, vae_to_comfyui_image, vae_to_comfyui_image_inplace
 from lightx2v.utils.va_controller import VAController
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
@@ -133,22 +133,6 @@ class ShotRS2VPipeline(ShotPipeline):  # type:ignore
             audio_seg = audio_clip.sum(dim=0)
         return video_seg, audio_seg
 
-    @staticmethod
-    def _merge_and_save(gen_video_list, cut_audio_list, target_fps, save_result_path):
-        gen_lvideo = torch.cat(gen_video_list, dim=2).float()
-        gen_lvideo = torch.clamp(gen_lvideo, -1, 1)
-        merge_audio = torch.cat(cut_audio_list, dim=0).numpy().astype(np.float32)
-
-        if is_main_process() and save_result_path:
-            out_path = os.path.join("./", "video_merge.mp4")
-            audio_file = os.path.join("./", "audio_merge.wav")
-            save_to_video(gen_lvideo, out_path, target_fps)
-            save_audio(merge_audio, audio_file, out_path, output_path=save_result_path)
-            os.remove(out_path)
-            os.remove(audio_file)
-
-        return gen_lvideo, merge_audio
-
     @torch.no_grad()
     def generate(self, args):
         rs2v = self.clip_generators["rs2v_clip"]
@@ -230,7 +214,7 @@ class ShotRS2VPipeline(ShotPipeline):  # type:ignore
         if not clip_input_info.return_result_tensor and stream_save_video:
             return None, None, None
 
-        gen_lvideo, merge_audio = self._merge_and_save(gen_video_list, cut_audio_list, target_fps, clip_input_info.save_result_path)
+        gen_lvideo, merge_audio = merge_and_save_clips(gen_video_list, cut_audio_list, target_fps, audio_sr, clip_input_info.save_result_path)
         return gen_lvideo, merge_audio, audio_sr
 
     def run_pipeline(self, input_info):
@@ -242,8 +226,7 @@ class ShotRS2VPipeline(ShotPipeline):  # type:ignore
                 self.va_controller = None
         if self.clip_generators["rs2v_clip"].input_info.return_result_tensor:
             video = vae_to_comfyui_image(gen_lvideo)
-            audio_tensor = torch.from_numpy(merge_audio).float()
-            audio_waveform = audio_tensor.unsqueeze(0).unsqueeze(0)
+            audio_waveform = merge_audio.unsqueeze(0).unsqueeze(0)
             return {"video": video, "audio": {"waveform": audio_waveform, "sample_rate": audio_sr}}
         return {"video": None, "audio": None}
 

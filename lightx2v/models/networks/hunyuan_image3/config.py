@@ -187,6 +187,8 @@ def _normalize_parallel_config(config, parallel_config):
         raise ValueError(f"HunyuanImage3 parallel.tensor_p_size must be >= 1, got {tensor_p_size}.")
     if cfg_p_size not in (1, 2):
         raise ValueError(f"HunyuanImage3 parallel.cfg_p_size must be 1 or 2, got {cfg_p_size}.")
+    if cfg_p_size > 1 and config.get("cfg_distilled", False):
+        raise ValueError("HunyuanImage3 CFG-distilled models use a single guidance branch and require parallel.cfg_p_size=1.")
     if phase_aware and cfg_p_size != 1:
         raise ValueError("HunyuanImage3 phase-aware TP4/TP2+SP2 uses all ranks and requires parallel.cfg_p_size=1; use serial CFG.")
     if seq_p_size < 1:

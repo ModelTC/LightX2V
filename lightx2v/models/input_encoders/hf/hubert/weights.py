@@ -7,20 +7,25 @@ from safetensors.torch import load_file
 
 from lightx2v.common.modules.weight_module import WeightModule
 from lightx2v.common.ops.conv.conv1d import Conv1dWeight
-from lightx2v.common.ops.mm.mm_weight import MMWeightForceFp32
+from lightx2v.common.ops.mm.mm_weight import MMWeightForceFp32, MMWeightWfp8channelAfp8channeldynamicSgl
 from lightx2v.common.ops.norm.layer_norm_weight import LN_WEIGHT_REGISTER
 
 
+class HubertFP8Linear(MMWeightWfp8channelAfp8channeldynamicSgl):
+    def apply(self, input_tensor):
+        return super().apply(input_tensor.to(self.infer_dtype).contiguous())
+
+
 class HubertBlockWeights(WeightModule):
-    def __init__(self, index, eps):
+    def __init__(self, index, eps, linear=MMWeightForceFp32):
         super().__init__()
         prefix = f"encoder.layers.{index}"
         for name in ("q_proj", "k_proj", "v_proj", "out_proj"):
             key = f"{prefix}.attention.{name}"
-            self.add_module(name, MMWeightForceFp32(f"{key}.weight", f"{key}.bias"))
+            self.add_module(name, linear(f"{key}.weight", f"{key}.bias"))
         for name in ("intermediate_dense", "output_dense"):
             key = f"{prefix}.feed_forward.{name}"
-            self.add_module(name, MMWeightForceFp32(f"{key}.weight", f"{key}.bias"))
+            self.add_module(name, linear(f"{key}.weight", f"{key}.bias"))
         for name in ("layer_norm", "final_layer_norm"):
             key = f"{prefix}.{name}"
             norm = LN_WEIGHT_REGISTER["torch"](f"{key}.weight", f"{key}.bias", eps=eps)
@@ -30,7 +35,7 @@ class HubertBlockWeights(WeightModule):
 
 
 class HubertWeights(WeightModule):
-    def __init__(self, config, last_layer):
+    def __init__(self, config, last_layer, fp8=False):
         super().__init__()
         self.config = config
         self.conv_layers = []
@@ -46,7 +51,8 @@ class HubertWeights(WeightModule):
             self.add_module("projection_norm", self._norm("feature_projection.layer_norm", config["layer_norm_eps"]))
         else:
             self.projection_norm = None
-        self.add_module("projection", MMWeightForceFp32("feature_projection.projection.weight", "feature_projection.projection.bias"))
+        linear = HubertFP8Linear if fp8 else MMWeightForceFp32
+        self.add_module("projection", linear("feature_projection.projection.weight", "feature_projection.projection.bias"))
         self.add_module(
             "position_conv",
             Conv1dWeight(
@@ -57,7 +63,7 @@ class HubertWeights(WeightModule):
             ),
         )
         for index in range(last_layer):
-            block = HubertBlockWeights(index, config["layer_norm_eps"])
+            block = HubertBlockWeights(index, config["layer_norm_eps"], linear)
             self.add_module(f"block_{index}", block)
             self.blocks.append(block)
         self.final_norm = None
@@ -82,6 +88,11 @@ class HubertWeights(WeightModule):
                 direction = state_dict[f"{prefix}.parametrizations.weight.original1"]
             state_dict[f"{prefix}.weight"] = torch._weight_norm(direction.float(), magnitude.float(), 2)
         for _, operator in self.named_weight_leaves():
+            if isinstance(operator, HubertFP8Linear):
+                operator.weight = state_dict[operator.weight_name].t().to(device)
+                operator.weight_scale = state_dict[operator.weight_scale_name].to(device=device, dtype=torch.float32)
+                operator.bias = state_dict[operator.bias_name].to(device=device, dtype=operator.infer_dtype)
+                continue
             weight = state_dict[operator.weight_name].detach().float()
             if isinstance(operator, MMWeightForceFp32):
                 weight = weight.t()
@@ -92,16 +103,20 @@ class HubertWeights(WeightModule):
     def to_device(self, device):
         for _, operator in self.named_weight_leaves():
             operator.weight = operator.weight.to(device)
+            if isinstance(operator, HubertFP8Linear):
+                operator.weight_scale = operator.weight_scale.to(device)
             if operator.bias is not None:
                 operator.bias = operator.bias.to(device)
         return self
 
 
-def load_hubert_weights(model_path, config, last_layer, device):
+def load_hubert_weights(model_path, config, last_layer, device, fp8=False):
     path = Path(model_path)
     safetensors_path = path / "model.safetensors"
-    if safetensors_path.is_file():
+    if fp8 and not safetensors_path.is_file():
+        state_dict = load_file(str(path / "hubert_fp8.safetensors"), device="cpu")
+    elif safetensors_path.is_file():
         state_dict = load_file(str(safetensors_path), device="cpu")
     else:
         state_dict = torch.load(path / "pytorch_model.bin", map_location="cpu", weights_only=True, mmap=True)
-    return HubertWeights(config, last_layer).load(state_dict, device=device)
+    return HubertWeights(config, last_layer, fp8=fp8).load(state_dict, device=device)

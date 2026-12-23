@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import ClassVar
 
 import av
-import cv2
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -23,7 +22,7 @@ from lightx2v.models.networks.relayvsr.model import RelayVSRModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.relayvsr.scheduler import RelayVSRScheduler
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.image_io import save_image
+from lightx2v.utils.image_io import save_rgb_image
 from lightx2v.utils.input_info import SRState
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
@@ -80,6 +79,7 @@ class RelayVSRRunner(DefaultRunner):
     def init_modules(self):
         started = time.perf_counter()
         self.model = RelayVSRModel(self.config, self.geometry, self.seq_p_group)
+        self.wan_cache = None
         self.model.set_scheduler(self.scheduler)
         torch.cuda.synchronize()
         self.config.lock()
@@ -140,9 +140,10 @@ class RelayVSRRunner(DefaultRunner):
     def init_run(self, height, width, seed):
         self.scheduler.prepare(seed, self.device)
         wan = self.model.wan_config
+        offload = self.model.wan_weights.offload
         self.wan_cache_manager = KVCacheManager(
             {
-                "num_layers": wan["num_layers"],
+                "num_layers": 2 if offload else wan["num_layers"],
                 "num_heads": wan["num_attention_heads"],
                 "dim": wan["num_attention_heads"] * wan["attention_head_dim"],
             },
@@ -154,6 +155,8 @@ class RelayVSRRunner(DefaultRunner):
             kv_cache_scheme="frame_ring",
             num_heads=wan["num_attention_heads"] // self.model.parallel.size,
         )
+        if offload:
+            self.wan_cache.offload(wan["num_layers"], wan["temporal_context_frames"])
         self.flash_model_cache_manager = KVCacheManager({"num_layers": 10, "num_heads": 2, "dim": 128}, device=self.device)
         flash_model_heads = 2 if self.model.flash_model_transformer.query_parallel else 2 // self.model.parallel.size
         self.flash_model_history = self.flash_model_cache_manager.create_self_attn_kv_cache(
@@ -162,6 +165,8 @@ class RelayVSRRunner(DefaultRunner):
         self.reference_count = 0
 
     def end_run(self):
+        if self.wan_cache is not None:
+            self.wan_cache.sync_all()
         self.scheduler.clear()
         self.model.clear()
         self.wan_cache = self.flash_model_history = None
@@ -234,16 +239,16 @@ class RelayVSRRunner(DefaultRunner):
         target = self.output_size(input_info, *frame.shape[-2:])
         with closing(self.restore_frames([frame], input_info.seed)) as predictions:
             prediction = next(predictions)
-        if self.main_rank and input_info.save_result_path:
-            path = Path(input_info.save_result_path)
+        if input_info.return_result_tensor:
+            pixels = self.postprocess(prediction, target).cpu()
+            return {"images": pixels[None].float().div_(255)}
+        if self.main_rank:
+            path = input_info.save_result_path
             method = self.config.get("save_image_method", "opencv")
             with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {path}", time_unit="ms"):
                 pixels = self.postprocess(prediction, target).cpu()
-                image = Image.fromarray(pixels.numpy()) if method == "pil" else cv2.cvtColor(pixels.numpy(), cv2.COLOR_RGB2BGR)
-                save_image(image, path, method)
-        else:
-            pixels = self.postprocess(prediction, target).cpu()
-        return {"images": pixels[None].float().div_(255) if input_info.return_result_tensor else None}
+                save_rgb_image(pixels.numpy(), path, method)
+        return {"images": None}
 
     def run_video(self, input_info):
         source, destination = Path(input_info.video_path), Path(input_info.save_result_path)
