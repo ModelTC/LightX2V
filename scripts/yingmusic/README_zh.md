@@ -110,9 +110,9 @@ bash scripts/yingmusic/run_yingmusic.sh 3
 }
 ```
 
-启动时，LightX2V 会校验基座权重的 SHA-256，并在 CPU 上合并一个 `yingmusic-lora-v1` 适配器。`strength` 默认为 `1.0`，应用完整的权重增量。设为 `0.5` 时应用一半增量，设为 `0.0` 时保留基座权重。无需适配器文件的零样本推理使用 `yingmusic.json`。
+启动时，LightX2V 会校验基座文件的 SHA-256，并在 CPU 上合并一个 `yingmusic-lora-v1` 适配器。`strength` 默认为 `1.0`，设为 `0.5` 时应用一半权重增量。设为 `0.0` 时仍会校验适配器，但保留基座权重。若要跳过适配器加载，使用 `yingmusic.json`。
 
-修改以下路径，提供已分离的主唱干声和目标音色的 1–25 秒参考音频。启用 LoRA 后仍需提供参考音频。
+请提供已分离的主唱干声和 1–25 秒的目标音色参考音频。
 
 ```bash
 lightx2v_path=/path/to/LightX2V
@@ -127,7 +127,7 @@ python -m lightx2v.infer --model_cls yingmusic --task a2a \
 
 输出 WAV 同目录下的同名 JSON 会记录 `lora.step`、`lora.rank`、`lora.alpha`、`lora.strength` 和 `lora.base_sha256`。`lora.step` 表示导出权重时的训练步数，`diffusion_steps` 控制推理时的扩散步数。
 
-如需使用相同适配器提供 HTTP 服务，在同一终端执行以下命令，再从另一终端运行 [HTTP 客户端](#http-服务)。所有请求共用启动时配置的适配器和强度，修改任一设置后需重启服务。
+在同一终端启动 HTTP 服务，再从另一终端运行[客户端](#http-服务)。所有请求共用适配器和强度，修改任一设置后需重启服务。
 
 ```bash
 MODEL_PATH="$model_path" bash scripts/yingmusic/server/start_server.sh \

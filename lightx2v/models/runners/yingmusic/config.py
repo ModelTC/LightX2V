@@ -53,17 +53,17 @@ def load_config(deployment_config):
     for key in ("cpu_offload", "use_compile", "warmup"):
         config.setdefault(key, False)
     config.setdefault("offload_granularity", "block")
-    for key in ("lazy_load", "dit_quantized", "unload_modules", "enable_reuse", "shared_cpu_weights", "cpu_offload_numa", "cpu_offload_block_contiguous", "use_cuda_graph"):
+    for key in ("lazy_load", "dit_quantized", "unload_modules", "enable_reuse", "shared_cpu_weights", "cpu_offload_numa", "cpu_offload_block_contiguous", "use_cuda_graph", "disagg_mode"):
         if config.get(key, False):
             raise ValueError(f"YingMusic does not support {key}")
-    if config.get("lora_path", None) or config.get("adapter_path", None) or config.get("disagg_mode", None):
-        raise ValueError("Use lora_configs for a single YingMusic adapter. Disaggregation is unsupported.")
+    if config.get("lora_path", None) or config.get("adapter_path", None):
+        raise ValueError("Use lora_configs for YingMusic adapters")
     adapters = config.get("lora_configs", [])
     if not isinstance(adapters, list) or len(adapters) > 1:
         raise ValueError("YingMusic lora_configs accepts at most one adapter")
     if adapters:
         adapter = adapters[0]
-        if not isinstance(adapter, dict) or not isinstance(adapter.get("path"), str) or not adapter["path"] or set(adapter) - {"path", "strength"}:
+        if not isinstance(adapter, dict) or not isinstance(adapter.get("path"), str) or adapter.keys() - {"path", "strength"}:
             raise ValueError("Expected a YingMusic adapter path and optional strength")
         path = (root / Path(adapter["path"]).expanduser()).resolve()
         if not path.is_file():

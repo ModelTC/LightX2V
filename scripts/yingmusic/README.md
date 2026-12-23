@@ -110,9 +110,9 @@ Use the `adapter.pt` export from [LightMusic](https://github.com/ModelTC/LightMu
 }
 ```
 
-At startup, LightX2V checks the base checkpoint SHA-256 and merges one `yingmusic-lora-v1` adapter on CPU. The default `strength` of `1.0` applies the full update. Use `0.5` for half the update or `0.0` for the base weights. To run without an adapter file, use `yingmusic.json`.
+At startup, LightX2V verifies the base SHA-256 and merges one `yingmusic-lora-v1` adapter on CPU. Set `strength` to `1.0` (default) for the full update or `0.5` for half. At `0.0`, LightX2V still validates the adapter and keeps the base weights. To skip loading the adapter, use `yingmusic.json`.
 
-Set the paths below and supply a separated lead and a 1–25 second reference from the target voice. The reference is still required with LoRA.
+Supply a separated lead vocal and a 1–25 second reference recording of the target voice.
 
 ```bash
 lightx2v_path=/path/to/LightX2V
@@ -127,7 +127,7 @@ python -m lightx2v.infer --model_cls yingmusic --task a2a \
 
 The JSON file next to the output WAV records `lora.step`, `lora.rank`, `lora.alpha`, `lora.strength` and `lora.base_sha256`. The training step identifies the export. `diffusion_steps` controls the number of steps at inference.
 
-To serve the same adapter, start the server in the same shell and use the [HTTP client](#http-server) from another terminal. Every request uses the configured adapter and strength. Restart the server to change either setting.
+Start the server in the same shell and run the [HTTP client](#http-server) in another terminal. All requests share the adapter and strength. Restart the server to change either.
 
 ```bash
 MODEL_PATH="$model_path" bash scripts/yingmusic/server/start_server.sh \

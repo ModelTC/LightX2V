@@ -54,47 +54,46 @@ def load_checkpoint(path):
     return states
 
 
-def merge_adapter(states, checkpoint, adapter_path, strength):
-    """Merge one LightMusic export on CPU before QKV splitting and TP sharding."""
-    payload = torch.load(adapter_path, map_location="cpu", weights_only=True)
-    if not isinstance(payload, dict) or not {"metadata", "adapter", "step"} <= payload.keys():
-        raise ValueError("Expected a LightMusic YingMusic adapter.pt export")
-    meta, weights, step = payload["metadata"], payload["adapter"], payload["step"]
-    if not isinstance(meta, dict) or meta.get("format") != "yingmusic-lora-v1" or not {"base_sha256", "rank", "alpha", "targets"} <= meta.keys():
-        raise ValueError("Expected yingmusic-lora-v1 metadata")
-    if type(step) is not int or step < 0 or not isinstance(weights, dict):
-        raise ValueError("Invalid YingMusic LoRA step or weights")
-
+def _checkpoint_sha256(path):
     digest = hashlib.sha256()
-    with open(checkpoint, "rb") as stream:
+    with open(path, "rb") as stream:
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
-    base_sha = digest.hexdigest()
-    if base_sha != meta["base_sha256"]:
+    return digest.hexdigest()
+
+
+def merge_adapter(states, checkpoint, adapter_path, strength):
+    """Merge a LightMusic adapter on CPU before QKV splitting and TP sharding."""
+    payload = torch.load(adapter_path, map_location="cpu", weights_only=True)
+    meta, step = payload.get("metadata"), payload.get("step")
+    if not isinstance(meta, dict) or meta.get("format") != "yingmusic-lora-v1" or type(step) is not int:
+        raise ValueError("Expected a LightMusic yingmusic-lora-v1 adapter.pt")
+    if _checkpoint_sha256(checkpoint) != meta["base_sha256"]:
         raise ValueError("YingMusic LoRA base checkpoint SHA-256 mismatch")
 
-    rank, alpha = meta["rank"], meta["alpha"]
-    if type(rank) is not int or rank <= 0 or type(alpha) not in (int, float) or not math.isfinite(alpha) or alpha <= 0:
-        raise ValueError("Invalid YingMusic LoRA rank or alpha")
-    cfm = states["cfm"]
+    cfm = states["cfm"].copy()
     targets = {"cfm." + key.removesuffix(".weight"): key for key in cfm if key.endswith((".attention.wqkv.weight", ".attention.wo.weight"))}
+    weights = payload["adapter"]
     expected = {name + suffix for name in targets for suffix in (".lora_A", ".lora_B")}
-    if len(meta["targets"]) != len(targets) or set(meta["targets"]) != targets.keys() or set(weights) != expected:
+    if sorted(meta["targets"]) != sorted(targets) or set(weights) != expected:
         raise ValueError("YingMusic LoRA targets do not match the base DiT")
 
+    rank, alpha = meta.get("rank"), meta.get("alpha")
+    max_rank = min(dim for key in targets.values() for dim in cfm[key].shape)
+    if type(rank) is not int or not 0 < rank <= max_rank or type(alpha) not in (int, float) or not 0 < alpha < math.inf:
+        raise ValueError("Invalid YingMusic LoRA rank or alpha")
     scale = strength * alpha / rank
     for name, key in targets.items():
         weight = cfm[key]
         a, b = weights[name + ".lora_A"], weights[name + ".lora_B"]
-        if not torch.is_tensor(a) or not torch.is_tensor(b) or rank > min(weight.shape):
-            raise ValueError(f"Invalid LoRA tensors or rank for {name}")
-        if a.shape != (rank, weight.size(1)) or b.shape != (weight.size(0), rank) or a.dtype != weight.dtype or b.dtype != weight.dtype:
-            raise ValueError(f"Incompatible LoRA tensors for {name}")
-        if not torch.isfinite(a).all() or not torch.isfinite(b).all():
-            raise ValueError(f"Non-finite LoRA tensors for {name}")
+        out_features, in_features = weight.shape
+        for tensor, shape in ((a, (rank, in_features)), (b, (out_features, rank))):
+            if not torch.is_tensor(tensor) or tensor.shape != shape or tensor.dtype != weight.dtype or not torch.isfinite(tensor).all():
+                raise ValueError(f"Invalid LoRA projection for {name}")
         if scale != 0:
-            merged = torch.addmm(weight, b, a, alpha=scale)
-            if not torch.isfinite(merged).all():
+            cfm[key] = torch.addmm(weight, b, a, alpha=scale)
+            if not torch.isfinite(cfm[key]).all():
                 raise ValueError(f"Non-finite merged weight for {name}")
-            cfm[key] = merged
-    return {"step": step, "rank": rank, "alpha": alpha, "strength": strength, "base_sha256": base_sha}
+
+    states["cfm"] = cfm
+    return {"step": step, "rank": rank, "alpha": alpha, "strength": strength, "base_sha256": meta["base_sha256"]}

@@ -24,8 +24,8 @@ class YingMusicModel(BaseTransformerModel):
         checkpoint = config["dit_original_ckpt"]
         states = load_checkpoint(checkpoint)
         self.lora = None
-        if config.get("lora_configs", []):
-            adapter = config["lora_configs"][0]
+        if adapters := config.get("lora_configs", []):
+            adapter = adapters[0]
             self.lora = merge_adapter(states, checkpoint, adapter["path"], adapter["strength"])
         state = {k.removeprefix("estimator."): v for k, v in states["cfm"].items()}
         self.regulator = LengthRegulator(states["length_regulator"], self.params["length_regulator"], device)
