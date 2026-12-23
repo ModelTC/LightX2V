@@ -5,7 +5,7 @@ from torch import nn
 
 from lightx2v.models.networks.worldmirror.models.layers.mlp import Mlp
 
-from .bricks import get_activation_layer, get_norm_layer
+from .bricks import ACTIVATIONS, QK_NORMS
 from .encoders import MLPEncoder, ModulateDiT, TimestepEmbeddingEncoder
 from .loader import load_object
 from .positional_encoding import RotaryEmbedding
@@ -18,11 +18,9 @@ class MMBaseBlock(nn.Module):
         self.num_heads = num_heads
         self.mlp_ratio = mlp_ratio
         self.dropout = dropout
-        assert self.feat_dim % num_heads == 0, f"feat_dim {self.feat_dim} must be divisible by num_heads {num_heads}"
         self.head_dim = self.feat_dim // num_heads
         self.mlp_hidden_dim = int(self.feat_dim * mlp_ratio)
-        self._positional_encoding_cfg = positional_encoding_cfg.copy()
-        self.rotary_emb = RotaryEmbedding(num_feats=self.head_dim, **self._positional_encoding_cfg)
+        self.rotary_emb = RotaryEmbedding(num_feats=self.head_dim, **positional_encoding_cfg)
         self.apply_rope_to_single_branch = apply_rope_to_single_branch
 
 
@@ -43,23 +41,23 @@ class MMDoubleStreamBlock(MMBaseBlock):
             positional_encoding_cfg = {"max_seq_len": 5000, "use_real": True}
         super().__init__(feat_dim, num_heads, mlp_ratio, dropout, positional_encoding_cfg, apply_rope_to_single_branch)
         self.motion_mod = ModulateDiT(self.feat_dim, factor=6, act_type="silu")
-        self.motion_norm1 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=False, eps=1e-06)
+        self.motion_norm1 = nn.LayerNorm(self.feat_dim, elementwise_affine=False, eps=1e-06)
         motion_qkv_out_dim = self.feat_dim * 3
         self.motion_qkv = nn.Linear(self.feat_dim, motion_qkv_out_dim, bias=qkv_bias)
-        self.motion_q_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
-        self.motion_k_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
+        self.motion_q_norm = QK_NORMS[qk_norm_type](self.head_dim, elementwise_affine=True, eps=1e-06)
+        self.motion_k_norm = QK_NORMS[qk_norm_type](self.head_dim, elementwise_affine=True, eps=1e-06)
         self.motion_out_proj = nn.Linear(self.feat_dim, self.feat_dim, bias=qkv_bias)
-        self.motion_norm2 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=False, eps=1e-06)
-        self.motion_mlp = Mlp(self.feat_dim, self.mlp_hidden_dim, act_layer=get_activation_layer(mlp_act_type), bias=True)
+        self.motion_norm2 = nn.LayerNorm(self.feat_dim, elementwise_affine=False, eps=1e-06)
+        self.motion_mlp = Mlp(self.feat_dim, self.mlp_hidden_dim, act_layer=ACTIVATIONS[mlp_act_type], bias=True)
         self.text_mod = ModulateDiT(self.feat_dim, factor=6, act_type="silu")
-        self.text_norm1 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=False, eps=1e-06)
+        self.text_norm1 = nn.LayerNorm(self.feat_dim, elementwise_affine=False, eps=1e-06)
         text_qkv_out_dim = self.feat_dim * 3
         self.text_qkv = nn.Linear(self.feat_dim, text_qkv_out_dim, bias=qkv_bias)
-        self.text_q_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
-        self.text_k_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
+        self.text_q_norm = QK_NORMS[qk_norm_type](self.head_dim, elementwise_affine=True, eps=1e-06)
+        self.text_k_norm = QK_NORMS[qk_norm_type](self.head_dim, elementwise_affine=True, eps=1e-06)
         self.text_out_proj = nn.Linear(self.feat_dim, self.feat_dim, bias=qkv_bias)
-        self.text_norm2 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=False, eps=1e-06)
-        self.text_mlp = Mlp(self.feat_dim, self.mlp_hidden_dim, act_layer=get_activation_layer(mlp_act_type), bias=True)
+        self.text_norm2 = nn.LayerNorm(self.feat_dim, elementwise_affine=False, eps=1e-06)
+        self.text_mlp = Mlp(self.feat_dim, self.mlp_hidden_dim, act_layer=ACTIVATIONS[mlp_act_type], bias=True)
 
 
 class MMSingleStreamBlock(MMBaseBlock):
@@ -79,13 +77,13 @@ class MMSingleStreamBlock(MMBaseBlock):
             positional_encoding_cfg = {"max_seq_len": 5000, "use_real": True}
         super().__init__(feat_dim, num_heads, mlp_ratio, dropout, positional_encoding_cfg, apply_rope_to_single_branch)
         self.modulation = ModulateDiT(self.feat_dim, factor=3, act_type="silu")
-        self.norm = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=False, eps=1e-06)
+        self.norm = nn.LayerNorm(self.feat_dim, elementwise_affine=False, eps=1e-06)
         qkv_factor = 3
         self.linear1 = nn.Linear(self.feat_dim, self.feat_dim * qkv_factor + self.mlp_hidden_dim, bias=qkv_bias)
         self.linear2 = nn.Linear(self.feat_dim + self.mlp_hidden_dim, self.feat_dim, bias=qkv_bias)
-        self.q_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
-        self.k_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
-        self.mlp_act = get_activation_layer(mlp_act_type)()
+        self.q_norm = QK_NORMS[qk_norm_type](self.head_dim, elementwise_affine=True, eps=1e-06)
+        self.k_norm = QK_NORMS[qk_norm_type](self.head_dim, elementwise_affine=True, eps=1e-06)
+        self.mlp_act = ACTIVATIONS[mlp_act_type]()
 
 
 class HunyuanMotionMMDiT(nn.Module):
@@ -143,10 +141,10 @@ class HunyuanMotionMMDiT(nn.Module):
         self.timestep_encoder = TimestepEmbeddingEncoder(embedding_dim=feat_dim, feat_dim=feat_dim, time_factor=time_factor)
         if text_refiner_module != "" and text_refiner_module is not None:
             text_refiner_cfg.update(input_dim=feat_dim, feat_dim=feat_dim, num_heads=num_heads)
-            self._text_refiner_cfg = text_refiner_cfg.copy()
             self.text_refiner = load_object(text_refiner_module, text_refiner_cfg)
         self.num_layers = num_layers
-        assert num_layers % 3 == 0, f"num_layers must be divisible by 3, but got {num_layers}"
+        if num_layers % 3:
+            raise ValueError("HY-Motion requires one double-stream block per two single-stream blocks")
         self.mm_double_blocks_layers = int(num_layers // 3)
         self.mm_single_blocks_layers = int(num_layers - num_layers // 3)
         self.double_blocks = nn.ModuleList(
@@ -180,5 +178,4 @@ class HunyuanMotionMMDiT(nn.Module):
             ]
         )
         final_layer_cfg.update(feat_dim=feat_dim, out_dim=self.output_dim)
-        self._final_layer_cfg = final_layer_cfg.copy()
         self.final_layer = load_object(final_layer_module, final_layer_cfg)

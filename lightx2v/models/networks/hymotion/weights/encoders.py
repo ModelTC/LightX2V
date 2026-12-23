@@ -2,7 +2,7 @@
 
 from torch import nn
 
-from .bricks import get_activation_layer
+from .bricks import ACTIVATIONS
 
 
 class MLPEncoder(nn.Module):
@@ -13,7 +13,7 @@ class MLPEncoder(nn.Module):
         linears = []
         linears.append(nn.Linear(in_features=in_dim, out_features=self.feat_dim))
         for i in range(num_layers - 1):
-            linears.append(get_activation_layer(act_type)())
+            linears.append(ACTIVATIONS[act_type]())
             linears.append(nn.Linear(self.feat_dim, self.feat_dim))
         self.linears = nn.ModuleList(linears)
 
@@ -35,14 +35,14 @@ class TimestepEmbeddingEncoder(nn.Module):
         self.embedding_dim = embedding_dim
         self.feat_dim = feat_dim
         self.time_factor = time_factor
-        blocks = [nn.Linear(embedding_dim, self.feat_dim), get_activation_layer(act_type)(), nn.Linear(self.feat_dim, self.feat_dim)]
+        blocks = [nn.Linear(embedding_dim, self.feat_dim), ACTIVATIONS[act_type](), nn.Linear(self.feat_dim, self.feat_dim)]
         self.blocks = nn.ModuleList(blocks)
 
 
 class ModulateDiT(nn.Module):
     def __init__(self, feat_dim: int, factor: int, act_type: str = "silu"):
         super().__init__()
-        self.act = get_activation_layer(act_type)()
+        self.act = ACTIVATIONS[act_type]()
         self.linear = nn.Linear(feat_dim, factor * feat_dim, bias=True)
         nn.init.zeros_(self.linear.weight)
         nn.init.zeros_(self.linear.bias)

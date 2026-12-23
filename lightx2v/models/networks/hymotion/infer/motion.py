@@ -1,6 +1,7 @@
 """BF16 transformer evaluation and FP32 native flow sampling."""
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 
 from lightx2v.models.schedulers.hymotion.flow import euler_sample, noise_from_seeds
@@ -18,7 +19,7 @@ def length_to_mask(lengths: Tensor, max_len: int) -> Tensor:
 
 
 @torch.no_grad()
-def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_state_dict, infer_fn, post_infer, use_special_game_feat=False):
+def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_state_dict, infer_fn, post_infer, use_special_game_feat=False, cfg_group=None):
     device = weights.null_vtxt_feat.device
     length = num_frames
     if length > weights.train_frames or length < min(weights.train_frames, 20):
@@ -52,23 +53,33 @@ def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_s
     x_mask_temporal = length_to_mask(x_length, weights.train_frames)
     text_guidance_scale = cfg_scale if cfg_scale is not None else weights.text_guidance_scale
     do_classifier_free_guidance = text_guidance_scale > 1.0 and (not weights.uncondition_mode)
-    if do_classifier_free_guidance is True:
+    if cfg_group is not None and not do_classifier_free_guidance:
+        raise ValueError("CFG parallelism requires conditional generation with cfg_scale > 1")
+    if do_classifier_free_guidance:
         silent_text_feat = weights.null_vtxt_feat.to(vtxt_input.dtype).expand(*vtxt_input.shape)
-        vtxt_input = torch.cat([silent_text_feat, vtxt_input], dim=0)
         if weights.enable_ctxt_null_feat:
             silent_ctxt_input = weights.null_ctxt_input.to(ctxt_input.dtype).expand(*ctxt_input.shape)
         else:
             silent_ctxt_input = ctxt_input
-        ctxt_input = torch.cat([silent_ctxt_input, ctxt_input], dim=0)
-        ctxt_mask_temporal = torch.cat([ctxt_mask_temporal] * 2, dim=0)
-        x_mask_temporal = torch.cat([x_mask_temporal] * 2, dim=0)
+        if cfg_group is None:
+            vtxt_input = torch.cat([silent_text_feat, vtxt_input], dim=0)
+            ctxt_input = torch.cat([silent_ctxt_input, ctxt_input], dim=0)
+            ctxt_mask_temporal = torch.cat([ctxt_mask_temporal] * 2, dim=0)
+            x_mask_temporal = torch.cat([x_mask_temporal] * 2, dim=0)
+        elif dist.get_rank(cfg_group) == 0:
+            vtxt_input, ctxt_input = silent_text_feat, silent_ctxt_input
 
     def fn(t: Tensor, x: Tensor) -> Tensor:
-        x_input = torch.cat([x] * 2, dim=0) if do_classifier_free_guidance else x
+        x_input = torch.cat([x] * 2, dim=0) if do_classifier_free_guidance and cfg_group is None else x
         inputs = dict(x=x_input, ctxt_input=ctxt_input, vtxt_input=vtxt_input, timesteps=t.expand(x_input.shape[0]), x_mask_temporal=x_mask_temporal, ctxt_mask_temporal=ctxt_mask_temporal)
         x_pred = infer_fn(inputs)
         if do_classifier_free_guidance:
-            x_pred_basic, x_pred_text = x_pred.chunk(2, dim=0)
+            if cfg_group is None:
+                x_pred_basic, x_pred_text = x_pred.chunk(2, dim=0)
+            else:
+                branches = [torch.empty_like(x_pred) for _ in range(2)]
+                dist.all_gather(branches, x_pred.contiguous(), group=cfg_group)
+                x_pred_basic, x_pred_text = branches
             x_pred = x_pred_basic + text_guidance_scale * (x_pred_text - x_pred_basic)
         return x_pred
 

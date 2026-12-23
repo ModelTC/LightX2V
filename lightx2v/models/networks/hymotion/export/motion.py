@@ -31,7 +31,7 @@ def export_motion(result, text, original_text, output_dir, output_filename, outp
     metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     smpl_data, npz_files = [], []
     for index in range(count):
-        smpl = construct_smpl_data_dict(result["rot6d"][index].clone(), result["transl"][index].clone(), fps=30)
+        smpl = construct_smpl_data_dict(result["rot6d"][index].clone(), result["transl"][index].clone())
         arrays = dict(gender=np.array([smpl["gender"]], dtype=str))
         arrays.update({key: smpl[key] for key in ("Rh", "trans", "poses", "betas")})
         path = folder / f"{basename}_{index:03d}.npz"

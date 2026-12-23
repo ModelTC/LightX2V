@@ -3,6 +3,7 @@
 import json
 import random
 import re
+from collections import Counter
 from pathlib import Path
 
 
@@ -42,7 +43,6 @@ def read_tasks(path, output_dir, num_seeds, seeds=None):
         folder = output_dir / group
         if not folder.resolve().is_relative_to(output_dir.resolve()):
             raise ValueError("Input groups must stay inside output_dir")
-        folder.mkdir(parents=True, exist_ok=True)
         for index, line in enumerate(lines):
             if path.suffix.lower() == ".txt" and not line.strip():
                 continue
@@ -53,6 +53,21 @@ def read_tasks(path, output_dir, num_seeds, seeds=None):
             identifier = int(re.sub(r"\s+", "", identifier.replace(".", "_").replace("/", "__")))
             tasks.append(dict(prompt=prompt, duration=frames / 30.0, seeds=list(seeds) if seeds is not None else random_seeds(num_seeds), output_dir=folder, output_filename=f"{identifier:08d}"))
     return tasks
+
+
+def read_batch(input_path, output_dir, count, seeds):
+    batch = [(path, read_tasks(path, output_dir, count, seeds)) for path in sorted(input_files(input_path))]
+    prefixes = Counter(task["output_dir"].resolve() / task["output_filename"] for _, tasks in batch for task in tasks)
+    for file_index, (path, tasks) in enumerate(batch):
+        seen = set()
+        for task in tasks:
+            prefix = task["output_dir"].resolve() / task["output_filename"]
+            if prefix in seen:
+                raise ValueError(f"Duplicate motion ID in {path}: {prefix.name}")
+            seen.add(prefix)
+            if prefixes[prefix] > 1:
+                task["output_filename"] += f"_file{file_index:03d}"
+    return batch
 
 
 def save_batch_results(results, output_dir):

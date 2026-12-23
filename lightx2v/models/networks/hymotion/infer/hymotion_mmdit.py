@@ -6,7 +6,9 @@ from einops import rearrange
 from torch import Tensor
 
 from lightx2v.common.ops.attn.torch_sdpa import TorchSDPAWeight
+from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 
+from ..weights.hymotion_mmdit import MMDoubleStreamBlock
 from .encoders import apply_layers, apply_mlp, final_layer, modulate, timestep_embedding
 from .positional_encoding import apply_rotary_emb
 from .token_refiner import refine_text
@@ -66,57 +68,70 @@ def infer_single_stream_block(weights, x: Tensor, split_len: int, adapter: Tenso
     return x + (output * gate_msa)
 
 
-def infer_transformer(weights, x: Tensor, ctxt_input: Tensor, vtxt_input: Tensor, timesteps: Tensor, x_mask_temporal: Tensor, ctxt_mask_temporal: Tensor) -> Tensor:
-    device = x.device
-    motion_feat = weights.input_encoder(x)
-    if weights.with_long_skip_connection:
-        origin_feat = motion_feat
-    if weights.insert_start_token:
-        start_token = weights.start_token.to(motion_feat.dtype)[None].repeat(motion_feat.shape[0], 1, 1)
-        motion_feat = torch.cat((start_token, motion_feat), dim=1)
-        x_mask_temporal = torch.cat([torch.ones_like(x_mask_temporal[:, :1], dtype=torch.bool), x_mask_temporal], dim=1)
-    timestep_feat = timestep_embedding(weights.timestep_encoder, timesteps)
-    vtxt_feat = apply_layers(weights.vtxt_encoder.linears, vtxt_input.to(motion_feat.dtype))
-    adapter = timestep_feat + vtxt_feat
-    motion_key_padding_mask = torch.where(x_mask_temporal, 0.0, float("-inf")).to(device)
-    ctxt_key_padding_mask = torch.where(ctxt_mask_temporal, 0.0, float("-inf")).to(device)
-    seq_key_padding_mask = torch.cat((motion_key_padding_mask, ctxt_key_padding_mask), dim=1)
-    if weights.mask_mode is None:
-        seq_mask = None
-    elif weights.mask_mode == "causal":
+class HYMotionTransformerInfer(BaseTransformerInfer):
+    def __init__(self, config):
+        self.init_compile(config)
+
+    def get_compile_block_key(self, block_idx, block):
+        # Offloaded layers share one slot per block type.
+        return id(block)
+
+    def infer_block(self, block, *args):
+        if isinstance(block, MMDoubleStreamBlock):
+            return infer_double_stream_block(block, *args)
+        return infer_single_stream_block(block, *args)
+
+    def infer(self, weights, x: Tensor, ctxt_input: Tensor, vtxt_input: Tensor, timesteps: Tensor, x_mask_temporal: Tensor, ctxt_mask_temporal: Tensor) -> Tensor:
+        device = x.device
+        motion_feat = weights.input_encoder(x)
+        if weights.with_long_skip_connection:
+            origin_feat = motion_feat
+        if weights.insert_start_token:
+            start_token = weights.start_token.to(motion_feat.dtype)[None].repeat(motion_feat.shape[0], 1, 1)
+            motion_feat = torch.cat((start_token, motion_feat), dim=1)
+            x_mask_temporal = torch.cat([torch.ones_like(x_mask_temporal[:, :1], dtype=torch.bool), x_mask_temporal], dim=1)
+        timestep_feat = timestep_embedding(weights.timestep_encoder, timesteps)
+        vtxt_feat = apply_layers(weights.vtxt_encoder.linears, vtxt_input.to(motion_feat.dtype))
+        adapter = timestep_feat + vtxt_feat
+        motion_key_padding_mask = torch.where(x_mask_temporal, 0.0, float("-inf")).to(device)
+        ctxt_key_padding_mask = torch.where(ctxt_mask_temporal, 0.0, float("-inf")).to(device)
+        seq_key_padding_mask = torch.cat((motion_key_padding_mask, ctxt_key_padding_mask), dim=1)
+        if weights.mask_mode is None:
+            seq_mask = None
+        elif weights.mask_mode == "causal":
+            motion_len = motion_feat.shape[1]
+            seq_mask = torch.triu(torch.full((motion_len, motion_len), float("-inf"), device=device), diagonal=1)
+        elif weights.mask_mode == "narrowband":
+            window = round(weights.narrowband_length)
+            motion_len = motion_feat.shape[1]
+            idx = torch.arange(motion_len, device=device)
+            dist = (idx[None, :] - idx[:, None]).abs()
+            band = dist <= window
+            seq_mask = torch.full((motion_len, motion_len), float("-inf"), device=device)
+            seq_mask = seq_mask.masked_fill(band, 0.0)
+        else:
+            raise ValueError(f"Unsupported mask mode: {weights.mask_mode}")
+        ctxt_feat = weights.ctxt_encoder(ctxt_input.to(motion_feat.dtype))
+        if hasattr(weights, "text_refiner"):
+            ctxt_feat = refine_text(weights.text_refiner, x=ctxt_feat, t=timesteps, mask=(ctxt_key_padding_mask == 0).to(device))
+        bsz = x.shape[0]
         motion_len = motion_feat.shape[1]
-        seq_mask = torch.triu(torch.full((motion_len, motion_len), float("-inf"), device=device), diagonal=1)
-    elif weights.mask_mode == "narrowband":
-        window = round(weights.narrowband_length)
-        motion_len = motion_feat.shape[1]
-        idx = torch.arange(motion_len, device=device)
-        dist = (idx[None, :] - idx[:, None]).abs()
-        band = dist <= window
-        seq_mask = torch.full((motion_len, motion_len), float("-inf"), device=device)
-        seq_mask = seq_mask.masked_fill(band, 0.0)
-    else:
-        raise ValueError(f"Unsupported mask mode: {weights.mask_mode}")
-    ctxt_feat = weights.ctxt_encoder(ctxt_input.to(motion_feat.dtype))
-    if hasattr(weights, "text_refiner"):
-        ctxt_feat = refine_text(weights.text_refiner, x=ctxt_feat, t=timesteps, mask=(ctxt_key_padding_mask == 0).to(device))
-    bsz = x.shape[0]
-    motion_len = motion_feat.shape[1]
-    text_len = ctxt_feat.shape[1]
-    mask_dtype = motion_feat.dtype
-    attn_mask = build_attention_mask(bsz=bsz, motion_len=motion_len, text_len=text_len, dtype=mask_dtype, key_padding_mask=seq_key_padding_mask, attn_mask=seq_mask, device=device)
-    for block in weights.double_blocks:
-        motion_feat, ctxt_feat = infer_double_stream_block(block, motion_feat, ctxt_feat, adapter, attn_mask)
-    split_len = motion_feat.shape[1]
-    x = torch.cat((motion_feat, ctxt_feat), 1)
-    for block in weights.single_blocks:
-        x = infer_single_stream_block(block, x, split_len, adapter, attn_mask)
-    x = x[:, :split_len, ...]
-    if weights.insert_start_token:
-        x = x[:, 1:, ...]
-    if weights.with_long_skip_connection:
-        x = final_layer(weights.long_skip_net, origin_feat, timestep_feat) + x
-    predicted_res = final_layer(weights.final_layer, x, adapter)
-    return predicted_res
+        text_len = ctxt_feat.shape[1]
+        mask_dtype = motion_feat.dtype
+        attn_mask = build_attention_mask(bsz=bsz, motion_len=motion_len, text_len=text_len, dtype=mask_dtype, key_padding_mask=seq_key_padding_mask, attn_mask=seq_mask, device=device)
+        for index, block in enumerate(weights.double_blocks):
+            motion_feat, ctxt_feat = self.run_block(index, block, motion_feat, ctxt_feat, adapter, attn_mask)
+        split_len = motion_feat.shape[1]
+        x = torch.cat((motion_feat, ctxt_feat), 1)
+        for index, block in enumerate(weights.single_blocks, start=weights.mm_double_blocks_layers):
+            x = self.run_block(index, block, x, split_len, adapter, attn_mask)
+        x = x[:, :split_len, ...]
+        if weights.insert_start_token:
+            x = x[:, 1:, ...]
+        if weights.with_long_skip_connection:
+            x = final_layer(weights.long_skip_net, origin_feat, timestep_feat) + x
+        predicted_res = final_layer(weights.final_layer, x, adapter)
+        return predicted_res
 
 
 def build_attention_mask(bsz: int, motion_len: int, text_len: int, dtype: torch.dtype, key_padding_mask: Tensor | None, attn_mask: Tensor | None, device: torch.device) -> Tensor:

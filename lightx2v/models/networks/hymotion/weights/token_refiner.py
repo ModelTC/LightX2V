@@ -4,7 +4,7 @@ from torch import nn
 
 from lightx2v.models.networks.worldmirror.models.layers.mlp import Mlp
 
-from .bricks import get_activation_layer, get_norm_layer
+from .bricks import ACTIVATIONS, QK_NORMS
 from .encoders import MLPEncoder, ModulateDiT, TimestepEmbeddingEncoder
 
 
@@ -15,16 +15,15 @@ class IndividualTokenRefinerBlock(nn.Module):
         self.num_heads = num_heads
         self.mlp_ratio = mlp_ratio
         self.dropout = dropout
-        assert self.feat_dim % num_heads == 0, f"feat_dim {self.feat_dim} must be divisible by num_heads {num_heads}"
         self.head_dim = feat_dim // num_heads
         self.mlp_hidden_dim = int(feat_dim * mlp_ratio)
-        self.norm1 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=True, eps=1e-06)
+        self.norm1 = nn.LayerNorm(self.feat_dim, elementwise_affine=True, eps=1e-06)
         self.self_attn_qkv = nn.Linear(feat_dim, feat_dim * 3, bias=qkv_bias)
-        self.self_attn_q_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
-        self.self_attn_k_norm = get_norm_layer(qk_norm_type)(self.head_dim, elementwise_affine=True, eps=1e-06)
+        self.self_attn_q_norm = QK_NORMS[qk_norm_type](self.head_dim, elementwise_affine=True, eps=1e-06)
+        self.self_attn_k_norm = QK_NORMS[qk_norm_type](self.head_dim, elementwise_affine=True, eps=1e-06)
         self.self_attn_proj = nn.Linear(feat_dim, feat_dim, bias=qkv_bias)
-        self.norm2 = get_norm_layer(norm_type="layer")(self.feat_dim, elementwise_affine=True, eps=1e-06)
-        self.mlp = Mlp(in_features=feat_dim, hidden_features=self.mlp_hidden_dim, act_layer=get_activation_layer(mlp_act_type), drop=dropout)
+        self.norm2 = nn.LayerNorm(self.feat_dim, elementwise_affine=True, eps=1e-06)
+        self.mlp = Mlp(in_features=feat_dim, hidden_features=self.mlp_hidden_dim, act_layer=ACTIVATIONS[mlp_act_type], drop=dropout)
         self.adaLN_modulation = ModulateDiT(feat_dim=feat_dim, factor=2, act_type="silu")
 
 
@@ -57,8 +56,8 @@ class SingleTokenRefiner(nn.Module):
         **kwargs,
     ) -> None:
         super().__init__()
-        self.attn_mode = attn_mode
-        assert self.attn_mode == "torch", "Only support 'torch' mode for token refiner."
+        if attn_mode != "torch":
+            raise ValueError("HY-Motion token refinement requires torch attention")
         self.input_embedder = nn.Linear(input_dim, feat_dim, bias=True)
         self.context_encoder = MLPEncoder(in_dim=feat_dim, feat_dim=feat_dim, num_layers=2, act_type=mlp_act_type)
         self.timestep_encoder = TimestepEmbeddingEncoder(embedding_dim=feat_dim, feat_dim=feat_dim, act_type=mlp_act_type)

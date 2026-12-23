@@ -20,6 +20,23 @@ def load_object(name, args):
     return getattr(import_module(module), cls)(**args)
 
 
+class OffloadedBlocks(torch.nn.Module):
+    """Keep the block states on CPU and refill one device slot per stream."""
+
+    def __init__(self, blocks):
+        super().__init__()
+        for module in blocks.modules():
+            if isinstance(module, torch.nn.Linear):
+                module.bfloat16()
+        self.states = [block.state_dict() for block in blocks]
+        self.slot = blocks[0]
+
+    def __iter__(self):
+        for state in self.states:
+            self.slot.load_state_dict(state)
+            yield self.slot
+
+
 def load_hymotion(config, device):
     from .motion import HYMotionWeights
 
@@ -29,10 +46,6 @@ def load_hymotion(config, device):
     args = spec["train_pipeline_args"]
     asset_root = Path(config.get("motion_assets_path") or os.getenv("HYMOTION_ASSETS_PATH") or root / "assets").expanduser()
     body_model = Path(config.get("body_model_path", str(asset_root / "dump_wooden"))).expanduser()
-    required = [body_model / name for name in ("v_template.bin", "j_template.bin", "skinWeights.bin", "skinIndice.bin", "kintree.bin")]
-    missing_assets = [str(path) for path in required if not path.is_file()]
-    if missing_assets:
-        raise FileNotFoundError("Missing HY-Motion inference inputs: " + ", ".join(missing_assets) + ". Place them under MODEL_PATH/assets or set HYMOTION_ASSETS_PATH/motion_assets_path.")
     state = torch.load(checkpoint_root / "latest.ckpt", map_location="cpu", weights_only=False)["model_state_dict"]
     weights = HYMotionWeights(spec["network_module"], spec["network_module_args"], (state["mean"], state["std"]), body_model, args)
     missing, unexpected = weights.load_state_dict(state, strict=False)
@@ -41,8 +54,12 @@ def load_hymotion(config, device):
     geometry_buffers = {"body_model.v_template", "body_model.j_template", "body_model.skin_weights", "body_model.skin_indices", "body_model.parents"}
     if set(missing) != geometry_buffers or unexpected:
         raise ValueError(f"HY-Motion checkpoint mismatch: missing={missing}, unexpected={unexpected}")
+    if config.get("cpu_offload", False):
+        transformer = weights.motion_transformer
+        transformer.double_blocks = OffloadedBlocks(transformer.double_blocks)
+        transformer.single_blocks = OffloadedBlocks(transformer.single_blocks)
     weights = weights.eval().to(device=device, dtype=torch.float32)
-    bind_modules(weights.motion_transformer, dtype=torch.bfloat16)
+    bind_modules(weights.motion_transformer)
     weights.requires_grad_(False)
     text = HYTextWeights(
         config.get("qwen_model_path", os.getenv("QWEN_MODEL_PATH", str(root / "Qwen3-8B"))),

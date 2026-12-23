@@ -154,9 +154,6 @@ def quaternion_to_angle_axis(quaternion: Tensor) -> Tensor:
         - Input: :math:`(*, 4)` where `*` means, any number of dimensions
         - Output: :math:`(*, 3)`
 
-    Example:
-        >>> quaternion = torch.rand(2, 4)  # Nx4
-        >>> angle_axis = tgm.quaternion_to_angle_axis(quaternion)  # Nx3
     """
     q1: torch.Tensor = quaternion[..., 1]
     q2: torch.Tensor = quaternion[..., 2]
@@ -182,7 +179,7 @@ def rotation_matrix_to_quaternion(rotation_matrix, eps=1e-6):
     """
     This function is borrowed from https://github.com/kornia/kornia
 
-    Convert 3x4 rotation matrix to 4d quaternion vector
+    Convert 3x3 rotation matrix to 4d quaternion vector
 
     This algorithm is based on algorithm described in
     https://github.com/KieranWynn/pyquaternion/blob/master/pyquaternion/quaternion.py#L201
@@ -194,17 +191,10 @@ def rotation_matrix_to_quaternion(rotation_matrix, eps=1e-6):
         Tensor: the rotation in quaternion
 
     Shape:
-        - Input: :math:`(N, 3, 4)`
+        - Input: :math:`(N, 3, 3)`
         - Output: :math:`(N, 4)`
 
-    Example:
-        >>> input = torch.rand(4, 3, 4)  # Nx3x4
-        >>> output = tgm.rotation_matrix_to_quaternion(input)  # Nx4
     """
-    if rotation_matrix.shape[-2:] != (3, 4):
-        hom = torch.tensor([0, 0, 1], dtype=rotation_matrix.dtype, device=rotation_matrix.device).reshape(1, 3, 1).expand(rotation_matrix.shape[0], -1, -1)
-        rotation_matrix = torch.cat([rotation_matrix, hom], dim=-1)
-
     rmat_t = torch.transpose(rotation_matrix, 1, 2)
 
     mask_d2 = rmat_t[:, 2, 2] < eps
@@ -259,7 +249,7 @@ def rotation_matrix_to_angle_axis(rotation_matrix):
     """
     This function is borrowed from https://github.com/kornia/kornia
 
-    Convert 3x4 rotation matrix to Rodrigues vector
+    Convert 3x3 rotation matrix to Rodrigues vector
 
     Args:
         rotation_matrix (Tensor): rotation matrix.
@@ -268,20 +258,12 @@ def rotation_matrix_to_angle_axis(rotation_matrix):
         Tensor: Rodrigues vector transformation.
 
     Shape:
-        - Input: :math:`(N, 3, 4)`
+        - Input: :math:`(N, 3, 3)`
         - Output: :math:`(N, 3)`
 
-    Example:
-        >>> input = torch.rand(2, 3, 4)  # Nx4x4
-        >>> output = tgm.rotation_matrix_to_angle_axis(input)  # Nx3
     """
     origin_shape = rotation_matrix.shape[:-2]
     flat_rot = rotation_matrix.reshape(-1, *rotation_matrix.shape[-2:])
-    if flat_rot.shape[1:] == (3, 3):
-        rot_mat = flat_rot
-        hom = torch.tensor([0, 0, 1], dtype=rotation_matrix.dtype, device=rotation_matrix.device).reshape(1, 3, 1).expand(rot_mat.shape[0], -1, -1)
-        flat_rot = torch.cat([rot_mat, hom], dim=-1)
-
     quaternion = rotation_matrix_to_quaternion(flat_rot)
     aa = quaternion_to_angle_axis(quaternion)
     aa[torch.isnan(aa)] = 0.0

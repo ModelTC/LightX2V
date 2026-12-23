@@ -88,28 +88,13 @@
     // EMBEDDED: create_ground.js functions
     // ============================================================
 
-    function getAdaptiveGridSize(sample_data, default_size = 5) {
-        if (sample_data) {
-            const bounds = calculateDataBounds(sample_data);
-            const grid_size = Math.max(bounds.maxRange * 3, 5);
-            console.log(`Adaptive ground size: ${grid_size.toFixed(2)}, data range: ${bounds.maxRange.toFixed(2)}`);
-            return grid_size;
-        }
-        return default_size;
-    }
-
     function createBaseChessboard(
         grid_size = 5,
         divisions = 10,
         white = "#ffffff",
         black = "#444444",
         texture_size = 1024,
-        sample_data = null,
     ) {
-        if (sample_data) {
-            grid_size = getAdaptiveGridSize(sample_data, grid_size);
-        }
-
         var adjusted_texture_size = Math.floor(texture_size / divisions) * divisions;
         var canvas = document.createElement("canvas");
         canvas.width = canvas.height = adjusted_texture_size;
@@ -149,180 +134,9 @@
         return plane;
     }
 
-    function getChessboard(...args) {
-        var plane = createBaseChessboard(...args);
-        plane.rotation.x = -Math.PI;
-        return plane;
-    }
-
-    function getChessboardXZ(...args) {
-        var plane = createBaseChessboard(...args);
-        plane.rotation.x = -Math.PI / 2;
-        return plane;
-    }
-
-    function getCoordinate(axisLength) {
-        var axes = new THREE.Group();
-        var materialX = new THREE.LineBasicMaterial({ color: 0xff0000 });
-        var materialY = new THREE.LineBasicMaterial({ color: 0x00ff00 });
-        var materialZ = new THREE.LineBasicMaterial({ color: 0x0000ff });
-
-        var xAxisGeometry = new THREE.BufferGeometry().setFromPoints([
-            new THREE.Vector3(0, 0, 0),
-            new THREE.Vector3(axisLength, 0, 0),
-        ]);
-        var yAxisGeometry = new THREE.BufferGeometry().setFromPoints([
-            new THREE.Vector3(0, 0, 0),
-            new THREE.Vector3(0, axisLength, 0),
-        ]);
-        var zAxisGeometry = new THREE.BufferGeometry().setFromPoints([
-            new THREE.Vector3(0, 0, 0),
-            new THREE.Vector3(0, 0, axisLength),
-        ]);
-
-        var xAxis = new THREE.Line(xAxisGeometry, materialX);
-        var yAxis = new THREE.Line(yAxisGeometry, materialY);
-        var zAxis = new THREE.Line(zAxisGeometry, materialZ);
-
-        axes.add(xAxis);
-        axes.add(yAxis);
-        axes.add(zAxis);
-
-        return axes;
-    }
-
-    function calculateDataBounds(sample_data) {
-        let minX = Infinity, maxX = -Infinity;
-        let minY = Infinity, maxY = -Infinity;
-        let minZ = Infinity, maxZ = -Infinity;
-
-        if (sample_data && sample_data.length > 0) {
-            sample_data.forEach((frame) => {
-                if (frame.positions && Array.isArray(frame.positions)) {
-                    frame.positions.forEach((pos) => {
-                        let x, y, z;
-                        if (typeof pos === "object") {
-                            x = pos.x !== undefined ? pos.x : pos[0];
-                            y = pos.y !== undefined ? pos.y : pos[1];
-                            z = pos.z !== undefined ? pos.z : pos[2];
-                        } else if (Array.isArray(pos)) {
-                            [x, y, z] = pos;
-                        }
-
-                        if (x !== undefined && y !== undefined && z !== undefined) {
-                            minX = Math.min(minX, x);
-                            maxX = Math.max(maxX, x);
-                            minY = Math.min(minY, y);
-                            maxY = Math.max(maxY, y);
-                            minZ = Math.min(minZ, z);
-                            maxZ = Math.max(maxZ, z);
-                        }
-                    });
-                }
-            });
-        }
-
-        if (minX === Infinity || maxX === -Infinity) {
-            minX = maxX = minY = maxY = minZ = maxZ = 0;
-        }
-
-        const rangeX = Math.abs(maxX - minX);
-        const rangeY = Math.abs(maxY - minY);
-        const rangeZ = Math.abs(maxZ - minZ);
-        const maxRange = Math.max(rangeX, rangeZ);
-
-        return { minX, maxX, minY, maxY, minZ, maxZ, rangeX, rangeY, rangeZ, maxRange };
-    }
-
-    // ============================================================
-    // EMBEDDED: create_scene.js functions
-    // ============================================================
-
-    function create_scene(scene, camera, renderer, use_ground = true, axis_up = "z", axis_forward = "-y") {
-        const width = document.querySelector(".container") ? document.querySelector(".container").offsetWidth : window.innerWidth;
-        const height = width;
-
-        if (axis_up == "z") {
-            camera.up.set(0, 0, 1);
-            if (axis_forward == "-y") {
-                camera.position.set(0, -3, 3);
-            } else if (axis_forward == "y") {
-                camera.position.set(0, 3, 3);
-            }
-            camera.lookAt(new THREE.Vector3(0, 0, 1.5));
-        } else if (axis_up == "y") {
-            camera.up.set(0, 1, 0);
-            if (axis_forward == "z") {
-                camera.position.set(0, 2.5, 5);
-            } else if (axis_forward == "-z") {
-                camera.position.set(0, 2.5, -5);
-            }
-            camera.lookAt(new THREE.Vector3(0, 1, 0));
-        }
-
-        scene.background = new THREE.Color(0x000000);
-        scene.fog = new THREE.FogExp2(0x424242, 0.06);
-
-        renderer.shadowMap.enabled = true;
-        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-
-        const hemisphereLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.8);
-        hemisphereLight.position.set(0, 2, 0);
-        scene.add(hemisphereLight);
-
-        const directionalLight = new THREE.DirectionalLight(0xffffff, 1.5);
-        if (axis_up == "z") {
-            if (axis_forward == "-y") {
-                directionalLight.position.set(-3, 1, 5);
-            } else if (axis_forward == "y") {
-                directionalLight.position.set(3, 1, 5);
-            }
-        } else if (axis_up == "y") {
-            if (axis_forward == "z") {
-                directionalLight.position.set(3, 5, 4);
-            } else if (axis_forward == "-z") {
-                directionalLight.position.set(3, 5, -4);
-            }
-        }
-        directionalLight.castShadow = true;
-        directionalLight.shadow.mapSize.width = 2048;
-        directionalLight.shadow.mapSize.height = 2048;
-        directionalLight.shadow.camera.near = 0.5;
-        directionalLight.shadow.camera.far = 50;
-        directionalLight.shadow.camera.left = -10;
-        directionalLight.shadow.camera.right = 10;
-        directionalLight.shadow.camera.top = 10;
-        directionalLight.shadow.camera.bottom = -10;
-        directionalLight.shadow.bias = -0.0001;
-        scene.add(directionalLight);
-
-        const fillLight = new THREE.DirectionalLight(0xaaccff, 0.4);
-        fillLight.position.set(-3, 3, -2);
-        scene.add(fillLight);
-
-        const rimLight = new THREE.DirectionalLight(0xffeedd, 0.3);
-        rimLight.position.set(0, 4, -5);
-        scene.add(rimLight);
-
-        if (use_ground) {
-            if (axis_up == "z") {
-                var plane = getChessboard(50, 50, '#ffffff', '#3a3a3a', 1024);
-                plane.name = 'ground';
-                plane.receiveShadow = true;
-                scene.add(plane);
-            } else if (axis_up == "y") {
-                var plane = getChessboardXZ(50, 50, '#ffffff', '#3a3a3a', 1024);
-                plane.name = 'ground';
-                plane.receiveShadow = true;
-                scene.add(plane);
-            }
-        }
-
-        return 0;
-    }
-
-    function fitCameraToScene(scene, camera, controls = null, opts = {}) {
-        const { margin = 1.05, axis_up = "y", excludeNames = ["ground"] } = opts;
+    function fitCameraToScene(scene, camera, controls) {
+        const margin = 1.05;
+        const excludeNames = ["ground"];
 
         const box = new THREE.Box3();
         const tmp = new THREE.Box3();
@@ -367,15 +181,8 @@
         const elev = THREE.MathUtils.degToRad(25);
         const azim = Math.PI / 4;
         const horiz = Math.cos(elev);
-        let dir;
-
-        if (axis_up === "y") {
-            dir = new THREE.Vector3(Math.sin(azim) * horiz, Math.sin(elev), Math.cos(azim) * horiz);
-            camera.up.set(0, 1, 0);
-        } else {
-            dir = new THREE.Vector3(Math.sin(azim) * horiz, Math.cos(azim) * horiz, Math.sin(elev));
-            camera.up.set(0, 0, 1);
-        }
+        const dir = new THREE.Vector3(Math.sin(azim) * horiz, Math.sin(elev), Math.cos(azim) * horiz);
+        camera.up.set(0, 1, 0);
 
         camera.position.copy(center).add(dir.multiplyScalar(dist));
         camera.updateProjectionMatrix();
@@ -416,10 +223,8 @@
 
     const DEFAULT_EDGES = [-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17, 18, 19, 20, 22, 23, 20, 25, 26, 20, 28, 29, 20, 31, 32, 20, 34, 35, 21, 37, 38, 21, 40, 41, 21, 43, 44, 21, 46, 47, 21, 49, 50];
 
-    async function load_wooden(shapes, gender, basePath = '/static/assets/dump_wooden') {
-        console.log("Loading wooden model...");
-        basePath = "https://raw.githubusercontent.com/chingswy/WoodenModel/refs/heads/main/dump_wooden"
-        console.log(`Using base path: ${basePath}`);
+    async function load_wooden() {
+        const basePath = "https://raw.githubusercontent.com/chingswy/WoodenModel/refs/heads/main/dump_wooden"
 
         const urls = [
             `${basePath}/v_template.bin`,
@@ -436,10 +241,9 @@
             if (kintreeResponse.ok) {
                 const kintreeBuffer = await kintreeResponse.arrayBuffer();
                 edges = Array.from(new Int32Array(kintreeBuffer));
-                console.log(`Loaded kintree with ${edges.length} joints`);
             }
         } catch (e) {
-            console.log('Using default kintree');
+            console.warn('Using default kintree');
         }
 
         let jointNames = [...SMPLH_JOINT_NAMES];
@@ -447,10 +251,9 @@
             const namesResponse = await fetch(`${basePath}/joint_names.json`);
             if (namesResponse.ok) {
                 jointNames = await namesResponse.json();
-                console.log(`Loaded ${jointNames.length} joint names`);
             }
         } catch (e) {
-            console.log('Using default joint names');
+            console.warn('Using default joint names');
         }
 
         const buffers = await Promise.all(urls.map(url => fetch(url).then(response => response.arrayBuffer())));
@@ -461,7 +264,6 @@
         const keypoints = new Float32Array(buffers[4]);
         const uvs = new Float32Array(buffers[5]);
 
-        console.log(`Vertices: ${v_template.length / 3}, Faces: ${faces.length / 3}, Joints: ${keypoints.length / 3}`);
 
         const geometry = new THREE.BufferGeometry();
         geometry.setAttribute('position', new THREE.BufferAttribute(v_template, 3));
@@ -494,7 +296,6 @@
                 bone.name = jointNames[i] || `Joint_${i}`;
                 bones.push(bone);
                 bones[parentIndex].add(bone);
-                console.log(`Joint ${i} (${bone.name}): parent=${parentIndex}, pos=${bone.position.toArray()}`);
             } else {
                 console.warn(`Invalid parent index ${parentIndex} for joint ${i}, attaching to root`);
                 bone.position.set(0, 0, 0);
@@ -534,7 +335,6 @@
         mesh.add(bones[0]);
         mesh.bind(skeleton);
 
-        console.log(`Wooden model loaded: ${numJoints} joints, ${v_template.length / 3} vertices`);
 
         return { bones, skeleton, mesh, jointNames, edges };
     }
@@ -601,14 +401,8 @@
             var quaternion = new THREE.Quaternion().setFromAxisAngle(axis, angle);
             bones[0].quaternion.copy(quaternion);
 
-            var poses_offset = 0;
-
-            if (smpl_params.poses[0].length == 69) {
-                poses_offset = -3;
-            }
-
             for (let i = 1; i < bones.length; i++) {
-                const startIndex = poses_offset + 3 * i;
+                const startIndex = 3 * i;
 
                 if (startIndex + 2 < smpl_params.poses[0].length) {
                     var axis = new THREE.Vector3(
@@ -819,7 +613,6 @@
                 return;
             }
 
-            console.log(`Loaded ${datas.length} frames of embedded SMPL data`);
             infos = datas;
             total_frame = datas.length;
 
@@ -834,7 +627,7 @@
             updateLoadingStatus();
 
             infos[0].forEach(data => {
-                load_wooden(null, null).then(result => {
+                load_wooden().then(result => {
                     scene.add(result.mesh);
 
                     result.mesh.castShadow = true;
@@ -849,7 +642,7 @@
                         updateLoadingStatus();
                         updateFrame();
                         enablePlaybackControls();
-                        fitCameraToScene(scene, camera, controls, { axis_up: 'y', excludeNames: ['ground'] });
+                        fitCameraToScene(scene, camera, controls);
                         setTimeout(() => playAnimation(), 500);
                     } else {
                         updateLoadingStatus();
@@ -876,15 +669,19 @@
         camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 50);
         renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
 
-        create_scene(scene, camera, renderer, true, 'y', 'z');
+        camera.up.set(0, 1, 0);
+        camera.position.set(0, 2.5, 5);
+        camera.lookAt(0, 1, 0);
+        const ground = createBaseChessboard(50, 50, '#ffffff', '#3a3a3a', 1024);
+        ground.rotation.x = -Math.PI / 2;
+        ground.name = 'ground';
+        scene.add(ground);
 
         renderer.shadowMap.enabled = true;
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
         scene.background = new THREE.Color(0x424242);
         scene.fog = new THREE.FogExp2(0x424242, 0.06);
-
-        scene.children = scene.children.filter(child => !child.isLight);
 
         const hemisphereLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.2);
         hemisphereLight.position.set(0, 2, 0);
@@ -929,7 +726,7 @@
         controls.enableDamping = true;
         controls.dampingFactor = 0.05;
         controls.target.set(0, 1, 0);
-        fitCameraToScene(scene, camera, controls, { axis_up: 'y', excludeNames: ['ground'] });
+        fitCameraToScene(scene, camera, controls);
 
         let isDragging = false;
         let mouseDownTime = 0;

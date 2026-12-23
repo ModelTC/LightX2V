@@ -3,6 +3,7 @@ from importlib import import_module
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from loguru import logger
 
 from lightx2v.models.networks.hymotion.export.motion import export_motion
@@ -12,7 +13,8 @@ from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
-from .inputs import input_files, random_seeds, read_tasks, save_batch_results
+from .config import SUPPORTED_SETTINGS
+from .inputs import random_seeds, read_batch, save_batch_results
 
 
 @RUNNER_REGISTER("hymotion")
@@ -30,32 +32,29 @@ class HYMotionRunner(BaseRunner):
         return super().get_outputs(input_info, result)
 
     def init_modules(self):
-        platform = os.getenv("PLATFORM", "cuda")
-        devices = {"cuda": "cuda", "metax_cuda": "cuda", "cambricon_mlu": "mlu", "ascend_npu": "npu"}
-        if platform not in devices:
-            raise NotImplementedError(f"HY-Motion does not support PLATFORM={platform!r}")
         device = torch.device(AI_DEVICE)
-        backend = getattr(torch, devices[platform], None)
-        if device.type != devices[platform] or backend is None or not backend.is_available():
-            raise RuntimeError(f"No available {devices[platform]} device for PLATFORM={platform!r}")
-        if self.config.get("inference_dtype", "bf16") != "bf16" or GET_DTYPE() != torch.bfloat16:
-            raise ValueError("These mixed-precision adapters require inference_dtype=bf16 and DTYPE=BF16")
+        backend = getattr(torch, device.type)
+        if GET_DTYPE() != torch.bfloat16:
+            raise ValueError("HY-Motion requires DTYPE=BF16")
         is_bf16_supported = getattr(backend, "is_bf16_supported", None)
         if is_bf16_supported is not None and not is_bf16_supported():
             raise NotImplementedError("This inference implementation requires native BF16 support")
-        for key in ("parallel", "cpu_offload", "cpu_offload_numa", "seq_parallel", "cfg_parallel", "use_cuda_graph", "enable_compile", "dit_quantized", "enable_reuse"):
+        if self.config.get("parallel") and (not self.config.get("cfg_parallel") or dist.get_world_size() != 2):
+            raise ValueError("HY-Motion parallel inference requires two CFG ranks")
+        if self.config.get("cpu_offload") and self.config.get("offload_granularity", "block") != "block":
+            raise ValueError("HY-Motion offloads transformer blocks")
+        if "enable_compile" in self.config:
+            raise ValueError("Use use_compile to configure transformer compilation")
+        for key in ("cpu_offload_numa", "seq_parallel", "tensor_parallel", "use_cuda_graph", "dit_quantized", "enable_reuse"):
             if self.config.get(key):
-                raise NotImplementedError(f"{key} is not implemented in these single-card adapters")
-        if self.config.get("feature_caching", "NoCaching") != "NoCaching":
-            raise NotImplementedError("Feature caching is not implemented")
-        if self.config.get("dit_quant_scheme", "Default") != "Default":
-            raise NotImplementedError("Only unquantized checkpoints are supported")
-        for key, backend in {"attn_type": "torch_sdpa", "ln_norm_type": "torch"}.items():
-            if self.config.get(key, backend) != backend:
-                raise NotImplementedError(f"{key}={self.config[key]!r} has not been implemented or validated")
+                raise NotImplementedError(f"{key} is not implemented for HY-Motion")
+        for key, supported in SUPPORTED_SETTINGS.items():
+            if self.config.get(key, supported) != supported:
+                raise NotImplementedError(f"HY-Motion requires {key}={supported!r}")
         if "infer_steps" in self.config and (not isinstance(self.config["infer_steps"], int) or self.config["infer_steps"] < 1):
             raise ValueError("infer_steps must be a positive integer")
         self.model = HYMotionModel(self.config, device)
+        self.primary = self.model.cfg_group is None or dist.get_rank(self.model.cfg_group) == 0
         assets = Path(self.config.get("motion_assets_path") or os.getenv("HYMOTION_ASSETS_PATH") or Path(self.config["model_path"]) / "assets")
         self.fbx_template = Path(self.config.get("fbx_template_path") or os.getenv("HYMOTION_FBX_TEMPLATE_PATH") or assets / "wooden_models/boy_Rigging_smplx_tex.fbx")
         try:
@@ -66,9 +65,38 @@ class HYMotionRunner(BaseRunner):
         self.prompt_rewriter = None
         self._prompt_settings = None
 
-    def _generate_motion(self, task, input_info, disable_rewrite, disable_duration_est):
+    _WARMUP_PROMPTS = ("A person walks forward.",)
+
+    def _prepare_warmup_inputs(self, warmup_index):
+        return self.create_input_info({"task": "t2m", "prompt": self._WARMUP_PROMPTS[warmup_index]})
+
+    @torch.inference_mode()
+    def warmup(self):
+        if not self.config.get("warmup", False):
+            return
+        with torch.random.fork_rng(devices=[getattr(torch, AI_DEVICE).current_device()], device_type=AI_DEVICE):
+            request = self._prepare_warmup_inputs(0)
+            self.model.generate(
+                request.prompt, request.seeds or [request.seed], request.num_frames, steps=2, cfg_scale=self.config.get("cfg_scale"), use_special_game_feat=request.use_special_game_feat
+            )
+
+    def _shared_input(self, fn, *args):
+        # Only rank zero reads user files, draws random seeds and calls the prompt rewriter.
+        if self.model.cfg_group is None:
+            return fn(*args)
+        message = [None, None]
+        if self.primary:
+            try:
+                message[0] = fn(*args)
+            except Exception as error:
+                message[1] = str(error)
+        dist.broadcast_object_list(message, src=0, group=self.model.cfg_group)
+        if message[1] is not None:
+            raise RuntimeError(message[1])
+        return message[0]
+
+    def _prepare_prompt(self, task, input_info, disable_rewrite, disable_duration_est):
         prompt, duration = task["prompt"], task["duration"]
-        original_text = prompt
         if not disable_rewrite or not disable_duration_est:
             from lightx2v.models.networks.hymotion.infer.prompt import PromptRewriter
             from lightx2v.models.networks.hymotion.weights.prompt import PromptWeights
@@ -93,8 +121,15 @@ class HYMotionRunner(BaseRunner):
                 prompt = rewritten_text
             if not disable_duration_est:
                 duration = estimated_duration
+        return prompt, duration
+
+    def _generate_motion(self, task, input_info, disable_rewrite, disable_duration_est):
+        original_text = task["prompt"]
+        prompt, duration = self._shared_input(self._prepare_prompt, task, input_info, disable_rewrite, disable_duration_est)
         frames = int(round(duration * self.model.weights.output_mesh_fps))
         result = self.model.generate(prompt, task["seeds"], frames, self.config.get("infer_steps"), self.config.get("cfg_scale"), input_info.use_special_game_feat)
+        if not self.primary:
+            return {}
         exported = export_motion(result, prompt, original_text, task["output_dir"], task["output_filename"], input_info.output_format, self.fbx_template, self.fbx_available)
         for path in exported["fbx_files"]:
             self.record_output("motion" if Path(path).suffix == ".fbx" else "text", path)
@@ -127,7 +162,7 @@ class HYMotionRunner(BaseRunner):
         if not batch:
             duration = input_info.duration if input_info.duration is not None else input_info.num_frames / self.model.weights.output_mesh_fps
             if seeds is None:
-                seeds = [input_info.seed] if count == 1 else random_seeds(count)
+                seeds = [input_info.seed] if count == 1 else self._shared_input(random_seeds, count)
             task = dict(
                 prompt=input_info.prompt,
                 duration=duration,
@@ -141,14 +176,16 @@ class HYMotionRunner(BaseRunner):
         if input_info.duration is not None or input_info.output_filename is not None:
             raise ValueError("Batch durations and output basenames come from the TXT/JSON entries")
         results = []
-        for path in input_files(input_info.input_text_dir):
-            tasks = read_tasks(path, output_dir, count, seeds)
+        for path, tasks in self._shared_input(read_batch, input_info.input_text_dir, output_dir, count, seeds):
             row = dict(input_file=str(path), basename=path.name.split(".")[0], total=len(tasks), success=0, failed=0, details=[], saved_files=[])
             for index, task in enumerate(tasks):
                 try:
                     result = self._generate_motion(task, input_info, disable_rewrite, disable_duration_est)
+                    if not self.primary:
+                        continue
                     row["success"] += 1
-                    row["saved_files"].extend(result["fbx_files"])
+                    files = result["fbx_files"] + result["npz_files"] + [result["metadata_path"]]
+                    row["saved_files"].extend(files)
                     row["details"].append(
                         dict(
                             formatted_idx=task["output_filename"],
@@ -157,7 +194,7 @@ class HYMotionRunner(BaseRunner):
                             rewritten_text=result["rewritten_text"],
                             duration=result["duration"],
                             seeds=result["seeds"],
-                            file_or_html=result["fbx_files"],
+                            file_or_html=files,
                         )
                     )
                 except Exception as error:
@@ -165,6 +202,8 @@ class HYMotionRunner(BaseRunner):
                     row["failed"] += 1
                     row["details"].append(dict(task_index=index, error=str(error), status="failed"))
             results.append(row)
+        if not self.primary:
+            return {}
         reports = save_batch_results(results, output_dir)
         for path in reports:
             self.record_output("metadata", path)

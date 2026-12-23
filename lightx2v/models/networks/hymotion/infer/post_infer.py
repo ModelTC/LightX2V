@@ -287,7 +287,7 @@ def smooth_rotation_6d(input: torch.Tensor, sigma: float = 1.0) -> torch.Tensor:
     return input_smooth.to(input.device)
 
 
-def construct_smpl_data_dict(rot6d: Tensor, transl: Tensor, fps: int) -> dict:
+def construct_smpl_data_dict(rot6d: Tensor, transl: Tensor) -> dict:
     """Export the model's body motion with the native mean hand poses."""
     rotation_matrix = rot6d_to_rotation_matrix(rot6d)
     angle_axis = rotation_matrix_to_angle_axis(rotation_matrix)
@@ -300,7 +300,5 @@ def construct_smpl_data_dict(rot6d: Tensor, transl: Tensor, fps: int) -> dict:
         "gender": "neutral",
         "poses": poses,
         "trans": transl.cpu().numpy(),
-        "mocap_framerate": fps,
-        "num_frames": angle_axis.shape[0],
         "Rh": poses[:, :3],
     }
