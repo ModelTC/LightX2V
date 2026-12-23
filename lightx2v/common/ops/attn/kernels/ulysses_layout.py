@@ -13,17 +13,7 @@ The public pre/post wrappers each launch one Triton kernel on the hot path.
 import torch
 import triton
 import triton.language as tl
-
-try:
-    from triton.language.extra.cuda import libdevice
-except ImportError:
-    # This CUDA-only fused path is not used by single-device HY-Motion.
-    class _Libdevice:
-        @staticmethod
-        def rsqrt(value):
-            return tl.rsqrt(value)
-
-    libdevice = _Libdevice()
+from triton.language.extra.cuda import libdevice
 
 # Validation and launch-shape helpers
 
