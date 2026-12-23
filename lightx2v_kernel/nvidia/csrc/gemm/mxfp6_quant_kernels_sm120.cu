@@ -196,8 +196,9 @@ __device__ uint8x6_t cvt_warp_fp16_to_fp6(PackedVec<Type>& vec, uint8_t* SFout) 
   fp8SFVal = tmp.__x;
 
 
+  // E8M0 byte 0 means 2^-127. Its reciprocal is finite, but rcp.ftz sees zero.
   float outputScale =
-      SFValue != 0 ? reciprocal_approximate_ftz(SFValue) : 0.0f;
+      tmp.__x == 0 ? 0x1p127f : reciprocal_approximate_ftz(SFValue);
 
   if (SFout) {
     // Write the SF to global memory (STG.8).
