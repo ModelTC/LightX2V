@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import gc
 import json
 import math
 import os
@@ -433,8 +432,6 @@ class Magi2JointQwen35Encoder:
             for pool in pools.values():
                 pool["manager"].reset_slots()
             del pools
-            gc.collect()
-            torch_device_module.empty_cache()
 
     @torch.no_grad()
     def _encode_rank0(self, prompt: str, groups: list[dict]) -> torch.Tensor:
@@ -442,6 +439,11 @@ class Magi2JointQwen35Encoder:
         lm = self.model.language_model
         inputs, prompt_start = self._inputs(prompt, groups)
         embeds, position_ids = self._embed(inputs)
+
+        if position_ids is None:
+            position_ids = torch.arange(embeds.shape[1], device=embeds.device).view(1, 1, -1).expand(4, embeds.shape[0], -1)
+        elif position_ids.ndim == 2:
+            position_ids = position_ids[None, ...].expand(4, position_ids.shape[0], -1)
 
         if position_ids.ndim == 3 and position_ids.shape[0] == 4:
             text_position_ids = position_ids[0]
@@ -485,13 +487,26 @@ class Magi2JointQwen35Encoder:
             raise ValueError("Magi2JointQwen35Encoder returned nonfinite features")
         return feature
 
-    def _broadcast_tensor(self, tensor: torch.Tensor | None) -> torch.Tensor:
+    def _broadcast_tensor(self, tensor: torch.Tensor | None, *, error: Exception | None = None) -> torch.Tensor:
         if not self.is_distributed:
+            if error is not None:
+                raise error
             assert tensor is not None
             return tensor.to(self.device)
-        meta = [tuple(tensor.shape), tensor.dtype] if self.is_src_rank else [None, None]
+        if self.is_src_rank:
+            if error is not None:
+                meta = [f"{type(error).__name__}: {error}", None, None]
+            else:
+                assert tensor is not None
+                meta = [None, tuple(tensor.shape), tensor.dtype]
+        else:
+            meta = [None, None, None]
         dist.broadcast_object_list(meta, src=0)
-        shape, dtype = meta
+        err_msg, shape, dtype = meta
+        if err_msg is not None:
+            if error is not None:
+                raise error
+            raise RuntimeError(f"Rank 0 text encoding failed: {err_msg}")
         if not self.is_src_rank:
             tensor = torch.empty(shape, dtype=dtype, device=self.device)
         else:
@@ -502,5 +517,11 @@ class Magi2JointQwen35Encoder:
 
     def encode(self, prompt: str, groups: list[dict] | None = None) -> torch.Tensor:
         """Encode prompt (+ optional multimodal reference groups) on rank 0 and broadcast `[L, 5120]` bf16."""
-        raw = self._encode_rank0(prompt, groups or []) if self.is_src_rank else None
-        return self._broadcast_tensor(raw)
+        raw: torch.Tensor | None = None
+        error: Exception | None = None
+        if self.is_src_rank:
+            try:
+                raw = self._encode_rank0(prompt, groups or [])
+            except Exception as exc:
+                error = exc
+        return self._broadcast_tensor(raw, error=error)

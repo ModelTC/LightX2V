@@ -17,6 +17,7 @@ from safetensors.torch import load_file
 from torch import nn
 
 from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE
+from lightx2v.utils.registry_factory import COMPILE_BACKEND_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -392,7 +393,10 @@ class Magi2TurboDecoder3d(nn.Module):
             x = up_block(x, is_first_chunk=is_first_chunk)
         if self.upsampler2d_1 is not None:
             x = self.conv_act(rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS))
-            x = torch.stack([self.upsampler2d_1(x[:, :, t]) for t in range(x.shape[2])], dim=2)
+            batch = x.shape[0]
+            x = rearrange(x, "b c t h w -> (b t) c h w")
+            x = self.upsampler2d_1(x)
+            x = rearrange(x, "(b t) c h w -> b c t h w", b=batch)
         x = rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS)
         x = self.conv_out(self.conv_act(x))
         return unpatchify(x, patch_size=self.patch_size) if self.use_unpatchify else x
@@ -433,15 +437,41 @@ class Magi2TurboVAE(nn.Module):
         self.first_chunk_size = int(arch_config.get("first_chunk_size", 7))
         self.step_size = int(arch_config.get("step_size", 7))
         self.decoder = Magi2TurboDecoder3d(arch_config=arch_config)
-        self._compiled_decoder_fn = None
+        self._compiled_decoders = None
         self._pinned_host_buf: torch.Tensor | None = None
         self.register_buffer("latents_mean", torch.tensor(LATENTS_MEAN, dtype=torch.float32).view(1, -1, 1, 1, 1), persistent=False)
         self.register_buffer("latents_std", torch.tensor(LATENTS_STD, dtype=torch.float32).view(1, -1, 1, 1, 1), persistent=False)
 
-    def enable_compile(self) -> None:
-        if self._compiled_decoder_fn is None:
-            # Keep compiled callable outside nn.Module._modules so state_dict keys stay clean.
-            self._compiled_decoder_fn = [torch.compile(self.decoder, dynamic=None)]
+    def _decode_first_chunk(self, z_win: torch.Tensor) -> torch.Tensor:
+        return self.decoder(z_win, is_first_chunk=True)
+
+    def _decode_next_chunk(self, z_win: torch.Tensor) -> torch.Tensor:
+        return self.decoder(z_win, is_first_chunk=False)
+
+    def enable_compile(
+        self,
+        *,
+        compile_backend: str = "default",
+        compile_options: dict | None = None,
+    ) -> None:
+        if self._compiled_decoders is not None:
+            return
+        if compile_backend == "default":
+            kwargs = {"options": compile_options} if compile_options else {}
+        else:
+            if compile_backend not in COMPILE_BACKEND_REGISTER:
+                raise ValueError(f"Unsupported compile_backend: {compile_backend}. Available: {list(COMPILE_BACKEND_REGISTER.keys())}")
+            kwargs = {"backend": COMPILE_BACKEND_REGISTER[compile_backend]()}
+        # Keep compiled callables outside nn.Module._modules so state_dict keys stay clean;
+        # distinct methods give first/next chunks separate Dynamo caches without bool-branch guards.
+        self._compiled_decoders = {
+            True: torch.compile(self._decode_first_chunk, dynamic=None, **kwargs),
+            False: torch.compile(self._decode_next_chunk, dynamic=None, **kwargs),
+        }
+
+    def close(self) -> None:
+        self._compiled_decoders = None
+        self._pinned_host_buf = None
 
     def _pad_to_window_grid(self, z: torch.Tensor) -> tuple[torch.Tensor, int]:
         num_frames = z.shape[2]
@@ -472,8 +502,14 @@ class Magi2TurboVAE(nn.Module):
         return z * std + mean
 
     def _call_decoder(self, z_win: torch.Tensor, *, is_first_chunk: bool) -> torch.Tensor:
-        fn = self._compiled_decoder_fn[0] if self._compiled_decoder_fn is not None else self.decoder
-        return fn(z_win, is_first_chunk=is_first_chunk)
+        z_win = z_win.contiguous()
+        if self._compiled_decoders is None:
+            return self.decoder(z_win, is_first_chunk=is_first_chunk)
+        # Mark temporal and spatial chunk dimensions dynamic so any duration or aspect ratio reuses the warmed graph.
+        torch._dynamo.mark_dynamic(z_win, 2)
+        torch._dynamo.mark_dynamic(z_win, 3)
+        torch._dynamo.mark_dynamic(z_win, 4)
+        return self._compiled_decoders[is_first_chunk](z_win)
 
     @torch.no_grad()
     def decode_to_uint8(self, grid_5d: torch.Tensor, *, parallel: bool = True) -> torch.Tensor | None:
@@ -571,6 +607,8 @@ def load_magi2_turbo_vae(
     param_dtype: torch.dtype = torch.bfloat16,
     cpu_offload: bool = False,
     use_compile: bool = False,
+    compile_backend: str = "default",
+    compile_options: dict | None = None,
 ) -> Magi2TurboVAE:
     cfg_path = os.path.join(component_path, "config.json")
     if not os.path.isfile(cfg_path):
@@ -614,7 +652,7 @@ def load_magi2_turbo_vae(
         p.requires_grad = False
     vae.eval()
     if use_compile:
-        vae.enable_compile()
+        vae.enable_compile(compile_backend=compile_backend, compile_options=compile_options)
     logger.info(f"[magi2] loaded TurboVAE from {component_path} (dtype={param_dtype}, compile={use_compile})")
     return vae
 

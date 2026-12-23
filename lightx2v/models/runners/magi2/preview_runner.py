@@ -51,9 +51,11 @@ def _load_pil_images(image_path) -> list[Image.Image]:
 class Magi2PreviewRunner(Magi2BaseRunner):
     """Runner for legacy sand-ai/MAGI-2-preview (two-stage Preview + Refiner T2AV / TI2V)."""
 
+    _WARMUP_SHAPES = (([512, 896], [1088, 1920]),)
+    _WARMUP_STEP_COUNT = 1
     _WARMUP_PROMPTS = (
-        "A golden retriever runs along a sunlit sandy beach at sunset, waves crashing softly.",
-        "A red classic car drives smoothly down a misty mountain road surrounded by pine trees.",
+        "A sunlit beach at sunset.",
+        "A red classic car drives smoothly down a winding misty mountain highway surrounded by tall emerald pine trees under soft morning sunlight.",
     )
 
     def __init__(self, config: dict) -> None:
@@ -117,6 +119,8 @@ class Magi2PreviewRunner(Magi2BaseRunner):
                 param_dtype=self.param_dtype,
                 cpu_offload=bool(self.config.get("vae_cpu_offload", False)),
                 use_compile=bool(self.config.get("use_compile", False)),
+                compile_backend=str(self.config.get("compile_backend", "default")),
+                compile_options=self.config.get("compile_options"),
             )
 
     def _encode_ref_images(
@@ -128,26 +132,17 @@ class Magi2PreviewRunner(Magi2BaseRunner):
     ) -> tuple[torch.Tensor | None, list[tuple[int, int]], list[int]]:
         if not images:
             return None, [], []
-        if self.is_main_process:
+
+        def _encode_rank0():
             assert self.image_vae is not None
-            patches, latent_hw, counts = self.image_vae.encode_images(
+            return self.image_vae.encode_images(
                 images,
                 preview_height=preview_height,
                 preview_width=preview_width,
             )
-        else:
-            patches, latent_hw, counts = None, [], []
 
-        if self.world_size > 1:
-            meta = [tuple(patches.shape), latent_hw, counts] if self.is_main_process else [None, None, None]
-            dist.broadcast_object_list(meta, src=0)
-            shape, latent_hw, counts = meta
-            if not self.is_main_process:
-                patches = torch.empty(shape, dtype=torch.float32, device=self.device)
-            else:
-                patches = patches.to(self.device).contiguous()
-            dist.broadcast(patches, src=0)
-        return patches, latent_hw, counts
+        patches, latent_hw, counts = self.broadcast_rank0_object(_encode_rank0, label="preview image encoding")
+        return patches.to(self.device).contiguous(), latent_hw, counts
 
     def _build_packed_inputs(
         self,
@@ -442,7 +437,6 @@ class Magi2PreviewRunner(Magi2BaseRunner):
 
         use_turbo = bool(self.config.get("use_turbo_vae", True))
         clear_magi2_runtime_caches()
-        torch_device_module.empty_cache()
 
         # Decode Video + Audio
         active_grid = self.scheduler.active_grid
@@ -482,31 +476,38 @@ class Magi2PreviewRunner(Magi2BaseRunner):
         fps = float(MAGI2_REFINER_FPS if req_enable_refiner else MAGI2_PREVIEW_FPS)
         return frames_thwc, audio_waveform, fps
 
+    def _prepare_warmup_inputs(self, warmup_index: int, task: str, preview_size: list[int], target_size: list[int], enable_refiner: bool):
+        req_data = {
+            "task": task,
+            "seed": 0,
+            "prompt": self._WARMUP_PROMPTS[warmup_index % len(self._WARMUP_PROMPTS)],
+            "negative_prompt": MAGI2_NEGATIVE_PROMPT if self.config.get("enable_cfg", True) else "",
+            "size": target_size,
+            "preview_size": preview_size,
+            "enable_refiner": enable_refiner,
+            "generate_audio": bool(get_input_value(self.config, "generate_audio", True)),
+            "return_result_tensor": True,
+        }
+        if task == "i2av":
+            req_data["image_path"] = Image.new("RGB", (preview_size[1], preview_size[0]), color=0)
+        return self.create_input_info(req_data)
+
     def run_warmup(self) -> None:
-        default_size = list(get_input_value(self.config, "size", [1088, 1920]))
-        preview_size = list(get_input_value(self.config, "preview_size", [512, 896]))
+        default_preview, default_target = self._WARMUP_SHAPES[0]
+        default_size = list(get_input_value(self.config, "size", default_target))
+        preview_size = list(get_input_value(self.config, "preview_size", default_preview))
         enable_refiner = bool(get_input_value(self.config, "enable_refiner", True)) and (self.refiner_model is not None)
         warmup_tasks = [t for t in self.supported_tasks if t in ("t2av", "i2av")] or [self.supported_tasks[0]]
 
-        # Keep warmup short (2 preview steps + 1 refiner step) to trace compile/NCCL/VAE graphs cleanly.
-        for idx, task in enumerate(warmup_tasks):
-            req_data = {
-                "task": task,
-                "seed": 0,
-                "prompt": self._WARMUP_PROMPTS[idx % len(self._WARMUP_PROMPTS)],
-                "negative_prompt": MAGI2_NEGATIVE_PROMPT if self.config.get("enable_cfg", True) else "",
-                "size": default_size,
-                "preview_size": preview_size,
-                "enable_refiner": enable_refiner,
-                "generate_audio": bool(get_input_value(self.config, "generate_audio", True)),
-                "return_result_tensor": True,
-            }
-            if task == "i2av":
-                req_data["image_path"] = Image.new("RGB", (preview_size[1], preview_size[0]), color=0)
-
-            info = self.create_input_info(req_data)
+        # Keep warmup short (1 preview step + 1 refiner step) to trace compile/NCCL/VAE graphs cleanly.
+        for warmup_index, task in enumerate(warmup_tasks):
+            info = self._prepare_warmup_inputs(warmup_index, task, preview_size, default_size, enable_refiner)
             try:
-                self._run_generation(info, override_preview_steps=2, override_refiner_steps=1)
+                self._run_generation(
+                    info,
+                    override_preview_steps=self._WARMUP_STEP_COUNT,
+                    override_refiner_steps=self._WARMUP_STEP_COUNT,
+                )
                 if self.world_size > 1:
                     dist.barrier()
             finally:
@@ -520,7 +521,7 @@ class Magi2PreviewRunner(Magi2BaseRunner):
 
     def close(self) -> None:
         clear_magi2_runtime_caches()
-        for mod in (self.preview_model, self.refiner_model):
+        for mod in (self.preview_model, self.refiner_model, self.turbo_vae):
             if mod is not None:
                 with suppress(Exception):
                     mod.close()

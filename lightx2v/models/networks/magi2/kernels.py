@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
@@ -201,32 +202,32 @@ def swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
 @torch.library.custom_op("lightx2v::magi2_modality_linear", mutates_args=())
 def magi2_modality_linear_op(
     x: torch.Tensor,
-    weight: torch.Tensor,
+    weights: Sequence[torch.Tensor],
     modality_ids: torch.Tensor,
-    num_modality: int,
-    out_features: int,
 ) -> torch.Tensor:
-    x = x.to(weight.dtype)
-    if num_modality == 1:
-        return F.linear(x, weight)
-    weight_3d = weight.view(num_modality, out_features, weight.shape[1])
-    if modality_ids.numel() == 1:
-        return F.linear(x, weight_3d[int(modality_ids[0])])
-    out = x.new_empty((*x.shape[:-1], out_features))
-    for start, count, modality in cached_modality_runs(modality_ids):
-        out[start : start + count] = F.linear(x.narrow(0, start, count), weight_3d[modality])
+    w0 = weights[0]
+    if x.dtype != w0.dtype:
+        x = x.to(w0.dtype)
+    if len(weights) == 1:
+        return torch.mm(x, w0)
+    runs = cached_modality_runs(modality_ids)
+    if len(runs) == 1:
+        # Single-modality SP rank (e.g. ranks 0..6 in 10s SP8): zero-copy single GEMM.
+        return torch.mm(x, weights[runs[0][2]])
+    out = x.new_empty((*x.shape[:-1], w0.shape[1]))
+    for start, count, modality in runs:
+        torch.mm(x.narrow(0, start, count), weights[modality], out=out.narrow(0, start, count))
     return out
 
 
 @magi2_modality_linear_op.register_fake
 def _magi2_modality_linear_fake(
     x: torch.Tensor,
-    weight: torch.Tensor,
+    weights: Sequence[torch.Tensor],
     modality_ids: torch.Tensor,
-    num_modality: int,
-    out_features: int,
 ) -> torch.Tensor:
-    return x.new_empty((*x.shape[:-1], out_features), dtype=weight.dtype)
+    w0 = weights[0]
+    return x.new_empty((*x.shape[:-1], w0.shape[1]), dtype=w0.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -1017,8 +1018,8 @@ def magi2_ep_moe_overlapped_op(
     merge_weight: torch.Tensor,
     shared_fc1_weight: torch.Tensor,
     shared_fc2_weight: torch.Tensor,
-    mod_fc1_weight: torch.Tensor,
-    mod_fc2_weight: torch.Tensor,
+    mod_fc1_weights: Sequence[torch.Tensor],
+    mod_fc2_weights: Sequence[torch.Tensor],
     num_heads: int,
     local_num_heads: int,
     num_experts: int,
@@ -1026,14 +1027,12 @@ def magi2_ep_moe_overlapped_op(
     route_scale: float,
     route_norm: bool,
     score_func: str,
-    num_modality: int,
-    modality_inter: int,
     ep_group_key: int,
     overlap_ep: bool,
 ) -> torch.Tensor:
     ep_group = _get_process_group(ep_group_key)
     ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
-    num_tokens, hidden_size = h_norm.shape
+    num_tokens = h_norm.shape[0]
     moe_hidden = moe_in.shape[1]
     head_dim = moe_hidden // num_heads
     gate3 = get_gate_bf16x3(gate_fp32)
@@ -1041,14 +1040,12 @@ def magi2_ep_moe_overlapped_op(
     if ep_size == 1:
         owned = moe_in.view(num_tokens, local_num_heads, head_dim)
         routed = magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts).reshape(num_tokens, moe_hidden)
-        routed = F.linear(routed.to(merge_weight.dtype), merge_weight)
-        agnostic = F.linear(swiglu7_interleaved(F.linear(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
+        routed = torch.mm(routed.to(merge_weight.dtype), merge_weight)
+        agnostic = torch.mm(swiglu7_interleaved(torch.mm(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
         per_mod = magi2_modality_linear_op(
-            swiglu7_interleaved(magi2_modality_linear_op(h_norm, mod_fc1_weight, modality_ids, num_modality, 2 * modality_inter)),
-            mod_fc2_weight,
+            swiglu7_interleaved(magi2_modality_linear_op(h_norm, mod_fc1_weights, modality_ids)),
+            mod_fc2_weights,
             modality_ids,
-            num_modality,
-            hidden_size,
         )
         return routed + agnostic + per_mod
 
@@ -1060,11 +1057,11 @@ def magi2_ep_moe_overlapped_op(
     if overlap_ep:
         disp_work = dist.all_to_all_single(recv_disp, send_disp, group=ep_group, async_op=True)
         # Overlap EP dispatch with modality-agnostic shared expert.
-        agnostic = F.linear(swiglu7_interleaved(F.linear(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
+        agnostic = torch.mm(swiglu7_interleaved(torch.mm(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
         disp_work.wait()
     else:
         dist.all_to_all_single(recv_disp, send_disp, group=ep_group)
-        agnostic = F.linear(swiglu7_interleaved(F.linear(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
+        agnostic = torch.mm(swiglu7_interleaved(torch.mm(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
 
     owned = recv_disp.reshape(ep_size * num_tokens, local_num_heads, head_dim)
     moe_out = magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts)
@@ -1074,11 +1071,9 @@ def magi2_ep_moe_overlapped_op(
 
     def _run_per_modality_shared() -> torch.Tensor:
         return magi2_modality_linear_op(
-            swiglu7_interleaved(magi2_modality_linear_op(h_norm, mod_fc1_weight, modality_ids, num_modality, 2 * modality_inter)),
-            mod_fc2_weight,
+            swiglu7_interleaved(magi2_modality_linear_op(h_norm, mod_fc1_weights, modality_ids)),
+            mod_fc2_weights,
             modality_ids,
-            num_modality,
-            hidden_size,
         )
 
     if overlap_ep:
@@ -1091,7 +1086,7 @@ def magi2_ep_moe_overlapped_op(
         per_mod = _run_per_modality_shared()
 
     routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
-    routed = F.linear(routed_full.to(merge_weight.dtype), merge_weight)
+    routed = torch.mm(routed_full.to(merge_weight.dtype), merge_weight)
     return routed + agnostic + per_mod
 
 
@@ -1107,8 +1102,8 @@ def _magi2_ep_moe_overlapped_fake(
     merge_weight: torch.Tensor,
     shared_fc1_weight: torch.Tensor,
     shared_fc2_weight: torch.Tensor,
-    mod_fc1_weight: torch.Tensor,
-    mod_fc2_weight: torch.Tensor,
+    mod_fc1_weights: Sequence[torch.Tensor],
+    mod_fc2_weights: Sequence[torch.Tensor],
     num_heads: int,
     local_num_heads: int,
     num_experts: int,
@@ -1116,8 +1111,6 @@ def _magi2_ep_moe_overlapped_fake(
     route_scale: float,
     route_norm: bool,
     score_func: str,
-    num_modality: int,
-    modality_inter: int,
     ep_group_key: int,
     overlap_ep: bool,
 ) -> torch.Tensor:

@@ -342,13 +342,26 @@ class Magi2Qwen35Encoder:
 
         return hidden_states[0, :length].contiguous()
 
-    def _broadcast_tensor(self, tensor: torch.Tensor | None) -> torch.Tensor:
+    def _broadcast_tensor(self, tensor: torch.Tensor | None, *, error: Exception | None = None) -> torch.Tensor:
         if not self.is_distributed:
+            if error is not None:
+                raise error
             assert tensor is not None
             return tensor.to(self.device)
-        meta = [tuple(tensor.shape), tensor.dtype] if self.is_src_rank else [None, None]
+        if self.is_src_rank:
+            if error is not None:
+                meta = [f"{type(error).__name__}: {error}", None, None]
+            else:
+                assert tensor is not None
+                meta = [None, tuple(tensor.shape), tensor.dtype]
+        else:
+            meta = [None, None, None]
         dist.broadcast_object_list(meta, src=0)
-        shape, dtype = meta
+        err_msg, shape, dtype = meta
+        if err_msg is not None:
+            if error is not None:
+                raise error
+            raise RuntimeError(f"Rank 0 text encoding failed: {err_msg}")
         if not self.is_src_rank:
             tensor = torch.empty(shape, dtype=dtype, device=self.device)
         else:
@@ -356,6 +369,16 @@ class Magi2Qwen35Encoder:
             tensor = tensor.to(self.device).contiguous()
         dist.broadcast(tensor, src=0)
         return tensor
+
+    def _run_rank0_and_broadcast(self, fn) -> torch.Tensor:
+        raw: torch.Tensor | None = None
+        error: Exception | None = None
+        if self.is_src_rank:
+            try:
+                raw = fn()
+            except Exception as exc:
+                error = exc
+        return self._broadcast_tensor(raw, error=error)
 
     def encode(
         self,
@@ -366,8 +389,7 @@ class Magi2Qwen35Encoder:
         num_ref_images: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Encode prompt (+ optional negative prompt & Figure pooling) and share with all ranks."""
-        pos_raw = self._encode_single_rank0(prompt) if self.is_src_rank else None
-        prompt_embeds = self._broadcast_tensor(pos_raw)
+        prompt_embeds = self._run_rank0_and_broadcast(lambda: self._encode_single_rank0(prompt))
 
         neg_embeds: torch.Tensor | None = None
         if use_guidance:
@@ -375,8 +397,7 @@ class Magi2Qwen35Encoder:
             if neg_text == self._neg_cache_key and self._neg_cache_embed is not None:
                 neg_embeds = self._neg_cache_embed
             else:
-                neg_raw = self._encode_single_rank0(neg_text) if self.is_src_rank else None
-                neg_embeds = self._broadcast_tensor(neg_raw)
+                neg_embeds = self._run_rank0_and_broadcast(lambda: self._encode_single_rank0(neg_text))
                 self._neg_cache_key = neg_text
                 self._neg_cache_embed = neg_embeds
 

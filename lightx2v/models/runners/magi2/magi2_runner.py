@@ -63,7 +63,18 @@ def _resolve_prompt(input_info) -> str:
 class Magi2Runner(Magi2BaseRunner):
     """High-performance single-stage runner for official sand-ai/MAGI-2 (T2AV / I2AV / Multimodal References)."""
 
-    _WARMUP_PROMPT = "A golden retriever runs along a sunlit sandy beach at sunset, waves crashing softly."
+    # Representative (seconds, aspect_ratio, size) shapes: distinct duration and spatial geometry on round 1 vs round 2
+    # so DiT generalizes sequence length dynamically and all 8 parallel TurboVAE ranks execute on round 2 (>= 10s).
+    _WARMUP_SHAPES = (
+        (2.0, "1:1", ()),
+        (10.0, "16:9", ()),
+    )
+    # Single-line prompts with distinct token lengths covering both odd and 16-aligned SP token counts during warmup.
+    _WARMUP_PROMPTS = (
+        "A sunlit sandy beach at sunset.",
+        "A golden retriever sprints across wet sand along a wide ocean shoreline at golden hour while gentle waves break softly against the rocky coast, warm amber sunlight shimmering across shallow tidal pools and drifting sea mist while seabirds glide smoothly through the glowing evening sky above distant cliffs, tall swaying coastal grass, weathered wooden pier pilings, and softly rolling turquoise surf stretching steadily over calm coastal water toward the quiet distant horizon under glowing warm amber clouds.",
+    )
+    _WARMUP_STEP_COUNT = 1
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
@@ -117,6 +128,8 @@ class Magi2Runner(Magi2BaseRunner):
                 param_dtype=self.param_dtype,
                 cpu_offload=bool(self.config.get("vae_cpu_offload", True)),
                 use_compile=bool(self.config.get("use_compile", False)),
+                compile_backend=str(self.config.get("compile_backend", "default")),
+                compile_options=self.config.get("compile_options"),
             )
 
     def _encode_media_conditions(
@@ -127,7 +140,7 @@ class Magi2Runner(Magi2BaseRunner):
         width: int,
         height: int,
     ) -> dict:
-        if self.is_main_process:
+        def _encode_rank0() -> dict:
             images, videos, audios, parents = split_groups(groups)
             own_track = [p >= 0 and path == videos[p] for path, p in zip(audios, parents)]
 
@@ -149,21 +162,15 @@ class Magi2Runner(Magi2BaseRunner):
                 ref_images = [self.video_vae.encode_frames(prepare_reference_image(p)) for p in images]
                 ref_videos = [self.video_vae.encode_frames(prepare_reference_video(p)) for p in videos]
 
-            cond = {
+            return {
                 "audio_parents": parents,
                 "first_frame": first_frame,
                 "ref_audios": ref_audios,
                 "ref_images": ref_images,
                 "ref_videos": ref_videos,
             }
-        else:
-            cond = None
 
-        if self.world_size > 1:
-            box = [cond]
-            dist.broadcast_object_list(box, src=0)
-            cond = box[0]
-        return cond
+        return self.broadcast_rank0_object(_encode_rank0, label="media condition encoding")
 
     def _run_generation(self, input_info, *, override_steps: int | None = None):
         assert self.model is not None and self.text_encoder is not None and self.scheduler is not None
@@ -251,8 +258,10 @@ class Magi2Runner(Magi2BaseRunner):
         )
 
         # 3. Euler denoising loop (no CFG, dual video/audio shifts, clean first-frame hold).
+        step_times: list[float] = []
         for step_idx in range(steps):
             self.check_stop()
+            t_step = time.perf_counter()
             video_t, audio_t = self.scheduler.prepare_step(step_idx)
             pred_v, pred_a = self.model.infer(
                 seq=seq,
@@ -262,11 +271,14 @@ class Magi2Runner(Magi2BaseRunner):
                 audio_t=audio_t,
             )
             self.scheduler.step(step_idx, pred_v, pred_a)
+            torch_device_module.synchronize(self.device)
+            dt_step = time.perf_counter() - t_step
+            step_times.append(dt_step)
+            if self.is_main_process:
+                logger.info(f"[magi2] step {step_idx + 1}/{steps}: infer_main cost {dt_step:.3f}s")
         del seq
         t0 = _mark("denoise", t0)
-
         clear_magi2_runtime_caches()
-        torch_device_module.empty_cache()
 
         # 4. Decode Video (TurboVAED parallel windowing or Wan2.2 VAE) + append copy of last frame (249 -> 250).
         t_lat, h_lat, w_lat = grid
@@ -301,30 +313,66 @@ class Magi2Runner(Magi2BaseRunner):
         timings["total"] = time.perf_counter() - t_total_start
         if self.is_main_process:
             peak_gb = torch_device_module.max_memory_allocated(self.device) / (1024**3)
+            reserved_gb = torch_device_module.max_memory_reserved(self.device) / (1024**3)
             summary = " ".join(f"{k}={v:.2f}s" for k, v in timings.items())
-            logger.info(f"[magi2] stage timings: {summary} peak_vram={peak_gb:.2f}GiB")
+            steady = f" steady_step={sum(step_times[2:]) / len(step_times[2:]):.3f}s" if len(step_times) > 2 else ""
+            logger.info(f"[magi2] stage timings: {summary}{steady} peak_alloc={peak_gb:.2f}GiB peak_reserved={reserved_gb:.2f}GiB")
 
         return frames_thwc, audio_waveform, MAGI2_FPS
 
+    def _resolve_warmup_shapes(self) -> list[tuple[float, str, tuple[int, ...]]]:
+        short_sec, short_ar, _ = self._WARMUP_SHAPES[0]
+        full_sec, default_ar, _ = self._WARMUP_SHAPES[1]
+        cfg_sec = float(get_input_value(self.config, "seconds", full_sec))
+        cfg_ar = str(get_input_value(self.config, "aspect_ratio", default_ar))
+        cfg_size = tuple(int(v) for v in get_input_value(self.config, "size", []))
+        round1_ar = default_ar if (cfg_ar == short_ar and not cfg_size) else short_ar
+        # Round 2 runs >= full_sec so every parallel TurboVAE rank executes at least one window during warmup.
+        return [
+            (short_sec, round1_ar, ()),
+            (max(cfg_sec, full_sec), cfg_ar, cfg_size),
+        ]
+
+    def _prepare_warmup_inputs(self, warmup_index: int, shape: tuple[float, str, tuple[int, ...]], task: str):
+        seconds, aspect_ratio, size = shape
+        req_data = {
+            "task": task,
+            "seed": 0,
+            "prompt": self._WARMUP_PROMPTS[warmup_index],
+            "seconds": seconds,
+            "aspect_ratio": aspect_ratio,
+            "size": list(size),
+            "generate_audio": bool(get_input_value(self.config, "generate_audio", True)),
+            "video_decoder": str(get_input_value(self.config, "video_decoder", "turbo")),
+            "return_result_tensor": True,
+        }
+        if task == "i2av":
+            width, height = resolve_wh(aspect_ratio=aspect_ratio, size=list(size))
+            req_data["image_path"] = Image.new("RGB", (width, height), color=0)
+        return self.create_input_info(req_data)
+
     def run_warmup(self) -> None:
-        info = self.create_input_info(
-            {
-                "task": "t2av",
-                "seed": 0,
-                "prompt": self._WARMUP_PROMPT,
-                "seconds": float(get_input_value(self.config, "seconds", 10.0)),
-                "aspect_ratio": str(get_input_value(self.config, "aspect_ratio", "16:9")),
-                "size": list(get_input_value(self.config, "size", [])),
-                "generate_audio": bool(get_input_value(self.config, "generate_audio", True)),
-                "video_decoder": str(get_input_value(self.config, "video_decoder", "turbo")),
-                "return_result_tensor": True,
-            }
-        )
-        self._run_generation(info, override_steps=2)
+        configured_task = self.config.get("task")
+        warmup_task = configured_task if configured_task in ("t2av", "i2av") else "i2av"
+        shapes = self._resolve_warmup_shapes()
+        for warmup_index, shape in enumerate(shapes):
+            seconds, aspect_ratio, size = shape
+            if self.is_main_process:
+                logger.info(f"[Warmup] magi2 round {warmup_index + 1}/{len(shapes)}: task={warmup_task} seconds={seconds} aspect_ratio={aspect_ratio} size={list(size)}")
+            info = self._prepare_warmup_inputs(warmup_index, shape, warmup_task)
+            try:
+                self._run_generation(info, override_steps=self._WARMUP_STEP_COUNT)
+                if self.world_size > 1:
+                    dist.barrier()
+            finally:
+                self.clear_warmup_state()
 
     def close(self) -> None:
         clear_magi2_runtime_caches()
         if self.model is not None:
             with suppress(Exception):
                 self.model.close()
+        if self.turbo_vae is not None:
+            with suppress(Exception):
+                self.turbo_vae.close()
         super().close()

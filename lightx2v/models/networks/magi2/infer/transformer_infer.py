@@ -84,16 +84,19 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self._sink_start = self.sp_rank * local_q
         self._sink_end = self._sink_start + local_q
 
-        self._compiled_mm_fn = None
-        self._compiled_main_fn = None
         self.infer_func = self.infer_without_offload
         self.init_compile(config)
+
+    def get_compile_block_key(self, block_idx: int, block) -> str:
+        """Share one compiled graph per homogeneous block family ('mm' dense vs 'main' MoE/single-modality)."""
+        del block
+        return "mm" if block_idx in self.mm_indices else "main"
 
     def _compile_family_fn(self, fn):
         if self.compile_backend == "default":
             options = {"options": self.compile_options} if self.compile_options else {}
-            return torch.compile(fn, dynamic=True, **options)
-        return torch.compile(fn, dynamic=True, backend=self._compile_backend_obj)
+            return torch.compile(fn, dynamic=None, **options)
+        return torch.compile(fn, dynamic=None, backend=self._compile_backend_obj)
 
     def _infer_mm_block(self, block, *args):
         return self.infer_block(block, *args)
@@ -101,23 +104,25 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
     def _infer_main_block(self, block, *args):
         return self.infer_block(block, *args)
 
+    def get_compiled_block(self, block_idx: int, block):
+        family = self.get_compile_block_key(block_idx, block)
+        compiled = self.compiled_blocks.get(family)
+        if compiled is None:
+            # Distinct methods give MM and Main separate Python code objects so Dynamo never shares guards across families.
+            target = self._infer_mm_block if family == "mm" else self._infer_main_block
+            compiled = self._compile_family_fn(target)
+            self.compiled_blocks[family] = compiled
+        return compiled
+
     def run_block(self, block_idx: int, block, *args):
-        if not self.use_compile:
-            return self.infer_block(block, *args)
-        if block_idx in self.mm_indices:
-            if self._compiled_mm_fn is None:
-                self._compiled_mm_fn = self._compile_family_fn(self._infer_mm_block)
-            return self._compiled_mm_fn(block, *args)
-        if self._compiled_main_fn is None:
-            self._compiled_main_fn = self._compile_family_fn(self._infer_main_block)
-        return self._compiled_main_fn(block, *args)
+        if self.use_compile:
+            return self.get_compiled_block(block_idx, block)(block, *args)
+        return self.infer_block(block, *args)
 
     def init_offload_managers(self, block_weights, device) -> None:
         del block_weights, device
 
     def close(self) -> None:
-        self._compiled_mm_fn = None
-        self._compiled_main_fn = None
         self.compiled_blocks.clear()
 
     def _infer_dense_mlp(
@@ -147,7 +152,13 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         local_num_heads = arch.moe_num_heads // self.ep_size
 
         # Zero-overhead fast path for BF16 WeightModules (single compiled graph + overlapped EP).
-        if _is_plain_bf16_mm(mlp_w.merge_linear) and _is_plain_bf16_mm(mlp_w.shared_expert_fc1) and _is_plain_bf16_mm(mlp_w.shared_expert_fc2):
+        if (
+            _is_plain_bf16_mm(mlp_w.merge_linear)
+            and _is_plain_bf16_mm(mlp_w.shared_expert_fc1)
+            and _is_plain_bf16_mm(mlp_w.shared_expert_fc2)
+            and mlp_w.modality_specific_shared_expert_fc1.is_plain_bf16
+            and mlp_w.modality_specific_shared_expert_fc2.is_plain_bf16
+        ):
             return magi2_ep_moe_overlapped_op(
                 h,
                 moe_in,
@@ -156,11 +167,11 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 moe.router_expert_bias.tensor,
                 moe.experts_w13.tensor,
                 moe.experts_w2.tensor,
-                mlp_w.merge_linear._get_actual_weight().t(),
-                mlp_w.shared_expert_fc1._get_actual_weight().t(),
-                mlp_w.shared_expert_fc2._get_actual_weight().t(),
-                mlp_w.modality_specific_shared_expert_fc1.raw_weight,
-                mlp_w.modality_specific_shared_expert_fc2.raw_weight,
+                mlp_w.merge_linear._get_actual_weight(),
+                mlp_w.shared_expert_fc1._get_actual_weight(),
+                mlp_w.shared_expert_fc2._get_actual_weight(),
+                mlp_w.modality_specific_shared_expert_fc1.actual_weights,
+                mlp_w.modality_specific_shared_expert_fc2.actual_weights,
                 arch.moe_num_heads,
                 local_num_heads,
                 arch.moe_num_experts,
@@ -168,8 +179,6 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 arch.moe_route_scale,
                 arch.moe_route_norm,
                 arch.moe_score_func,
-                mlp_w.num_modality,
-                mlp_w.modality_inter,
                 self.ep_group_key,
                 self.overlap_ep,
             )

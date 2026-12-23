@@ -6,7 +6,7 @@ from __future__ import annotations
 import torch
 
 from lightx2v.common.modules.weight_module import WeightModule
-from lightx2v.models.networks.magi2.kernels import magi2_modality_linear_op
+from lightx2v.models.networks.magi2.kernels import cached_modality_runs, magi2_modality_linear_op
 from lightx2v.utils.registry_factory import (
     MM_WEIGHT_REGISTER,
     RMS_WEIGHT_REGISTER,
@@ -29,11 +29,14 @@ def make_mm_weight(
         mm_type = config.get("dit_quant_scheme", "Default")
         if config.get("do_mm_calib", False):
             mm_type = "Calib"
-    return MM_WEIGHT_REGISTER[mm_type](
+    mm = MM_WEIGHT_REGISTER[mm_type](
         weight_name,
         bias_name,
         create_cuda_buffer=create_cuda_buffer,
     )
+    if bias_name is None:
+        mm.bias = None
+    return mm
 
 
 def make_fp32_rms_weight(
@@ -78,8 +81,45 @@ def apply_modality_rms_norm(
     return (xf * gathered.reshape(-1, *(1,) * (x.dim() - 2), width)).to(dtype)
 
 
+_MODALITY_NAMES = ("video", "audio", "text")
+
+
+def _modality_attr_name(modality_idx: int) -> str:
+    return _MODALITY_NAMES[modality_idx] if modality_idx < len(_MODALITY_NAMES) else f"m{modality_idx}"
+
+
+def modality_weight_name(weight_name: str, modality_idx: int) -> str:
+    suffix = _modality_attr_name(modality_idx)
+    if weight_name.endswith(".weight"):
+        return f"{weight_name.removesuffix('.weight')}.{suffix}.weight"
+    return f"{weight_name}.{suffix}"
+
+
+def is_plain_floating_mm(mm_w, *, dtype: torch.dtype | None = None) -> bool:
+    if getattr(mm_w, "has_lora_branch", False) or not hasattr(mm_w, "weight") or mm_w.weight is None:
+        return False
+    if dtype is not None:
+        return mm_w.weight.dtype == dtype
+    return mm_w.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+
+
+def expand_modality_weights(root: WeightModule, weight_dict) -> None:
+    """Split stacked `[num_modality * out, in]` checkpoint weights into per-modality MMWeight keys in-place."""
+    if isinstance(root, Magi2ModalityLinearWeights):
+        root.split_weight_dict(weight_dict)
+        return
+    for module in root._modules.values():
+        if isinstance(module, WeightModule):
+            expand_modality_weights(module, weight_dict)
+
+
 class Magi2ModalityLinearWeights(WeightModule):
-    """Modality-aware linear weight container built on LightX2V WeightModule + MM_WEIGHT_REGISTER / TENSOR_REGISTER."""
+    """Modality-aware linear container built exclusively on LightX2V MM_WEIGHT_REGISTER modules.
+
+    When `num_modality == 1`, wraps one shared `MMWeight` (`self.linear`).
+    When `num_modality > 1`, splits the stacked checkpoint tensor into `num_modality` independent
+    `MMWeight` child modules (`video` / `audio` / `text`) so quantization, LoRA, and offload apply uniformly.
+    """
 
     def __init__(
         self,
@@ -92,6 +132,7 @@ class Magi2ModalityLinearWeights(WeightModule):
         create_cuda_buffer: bool = False,
     ) -> None:
         super().__init__()
+        self.weight_name = weight_name
         self.out_features = out_features
         self.num_modality = num_modality
         self.force_fp32 = force_fp32
@@ -106,28 +147,75 @@ class Magi2ModalityLinearWeights(WeightModule):
                     create_cuda_buffer=create_cuda_buffer,
                 ),
             )
-            self.weight_tensor = None
+            self.linears = None
         else:
             self.linear = None
-            self.register_parameter("weight_tensor", make_tensor_weight(weight_name, create_cuda_buffer=create_cuda_buffer))
+            per_modality = []
+            for m in range(num_modality):
+                mm = make_mm_weight(
+                    config,
+                    modality_weight_name(weight_name, m),
+                    None,
+                    force_fp32=force_fp32,
+                    create_cuda_buffer=create_cuda_buffer,
+                )
+                self.add_module(_modality_attr_name(m), mm)
+                per_modality.append(mm)
+            self.linears = tuple(per_modality)
+
+    def split_weight_dict(self, weight_dict) -> None:
+        if self.num_modality <= 1 or self.weight_name not in weight_dict:
+            return
+        stacked = weight_dict.pop(self.weight_name)
+        expected_rows = self.num_modality * self.out_features
+        if stacked.shape[0] != expected_rows:
+            raise ValueError(f"{self.weight_name}: expected {expected_rows} stacked rows for {self.num_modality} modalities, got {tuple(stacked.shape)}")
+        for m, chunk in enumerate(stacked.chunk(self.num_modality, dim=0)):
+            weight_dict[modality_weight_name(self.weight_name, m)] = chunk.contiguous()
+
+    def load(self, weight_dict):
+        self.split_weight_dict(weight_dict)
+        return super().load(weight_dict)
 
     @property
-    def raw_weight(self) -> torch.Tensor:
-        """Return [num_modality * out_features, in_features] weight view (for fused custom ops)."""
+    def is_plain_bf16(self) -> bool:
         if self.linear is not None:
-            return self.linear._get_actual_weight().t()
-        assert self.weight_tensor is not None
-        return self.weight_tensor.tensor
+            return is_plain_floating_mm(self.linear, dtype=torch.bfloat16)
+        assert self.linears is not None
+        return all(is_plain_floating_mm(mm, dtype=torch.bfloat16) for mm in self.linears)
+
+    @property
+    def actual_weights(self) -> list[torch.Tensor]:
+        """Return transposed `[in_features, out_features]` weights for fused custom ops."""
+        if self.linear is not None:
+            return [self.linear._get_actual_weight()]
+        assert self.linears is not None
+        return [mm._get_actual_weight() for mm in self.linears]
+
+    def _apply_mm(self, mm_w, x: torch.Tensor) -> torch.Tensor:
+        if self.force_fp32:
+            return mm_w.apply(x.float())
+        if hasattr(mm_w, "weight") and mm_w.weight is not None and x.dtype != mm_w.weight.dtype:
+            x = x.to(mm_w.weight.dtype)
+        return mm_w.apply(x)
 
     def apply(self, x: torch.Tensor, modality_ids: torch.Tensor | None = None) -> torch.Tensor:
         if self.linear is not None:
-            if self.force_fp32:
-                return self.linear.apply(x.float())
-            if hasattr(self.linear, "weight") and self.linear.weight is not None and x.dtype != self.linear.weight.dtype:
-                x = x.to(self.linear.weight.dtype)
-            return self.linear.apply(x)
-        assert self.weight_tensor is not None and modality_ids is not None
-        return magi2_modality_linear_op(x, self.weight_tensor.tensor, modality_ids, self.num_modality, self.out_features)
+            return self._apply_mm(self.linear, x)
+        assert self.linears is not None and modality_ids is not None
+        if all(is_plain_floating_mm(mm) for mm in self.linears):
+            return magi2_modality_linear_op(x, [mm._get_actual_weight() for mm in self.linears], modality_ids)
+        runs = cached_modality_runs(modality_ids)
+        if len(runs) == 1:
+            return self._apply_mm(self.linears[runs[0][2]], x)
+        out: torch.Tensor | None = None
+        for start, count, modality in runs:
+            seg = self._apply_mm(self.linears[modality], x.narrow(0, start, count))
+            if out is None:
+                out = seg.new_empty((*x.shape[:-1], seg.shape[-1]))
+            out.narrow(0, start, count).copy_(seg)
+        assert out is not None
+        return out
 
 
 class Magi2DenseMLPWeights(WeightModule):

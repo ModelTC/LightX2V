@@ -20,6 +20,7 @@ from lightx2v.models.networks.magi2.checkpoint_io import (
     stream_magi2_units,
 )
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
+from lightx2v.models.networks.magi2.weights.common import expand_modality_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -248,6 +249,7 @@ class Magi2BaseModel(BaseTransformerModel):
         gc.collect()
 
     def _load_from_weight_dict(self, weight_dict: dict[str, torch.Tensor]) -> None:
+        expand_modality_weights(self.transformer_weights.blocks, weight_dict)
         if self.cpu_offload_block_contiguous:
             from lightx2v.common.offload.block_loader import prepare_contiguous_group
 
@@ -330,6 +332,7 @@ class Magi2BaseModel(BaseTransformerModel):
                 self.post_weight.load(unit_dict)
             elif uname.startswith("blocks."):
                 block_idx = int(uname.split(".", 1)[1])
+                expand_modality_weights(self.transformer_weights.blocks[block_idx], unit_dict)
                 if self.cpu_offload_block_contiguous and block_idx in mm_offload_set:
                     self._load_contiguous_streamed_block(
                         block_idx,

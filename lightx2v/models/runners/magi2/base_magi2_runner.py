@@ -17,6 +17,7 @@ from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.ltx2_media_io import Audio, _prepare_audio_stream, _write_audio
+from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -72,7 +73,7 @@ def save_av_mp4(
 
 
 class Magi2BaseRunner(BaseRunner):
-    """Shared distributed setup, RNG-isolated warmup, and MP4 output pipeline for MAGI-2 family runners."""
+    """Shared distributed setup, error propagation, warmup lifecycle, and MP4 output for MAGI-2 runners."""
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
@@ -95,6 +96,28 @@ class Magi2BaseRunner(BaseRunner):
 
     def get_output_extension(self, input_info) -> str:
         return ".mp4"
+
+    def broadcast_rank0_object(self, fn, *, label: str):
+        """Execute `fn` on rank 0 and broadcast its result, propagating any rank-0 exception to all ranks."""
+        value = None
+        error: Exception | None = None
+        if self.is_main_process:
+            try:
+                value = fn()
+            except Exception as exc:
+                error = exc
+        if self.world_size == 1:
+            if error is not None:
+                raise error
+            return value
+        box = [f"{type(error).__name__}: {error}", None] if error is not None else [None, value]
+        dist.broadcast_object_list(box, src=0)
+        err_msg, result = box
+        if err_msg is not None:
+            if error is not None:
+                raise error
+            raise RuntimeError(f"Rank 0 failed during {label}: {err_msg}")
+        return result
 
     def _init_parallel_groups(self) -> None:
         mesh = self.config.get("device_mesh")
@@ -130,7 +153,22 @@ class Magi2BaseRunner(BaseRunner):
     def init_modules(self) -> None:
         self._init_parallel_groups()
         self.init_scheduler()
-        self.load_model()
+        error: Exception | None = None
+        try:
+            self.load_model()
+        except Exception as exc:
+            error = exc
+        if self.world_size > 1:
+            errors: list[str | None] = [None] * self.world_size
+            local_msg = None if error is None else f"rank {self.global_rank}: {type(error).__name__}: {error}"
+            dist.all_gather_object(errors, local_msg)
+            if error is not None:
+                raise error
+            failed = [msg for msg in errors if msg is not None]
+            if failed:
+                raise RuntimeError("Distributed load_model failed: " + "; ".join(failed))
+        elif error is not None:
+            raise error
 
     def run_pipeline(self, input_info):
         self.input_info = input_info
@@ -166,19 +204,35 @@ class Magi2BaseRunner(BaseRunner):
         finally:
             self.end_run()
 
+    def _validate_warmup_support(self) -> None:
+        model_cls = self.config.get("model_cls", "magi2")
+        if self.config.get("lazy_load", False):
+            raise NotImplementedError(f"{model_cls} warmup does not support lazy_load=true")
+        if self.config.get("unload_modules", False):
+            raise NotImplementedError(f"{model_cls} warmup does not support unload_modules=true")
+        if self.config.get("cpu_offload", False):
+            granularity = self.config.get("offload_granularity", "block")
+            if granularity not in ("block", "model"):
+                raise NotImplementedError(f"{model_cls} warmup does not support offload_granularity={granularity!r}")
+        caching = self.config.get("feature_caching", "NoCaching")
+        if caching != "NoCaching":
+            raise NotImplementedError(f"{model_cls} warmup does not support feature_caching={caching!r}")
+
     def clear_warmup_state(self) -> None:
+        """Clear request-scoped caches and scheduler state while preserving warm CUDA allocator blocks."""
         clear_magi2_runtime_caches()
         if self.scheduler is not None:
             self.scheduler.clear()
         self.input_info = None
-        torch_device_module.empty_cache()
 
     def run_warmup(self) -> None:
         raise NotImplementedError
 
+    @ProfilingContext4DebugL1("Warmup")
     def warmup(self) -> None:
         if not self.config.get("warmup", False):
             return
+        self._validate_warmup_support()
         model_cls = self.config.get("model_cls", "magi2")
         logger.info(f"[Warmup] Starting {model_cls} warmup...")
         fork_kwargs = {"devices": [self.device], "device_type": self.device.type} if self.device.type != "cpu" else {"devices": []}
