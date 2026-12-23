@@ -1,5 +1,7 @@
 # YingMusic-SVC end-to-end audio inference
 
+[简体中文](README_zh.md)
+
 ## Apple Silicon (MPS)
 
 From the repository root, activate an arm64 LightX2V environment with MPS-enabled PyTorch and the model dependencies. Prepare the weights as described below. Run sample 1 with the CLI, or start the HTTP service and submit the same sample with the client below.
@@ -98,6 +100,42 @@ bash scripts/yingmusic/run_yingmusic.sh 3
 
 Output: `save_results/yingmusic/function_3.wav`
 
+## LightMusic LoRA on CUDA
+
+Use the `adapter.pt` export from [LightMusic](https://github.com/ModelTC/LightMusic) with the exact `YingMusic-SVC-full.pt` used for training. Place the adapter in the model directory or edit `path` in [yingmusic_lora.json](../../configs/yingmusic/yingmusic_lora.json). Relative paths resolve against `--model_path`. Keep `lora_configs` at the top level of the deployment JSON.
+
+```json
+{
+  "lora_configs": [{"path": "adapter.pt", "strength": 1.0}]
+}
+```
+
+At startup, LightX2V checks the base checkpoint SHA-256 and merges one `yingmusic-lora-v1` adapter on CPU. The default `strength` of `1.0` applies the full update. Use `0.5` for half the update or `0.0` for the base weights. To run without an adapter file, use `yingmusic.json`.
+
+Set the paths below and supply a separated lead and a 1–25 second reference from the target voice. The reference is still required with LoRA.
+
+```bash
+lightx2v_path=/path/to/LightX2V
+model_path=/path/to/models/YingMusic-SVC
+cd "$lightx2v_path"
+export PLATFORM=cuda DTYPE=FP16 SENSITIVE_LAYER_DTYPE=FP32
+python -m lightx2v.infer --model_cls yingmusic --task a2a \
+  --model_path "$model_path" --config_json "$lightx2v_path/configs/yingmusic/yingmusic_lora.json" \
+  --source_audio /path/to/lead.wav --reference_audio /path/to/reference.wav \
+  --save_result_path save_results/yingmusic/lora.wav
+```
+
+The JSON file next to the output WAV records `lora.step`, `lora.rank`, `lora.alpha`, `lora.strength` and `lora.base_sha256`. The training step identifies the export. `diffusion_steps` controls the number of steps at inference.
+
+To serve the same adapter, start the server in the same shell and use the [HTTP client](#http-server) from another terminal. Every request uses the configured adapter and strength. Restart the server to change either setting.
+
+```bash
+MODEL_PATH="$model_path" bash scripts/yingmusic/server/start_server.sh \
+  "$lightx2v_path/configs/yingmusic/yingmusic_lora.json"
+```
+
+For TP2, CPU offload or compile with warmup, add the same `lora_configs` entry to the corresponding deployment JSON. On MPS, use the merged LightMusic `model.pt`. Set `dit_original_ckpt` to its path and omit `lora_configs`.
+
 ## Deployment is independent of example selection
 
 Continue selecting the three examples above by their existing numbers. Normal inference uses `run_yingmusic.sh`; `run_yingmusic_tp2.sh` demonstrates two-device deployment.
@@ -105,6 +143,7 @@ Continue selecting the three examples above by their existing numbers. Normal in
 | Configuration | Purpose |
 |---|---|
 | `yingmusic.json` | Single-device eager baseline, no warmup |
+| `yingmusic_lora.json` | [One LightMusic adapter at startup](#lightmusic-lora-on-cuda) on CUDA |
 | `yingmusic_offload.json` | DiT block weights on CPU, two reusable GPU buffers per block family; frontend, length regulator, projections and vocoder stay on GPU |
 | `yingmusic_tp2.json` | Two-device DiT tensor parallelism with six attention heads per rank; rank 0 extracts audio conditions, broadcasts initial noise and decodes |
 | `yingmusic_compile_warmup.json` | Compile DiT blocks and enable framework startup warmup |
