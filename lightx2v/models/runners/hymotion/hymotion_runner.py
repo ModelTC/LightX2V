@@ -30,11 +30,18 @@ class HYMotionRunner(BaseRunner):
         return super().get_outputs(input_info, result)
 
     def init_modules(self):
-        if os.getenv("PLATFORM", "cuda") != "cuda" or not torch.cuda.is_available():
-            raise NotImplementedError("This implementation supports NVIDIA A100 CUDA inference only")
+        platform = os.getenv("PLATFORM", "cuda")
+        devices = {"cuda": "cuda", "metax_cuda": "cuda", "cambricon_mlu": "mlu", "ascend_npu": "npu"}
+        if platform not in devices:
+            raise NotImplementedError(f"HY-Motion does not support PLATFORM={platform!r}")
+        device = torch.device(AI_DEVICE)
+        backend = getattr(torch, devices[platform], None)
+        if device.type != devices[platform] or backend is None or not backend.is_available():
+            raise RuntimeError(f"No available {devices[platform]} device for PLATFORM={platform!r}")
         if self.config.get("inference_dtype", "bf16") != "bf16" or GET_DTYPE() != torch.bfloat16:
             raise ValueError("These mixed-precision adapters require inference_dtype=bf16 and DTYPE=BF16")
-        if not torch.cuda.is_bf16_supported():
+        is_bf16_supported = getattr(backend, "is_bf16_supported", None)
+        if is_bf16_supported is not None and not is_bf16_supported():
             raise NotImplementedError("This inference implementation requires native BF16 support")
         for key in ("parallel", "cpu_offload", "cpu_offload_numa", "seq_parallel", "cfg_parallel", "use_cuda_graph", "enable_compile", "dit_quantized", "enable_reuse"):
             if self.config.get(key):
@@ -48,7 +55,7 @@ class HYMotionRunner(BaseRunner):
                 raise NotImplementedError(f"{key}={self.config[key]!r} has not been implemented or validated")
         if "infer_steps" in self.config and (not isinstance(self.config["infer_steps"], int) or self.config["infer_steps"] < 1):
             raise ValueError("infer_steps must be a positive integer")
-        self.model = HYMotionModel(self.config, torch.device(AI_DEVICE))
+        self.model = HYMotionModel(self.config, device)
         assets = Path(self.config.get("motion_assets_path") or os.getenv("HYMOTION_ASSETS_PATH") or Path(self.config["model_path"]) / "assets")
         self.fbx_template = Path(self.config.get("fbx_template_path") or os.getenv("HYMOTION_FBX_TEMPLATE_PATH") or assets / "wooden_models/boy_Rigging_smplx_tex.fbx")
         try:

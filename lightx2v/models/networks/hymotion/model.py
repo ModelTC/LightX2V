@@ -7,6 +7,7 @@ from .infer.motion import generate_motion
 from .infer.post_infer import decode_motion_from_latent
 from .infer.text import HYTextEncoder
 from .weights.loader import load_hymotion
+from .weights.operators import preserve_native_precision
 
 
 class HYMotionModel(BaseTransformerModel):
@@ -46,6 +47,7 @@ class HYMotionModel(BaseTransformerModel):
     # Native sampling batches conditional and null-text inputs in one call.
     _infer_cond_uncond = infer
 
+    @preserve_native_precision
     def generate(self, prompt, seeds, num_frames, steps=None, cfg_scale=None, use_special_game_feat=False, hidden_state_dict=None):
         if not isinstance(num_frames, int) or not 0 < num_frames < 5000:
             raise ValueError("HY-Motion requires an integer frame count in [1,4999]")

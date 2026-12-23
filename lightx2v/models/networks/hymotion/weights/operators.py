@@ -3,6 +3,10 @@
 Preserve checkpoint precision independently of the global DTYPE setting.
 """
 
+import os
+from contextlib import contextmanager
+from functools import wraps
+
 import torch
 from torch import nn
 
@@ -11,6 +15,30 @@ from lightx2v.utils.registry_factory import (
     MM_WEIGHT_REGISTER,
     RMS_WEIGHT_REGISTER,
 )
+
+
+@contextmanager
+def native_precision():
+    """Keep FP32 arithmetic on Ascend without changing other backends."""
+    if os.getenv("PLATFORM") != "ascend_npu":
+        yield
+        return
+    previous = (torch.npu.conv.allow_hf32, torch.npu.matmul.allow_hf32)
+    try:
+        torch.npu.conv.allow_hf32 = False
+        torch.npu.matmul.allow_hf32 = False
+        yield
+    finally:
+        torch.npu.conv.allow_hf32, torch.npu.matmul.allow_hf32 = previous
+
+
+def preserve_native_precision(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        with native_precision():
+            return function(*args, **kwargs)
+
+    return wrapped
 
 
 class Linear(nn.Module):
@@ -23,7 +51,11 @@ class Linear(nn.Module):
         self.native_requires_grad = native_requires_grad
 
     def forward(self, x):
-        dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else self.weight.dtype
+        try:
+            dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else self.weight.dtype
+        except (RuntimeError, TypeError):
+            # Older vendor torch builds may not expose per-device autocast queries.
+            dtype = self.weight.dtype
         if dtype not in self._ops:
             op = MM_WEIGHT_REGISTER["Default"]("weight", "bias" if self.bias is not None else None)
             tensors = {"weight": self.weight.to(dtype)}

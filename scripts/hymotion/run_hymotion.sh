@@ -15,7 +15,8 @@ output_dir="${OUTPUT_DIR:-${lightx2v_path}/save_results/hymotion}"
 
 if [[ "${1:-}" == "--help" ]]; then
   echo "Usage: MODEL_PATH=/local/weights PYTHON_BIN=python [PROMPT=...] bash scripts/hymotion/run_hymotion.sh [lightx2v.infer arguments]"
-  echo "Runs HY-Motion-1.0 inference on a single NVIDIA A100."
+  echo "Runs HY-Motion-1.0 on one NVIDIA, MetaX/Muxi, Cambricon MLU or Ascend NPU device."
+  echo "Select PLATFORM=cuda (default), metax_cuda, cambricon_mlu or ascend_npu."
   echo "Defaults come from the model's config.yml; CONFIG_JSON can override sampling settings."
   echo "Text encoders: MODEL_PATH/{Qwen3-8B,clip-vit-large-patch14}, or QWEN_MODEL_PATH and CLIP_MODEL_PATH."
   echo "Required skeleton: MODEL_PATH/assets/dump_wooden, or set HYMOTION_ASSETS_PATH to its parent directory."
@@ -30,8 +31,17 @@ if [[ "${1:-}" == "--help" ]]; then
   exit 0
 fi
 
-export PLATFORM=cuda
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+export PLATFORM="${PLATFORM:-cuda}"
+case "${PLATFORM}" in
+  cuda) export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" ;;
+  metax_cuda)
+    export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-${MACA_VISIBLE_DEVICES:-0}}"
+    export MACA_VISIBLE_DEVICES="${MACA_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES}}"
+    ;;
+  cambricon_mlu) export MLU_VISIBLE_DEVICES="${MLU_VISIBLE_DEVICES:-0}" ;;
+  ascend_npu) export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}" ;;
+  *) echo "Unsupported HY-Motion PLATFORM=${PLATFORM}" >&2; exit 2 ;;
+esac
 export PYTHONPATH="${PYTHONPATH:-}"
 source "${lightx2v_path}/scripts/base/base.sh"
 export DTYPE=BF16
