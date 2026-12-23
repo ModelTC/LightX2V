@@ -1328,11 +1328,11 @@ class Wan2_2_VAE:
     def decode(self, zs):
         if self.cpu_offload:
             self.to_cuda()
-        images = self.model.decode(zs.unsqueeze(0), self.scale, offload_cache=self.offload_cache if self.cpu_offload else False).float().clamp_(-1, 1)
+        images = self.model.decode(zs.unsqueeze(0), self.scale, offload_cache=self.offload_cache if self.cpu_offload else False)
         if self.cpu_offload:
-            images = images.cpu().float()
+            images = images.cpu()
             self.to_cpu()
-        return images
+        return images.float().clamp_(-1, 1)
 
     def get_decode_state(self):
         return torch.utils._pytree.tree_map_only(torch.Tensor, torch.clone, self.model._feat_map)
@@ -1346,11 +1346,11 @@ class Wan2_2_VAE:
     def cached_decode_withflag(self, zs, is_first, is_last):
         if self.cpu_offload:
             self.to_cuda()
-        images = self.model.cached_decode_withflag(zs.unsqueeze(0), self.scale, is_first, is_last, offload_cache=self.offload_cache if self.cpu_offload else False).float().clamp_(-1, 1)
+        images = self.model.cached_decode_withflag(zs.unsqueeze(0), self.scale, is_first, is_last, offload_cache=self.offload_cache if self.cpu_offload else False)
         if self.cpu_offload:
             images = images.cpu()
             self.to_cpu()
-        return images
+        return images.float().clamp_(-1, 1)
 
     def encode_video(self, vid):
         encode_model = self.encoder_model if self.vae_type == "mg_lightvae" and self.encoder_model is not None else self.model
