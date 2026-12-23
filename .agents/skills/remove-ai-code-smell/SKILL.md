@@ -31,7 +31,7 @@ In LightX2V, startup JSON and request data are separate contracts. Inspect argum
 ## Shared Code, Requests and Configuration
 
 - Keep model-specific behavior in the model's runner, request spec or config loader. Follow the existing file names and registration conventions. Remove model-specific branches in shared code when an existing extension point suffices. If a shared change is necessary, explain the gap and check existing callers.
-- Before adding a field, trace CLI and HTTP requests to see what the model actually receives. Reuse an existing field when its type and meaning match. Remove duplicate parsing, conversion, and validation from the runner. Preserve checks at the public API boundary.
+- Before adding a field, trace CLI and HTTP requests to see what the model actually receives. Reuse an existing field when its type and meaning match. Remove duplicate parsing, conversion, and validation from the runner. Rely on the framework’s standard request validation and avoid adding dedicated disable flags, compatibility branches, or custom error handling. Preserve checks at the public API boundary.
 - Check where each setting takes effect. Keep deployment options in startup JSON, shared request defaults in `request_defaults`, and example inputs in the CLI script or request client. Remove hardcoded overrides that mask configuration changes and redundant JSON files that only toggle compilation or warmup. Preserve distinct configurations for different execution requirements.
 
 ## Model Launch Examples
@@ -41,6 +41,7 @@ Apply these conventions to CLI and server launch examples under `scripts/<model>
 - Use literal `lightx2v_path=/path/to/LightX2V` and `model_path=/path/to/Model` assignments. Avoid shell fallback expressions such as `${LIGHTX2V_PATH:-/path/to/LightX2V}`. Keep quoted path references such as `"$lightx2v_path/configs/<model>/<model>.json"`.
 - Call `python` or `torchrun` directly. Omit `set -e`, `set -euo pipefail`, `"$@"`, launcher arrays such as `"${launcher[@]}"` and custom argument parsers. Keep separate scripts for variants that need different commands.
 - Keep automatic GPU selection, dependency installation, weight downloads and machine-specific environment scripts out of the launch path. Put setup instructions in the README.
+- When the framework or a shared script provides a default for an environment variable, set it in the launcher only if the example requires an override. For example, omit `export LIGHTX2V_CACHE_DIR=...` so [ServerConfig](../../../lightx2v/server/config.py) can use the caller's setting or default to `save_results/server_cache`.
 
 ## Common Simplifications
 
