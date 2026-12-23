@@ -13,6 +13,7 @@ import torch.distributed as dist
 from PIL import Image
 from einops import rearrange
 from loguru import logger
+from safetensors.torch import load_file
 from torch import nn
 
 from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE
@@ -316,6 +317,17 @@ class Magi2TurboUpBlock(nn.Module):
         return x
 
 
+class Magi2TurboConv2dSplitUpsampler(nn.Module):
+    def __init__(self, *, in_channels: int, kernel_size: int = 3, stride: tuple[int, int] = (2, 2)) -> None:
+        super().__init__()
+        self.stride = stride
+        self.conv = nn.Conv2d(in_channels, in_channels, kernel_size=kernel_size, padding=kernel_size // 2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.conv(x)
+        return rearrange(x, "b (c p1 p2) h w -> b c (h p1) (w p2)", p1=self.stride[0], p2=self.stride[1])
+
+
 class Magi2TurboDecoder3d(nn.Module):
     def __init__(self, *, arch_config: dict) -> None:
         super().__init__()
@@ -330,6 +342,7 @@ class Magi2TurboDecoder3d(nn.Module):
         out_channels = int(arch_config.get("out_channels", 3))
 
         self.patch_size = int(arch_config.get("patch_size", 2))
+        self.use_unpatchify = bool(arch_config.get("use_unpatchify", True))
         self.conv_act = _act_fn("silu")
 
         dim = int(block_out_channels[0])
@@ -358,9 +371,17 @@ class Magi2TurboDecoder3d(nn.Module):
             )
             dim = out_dim
 
+        if not self.use_unpatchify:
+            self.upsampler2d_1 = Magi2TurboConv2dSplitUpsampler(in_channels=dim, kernel_size=3, stride=(2, 2))
+            dim = dim // 4
+            conv_out_channels = out_channels
+        else:
+            self.upsampler2d_1 = None
+            conv_out_channels = out_channels * (self.patch_size**2)
+
         self.conv_out = Magi2TurboConv3d(
             in_channels=dim,
-            out_channels=out_channels * (self.patch_size**2),
+            out_channels=conv_out_channels,
             kernel_size=3,
         )
 
@@ -369,9 +390,12 @@ class Magi2TurboDecoder3d(nn.Module):
         x = self.mid_block(x)
         for up_block in self.up_blocks:
             x = up_block(x, is_first_chunk=is_first_chunk)
+        if self.upsampler2d_1 is not None:
+            x = self.conv_act(rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS))
+            x = torch.stack([self.upsampler2d_1(x[:, :, t]) for t in range(x.shape[2])], dim=2)
         x = rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS)
         x = self.conv_out(self.conv_act(x))
-        return unpatchify(x, patch_size=self.patch_size)
+        return unpatchify(x, patch_size=self.patch_size) if self.use_unpatchify else x
 
 
 def strip_turbo_vae_state_dict_prefix(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -548,13 +572,15 @@ def load_magi2_turbo_vae(
     cpu_offload: bool = False,
     use_compile: bool = False,
 ) -> Magi2TurboVAE:
-    cfg_files = [f for f in os.listdir(component_path) if f.endswith(".json")]
-    if not cfg_files:
-        raise FileNotFoundError(f"No TurboVAE config json under {component_path}")
-    with open(os.path.join(component_path, sorted(cfg_files)[0])) as f:
+    cfg_path = os.path.join(component_path, "config.json")
+    if not os.path.isfile(cfg_path):
+        cfg_files = [f for f in os.listdir(component_path) if f.endswith(".json")]
+        if not cfg_files:
+            raise FileNotFoundError(f"No TurboVAE config json under {component_path}")
+        cfg_path = os.path.join(component_path, sorted(cfg_files)[0])
+    with open(cfg_path, encoding="utf-8") as f:
         arch_config = json.load(f)
 
-    ckpt_path = os.path.join(component_path, "checkpoint.ckpt")
     with torch.device("meta"):
         vae = Magi2TurboVAE(
             arch_config=arch_config,
@@ -563,10 +589,17 @@ def load_magi2_turbo_vae(
             cpu_offload=cpu_offload,
         )
 
-    try:
-        raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    except (pickle.UnpicklingError, AttributeError):
-        raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    safetensors_path = os.path.join(component_path, "model.safetensors")
+    ckpt_path = os.path.join(component_path, "checkpoint.ckpt")
+    if os.path.isfile(safetensors_path):
+        raw_ckpt = load_file(safetensors_path, device="cpu")
+    elif os.path.isfile(ckpt_path):
+        try:
+            raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        except (pickle.UnpicklingError, AttributeError):
+            raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    else:
+        raise FileNotFoundError(f"No model.safetensors or checkpoint.ckpt under {component_path}")
 
     state = strip_turbo_vae_state_dict_prefix(raw_ckpt)
     del raw_ckpt
@@ -608,6 +641,19 @@ def target_size(image: Image.Image, *, generation_height: int, generation_width:
 
 def aligned_size(height: int, width: int, *, align: int = 32) -> tuple[int, int]:
     return max(align, height - height % align), max(align, width - width % align)
+
+
+def resizecrop(image: Image.Image, target_h: int, target_w: int) -> Image.Image:
+    """Center-crop `image` to `target_h:target_w` aspect ratio (matches official MAGI-2)."""
+    w, h = image.size
+    if w == target_w and h == target_h:
+        return image
+    if h / w > target_h / target_w:
+        new_w, new_h = int(w), int(int(w) * target_h / target_w)
+    else:
+        new_w, new_h = int(int(h) * target_w / target_h), int(h)
+    left, top = (w - new_w) / 2, (h - new_h) / 2
+    return image.crop((left, top, (w + new_w) / 2, (h + new_h) / 2))
 
 
 class Magi2WanImageVAE:
@@ -664,3 +710,20 @@ class Magi2WanImageVAE:
         # Wan2_2_VAE.decode un-normalizes internally via self.scale=[mean, inv_std].
         pixels = self.vae.decode(grid_5d[0].to(device=self.device, dtype=torch.float32))
         return _to_thwc_uint8_gpu(pixels).cpu()
+
+    @torch.no_grad()
+    def encode_first_frame(self, image: Image.Image, *, width: int, height: int) -> torch.Tensor:
+        """Encode official MAGI-2 I2V first frame -> `[48, 1, H//16, W//16]` normalized latent on CPU."""
+        cropped = resizecrop(image, height, width).resize((width, height), Image.Resampling.LANCZOS)
+        pixels = torch.from_numpy(np.asarray(cropped, dtype=np.float32) / 255.0).permute(2, 0, 1)
+        pixels = (2.0 * pixels - 1.0).to(device=self.device, dtype=torch.bfloat16)
+        encoded = self.vae.encode(pixels[None, :, None].float())
+        return encoded.float().cpu()
+
+    @torch.no_grad()
+    def encode_frames(self, frames: np.ndarray) -> torch.Tensor:
+        """Encode `[T, H, W, 3]` uint8 frames -> `[48, T_lat, H//16, W//16]` normalized latent on CPU."""
+        pixels = torch.as_tensor(frames).to(self.device).permute(3, 0, 1, 2).unsqueeze(0)
+        pixels = pixels.to(torch.float32).div_(127.5).sub_(1.0)
+        encoded = self.vae.encode(pixels)
+        return encoded.float().cpu()

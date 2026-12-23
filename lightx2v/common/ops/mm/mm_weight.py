@@ -471,6 +471,8 @@ class MMWeightForceFp32(MMWeight):
     running in bf16/fp16 degrades final predictions.
     """
 
+    infer_dtype = torch.float32
+
     def load(self, weight_dict):
         if not self.create_cuda_buffer and not self.create_cpu_buffer and not self.lazy_load:
             device_tensors, pin_tensors = create_default_tensors(self.base_attrs, weight_dict)

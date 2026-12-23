@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -68,6 +70,7 @@ _TRITON_ALLOC_SET = False
 _MODALITY_RUNS_CACHE = WeakTensorKeyDictionary()
 _GATE_BF16X3_CACHE = WeakTensorKeyDictionary()
 _W_PHI_PAD_CACHE = WeakTensorKeyDictionary()
+_V2_MHC_W_PAD_CACHE = WeakTensorKeyDictionary()
 _QKV_G_FUSED_CACHE = WeakTensorKeyDictionary()
 
 
@@ -107,6 +110,8 @@ def _get_staging_buffer(key: tuple, shape: tuple[int, ...], dtype: torch.dtype, 
     for s in shape:
         needed *= s
     if buf is None or buf.numel() < needed or buf.dtype != dtype or buf.device != device:
+        _STAGING_BUFFER_CACHE.pop(key, None)
+        del buf
         buf = torch.empty(needed, dtype=dtype, device=device)
         _STAGING_BUFFER_CACHE[key] = buf
     return buf[:needed].view(*shape)
@@ -129,6 +134,7 @@ def clear_magi2_runtime_caches() -> None:
     _STAGING_BUFFER_CACHE.clear()
     _QKV_G_FUSED_CACHE.clear()
     _W_PHI_PAD_CACHE.clear()
+    _V2_MHC_W_PAD_CACHE.clear()
     _GATE_BF16X3_CACHE.clear()
     _MODALITY_RUNS_CACHE.clear()
 
@@ -830,7 +836,8 @@ def magi2_moe_bf16_ranked(
     else:
         raise ValueError("magi2_moe_bf16_ranked requires sm90 with Gluon or sm100")
 
-    y = _get_staging_buffer(("moe_y", dev.index), (m_max, d), torch.bfloat16, dev)
+    # a has identical shape (m_max, d) bf16 and is no longer read after the up-projection kernel.
+    y = a
     down_kernel[(num_sms,)](
         h,
         w2,
@@ -929,20 +936,54 @@ def magi2_mh_moe_ranked_op(
     head_dim = tokens.shape[2]
     inter = w13.shape[1] // 2
     if tokens.is_cuda and tokens.dtype == torch.bfloat16 and score_func == "sigmoid" and magi2_moe_ranked_supported(tokens.device, head_dim, inter):
-        routed = magi2_route_tokens(
-            tokens,
-            gate3,
-            expert_bias,
-            top_k,
-            route_scale,
-            route_norm,
-            ROUTE_NORM_EPS,
-            torch.int32,
-        )
-        if routed is not None:
-            ids, weights, ranks, counts = routed
-            out = magi2_moe_bf16_ranked(tokens.reshape(-1, head_dim), ids, ranks, counts, weights, w13.bfloat16(), w2.bfloat16())
-            return out.view_as(tokens)
+        n_tok, h_local, _ = tokens.shape
+        # Cap the routed intermediate staging buffer (moe_h) so long sequences (e.g. MAGI-2 10s 720p/1080p)
+        # stay within ~2 GiB of MoE scratch VRAM instead of allocating 14+ GiB monolithically.
+        max_h_bytes = int(float(os.environ.get("MAGI2_MOE_MAX_H_GB", "2.0")) * (1024**3))
+        bytes_per_tok = max(1, h_local * top_k * inter * 2)
+        chunk_tok = max(1024, max_h_bytes // bytes_per_tok)
+        if n_tok <= chunk_tok:
+            routed = magi2_route_tokens(
+                tokens,
+                gate3,
+                expert_bias,
+                top_k,
+                route_scale,
+                route_norm,
+                ROUTE_NORM_EPS,
+                torch.int32,
+            )
+            if routed is not None:
+                ids, weights, ranks, counts = routed
+                out = magi2_moe_bf16_ranked(tokens.reshape(-1, head_dim), ids, ranks, counts, weights, w13.bfloat16(), w2.bfloat16())
+                return out.view_as(tokens)
+        else:
+            out = torch.empty_like(tokens)
+            w13_bf16 = w13.bfloat16()
+            w2_bf16 = w2.bfloat16()
+            ok = True
+            for start in range(0, n_tok, chunk_tok):
+                end = min(start + chunk_tok, n_tok)
+                tok_c = tokens[start:end]
+                if not tok_c.is_contiguous():
+                    tok_c = tok_c.contiguous()
+                routed = magi2_route_tokens(
+                    tok_c,
+                    gate3,
+                    expert_bias,
+                    top_k,
+                    route_scale,
+                    route_norm,
+                    ROUTE_NORM_EPS,
+                    torch.int32,
+                )
+                if routed is None:
+                    ok = False
+                    break
+                ids, weights, ranks, counts = routed
+                out[start:end] = magi2_moe_bf16_ranked(tok_c.reshape(-1, head_dim), ids, ranks, counts, weights, w13_bf16, w2_bf16).view_as(tok_c)
+            if ok:
+                return out
     return _mh_moe_torch_fallback(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
 
 
@@ -1483,6 +1524,317 @@ def _magi2_mhc_sinkhorn_mix_output_fake(
 
 
 # ---------------------------------------------------------------------------
+# 4b. Official MAGI-2 4-Stream mHC (Unscaled RMSNorm + Grouped Proj + Row-Softmax Sinkhorn)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _magi2_v2_mhc_rmsnorm_proj_kernel(
+    streams_ptr,
+    w_hi_ptr,
+    w_lo_ptr,
+    bias_ptr,
+    gate_pre_ptr,
+    h_post_ptr,
+    h_res_ptr,
+    T,
+    eps,
+    K: tl.constexpr,
+    NUM_STREAM: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    N_PAD: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    t = pid * BT + tl.arange(0, BT)
+    tmask = t < T
+    k_offs = tl.arange(0, BK)
+    n_offs = tl.arange(0, N_PAD)
+    acc = tl.zeros([BT, N_PAD], dtype=tl.float32)
+    sum_sq = tl.zeros([BT], dtype=tl.float32)
+    for k0 in tl.range(0, K, BK):
+        xb = tl.load(streams_ptr + t[:, None] * K + k0 + k_offs[None, :], mask=tmask[:, None], other=0.0)
+        xf = xb.to(tl.float32)
+        sum_sq += tl.sum(xf * xf, axis=1)
+        w0 = tl.load(w_hi_ptr + (k0 + k_offs[:, None]) * N_PAD + n_offs[None, :])
+        w1 = tl.load(w_lo_ptr + (k0 + k_offs[:, None]) * N_PAD + n_offs[None, :])
+        acc = tl.dot(xb, w0, acc)
+        acc = tl.dot(xb, w1, acc)
+    inv_rms = tl.rsqrt(sum_sq * (1.0 / K) + eps)
+    fused = acc * inv_rms[:, None]
+
+    offs_n = tl.arange(0, NUM_STREAM)
+    f_t = tl.reshape(fused, (BT, 8, NUM_STREAM))
+    h_pre = tl.sum(tl.where((tl.arange(0, 8)[None, :, None] == 0), f_t, 0.0), axis=1)
+    h_post = tl.sum(tl.where((tl.arange(0, 8)[None, :, None] == 1), f_t, 0.0), axis=1)
+    b_pre = tl.load(bias_ptr + offs_n)
+    b_post = tl.load(bias_ptr + NUM_STREAM + offs_n)
+    gate_pre = tl.sigmoid(h_pre + b_pre[None, :])
+    tl.store(gate_pre_ptr + t[:, None] * NUM_STREAM + offs_n[None, :], gate_pre, mask=tmask[:, None])
+    tl.store(h_post_ptr + t[:, None] * NUM_STREAM + offs_n[None, :], h_post + b_post[None, :], mask=tmask[:, None])
+
+    offs_res = tl.arange(0, NUM_STREAM * NUM_STREAM)
+    res_mask = n_offs[:, None] == (2 * NUM_STREAM + offs_res[None, :])
+    h_res = tl.sum(tl.where(res_mask[None, :, :], fused[:, :, None], 0.0), axis=1)
+    b_res = tl.load(bias_ptr + 2 * NUM_STREAM + offs_res)
+    tl.store(h_res_ptr + t[:, None] * (NUM_STREAM * NUM_STREAM) + offs_res[None, :], h_res + b_res[None, :], mask=tmask[:, None])
+
+
+@triton.jit
+def _magi2_v2_mhc_sinkhorn_post_kernel(
+    h_post_ptr,
+    h_res_ptr,
+    post_ptr,
+    res_ptr,
+    T,
+    eps,
+    ITERS: tl.constexpr,
+    N: tl.constexpr,
+    BT: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    t = pid * BT + tl.arange(0, BT)
+    tmask = t < T
+    offs_n = tl.arange(0, N)
+    offs_nn = tl.arange(0, N * N)
+
+    h_post = tl.load(h_post_ptr + t[:, None] * N + offs_n[None, :], mask=tmask[:, None], other=0.0)
+    post = 2.0 * tl.sigmoid(h_post)
+    if ROUND_BF16:
+        post = post.to(tl.bfloat16).to(tl.float32)
+    tl.store(post_ptr + t[:, None] * N + offs_n[None, :], post, mask=tmask[:, None])
+
+    h_res = tl.load(h_res_ptr + t[:, None] * (N * N) + offs_nn[None, :], mask=tmask[:, None], other=0.0)
+    r = tl.reshape(h_res, (BT, N, N))
+    r_max = tl.max(r, axis=2)[:, :, None]
+    exp_r = tl.exp(r - r_max)
+    m = exp_r / tl.sum(exp_r, axis=2)[:, :, None] + eps
+    for _ in tl.static_range(ITERS):
+        m = m / (tl.sum(m, axis=1)[:, None, :] + eps)
+        m = m / (tl.sum(m, axis=2)[:, :, None] + eps)
+    if ROUND_BF16:
+        m = m.to(tl.bfloat16).to(tl.float32)
+    tl.store(res_ptr + t[:, None] * (N * N) + offs_nn[None, :], tl.reshape(m, (BT, N * N)), mask=tmask[:, None])
+
+
+def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack FP32 mHC proj weight [M * 24, K] -> (w_hi, w_lo) each [M, K, 32] bf16 (exact FP32-precision split)."""
+    total_out, k_dim = proj_weight.shape
+    n_cols = total_out // num_modality
+    try:
+        ver = proj_weight._version
+    except RuntimeError:
+        ver = 0
+    key = (proj_weight.data_ptr(), ver, num_modality, proj_weight.device)
+    cached = _V2_MHC_W_PAD_CACHE.get(proj_weight)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    w_t = proj_weight.float().view(num_modality, n_cols, k_dim).transpose(1, 2)
+    w_hi = torch.zeros((num_modality, k_dim, 32), dtype=torch.bfloat16, device=proj_weight.device)
+    w_lo = torch.zeros((num_modality, k_dim, 32), dtype=torch.bfloat16, device=proj_weight.device)
+    hi = w_t.bfloat16()
+    lo = (w_t - hi.float()).bfloat16()
+    w_hi[:, :, :n_cols].copy_(hi)
+    w_lo[:, :, :n_cols].copy_(lo)
+    pair = (w_hi, w_lo)
+    _V2_MHC_W_PAD_CACHE[proj_weight] = (key, pair)
+    return pair
+
+
+@torch.library.custom_op("lightx2v::magi2_v2_mhc_pre_norm_fused", mutates_args=())
+def magi2_v2_mhc_pre_norm_fused_op(
+    streams: torch.Tensor,
+    proj_weight: torch.Tensor,
+    bias: torch.Tensor,
+    mhc_eps: float,
+    out_norm_weight: torch.Tensor,
+    out_norm_eps: float,
+    modality_ids: torch.Tensor,
+    mhc_num_modality: int,
+    out_num_modality: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    tokens, num_stream, hidden = streams.shape
+    k_dim = num_stream * hidden
+    block_c = triton.next_power_of_2(hidden)
+    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
+        flat = streams.reshape(tokens, k_dim).float()
+        rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
+        n_cols = proj_weight.shape[0] // mhc_num_modality
+        w_f = proj_weight.float().view(mhc_num_modality, n_cols, k_dim)
+        if mhc_num_modality == 1:
+            fused = F.linear(rms, w_f[0]) + bias.float()
+        else:
+            fused = torch.empty((tokens, n_cols), dtype=torch.float32, device=streams.device)
+            for start, count, mod in cached_modality_runs(modality_ids):
+                fused[start : start + count] = F.linear(rms[start : start + count], w_f[mod]) + bias.float()
+        h_pre, h_post, h_res = torch.split(fused, [num_stream, num_stream, num_stream * num_stream], dim=-1)
+        gate = torch.sigmoid(h_pre).to(streams.dtype).float()
+        x_in = torch.einsum("tn,tnc->tc", gate, streams.float()).to(streams.dtype)
+        xf = x_in.float()
+        xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + out_norm_eps)
+        if out_num_modality == 1:
+            x_norm = (xf * out_norm_weight.float()).to(streams.dtype)
+        else:
+            w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
+            x_norm = (xf * w2).to(streams.dtype)
+        return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
+
+    if not streams.is_contiguous():
+        streams = streams.contiguous()
+    w_hi, w_lo = _get_v2_mhc_w_pad(proj_weight, mhc_num_modality)
+    dev = streams.device
+    gate_pre = _get_staging_buffer(("v2_mhc_gpre", dev.index), (tokens, num_stream), torch.float32, dev)
+    h_post = torch.empty((tokens, num_stream), dtype=torch.float32, device=dev)
+    h_res = torch.empty((tokens, num_stream, num_stream), dtype=torch.float32, device=dev)
+    x_norm = torch.empty((tokens, hidden), dtype=streams.dtype, device=dev)
+    bias_f = bias.float().contiguous()
+    bt = 64
+
+    if mhc_num_modality == 1:
+        _magi2_v2_mhc_rmsnorm_proj_kernel[(triton.cdiv(tokens, bt),)](
+            streams,
+            w_hi[0],
+            w_lo[0],
+            bias_f,
+            gate_pre,
+            h_post,
+            h_res,
+            tokens,
+            mhc_eps,
+            K=k_dim,
+            NUM_STREAM=num_stream,
+            BT=bt,
+            BK=128,
+            N_PAD=32,
+            num_warps=8,
+        )
+    else:
+        for start, count, mod in cached_modality_runs(modality_ids):
+            _magi2_v2_mhc_rmsnorm_proj_kernel[(triton.cdiv(count, bt),)](
+                streams[start:],
+                w_hi[mod],
+                w_lo[mod],
+                bias_f,
+                gate_pre[start:],
+                h_post[start:],
+                h_res[start:],
+                count,
+                mhc_eps,
+                K=k_dim,
+                NUM_STREAM=num_stream,
+                BT=bt,
+                BK=128,
+                N_PAD=32,
+                num_warps=8,
+            )
+
+    _mhc_mix_input_rmsnorm_kernel[(tokens,)](
+        streams,
+        gate_pre,
+        out_norm_weight.float().contiguous(),
+        modality_ids.contiguous(),
+        x_norm,
+        hidden,
+        out_norm_eps,
+        NUM_STREAM=num_stream,
+        out_num_modality=out_num_modality,
+        BLOCK_C=block_c,
+        num_warps=8,
+    )
+    return x_norm, h_post, h_res
+
+
+@magi2_v2_mhc_pre_norm_fused_op.register_fake
+def _magi2_v2_mhc_pre_norm_fused_fake(
+    streams: torch.Tensor,
+    proj_weight: torch.Tensor,
+    bias: torch.Tensor,
+    mhc_eps: float,
+    out_norm_weight: torch.Tensor,
+    out_norm_eps: float,
+    modality_ids: torch.Tensor,
+    mhc_num_modality: int,
+    out_num_modality: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    tokens, num_stream, hidden = streams.shape
+    return (
+        streams.new_empty((tokens, hidden)),
+        streams.new_empty((tokens, num_stream), dtype=torch.float32),
+        streams.new_empty((tokens, num_stream, num_stream), dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("lightx2v::magi2_v2_mhc_sinkhorn_mix_output", mutates_args=())
+def magi2_v2_mhc_sinkhorn_mix_output_op(
+    streams: torch.Tensor,
+    block_out: torch.Tensor,
+    h_post: torch.Tensor,
+    h_res: torch.Tensor,
+    sinkhorn_iters: int,
+    eps: float,
+) -> torch.Tensor:
+    tokens, num_stream, hidden = streams.shape
+    if not streams.is_cuda or num_stream != 4:
+        post = (2.0 * torch.sigmoid(h_post.float())).to(streams.dtype).float()
+        m = torch.softmax(h_res.float().view(tokens, num_stream, num_stream), dim=-1) + eps
+        for _ in range(sinkhorn_iters):
+            m = m / (m.sum(dim=-2, keepdim=True) + eps)
+            m = m / (m.sum(dim=-1, keepdim=True) + eps)
+        m = m.to(streams.dtype).float()
+        mixed = torch.einsum("tij,tjc->tic", m, streams.float())
+        written = torch.einsum("tn,tc->tnc", post, block_out.float())
+        return (mixed + written).to(streams.dtype)
+
+    if not streams.is_contiguous():
+        streams = streams.contiguous()
+    if not block_out.is_contiguous():
+        block_out = block_out.contiguous()
+    dev = streams.device
+    post = _get_staging_buffer(("v2_mhc_post", dev.index), (tokens, num_stream), torch.float32, dev)
+    res = _get_staging_buffer(("v2_mhc_res", dev.index), (tokens, num_stream, num_stream), torch.float32, dev)
+    _magi2_v2_mhc_sinkhorn_post_kernel[(triton.cdiv(tokens, 64),)](
+        h_post.contiguous(),
+        h_res.contiguous(),
+        post,
+        res,
+        tokens,
+        eps,
+        ITERS=sinkhorn_iters,
+        N=num_stream,
+        BT=64,
+        ROUND_BF16=(streams.dtype == torch.bfloat16),
+        num_warps=4,
+    )
+    out = torch.empty(streams.shape, dtype=streams.dtype, device=dev)
+    block_c = min(1024, triton.next_power_of_2(hidden))
+    _mhc_mix_output_kernel[(tokens, triton.cdiv(hidden, block_c))](
+        streams,
+        block_out,
+        post,
+        res,
+        out,
+        hidden,
+        NUM_STREAM=num_stream,
+        BLOCK_C=block_c,
+        num_warps=8,
+    )
+    return out
+
+
+@magi2_v2_mhc_sinkhorn_mix_output_op.register_fake
+def _magi2_v2_mhc_sinkhorn_mix_output_fake(
+    streams: torch.Tensor,
+    block_out: torch.Tensor,
+    h_post: torch.Tensor,
+    h_res: torch.Tensor,
+    sinkhorn_iters: int,
+    eps: float,
+) -> torch.Tensor:
+    return torch.empty_like(streams)
+
+
+# ---------------------------------------------------------------------------
 # 5. Ulysses SP + Attention (FA3 Sink Attention & FFA Local Block-Window)
 # ---------------------------------------------------------------------------
 
@@ -1824,7 +2176,7 @@ def _fused_sp_out_gate(
     if not out.is_cuda or head_dim != 128:
         if sp_size > 1 and sp_group is not None:
             out = _ulysses_out_a2a(out, sp_group)
-        return (out * torch.sigmoid(gate).unsqueeze(-1)).reshape(seq_local, sp_size * local_h * head_dim)
+        return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)
 
     dev = out.device
     if gate.stride(1) != 1:

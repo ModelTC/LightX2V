@@ -1,145 +1,112 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Configuration loader and topology validator for MAGI-2."""
+"""Configuration loader and topology validator for official single-stage MAGI-2."""
 
 from __future__ import annotations
 
 import os
 
-import torch.distributed as dist
-
-from lightx2v.models.networks.magi2.loader import load_magi2_resized_meta, resolve_preview_arch_config
 from lightx2v.utils.set_config import merge_config
 
-MAGI2_NEGATIVE_PROMPT = (
-    "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, "
-    "static, overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, "
-    "extra fingers, poorly drawn hands, poorly drawn faces, deformed, disfigured, misshapen limbs, "
-    "fused fingers, still picture, messy background, three legs, many people in the background, "
-    "walking backwards, low quality, worst quality, poor quality, noise, background noise, hiss, "
-    "hum, buzz, crackle, static, compression artifacts, MP3 artifacts, digital clipping, distortion, "
-    "muffled, muddy, unclear, echo, reverb, room echo, over-reverberated, hollow sound, distant, "
-    "washed out, harsh, shrill, piercing, grating, tinny, thin sound, boomy, bass-heavy, flat EQ, "
-    "over-compressed, abrupt cut, jarring transition, sudden silence, looping artifact, music, "
-    "instrumental, sirens, alarms, crowd noise, unrelated sound effects, chaotic, disorganized, "
-    "messy, cheap sound, emotionless, flat delivery, deadpan, lifeless, apathetic, robotic, "
-    "mechanical, monotone, flat intonation, undynamic, boring, reading from a script, AI voice, "
-    "synthetic, text-to-speech, TTS, insincere, fake emotion, exaggerated, overly dramatic, "
-    "melodramatic, cheesy, cringey, hesitant, unconfident, tired, weak voice, stuttering, "
-    "stammering, mumbling, slurred speech, mispronounced, bad articulation, lisp, vocal fry, "
-    "creaky voice, mouth clicks, lip smacks, wet mouth sounds, heavy breathing, audible inhales, "
-    "plosives, p-pops, coughing, clearing throat, sneezing, speaking too fast, rushed, speaking "
-    "too slow, dragged out, unnatural pauses, awkward silence, choppy, disconnected, multiple "
-    "speakers, two voices, background talking, out of tune, off-key, autotune artifacts"
-)
 
-
-def _require_dir_or_file(path: str, label: str) -> str:
+def _require_path(path: str, label: str) -> str:
     if not os.path.exists(path):
         raise FileNotFoundError(f"MAGI-2 missing {label} at {path}")
     return path
 
 
 def load_config(deployment_config: dict) -> dict:
+    import torch.distributed as dist
+
+    from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
+
     model_path = deployment_config.get("model_path")
     if not model_path:
-        raise ValueError("MAGI-2 requires model_path pointing to sand-ai/MAGI-2-preview")
+        raise ValueError("MAGI-2 requires model_path pointing to sand-ai/MAGI-2 (or MAGI-2-Dev)")
 
     config = {
         "model_cls": "magi2",
-        "load_refiner": True,
         "use_turbo_vae": True,
-        "stage_offload": True,
         "vae_decode_parallel": True,
         "text_encoder_cpu_offload": True,
-        "vae_cpu_offload": False,
-        "text_encoder_skip_layer": 2,
-        "text_encoder_max_length": 7000,
-        "preview_flow_shift": 7.0,
-        "refiner_flow_shift": 5.0,
-        "refiner_renoise_index": 220,
-        "audio_sampling_rate": 44100,
-        "enable_cfg": True,
+        "vae_cpu_offload": True,
+        "cpu_offload": False,
+        "offload_granularity": "block",
+        "cpu_offload_block_contiguous": False,
+        "magi2_block_resident_gb": 0.0,
+        "magi2_pin_cpu_weights": True,
+        "magi2_overlap_ep": True,
         "use_compile": True,
         "warmup": True,
-        "magi2_overlap_ep": True,
-        "magi2_resident_budget_gb": 24.0,
-        "magi2_block_resident_gb": 0.0,
+        "enable_cfg": False,
+        "audio_latent_fps": 43.066,
+        "time_pos_fps": 5.0,
+        "audio_sampling_rate": 44100,
         "request_defaults": {
             "seed": 42,
-            "negative_prompt": MAGI2_NEGATIVE_PROMPT,
-            "size": [1088, 1920],
-            "preview_size": [512, 896],
-            "infer_steps": 100,
-            "refiner_steps": 5,
-            "guidance_scale": 5.0,
-            "audio_guidance_scale": 7.0,
-            "skimmed_guidance_scale": 3.0,
-            "use_skimmed_guidance": False,
-            "refiner_guidance_scale": 2.0,
+            "seconds": 10.0,
+            "aspect_ratio": "16:9",
+            "size": [],
+            "infer_steps": 16,
+            "video_shift": 7.0,
+            "audio_shift": 3.0,
             "generate_audio": True,
-            "enable_refiner": True,
+            "video_decoder": "turbo",
+            "reference_groups": [],
         },
     }
     config = merge_config(config, deployment_config)
 
-    # Validate component checkpoints required for the enabled stages.
-    config["preview_ckpt"] = _require_dir_or_file(
-        config.get("preview_ckpt") or os.path.join(model_path, "preview"),
-        "preview checkpoint",
+    # Resolve component checkpoints (official directory layout with explicit per-component overrides).
+    config["base_ckpt"] = _require_path(
+        config.get("base_ckpt") or os.path.join(model_path, "base"),
+        "MAGI-2 base DiT checkpoint",
     )
-    config["text_encoder_ckpt"] = _require_dir_or_file(
+    config["audio_latent_stats_path"] = _require_path(
+        config.get("audio_latent_stats_path") or os.path.join(config["base_ckpt"], "audio_latent_stats.safetensors"),
+        "audio_latent_stats.safetensors",
+    )
+    config["text_encoder_ckpt"] = _require_path(
         config.get("text_encoder_ckpt") or os.path.join(model_path, "text_encoder"),
-        "Qwen3.5 text_encoder",
+        "Qwen3.5-27B text_encoder",
     )
-    config["video_vae_ckpt"] = _require_dir_or_file(
+    config["video_vae_ckpt"] = _require_path(
         config.get("video_vae_ckpt") or os.path.join(model_path, "vae", "Wan2.2_VAE.pth"),
         "Wan2.2_VAE.pth",
     )
-    config["audio_vae_ckpt"] = _require_dir_or_file(
-        config.get("audio_vae_ckpt") or os.path.join(model_path, "stable-audio-open-1.0"),
-        "stable-audio-open-1.0",
+    config["audio_vae_ckpt"] = _require_path(
+        config.get("audio_vae_ckpt") or os.path.join(model_path, "ear_vae"),
+        "εar-VAE checkpoint",
     )
-    if config.get("load_refiner", True):
-        config["refiner_ckpt"] = _require_dir_or_file(
-            config.get("refiner_ckpt") or os.path.join(model_path, "refiner"),
-            "refiner checkpoint",
-        )
-    if config.get("use_turbo_vae", True):
-        config["turbo_vae_ckpt"] = _require_dir_or_file(
+    req_defaults = config["request_defaults"]
+    if config.get("use_turbo_vae", True) or req_defaults.get("video_decoder", "turbo") == "turbo":
+        config["use_turbo_vae"] = True
+        config["turbo_vae_ckpt"] = _require_path(
             config.get("turbo_vae_ckpt") or os.path.join(model_path, "turbo_vae"),
             "turbo_vae checkpoint",
         )
 
-    preview_arch = resolve_preview_arch_config(config["preview_ckpt"], config)
-    if "audio_latent_fps" not in deployment_config:
-        resized_meta = load_magi2_resized_meta(config["preview_ckpt"], config)
-        eval_meta = resized_meta.get("evaluation_config") or {}
-        dp_meta = eval_meta.get("data_proxy_config") or {}
-        if "audio_latent_fps" in dp_meta:
-            config["audio_latent_fps"] = float(dp_meta["audio_latent_fps"])
+    arch = resolve_magi2_arch_config(config["base_ckpt"], config)
 
-    # Validate parallel geometry before constructing process groups / models.
+    # Validate parallel topology (official MAGI-2 has no CFG; all GPUs run Ulysses SP + MoE EP).
     parallel = config.get("parallel") or {}
     cfg_p_size = int(parallel.get("cfg_p_size", 1))
     seq_p_size = int(parallel.get("seq_p_size", 1))
     tensor_p_size = int(parallel.get("tensor_p_size", 1))
     if tensor_p_size != 1:
         raise ValueError(f"MAGI-2 uses Ulysses SP + MoE EP and requires tensor_p_size=1, got {tensor_p_size}")
-    if cfg_p_size not in (1, 2):
-        raise ValueError(f"MAGI-2 supports cfg_p_size in (1, 2), got {cfg_p_size}")
-    if cfg_p_size == 2 and not config.get("enable_cfg", True):
-        raise ValueError("MAGI-2 cfg_p_size=2 requires enable_cfg=true")
+    if cfg_p_size != 1:
+        raise ValueError(f"Official MAGI-2 does not use classifier-free guidance and requires cfg_p_size=1, got {cfg_p_size}")
 
     ep_size = int(config.get("ep_size", seq_p_size))
-    if ep_size < 1 or seq_p_size % ep_size != 0 or preview_arch.moe_num_heads % ep_size != 0:
-        raise ValueError(f"MAGI-2 ep_size ({ep_size}) must divide seq_p_size ({seq_p_size}) and moe_num_heads ({preview_arch.moe_num_heads})")
-    if preview_arch.num_attention_heads % seq_p_size != 0 or preview_arch.num_query_groups % seq_p_size != 0:
-        raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({preview_arch.num_attention_heads}) and num_query_groups ({preview_arch.num_query_groups})")
+    if ep_size < 1 or seq_p_size % ep_size != 0 or arch.moe_num_heads % ep_size != 0:
+        raise ValueError(f"MAGI-2 ep_size ({ep_size}) must divide seq_p_size ({seq_p_size}) and moe_num_heads ({arch.moe_num_heads})")
+    if arch.num_attention_heads % seq_p_size != 0 or arch.num_query_groups % seq_p_size != 0:
+        raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
     config["ep_size"] = ep_size
 
     if dist.is_initialized():
         world = dist.get_world_size()
-        if cfg_p_size * seq_p_size != world:
-            raise ValueError(f"MAGI-2 world_size ({world}) must equal cfg_p_size ({cfg_p_size}) * seq_p_size ({seq_p_size})")
+        if seq_p_size != world:
+            raise ValueError(f"MAGI-2 world_size ({world}) must equal seq_p_size ({seq_p_size})")
 
     return config

@@ -1,44 +1,63 @@
-# MAGI-2-preview
+# MAGI-2 & MAGI-2-preview
 
 [English](README.md) | [简体中文](README_zh.md)
 
-Set `lightx2v_path`, `model_path`, and `CUDA_VISIBLE_DEVICES` in the selected script. Commands below use repository-relative paths; absolute script paths also work.
+LightX2V supports both official **MAGI-2** (`--model_cls magi2`) and legacy **MAGI-2-preview** (`--model_cls magi2-preview`).
 
-## Environment and weights
+## Official MAGI-2 (`--model_cls magi2`)
 
-Complete the [environment setup](../../docs/EN/source/getting_started/quickstart.md) and download the model weights:
+### Checkpoints
 
-```bash
-hf download sand-ai/MAGI-2-preview --local-dir /path/to/MAGI-2-preview
-```
-
-Keep `model_path` pointed at the downloaded `MAGI-2-preview` directory.
-
-## Basic tasks
-
-| Task | Script | Config |
-| --- | --- | --- |
-| Text to audio-video (`t2av`) | [run_magi2_preview_t2av_8gpu.sh](run_magi2_preview_t2av_8gpu.sh) | [magi2_preview_8gpu_cfg2_sp4_ep4.json](../../configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json) |
-| Image-text to audio-video (`i2av`) | [run_magi2_preview_i2av_8gpu.sh](run_magi2_preview_i2av_8gpu.sh) | [magi2_preview_8gpu_cfg2_sp4_ep4.json](../../configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json) |
+Download the official weights into one directory (or override individual component paths in the config JSON via `base_ckpt`, `turbo_vae_ckpt`, `text_encoder_ckpt`, `video_vae_ckpt`, `audio_vae_ckpt`, and `audio_latent_stats_path`):
 
 ```bash
-bash scripts/magi2/run_magi2_preview_t2av_8gpu.sh
-bash scripts/magi2/run_magi2_preview_i2av_8gpu.sh
+hf download sand-ai/MAGI-2 --local-dir /path/to/MAGI-2
+hf download Qwen/Qwen3.5-27B --local-dir /path/to/MAGI-2/text_encoder
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir /path/to/MAGI-2/vae
+hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /path/to/MAGI-2/ear_vae
 ```
 
-Edit prompts, input image paths, seed, and output paths in the script; edit inference settings in the JSON selected by `--config_json`. Always keep `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (already set in `scripts/base/base.sh`) for 80 GB GPUs.
+### Precision, Parallelism & Offload
 
-## Server and requests
+- **Precision**: Requires `DTYPE=BF16` (the default in `scripts/base/base.sh`). Sensitive projections, RMSNorms, mHC coefficients, and MoE routers remain FP32 internally; `SENSITIVE_LAYER_DTYPE` does not need to be changed.
+- **Parallelism**: Official MAGI-2 uses no CFG (`cfg_p_size=1`). On 8 GPUs, all ranks run Ulysses Sequence Parallelism (`seq_p_size=8`) combined with Multi-Head MoE Expert Parallelism (`ep_size=8`), plus parallel temporal-window Turbo-VAED decoding (`vae_decode_parallel=true`).
+- **Offload & Residency**:
+  - **8×80GB H100** ([magi2_8gpu_sp8_ep8_offload.json](../../configs/magi2/magi2_8gpu_sp8_ep8_offload.json)): Hybrid block offload (`"cpu_offload": true`, `"offload_granularity": "block"`, `"magi2_block_resident_gb": 54.0`) keeps pre/post adapters and the first ~13 blocks resident on GPU while async-prefetching the remaining blocks from pinned host RAM; Qwen3.5-27B (`text_encoder_cpu_offload=true`) and VAEs (`vae_cpu_offload=true`) offload between stages.
+  - **8×240GB GPUs** ([magi2_8gpu_sp8_ep8.json](../../configs/magi2/magi2_8gpu_sp8_ep8.json)): Full-resident DiT (`"cpu_offload": false`) with resident VAEs (`"vae_cpu_offload": false`).
+  - **Contiguous block offload**: Defaults to per-tensor async copies (`"cpu_offload_block_contiguous": false`). Set `"cpu_offload_block_contiguous": true` together with `"cpu_offload": true` and `"offload_granularity": "block"` to pack each offloaded block into one contiguous pinned host buffer and copy it with a single async DMA per block.
+- **Compile & Warmup**: Both `"use_compile": true` and `"warmup": true` are enabled by default in the config JSONs and can be disabled independently by setting either key to `false`.
 
-Edit `lightx2v_path` and `model_path` in [start_server_preview_8gpu.sh](server/start_server_preview_8gpu.sh), then start the 8-GPU HTTP server:
+### CLI Inference
+
+Edit `lightx2v_path` and `model_path` in the script, then run:
+
+| Task | Script | Config (8×80GB H100) | Config (8×240GB) |
+| --- | --- | --- | --- |
+| Text-to-AV (`t2av`) | [run_magi2_t2av_8gpu.sh](run_magi2_t2av_8gpu.sh) | [magi2_8gpu_sp8_ep8_offload.json](../../configs/magi2/magi2_8gpu_sp8_ep8_offload.json) | [magi2_8gpu_sp8_ep8.json](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
+| First-Frame I2AV (`i2av`) | [run_magi2_i2av_8gpu.sh](run_magi2_i2av_8gpu.sh) | [magi2_8gpu_sp8_ep8_offload.json](../../configs/magi2/magi2_8gpu_sp8_ep8_offload.json) | [magi2_8gpu_sp8_ep8.json](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
+| Multimodal References (`t2av`/`i2av`) | [run_magi2_ref_8gpu.sh](run_magi2_ref_8gpu.sh) | [magi2_8gpu_sp8_ep8_offload.json](../../configs/magi2/magi2_8gpu_sp8_ep8_offload.json) | [magi2_8gpu_sp8_ep8.json](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
 
 ```bash
-bash scripts/magi2/server/start_server_preview_8gpu.sh
+bash scripts/magi2/run_magi2_t2av_8gpu.sh
+bash scripts/magi2/run_magi2_i2av_8gpu.sh
+bash scripts/magi2/run_magi2_ref_8gpu.sh
 ```
 
-Submit `t2av` or `i2av` requests:
+### HTTP Server
+
+Start the 8-GPU service and submit a request from the repository root:
 
 ```bash
-python scripts/magi2/server/post_t2av.py --output ./magi2_t2av.mp4
-python scripts/magi2/server/post_i2av.py --image assets/inputs/imgs/img_0.jpg --output ./magi2_i2av.mp4
+bash scripts/magi2/server/start_server_8gpu.sh
+python scripts/magi2/server/post_magi2_t2av.py
+python scripts/magi2/server/post_magi2_i2av.py
 ```
+
+The server returns a `task_id`, writes the generated `.mp4` to `save_result_path`, and exposes status/result downloads via `GET /v1/tasks/{task_id}/status` and `GET /v1/tasks/{task_id}/result`.
+
+## MAGI-2-preview (`--model_cls magi2-preview`)
+
+Legacy two-stage Preview + Refiner generation runs on 8 GPUs with `CFG=2 × SP=4 × EP=4` ([magi2_preview_8gpu_cfg2_sp4_ep4.json](../../configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json)):
+
+- CLI: [run_magi2_preview_t2av_8gpu.sh](run_magi2_preview_t2av_8gpu.sh), [run_magi2_preview_i2av_8gpu.sh](run_magi2_preview_i2av_8gpu.sh)
+- Server: [start_server_preview_8gpu.sh](server/start_server_preview_8gpu.sh), [post_t2av.py](server/post_t2av.py), [post_i2av.py](server/post_i2av.py)

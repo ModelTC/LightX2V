@@ -1,0 +1,569 @@
+# SPDX-License-Identifier: Apache-2.0
+"""LightX2V BaseTransformerInfer implementations for official MAGI-2, Preview, and Refiner."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.distributed as dist
+
+from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
+from lightx2v.models.networks.magi2.arch_config import (
+    Magi2ArchConfig,
+    Magi2PreviewArchConfig,
+    Magi2RefinerArchConfig,
+)
+from lightx2v.models.networks.magi2.infer.module_io import (
+    Magi2PreInferOut,
+    Magi2PreviewPreInferOut,
+    Magi2RefinerPreInferOut,
+)
+from lightx2v.models.networks.magi2.kernels import (
+    get_gate_bf16x3,
+    magi2_ep_moe_overlapped_op,
+    magi2_fa3_sink_attn_qkv_op,
+    magi2_ffa_block_attn_qkv_op,
+    magi2_mh_moe_ranked_op,
+    magi2_mhc_pre_norm_fused_op,
+    magi2_mhc_sinkhorn_mix_output_op,
+    magi2_v2_mhc_pre_norm_fused_op,
+    magi2_v2_mhc_sinkhorn_mix_output_op,
+    register_process_group,
+    swiglu7_interleaved,
+)
+from lightx2v.models.networks.magi2.weights.common import (
+    Magi2DenseMLPWeights,
+    Magi2MoEMLPWeights,
+    apply_modality_rms_norm,
+)
+from lightx2v.models.networks.magi2.weights.transformer_weights import (
+    Magi2BlockWeights,
+    Magi2OfficialAttentionWeights,
+    Magi2PreviewAttentionWeights,
+    Magi2PreviewBlockWeights,
+    Magi2PreviewTransformerWeights,
+    Magi2RefinerAttentionWeights,
+    Magi2RefinerBlockWeights,
+    Magi2RefinerTransformerWeights,
+    Magi2TransformerWeights,
+)
+
+
+def _is_plain_bf16_mm(mm_w) -> bool:
+    return not getattr(mm_w, "has_lora_branch", False) and hasattr(mm_w, "weight") and mm_w.weight is not None and mm_w.weight.dtype == torch.bfloat16
+
+
+class _Magi2BaseTransformerInfer(BaseTransformerInfer):
+    """Shared family-level torch.compile and Dense/MoE MLP execution for MAGI-2 DiTs."""
+
+    def __init__(
+        self,
+        config: dict,
+        arch: Magi2ArchConfig | Magi2PreviewArchConfig | Magi2RefinerArchConfig,
+        *,
+        sp_group: dist.ProcessGroup | None = None,
+        ep_group: dist.ProcessGroup | None = None,
+    ) -> None:
+        self.config = config
+        self.arch = arch
+        self.sp_group = sp_group
+        self.ep_group = ep_group
+        self.sp_group_key = register_process_group(sp_group)
+        self.ep_group_key = register_process_group(ep_group)
+        self.sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
+        self.sp_rank = 0 if sp_group is None else dist.get_rank(sp_group)
+        self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
+        self.overlap_ep = bool(config.get("magi2_overlap_ep", True))
+        self.mm_indices = frozenset(arch.mm_layers)
+        self.head_dim = arch.head_dim
+        self.num_heads = arch.num_attention_heads
+        self.num_kv_heads = arch.num_query_groups
+        self.softmax_scale = self.head_dim**-0.5
+        local_q = self.num_heads // self.sp_size
+        self._sink_start = self.sp_rank * local_q
+        self._sink_end = self._sink_start + local_q
+
+        self._compiled_mm_fn = None
+        self._compiled_main_fn = None
+        self.infer_func = self.infer_without_offload
+        self.init_compile(config)
+
+    def _compile_family_fn(self, fn):
+        if self.compile_backend == "default":
+            options = {"options": self.compile_options} if self.compile_options else {}
+            return torch.compile(fn, dynamic=True, **options)
+        return torch.compile(fn, dynamic=True, backend=self._compile_backend_obj)
+
+    def _infer_mm_block(self, block, *args):
+        return self.infer_block(block, *args)
+
+    def _infer_main_block(self, block, *args):
+        return self.infer_block(block, *args)
+
+    def run_block(self, block_idx: int, block, *args):
+        if not self.use_compile:
+            return self.infer_block(block, *args)
+        if block_idx in self.mm_indices:
+            if self._compiled_mm_fn is None:
+                self._compiled_mm_fn = self._compile_family_fn(self._infer_mm_block)
+            return self._compiled_mm_fn(block, *args)
+        if self._compiled_main_fn is None:
+            self._compiled_main_fn = self._compile_family_fn(self._infer_main_block)
+        return self._compiled_main_fn(block, *args)
+
+    def init_offload_managers(self, block_weights, device) -> None:
+        del block_weights, device
+
+    def close(self) -> None:
+        self._compiled_mm_fn = None
+        self._compiled_main_fn = None
+        self.compiled_blocks.clear()
+
+    def _infer_dense_mlp(
+        self,
+        mlp_w: Magi2DenseMLPWeights,
+        x: torch.Tensor,
+        modality_ids: torch.Tensor,
+        *,
+        pre_normed: bool = False,
+    ) -> torch.Tensor:
+        h = x if pre_normed else apply_modality_rms_norm(x, mlp_w.pre_norm.weight, num_modality=mlp_w.num_modality, modality_ids=modality_ids, eps=mlp_w.pre_norm.eps)
+        h = swiglu7_interleaved(mlp_w.up_gate_proj.apply(h, modality_ids))
+        return mlp_w.down_proj.apply(h, modality_ids)
+
+    def _infer_moe_mlp(
+        self,
+        mlp_w: Magi2MoEMLPWeights,
+        x: torch.Tensor,
+        modality_ids: torch.Tensor,
+        *,
+        pre_normed: bool = False,
+    ) -> torch.Tensor:
+        h = x if pre_normed else apply_modality_rms_norm(x, mlp_w.pre_norm.weight, num_modality=mlp_w.num_modality, modality_ids=modality_ids, eps=mlp_w.pre_norm.eps)
+        moe_in = mlp_w.split_linear.apply(h)
+        arch = self.arch
+        moe = mlp_w.moe_mlp
+        local_num_heads = arch.moe_num_heads // self.ep_size
+
+        # Zero-overhead fast path for BF16 WeightModules (single compiled graph + overlapped EP).
+        if _is_plain_bf16_mm(mlp_w.merge_linear) and _is_plain_bf16_mm(mlp_w.shared_expert_fc1) and _is_plain_bf16_mm(mlp_w.shared_expert_fc2):
+            return magi2_ep_moe_overlapped_op(
+                h,
+                moe_in,
+                modality_ids,
+                moe.router_gate.tensor,
+                moe.router_expert_bias.tensor,
+                moe.experts_w13.tensor,
+                moe.experts_w2.tensor,
+                mlp_w.merge_linear._get_actual_weight().t(),
+                mlp_w.shared_expert_fc1._get_actual_weight().t(),
+                mlp_w.shared_expert_fc2._get_actual_weight().t(),
+                mlp_w.modality_specific_shared_expert_fc1.raw_weight,
+                mlp_w.modality_specific_shared_expert_fc2.raw_weight,
+                arch.moe_num_heads,
+                local_num_heads,
+                arch.moe_num_experts,
+                arch.moe_top_k,
+                arch.moe_route_scale,
+                arch.moe_route_norm,
+                arch.moe_score_func,
+                mlp_w.num_modality,
+                mlp_w.modality_inter,
+                self.ep_group_key,
+                self.overlap_ep,
+            )
+
+        # Quantized / LoRA MMWeight path (uses native MMWeight.apply with EP all-to-all overlap).
+        num_tokens = h.shape[0]
+        moe_hidden = moe_in.shape[1]
+        head_dim = moe_hidden // arch.moe_num_heads
+        gate_fp32 = moe.router_gate.tensor
+        gate3 = get_gate_bf16x3(gate_fp32)
+
+        if self.ep_size == 1:
+            owned = moe_in.view(num_tokens, local_num_heads, head_dim)
+            routed = magi2_mh_moe_ranked_op(
+                owned,
+                gate3,
+                gate_fp32,
+                moe.router_expert_bias.tensor,
+                moe.experts_w13.tensor,
+                moe.experts_w2.tensor,
+                arch.moe_top_k,
+                arch.moe_route_scale,
+                arch.moe_route_norm,
+                arch.moe_score_func,
+                local_num_heads,
+                arch.moe_num_experts,
+            ).reshape(num_tokens, moe_hidden)
+            routed = mlp_w.merge_linear.apply(routed)
+            agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
+            per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
+                swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
+                modality_ids,
+            )
+            return routed + agnostic + per_mod
+
+        send_disp = moe_in.view(num_tokens, self.ep_size, local_num_heads, head_dim).transpose(0, 1).contiguous()
+        recv_disp = torch.empty_like(send_disp)
+        if self.overlap_ep:
+            work = dist.all_to_all_single(recv_disp, send_disp, group=self.ep_group, async_op=True)
+            agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
+            work.wait()
+        else:
+            dist.all_to_all_single(recv_disp, send_disp, group=self.ep_group)
+            agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
+
+        owned = recv_disp.reshape(self.ep_size * num_tokens, local_num_heads, head_dim)
+        moe_out = magi2_mh_moe_ranked_op(
+            owned,
+            gate3,
+            gate_fp32,
+            moe.router_expert_bias.tensor,
+            moe.experts_w13.tensor,
+            moe.experts_w2.tensor,
+            arch.moe_top_k,
+            arch.moe_route_scale,
+            arch.moe_route_norm,
+            arch.moe_score_func,
+            local_num_heads,
+            arch.moe_num_experts,
+        )
+        send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()
+        recv_undisp = torch.empty_like(send_undisp)
+        if self.overlap_ep:
+            work = dist.all_to_all_single(recv_undisp, send_undisp, group=self.ep_group, async_op=True)
+            per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
+                swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
+                modality_ids,
+            )
+            work.wait()
+        else:
+            dist.all_to_all_single(recv_undisp, send_undisp, group=self.ep_group)
+            per_mod = mlp_w.modality_specific_shared_expert_fc2.apply(
+                swiglu7_interleaved(mlp_w.modality_specific_shared_expert_fc1.apply(h, modality_ids)),
+                modality_ids,
+            )
+        routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
+        return mlp_w.merge_linear.apply(routed_full) + agnostic + per_mod
+
+    def infer(self, block_weights, pre_infer_out):
+        return self.infer_func(block_weights, pre_infer_out)
+
+
+class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
+    """Official MAGI-2 transformer inference (4-stream v2 mHC + GQA FA3+Sink + Dense/MoE MLP)."""
+
+    def __init__(
+        self,
+        config: dict,
+        arch: Magi2ArchConfig,
+        *,
+        sp_group: dist.ProcessGroup | None = None,
+        ep_group: dist.ProcessGroup | None = None,
+    ) -> None:
+        super().__init__(config, arch, sp_group=sp_group, ep_group=ep_group)
+        self.mhc_sinkhorn_iters = arch.mhc_sinkhorn_iters
+        self.mhc_eps = 1e-12
+        self.mhc_rms_eps = 1e-6
+
+    def _infer_attention(
+        self,
+        attn_w: Magi2OfficialAttentionWeights,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        modality_ids: torch.Tensor,
+        used_tokens: int,
+    ) -> torch.Tensor:
+        qkv = attn_w.linear_qkv.apply(x, modality_ids)
+        gate = attn_w.linear_g.apply(x, modality_ids)
+        sinks_t = attn_w.sinks.tensor.squeeze(0) if attn_w.sinks.tensor.ndim == 2 and attn_w.sinks.tensor.shape[0] == 1 else attn_w.sinks.tensor
+        sinks_local = sinks_t[..., self._sink_start : self._sink_end].contiguous()
+        out = magi2_fa3_sink_attn_qkv_op(
+            qkv,
+            gate,
+            attn_w.q_norm.weight,
+            attn_w.k_norm.weight,
+            rope,
+            modality_ids,
+            sinks_local,
+            used_tokens,
+            attn_w.num_modality,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            attn_w.q_norm.eps,
+            self.softmax_scale,
+            self.sp_group_key,
+        )
+        return attn_w.linear_proj.apply(out, modality_ids)
+
+    def infer_block(
+        self,
+        block: Magi2BlockWeights,
+        streams: torch.Tensor,
+        rope: torch.Tensor,
+        modality_ids: torch.Tensor,
+        used_tokens: int,
+    ) -> torch.Tensor:
+        attn_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
+            streams,
+            block.mhc_attn.proj.tensor,
+            block.mhc_attn.bias.tensor,
+            self.mhc_rms_eps,
+            block.attention.pre_norm.weight,
+            block.attention.pre_norm.eps,
+            modality_ids,
+            block.num_modality,
+            block.attention.num_modality,
+        )
+        attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens)
+        streams = magi2_v2_mhc_sinkhorn_mix_output_op(
+            streams,
+            attn_out,
+            h_post,
+            h_res,
+            self.mhc_sinkhorn_iters,
+            self.mhc_eps,
+        )
+
+        mlp_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
+            streams,
+            block.mhc_mlp.proj.tensor,
+            block.mhc_mlp.bias.tensor,
+            self.mhc_rms_eps,
+            block.mlp.pre_norm.weight,
+            block.mlp.pre_norm.eps,
+            modality_ids,
+            block.num_modality,
+            block.mlp.num_modality,
+        )
+        if block.is_moe_layer:
+            mlp_out = self._infer_moe_mlp(block.mlp, mlp_in, modality_ids, pre_normed=True)
+        else:
+            mlp_out = self._infer_dense_mlp(block.mlp, mlp_in, modality_ids, pre_normed=True)
+        return magi2_v2_mhc_sinkhorn_mix_output_op(
+            streams,
+            mlp_out,
+            h_post,
+            h_res,
+            self.mhc_sinkhorn_iters,
+            self.mhc_eps,
+        )
+
+    @torch.no_grad()
+    def infer_without_offload(self, block_weights: Magi2TransformerWeights, pre_infer_out: Magi2PreInferOut) -> torch.Tensor:
+        streams = pre_infer_out.streams
+        for block_idx, block in enumerate(block_weights.blocks):
+            streams = self.run_block(
+                block_idx,
+                block,
+                streams,
+                pre_infer_out.rope,
+                pre_infer_out.modality_ids,
+                pre_infer_out.used_tokens,
+            )
+        return streams
+
+
+class Magi2PreviewTransformerInfer(_Magi2BaseTransformerInfer):
+    """Legacy MAGI-2-preview Stage 1 transformer inference (4-stream v1 mHC + GQA FA3+Sink + Dense/MoE MLP)."""
+
+    def __init__(
+        self,
+        config: dict,
+        arch: Magi2PreviewArchConfig,
+        *,
+        sp_group: dist.ProcessGroup | None = None,
+        ep_group: dist.ProcessGroup | None = None,
+    ) -> None:
+        super().__init__(config, arch, sp_group=sp_group, ep_group=ep_group)
+        self.mhc_sinkhorn_iters = arch.mhc_sinkhorn_iters
+        self.mhc_eps = 1e-12
+        self.mhc_matmul_scale = 1.0 / math.sqrt(arch.num_stream * arch.hidden_size)
+
+    def _infer_attention(
+        self,
+        attn_w: Magi2PreviewAttentionWeights,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        modality_ids: torch.Tensor,
+        used_tokens: int,
+    ) -> torch.Tensor:
+        qkv = attn_w.linear_qkv.apply(x, modality_ids)
+        gate = attn_w.linear_g.apply(x, modality_ids)
+        sinks_t = attn_w.sinks.tensor.squeeze(0) if attn_w.sinks.tensor.ndim == 2 and attn_w.sinks.tensor.shape[0] == 1 else attn_w.sinks.tensor
+        sinks_local = sinks_t[..., self._sink_start : self._sink_end].contiguous()
+        out = magi2_fa3_sink_attn_qkv_op(
+            qkv,
+            gate,
+            attn_w.q_norm.weight,
+            attn_w.k_norm.weight,
+            rope,
+            modality_ids,
+            sinks_local,
+            used_tokens,
+            attn_w.num_modality,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            attn_w.q_norm.eps,
+            self.softmax_scale,
+            self.sp_group_key,
+        )
+        return attn_w.linear_proj.apply(out, modality_ids)
+
+    def infer_block(
+        self,
+        block: Magi2PreviewBlockWeights,
+        streams: torch.Tensor,
+        rope: torch.Tensor,
+        modality_ids: torch.Tensor,
+        used_tokens: int,
+    ) -> torch.Tensor:
+        attn_in, h_post, h_res = magi2_mhc_pre_norm_fused_op(
+            streams,
+            block.mhc_norm.weight,
+            block.mhc_attn.phi_fused.tensor,
+            block.mhc_attn.alpha_pre.tensor,
+            block.mhc_attn.bias_pre.tensor,
+            self.mhc_matmul_scale,
+            block.mhc_norm.eps,
+            block.attention.pre_norm.weight,
+            block.attention.pre_norm.eps,
+            modality_ids,
+            block.num_modality,
+            block.attention.num_modality,
+        )
+        attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens)
+        streams = magi2_mhc_sinkhorn_mix_output_op(
+            streams,
+            attn_out,
+            h_post,
+            h_res,
+            block.mhc_attn.alpha_post.tensor,
+            block.mhc_attn.bias_post.tensor,
+            block.mhc_attn.alpha_res.tensor,
+            block.mhc_attn.bias_res.tensor,
+            self.mhc_matmul_scale,
+            self.mhc_sinkhorn_iters,
+            self.mhc_eps,
+        )
+
+        mlp_in, h_post, h_res = magi2_mhc_pre_norm_fused_op(
+            streams,
+            block.mhc_norm.weight,
+            block.mhc_mlp.phi_fused.tensor,
+            block.mhc_mlp.alpha_pre.tensor,
+            block.mhc_mlp.bias_pre.tensor,
+            self.mhc_matmul_scale,
+            block.mhc_norm.eps,
+            block.mlp.pre_norm.weight,
+            block.mlp.pre_norm.eps,
+            modality_ids,
+            block.num_modality,
+            block.mlp.num_modality,
+        )
+        if block.is_moe_layer:
+            mlp_out = self._infer_moe_mlp(block.mlp, mlp_in, modality_ids, pre_normed=True)
+        else:
+            mlp_out = self._infer_dense_mlp(block.mlp, mlp_in, modality_ids, pre_normed=True)
+        return magi2_mhc_sinkhorn_mix_output_op(
+            streams,
+            mlp_out,
+            h_post,
+            h_res,
+            block.mhc_mlp.alpha_post.tensor,
+            block.mhc_mlp.bias_post.tensor,
+            block.mhc_mlp.alpha_res.tensor,
+            block.mhc_mlp.bias_res.tensor,
+            self.mhc_matmul_scale,
+            self.mhc_sinkhorn_iters,
+            self.mhc_eps,
+        )
+
+    @torch.no_grad()
+    def infer_without_offload(self, block_weights: Magi2PreviewTransformerWeights, pre_infer_out: Magi2PreviewPreInferOut) -> torch.Tensor:
+        streams = pre_infer_out.streams
+        for block_idx, block in enumerate(block_weights.blocks):
+            streams = self.run_block(
+                block_idx,
+                block,
+                streams,
+                pre_infer_out.rope,
+                pre_infer_out.modality_ids,
+                pre_infer_out.used_tokens,
+            )
+        return streams
+
+
+class Magi2RefinerTransformerInfer(_Magi2BaseTransformerInfer):
+    """Legacy MAGI-2-preview Stage 2 Refiner transformer inference (block-sparse FFA + Dense MLP)."""
+
+    def __init__(
+        self,
+        config: dict,
+        arch: Magi2RefinerArchConfig,
+        *,
+        sp_group: dist.ProcessGroup | None = None,
+    ) -> None:
+        super().__init__(config, arch, sp_group=sp_group, ep_group=None)
+
+    def _infer_attention(
+        self,
+        attn_w: Magi2RefinerAttentionWeights,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        modality_ids: torch.Tensor,
+        q_ranges: torch.Tensor,
+        k_ranges: torch.Tensor,
+    ) -> torch.Tensor:
+        normed = apply_modality_rms_norm(x, attn_w.pre_norm.weight, num_modality=attn_w.num_modality, modality_ids=modality_ids, eps=attn_w.pre_norm.eps)
+        qkv = attn_w.linear_qkv.apply(normed, modality_ids)
+        gate = attn_w.linear_g.apply(normed, modality_ids)
+        out = magi2_ffa_block_attn_qkv_op(
+            qkv,
+            gate,
+            attn_w.q_norm.weight,
+            attn_w.k_norm.weight,
+            rope,
+            modality_ids,
+            q_ranges,
+            k_ranges,
+            attn_w.num_modality,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            attn_w.q_norm.eps,
+            self.softmax_scale,
+            self.sp_group_key,
+        )
+        return attn_w.linear_proj.apply(out, modality_ids)
+
+    def infer_block(
+        self,
+        block: Magi2RefinerBlockWeights,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        modality_ids: torch.Tensor,
+        q_ranges: torch.Tensor,
+        k_ranges: torch.Tensor,
+    ) -> torch.Tensor:
+        x = x + self._infer_attention(block.attention, x, rope, modality_ids, q_ranges, k_ranges)
+        return x + self._infer_dense_mlp(block.mlp, x, modality_ids, pre_normed=False)
+
+    @torch.no_grad()
+    def infer_without_offload(self, block_weights: Magi2RefinerTransformerWeights, pre_infer_out: Magi2RefinerPreInferOut) -> torch.Tensor:
+        rows = pre_infer_out.rows
+        for block_idx, block in enumerate(block_weights.blocks):
+            rows = self.run_block(
+                block_idx,
+                block,
+                rows,
+                pre_infer_out.rope,
+                pre_infer_out.modality_ids,
+                pre_infer_out.q_ranges,
+                pre_infer_out.k_ranges,
+            )
+        return rows

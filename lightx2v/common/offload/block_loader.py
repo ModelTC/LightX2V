@@ -25,7 +25,7 @@ class OffloadGroup:
             raise ValueError("Block checkpoint prefixes must be nonempty and end with '.'")
 
 
-def validate_contiguous_config(config, lora_path=None):
+def validate_contiguous_config(config, lora_path=None, *, allow_parallel=False, allow_compile=False):
     if "cpu_offload_layout" in config:
         raise ValueError("Replace cpu_offload_layout with cpu_offload_block_contiguous: per_tensor -> false, contiguous -> true")
     contiguous = config.get("cpu_offload_block_contiguous", False)
@@ -38,29 +38,29 @@ def validate_contiguous_config(config, lora_path=None):
         raise ValueError("contiguous layout requires CPU block offload")
     if bool(config.get("dit_quantized")) != (config.get("dit_quant_scheme", "Default") != "Default"):
         raise ValueError("dit_quantized must agree with dit_quant_scheme")
-    incompatible = (
+    incompatible = [
         "shared_cpu_weights",
         "lazy_load",
-        "parallel",
         "tensor_parallel",
-        "seq_parallel",
-        "cfg_parallel",
         "pipefusion_parallel",
         "lora_configs",
         "lora_path",
-        "use_compile",
         "enable_cuda_graph",
         "dummy_model",
         "do_mm_calib",
         "weight_auto_quant",
         "quant_method",
         "adapter_model_path",
-    )
+    ]
+    if not allow_parallel:
+        incompatible.extend(("parallel", "seq_parallel", "cfg_parallel"))
+    if not allow_compile:
+        incompatible.append("use_compile")
     if config.get("lora_mode", "merge") in ("separate", "consumer") or any(config.get(key) for key in incompatible) or lora_path or config.get("feature_caching", "NoCaching") != "NoCaching":
         raise ValueError("contiguous layout requires static rank-local weights, single-device eager inference, and NoCaching")
     if GET_SENSITIVE_DTYPE() != GET_DTYPE():
         raise ValueError("contiguous layout requires the default sensitive-layer dtype")
-    if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
+    if not allow_parallel and torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
         raise ValueError("contiguous layout currently supports a single rank")
 
 

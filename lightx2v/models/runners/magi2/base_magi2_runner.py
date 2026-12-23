@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Shared base runner and H.264/AAC MP4 muxing helpers for MAGI-2 and MAGI-2-preview."""
+
+from __future__ import annotations
+
+import os
+import time
+from fractions import Fraction
+from pathlib import Path
+
+import av
+import torch
+import torch.distributed as dist
+from loguru import logger
+
+from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
+from lightx2v.models.runners.base_runner import BaseRunner
+from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.ltx2_media_io import Audio, _prepare_audio_stream, _write_audio
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS
+from lightx2v_platform.base.global_var import AI_DEVICE
+
+torch_device_module = getattr(torch, AI_DEVICE)
+
+
+def save_av_mp4(
+    *,
+    frames_thwc: torch.Tensor,
+    fps: float,
+    audio_waveform: torch.Tensor | None,
+    audio_sample_rate: int,
+    output_path: str,
+    video_codec_options: dict[str, str] | None = None,
+) -> None:
+    """Encode `(F, H, W, 3)` uint8 frames + optional stereo waveform cleanly to H.264/AAC MP4."""
+    frames_np = frames_thwc.cpu().numpy() if isinstance(frames_thwc, torch.Tensor) else frames_thwc
+    num_frames, height, width, _ = frames_np.shape
+    if height % 2 or width % 2:
+        raise ValueError(f"H.264 requires even dimensions, got {width}x{height}")
+
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    fps_frac = Fraction(25, 2) if abs(fps - 12.5) < 1e-3 else Fraction(int(round(fps)), 1)
+
+    container = av.open(output_path, mode="w")
+    success = False
+    try:
+        options = dict(DEFAULT_X264_OPTIONS if video_codec_options is None else video_codec_options)
+        stream = container.add_stream("libx264", rate=fps_frac)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        stream.options = options
+        stream.codec_context.thread_count = min(16, os.cpu_count() or 8)
+        stream.codec_context.thread_type = "FRAME"
+
+        audio_stream = _prepare_audio_stream(container, audio_sample_rate) if audio_waveform is not None else None
+
+        for i in range(num_frames):
+            frame = av.VideoFrame.from_ndarray(frames_np[i], format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+        if audio_stream is not None and audio_waveform is not None:
+            _write_audio(container, audio_stream, Audio(waveform=audio_waveform.float().cpu(), sampling_rate=audio_sample_rate))
+        success = True
+    finally:
+        container.close()
+        if not success:
+            Path(output_path).unlink(missing_ok=True)
+
+
+class Magi2BaseRunner(BaseRunner):
+    """Shared distributed setup, RNG-isolated warmup, and MP4 output pipeline for MAGI-2 family runners."""
+
+    def __init__(self, config: dict) -> None:
+        super().__init__(config)
+        self.param_dtype = GET_DTYPE()
+        if self.param_dtype != torch.bfloat16:
+            raise ValueError(f"MAGI-2 requires DTYPE=BF16, got {self.param_dtype}")
+
+        torch.set_float32_matmul_precision("high")
+        self.device = torch.device(AI_DEVICE, int(torch_device_module.current_device()))
+        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
+        self.global_rank = dist.get_rank() if dist.is_initialized() else 0
+        self.is_main_process = self.global_rank == 0
+
+        self.sp_group: dist.ProcessGroup | None = None
+        self.ep_group: dist.ProcessGroup | None = None
+        self.cfg_group: dist.ProcessGroup | None = None
+        self.cfg_p_size: int = 1
+        self.cfg_rank: int = 0
+        self.scheduler = None
+
+    def get_output_extension(self, input_info) -> str:
+        return ".mp4"
+
+    def _init_parallel_groups(self) -> None:
+        mesh = self.config.get("device_mesh")
+        if mesh is not None and self.config.get("seq_parallel", False):
+            self.sp_group = mesh.get_group("seq_p")
+        elif self.world_size > 1:
+            self.sp_group = dist.group.WORLD
+
+        if mesh is not None and self.config.get("cfg_parallel", False):
+            self.cfg_group = mesh.get_group("cfg_p")
+            self.cfg_p_size = dist.get_world_size(self.cfg_group)
+            self.cfg_rank = dist.get_rank(self.cfg_group)
+        else:
+            self.cfg_group = None
+            self.cfg_p_size = 1
+            self.cfg_rank = 0
+
+        sp_size = 1 if self.sp_group is None else dist.get_world_size(self.sp_group)
+        ep_size = int(self.config.get("ep_size", sp_size))
+        if ep_size == 1:
+            self.ep_group = None
+        elif ep_size == sp_size:
+            self.ep_group = self.sp_group
+        else:
+            for start in range(0, self.world_size, ep_size):
+                ep_ranks = list(range(start, start + ep_size))
+                pg_ep = dist.new_group(ep_ranks)
+                if self.global_rank in ep_ranks:
+                    self.ep_group = pg_ep
+
+        logger.info(f"[{self.config.get('model_cls', 'magi2')} rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
+
+    def init_modules(self) -> None:
+        self._init_parallel_groups()
+        self.init_scheduler()
+        self.load_model()
+
+    def run_pipeline(self, input_info):
+        self.input_info = input_info
+        try:
+            frames_thwc, audio_waveform, fps = self._run_generation(input_info)
+            if self.world_size > 1:
+                dist.barrier()
+
+            if input_info.return_result_tensor:
+                if self.is_main_process:
+                    return {
+                        "video": frames_thwc,
+                        "audio": audio_waveform,
+                        "fps": fps,
+                        "sampling_rate": int(self.config.get("audio_sampling_rate", 44100)),
+                    }
+                return {"video": None, "audio": None}
+
+            out_path = input_info.save_result_path
+            if self.is_main_process and out_path:
+                t_mux = time.perf_counter()
+                save_av_mp4(
+                    frames_thwc=frames_thwc,
+                    fps=fps,
+                    audio_waveform=audio_waveform,
+                    audio_sample_rate=int(self.config.get("audio_sampling_rate", 44100)),
+                    output_path=out_path,
+                    video_codec_options=self.config.get("video_codec_options"),
+                )
+                self.record_output("video", out_path)
+                logger.info(f"[{self.config.get('model_cls', 'magi2')}] saved video to {out_path} (fps={fps}, av_mux={time.perf_counter() - t_mux:.2f}s)")
+            return {"video": None, "audio": None}
+        finally:
+            self.end_run()
+
+    def clear_warmup_state(self) -> None:
+        clear_magi2_runtime_caches()
+        if self.scheduler is not None:
+            self.scheduler.clear()
+        self.input_info = None
+        torch_device_module.empty_cache()
+
+    def run_warmup(self) -> None:
+        raise NotImplementedError
+
+    def warmup(self) -> None:
+        if not self.config.get("warmup", False):
+            return
+        model_cls = self.config.get("model_cls", "magi2")
+        logger.info(f"[Warmup] Starting {model_cls} warmup...")
+        fork_kwargs = {"devices": [self.device], "device_type": self.device.type} if self.device.type != "cpu" else {"devices": []}
+        try:
+            with torch.random.fork_rng(**fork_kwargs):
+                self.run_warmup()
+                if self.world_size > 1:
+                    dist.barrier()
+        finally:
+            self.clear_warmup_state()
+        logger.info(f"[Warmup] {model_cls} warmup completed")
+        self._maybe_freeze_gc()
+
+    def end_run(self) -> None:
+        if self.scheduler is not None:
+            self.scheduler.clear()
+        self.input_info = None
+        super().end_run()

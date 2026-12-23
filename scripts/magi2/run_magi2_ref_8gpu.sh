@@ -1,0 +1,19 @@
+#!/bin/bash
+
+lightx2v_path=/path/to/LightX2V
+model_path=/path/to/MAGI-2
+
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+source "$lightx2v_path/scripts/base/base.sh"
+
+torchrun --nproc_per_node=8 -m lightx2v.infer \
+  --model_cls magi2 \
+  --task t2av \
+  --model_path "$model_path" \
+  --config_json "$lightx2v_path/configs/magi2/magi2_8gpu_sp8_ep8_offload.json" \
+  --prompt "ref_1 moves across the sunlit scene naturally with realistic ambient sound." \
+  --reference_groups "[{\"image_path\": \"$lightx2v_path/assets/inputs/imgs/img_0.jpg\"}]" \
+  --seconds 10.0 \
+  --aspect_ratio 16:9 \
+  --seed 42 \
+  --save_result_path "$lightx2v_path/save_results/output_magi2_ref_8gpu.mp4"
