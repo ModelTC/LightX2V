@@ -65,8 +65,8 @@ def _checkpoint_sha256(path):
 def merge_adapter(states, checkpoint, adapter_path, strength):
     """Merge a LightMusic adapter on CPU before QKV splitting and TP sharding."""
     payload = torch.load(adapter_path, map_location="cpu", weights_only=True)
-    meta, step = payload.get("metadata"), payload.get("step")
-    if not isinstance(meta, dict) or meta.get("format") != "yingmusic-lora-v1" or type(step) is not int:
+    meta = payload.get("metadata")
+    if not isinstance(meta, dict) or meta.get("format") != "yingmusic-lora-v1":
         raise ValueError("Expected a LightMusic yingmusic-lora-v1 adapter.pt")
     if _checkpoint_sha256(checkpoint) != meta["base_sha256"]:
         raise ValueError("YingMusic LoRA base checkpoint SHA-256 mismatch")
@@ -78,10 +78,12 @@ def merge_adapter(states, checkpoint, adapter_path, strength):
     if sorted(meta["targets"]) != sorted(targets) or set(weights) != expected:
         raise ValueError("YingMusic LoRA targets do not match the base DiT")
 
-    rank, alpha = meta.get("rank"), meta.get("alpha")
+    step, rank, alpha = payload.get("step"), meta.get("rank"), meta.get("alpha")
     max_rank = min(dim for key in targets.values() for dim in cfm[key].shape)
-    if type(rank) is not int or not 0 < rank <= max_rank or type(alpha) not in (int, float) or not 0 < alpha < math.inf:
-        raise ValueError("Invalid YingMusic LoRA rank or alpha")
+    valid_integers = all(type(value) is int for value in (step, rank))
+    valid_alpha = type(alpha) in (int, float) and 0 < alpha < math.inf
+    if not valid_integers or not 0 < rank <= max_rank or not valid_alpha:
+        raise ValueError("Invalid YingMusic LoRA step, rank or alpha")
     scale = strength * alpha / rank
     for name, key in targets.items():
         weight = cfm[key]
