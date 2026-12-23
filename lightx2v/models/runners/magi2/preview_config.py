@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 
+from lightx2v.models.runners.magi2.config import configure_expert_parallelism
 from lightx2v.utils.set_config import merge_config
 
 MAGI2_NEGATIVE_PROMPT = (
@@ -62,7 +63,6 @@ def load_config(deployment_config: dict) -> dict:
         "enable_cfg": True,
         "use_compile": True,
         "warmup": True,
-        "overlap_ep": True,
         "cpu_offload_block_contiguous": False,
         "pre_post_resident": True,
         "first_block_resident": True,
@@ -131,12 +131,9 @@ def load_config(deployment_config: dict) -> dict:
     if cfg_p_size == 2 and not config.get("enable_cfg", True):
         raise ValueError("MAGI-2-preview cfg_p_size=2 requires enable_cfg=true")
 
-    ep_size = int(config.get("ep_size", seq_p_size))
-    if ep_size < 1 or seq_p_size % ep_size != 0 or preview_arch.moe_num_heads % ep_size != 0:
-        raise ValueError(f"MAGI-2-preview ep_size ({ep_size}) must divide seq_p_size ({seq_p_size}) and moe_num_heads ({preview_arch.moe_num_heads})")
+    configure_expert_parallelism(config, seq_p_size, preview_arch.moe_num_heads)
     if preview_arch.num_attention_heads % seq_p_size != 0 or preview_arch.num_query_groups % seq_p_size != 0:
         raise ValueError(f"MAGI-2-preview seq_p_size ({seq_p_size}) must divide num_attention_heads ({preview_arch.num_attention_heads}) and num_query_groups ({preview_arch.num_query_groups})")
-    config["ep_size"] = ep_size
 
     if dist.is_initialized():
         world = dist.get_world_size()

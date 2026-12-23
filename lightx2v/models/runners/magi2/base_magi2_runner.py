@@ -136,7 +136,7 @@ class Magi2BaseRunner(BaseRunner):
             self.cfg_rank = 0
 
         sp_size = 1 if self.sp_group is None else dist.get_world_size(self.sp_group)
-        ep_size = int(self.config.get("ep_size", sp_size))
+        ep_size = int((self.config.get("parallel") or {}).get("ep_size", sp_size))
         if ep_size == 1:
             self.ep_group = None
         elif ep_size == sp_size:

@@ -14,6 +14,22 @@ def _require_path(path: str, label: str) -> str:
     return path
 
 
+def configure_expert_parallelism(config: dict, seq_p_size: int, moe_num_heads: int) -> None:
+    for key in ("ep_size", "overlap_ep"):
+        if key in config:
+            raise ValueError(f"Move {key} to parallel.{key} in the MAGI-2 configuration")
+
+    parallel = config.get("parallel")
+    if not parallel:
+        return
+
+    ep_size = int(parallel.get("ep_size", seq_p_size))
+    if ep_size < 1 or seq_p_size % ep_size != 0 or moe_num_heads % ep_size != 0:
+        raise ValueError(f"parallel.ep_size ({ep_size}) must divide parallel.seq_p_size ({seq_p_size}) and moe_num_heads ({moe_num_heads})")
+    parallel["ep_size"] = ep_size
+    parallel.setdefault("overlap_ep", True)
+
+
 def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
@@ -35,7 +51,6 @@ def load_config(deployment_config: dict) -> dict:
         "pre_post_resident": True,
         "first_block_resident": True,
         "pin_cpu_weights": True,
-        "overlap_ep": True,
         "use_compile": True,
         "warmup": True,
         "enable_cfg": False,
@@ -98,12 +113,9 @@ def load_config(deployment_config: dict) -> dict:
     if cfg_p_size != 1:
         raise ValueError(f"Official MAGI-2 does not use classifier-free guidance and requires cfg_p_size=1, got {cfg_p_size}")
 
-    ep_size = int(config.get("ep_size", seq_p_size))
-    if ep_size < 1 or seq_p_size % ep_size != 0 or arch.moe_num_heads % ep_size != 0:
-        raise ValueError(f"MAGI-2 ep_size ({ep_size}) must divide seq_p_size ({seq_p_size}) and moe_num_heads ({arch.moe_num_heads})")
+    configure_expert_parallelism(config, seq_p_size, arch.moe_num_heads)
     if arch.num_attention_heads % seq_p_size != 0 or arch.num_query_groups % seq_p_size != 0:
         raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
-    config["ep_size"] = ep_size
 
     if dist.is_initialized():
         world = dist.get_world_size()

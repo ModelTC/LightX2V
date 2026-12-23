@@ -9,14 +9,14 @@
   "pre_post_resident": true,
   "first_block_resident": true,
   "pin_cpu_weights": true,
-  "overlap_ep": true,
   "use_compile": true,
   "warmup": true,
-  "ep_size": 8,
   "parallel": {
     "cfg_p_size": 1,
     "seq_p_size": 8,
-    "seq_p_attn_type": "ulysses"
+    "seq_p_attn_type": "ulysses",
+    "ep_size": 8,
+    "overlap_ep": true
   },
   "request_defaults": {
     "seconds": 10.0,

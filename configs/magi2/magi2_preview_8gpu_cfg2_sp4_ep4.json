@@ -9,12 +9,12 @@
   "enable_cfg": true,
   "use_compile": true,
   "warmup": true,
-  "ep_size": 4,
-  "overlap_ep": true,
   "parallel": {
     "cfg_p_size": 2,
     "seq_p_size": 4,
-    "seq_p_attn_type": "ulysses"
+    "seq_p_attn_type": "ulysses",
+    "ep_size": 4,
+    "overlap_ep": true
   },
   "request_defaults": {
     "size": [

@@ -20,7 +20,9 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /path/t
 ### Precision, Parallelism & Offload
 
 - **Precision**: Requires `DTYPE=BF16` (the default in `scripts/base/base.sh`). Sensitive projections, RMSNorms, mHC coefficients, and MoE routers remain FP32 internally; `SENSITIVE_LAYER_DTYPE` does not need to be changed.
-- **Parallelism**: Official MAGI-2 uses no CFG (`cfg_p_size=1`). On 8 GPUs, all ranks run Ulysses Sequence Parallelism (`seq_p_size=8`) combined with Multi-Head MoE Expert Parallelism (`ep_size=8`), plus parallel temporal-window Turbo-VAED decoding (`vae_decode_parallel=true`).
+- **Parallelism**
+  - Official MAGI-2 uses no CFG (`parallel.cfg_p_size=1`). On 8 GPUs, all ranks use Ulysses sequence parallelism (`parallel.seq_p_size=8`) and Multi-Head MoE expert parallelism (`parallel.ep_size=8`). Turbo-VAED decodes temporal windows in parallel by default (`vae_decode_parallel=true`).
+  - For both MAGI-2 and Preview, set `ep_size` and `overlap_ep` inside `parallel`. By default, `ep_size` matches `seq_p_size` and `overlap_ep` is enabled to overlap EP communication with computation.
 - **Offload & Residency**:
   - **8×80GB H100** ([block offload configuration](../../configs/magi2/magi2_8gpu_sp8_ep8_offload.json)) keeps the pre/post adapters and block 0 on the GPU by default. Blocks 1–39 are prefetched from pinned host memory. Qwen3.5-27B and the VAEs offload between stages.
     - With `cpu_offload=true` and `offload_granularity="block"`, `pre_post_resident` controls both adapters and `first_block_resident` controls block 0 independently. Both default to `true`. Set both to `false` to offload the adapters and all 40 blocks.

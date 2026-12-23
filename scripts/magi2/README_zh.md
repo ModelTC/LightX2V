@@ -20,7 +20,9 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /path/t
 ### 精度、并行与 Offload 说明
 
 - **计算精度**：要求 `DTYPE=BF16`（`scripts/base/base.sh` 默认值）。敏感投影、RMSNorm、mHC 系数与 MoE Router 内部固定保持 FP32，无需额外设置 `SENSITIVE_LAYER_DTYPE`。
-- **并行策略**：MAGI-2 正式版不使用 CFG（`cfg_p_size=1`）。8 卡下全部 GPU 运行 Ulysses 序列并行（`seq_p_size=8`）与 Multi-Head MoE 专家并行（`ep_size=8`），Turbo-VAED 解码默认按时间窗 8 卡并行（`vae_decode_parallel=true`）。
+- **并行策略**
+  - MAGI-2 正式版不使用 CFG（`parallel.cfg_p_size=1`）。8 卡配置采用 Ulysses 序列并行（`parallel.seq_p_size=8`）与 Multi-Head MoE 专家并行（`parallel.ep_size=8`）。Turbo-VAED 解码默认按时间窗 8 卡并行（`vae_decode_parallel=true`）。
+  - 正式版与 Preview 的 `ep_size` 和 `overlap_ep` 都放在 `parallel` 字典中。`ep_size` 默认等于 `seq_p_size`，`overlap_ep` 默认开启，允许 EP 通信与计算重叠。
 - **Offload 与常驻策略**：
   - **8×80GB H100** 使用[块级卸载配置](../../configs/magi2/magi2_8gpu_sp8_ep8_offload.json)，默认将 Pre、Post 和第 0 层常驻 GPU，从锁页主机内存异步预取第 1 至 39 层。Qwen3.5-27B 和各 VAE 按阶段卸载。
     - 在 `cpu_offload=true` 且 `offload_granularity="block"` 时，`pre_post_resident` 同时控制 Pre 和 Post，`first_block_resident` 独立控制第 0 层。两个开关都默认为 `true`。都设为 `false` 时，Pre、Post 和全部 40 层都按需加载。
