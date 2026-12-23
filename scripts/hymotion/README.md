@@ -33,9 +33,9 @@ For an existing skeleton directory, set `HYMOTION_ASSETS_PATH` to its parent dir
 ## Inference
 
 ```bash
-MODEL_PATH=weights/hymotion \
-QWEN_MODEL_PATH=weights/Qwen3-8B \
-CLIP_MODEL_PATH=weights/clip-vit-large-patch14 \
+export MODEL_PATH=weights/hymotion
+export QWEN_MODEL_PATH=weights/Qwen3-8B
+export CLIP_MODEL_PATH=weights/clip-vit-large-patch14
 PROMPT="A person walks forward and raises both arms." \
 SEED=42 SAVE_RESULT_PATH=save_results/hymotion/result.npz \
 bash scripts/hymotion/run_hymotion.sh --num_frames 120
@@ -44,13 +44,34 @@ bash scripts/hymotion/run_hymotion.sh --num_frames 120
 `MODEL_PATH` may also point directly at the directory containing `config.yml` and `latest.ckpt`. Set `PYTHON_BIN` to select another interpreter.
 The seed defaults to 42 and frame count to 120; native output length is clamped to 20–360 frames. Sampling steps, guidance and frame rate come from the model configuration. Use `CONFIG_JSON` to override fixed sampling settings.
 
-## Other accelerator platforms
+## Outputs and batch input
 
-Use the vendor's matching PyTorch/device-extension environment and the same
-model dependencies as above (`transformers==4.53.3`). Install HY-Motion's extra
-with `pip install --no-deps -e .` and `pip install transforms3d` after preparing
-the LightX2V dependencies; retain the vendor's torch and torchvision packages.
-Select a platform in the common entry, or use its convenience entry:
+The example writes `result_000.npz` and `result_meta.json` under `save_results/hymotion`. Each seed produces one numbered NPZ with `gender`, `Rh`, `trans` (F × 3), `poses` (F × 156) and `betas`. Without an explicit path, single prompts use a timestamp under `output/gradio`.
+
+For FBX and prompt TXT files, install `transforms3d` and the Autodesk FBX Python SDK and set `HYMOTION_FBX_TEMPLATE_PATH` to the rigged template (default `$MODEL_PATH/assets/wooden_models/boy_Rigging_smplx_tex.fbx`). Use `--output_format dict` to skip FBX. Single requests return HTML in memory. The service saves it via `get_outputs`. Viewing it requires access to Three.js and WoodenModel assets.
+
+For batch input, supply a TXT file (one `prompt#frames#id` per line), a JSON object mapping group names to lists of such lines, or a directory containing these files. Duplicate IDs across files get a file suffix. Within one group of one file, IDs must be unique.
+
+```bash
+INPUT_TEXT_DIR=prompts OUTPUT_DIR=save_results/hymotion bash scripts/hymotion/run_hymotion.sh --disable_rewrite --disable_duration_est --seeds 42 43
+```
+
+Single prompts disable rewriting and duration estimation by default. Batch mode enables both unless disabled as above. Set `HYMOTION_PROMPT_HOST` for a remote rewriter or `HYMOTION_PROMPT_MODEL_PATH` for local Text2MotionPrompter weights with 4-bit bitsandbytes.
+
+## Execution modes
+
+The default script uses `configs/hymotion/hymotion.json` with compilation and warmup enabled. Set `use_compile` or `warmup` to `false` independently to disable that feature. Compilation and splitting CFG across devices can change rounding. For eager inference or a backend without compilation support, set `CONFIG_JSON` to a JSON file containing `{"use_compile": false, "warmup": false}`. The following commands select block CPU offload, two-device CFG (guidance scale above 1), or the local server. Run the client in another terminal. It polls the task and prints a download URL for each artifact.
+
+```bash
+CONFIG_JSON=configs/hymotion/hymotion_offload.json bash scripts/hymotion/run_hymotion.sh
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/hymotion/run_hymotion_t2m_cfg.sh
+bash scripts/hymotion/server/start_server.sh
+python scripts/hymotion/server/post_t2m.py
+```
+
+## Accelerators
+
+Use the vendor's PyTorch and device extensions. Matrix multiplication and attention use BF16. Normalization, integration, CFG and geometry use FP32. On Ascend the runner disables HF32 during generation and restores the previous settings on exit.
 
 | Hardware | `PLATFORM` | Entry | Visible device variable |
 | --- | --- | --- | --- |
@@ -59,24 +80,4 @@ Select a platform in the common entry, or use its convenience entry:
 | MetaX/Muxi C500 | `metax_cuda` | `scripts/platforms/metax/run_hymotion.sh` | `MACA_VISIBLE_DEVICES` / `CUDA_VISIBLE_DEVICES` |
 | Ascend | `ascend_npu` | `scripts/platforms/ascend_npu/run_hymotion.sh` | `ASCEND_RT_VISIBLE_DEVICES` |
 
-For example, add `PLATFORM=cambricon_mlu MLU_VISIBLE_DEVICES=0` to the inference
-command above. All entries use the same runner, checkpoint and input/output
-contracts, including batch inputs, explicit seed lists and optional FBX export.
-Keep the checkpoint's `random_generator_on_gpu: false`: initial noise is drawn
-on CPU with seed 42 before moving it to the selected device. Matrix/attention
-work remains BF16, while normalization, flow integration, guidance and geometry
-remain FP32. Ascend additionally disables HF32 for each model generation call
-and restores the caller's settings on return or failure.
-
-The optional local prompt rewriter uses upstream bitsandbytes 4-bit loading;
-its backend support is separate from the motion model. On a vendor environment
-without that support, use `HYMOTION_PROMPT_HOST` to call a compatible rewriter,
-or pass `--disable_rewrite --disable_duration_est` for batch motion generation.
-The single-prompt path disables rewriting and duration estimation by default.
-
-## Output
-
-The default output is `save_results/hymotion/result.npz`. It contains `poses` (F × 156 axis-angle values), `trans` (F × 3), `mocap_framerate`, `num_frames` and the native motion tensors.
-
-For application integration, see the shared [Python API guide](../../docs/EN/source/getting_started/python_api.md).
-Model project: [Tencent-Hunyuan/HY-Motion-1.0](https://github.com/Tencent-Hunyuan/HY-Motion-1.0). See the [model license](../../lightx2v/models/networks/hymotion/LICENSE.txt).
+[Tencent-Hunyuan/HY-Motion-1.0](https://github.com/Tencent-Hunyuan/HY-Motion-1.0) · [Model license](../../lightx2v/models/networks/hymotion/LICENSE.txt)

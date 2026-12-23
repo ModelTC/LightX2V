@@ -1,0 +1,6 @@
+{
+    "cpu_offload": true,
+    "offload_granularity": "block",
+    "use_compile": true,
+    "warmup": true
+}

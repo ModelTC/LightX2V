@@ -33,9 +33,9 @@ done
 ## 推理
 
 ```bash
-MODEL_PATH=weights/hymotion \
-QWEN_MODEL_PATH=weights/Qwen3-8B \
-CLIP_MODEL_PATH=weights/clip-vit-large-patch14 \
+export MODEL_PATH=weights/hymotion
+export QWEN_MODEL_PATH=weights/Qwen3-8B
+export CLIP_MODEL_PATH=weights/clip-vit-large-patch14
 PROMPT="A person walks forward and raises both arms." \
 SEED=42 SAVE_RESULT_PATH=save_results/hymotion/result.npz \
 bash scripts/hymotion/run_hymotion.sh --num_frames 120
@@ -44,11 +44,34 @@ bash scripts/hymotion/run_hymotion.sh --num_frames 120
 `MODEL_PATH` 也可以直接指向包含 `config.yml` 和 `latest.ckpt` 的目录。需要指定 Python 解释器时设置 `PYTHON_BIN`。
 默认种子为 42、帧数为 120；原模型将输出长度截断到 20–360 帧。步数、CFG 和帧率默认值读取模型配置，需要覆盖固定采样参数时设置 `CONFIG_JSON`。
 
-## 其他加速平台
+## 输出与批量推理
 
-使用对应厂商的 PyTorch 和设备扩展环境，保留厂商提供的 torch、torchvision，
-按上述方式准备 LightX2V 依赖及 `transformers==4.53.3`。
-源码安装可使用 `pip install --no-deps -e .`，FBX 所需额外依赖为 `transforms3d` 和可选 Python FBX SDK。
+示例在 `save_results/hymotion` 下写入 `result_000.npz` 和 `result_meta.json`。每个种子对应一份编号 NPZ，包含 `gender`、`Rh`、`trans`（F × 3）、`poses`（F × 156）和 `betas`。单条输入未指定路径时，默认在 `output/gradio` 下用时间戳命名。
+
+导出 FBX 和提示词 TXT 需要安装 `transforms3d` 和 Autodesk FBX Python SDK，并将 `HYMOTION_FBX_TEMPLATE_PATH` 指向绑定骨骼的模板，默认使用 `$MODEL_PATH/assets/wooden_models/boy_Rigging_smplx_tex.fbx`。传入 `--output_format dict` 可跳过 FBX。单条请求在内存中返回 HTML，服务通过 `get_outputs` 将其写入文件。浏览器需能访问 Three.js 和 WoodenModel 资源。
+
+批量输入支持 TXT（每行 `提示词#帧数#编号`）、JSON（组名映射到同格式的字符串列表）或包含这些文件的目录。不同文件的输出重名时会追加文件序号，同一文件的同一组内编号须唯一。
+
+```bash
+INPUT_TEXT_DIR=prompts OUTPUT_DIR=save_results/hymotion bash scripts/hymotion/run_hymotion.sh --disable_rewrite --disable_duration_est --seeds 42 43
+```
+
+单条输入默认关闭提示词改写和时长估计。批量输入默认开启二者，可用上例的参数关闭。开启时用 `HYMOTION_PROMPT_HOST` 指定远程服务，或用 `HYMOTION_PROMPT_MODEL_PATH` 指定本地 Text2MotionPrompter 权重，后者需要 bitsandbytes 4 位支持。
+
+## 运行方式
+
+脚本默认使用 `configs/hymotion/hymotion.json`，开启编译与预热。可分别将 `use_compile` 或 `warmup` 设为 `false` 来关闭相应功能。编译或双卡拆分 CFG 可能引入浮点舍入差异。复现单卡未编译结果或使用不支持编译的平台时，将 `CONFIG_JSON` 指向内容为 `{"use_compile": false, "warmup": false}` 的文件。下列命令依次展示按块卸载到 CPU、双卡 CFG（引导系数须大于 1）、启动本地服务以及在另一终端提交请求。客户端会轮询任务并打印每个文件的下载链接。
+
+```bash
+CONFIG_JSON=configs/hymotion/hymotion_offload.json bash scripts/hymotion/run_hymotion.sh
+CUDA_VISIBLE_DEVICES=0,1 bash scripts/hymotion/run_hymotion_t2m_cfg.sh
+bash scripts/hymotion/server/start_server.sh
+python scripts/hymotion/server/post_t2m.py
+```
+
+## 加速平台
+
+使用各厂商提供的 PyTorch 和设备扩展。矩阵乘法和注意力使用 BF16，归一化、积分、CFG 和几何计算使用 FP32。昇腾在生成期间关闭 HF32，退出时恢复原设置。
 
 | 平台 | `PLATFORM` | 启动入口 | 可见设备变量 |
 | --- | --- | --- | --- |
@@ -57,21 +80,4 @@ bash scripts/hymotion/run_hymotion.sh --num_frames 120
 | 沐曦 C500 | `metax_cuda` | `scripts/platforms/metax/run_hymotion.sh` | `MACA_VISIBLE_DEVICES` / `CUDA_VISIBLE_DEVICES` |
 | 昇腾 | `ascend_npu` | `scripts/platforms/ascend_npu/run_hymotion.sh` | `ASCEND_RT_VISIBLE_DEVICES` |
 
-例如在上述推理命令中添加 `PLATFORM=cambricon_mlu MLU_VISIBLE_DEVICES=0`。
-三个平台入口都调用同一个模型启动脚本，沿用当前 runner、权重加载、批量输入、
-显式 seed 列表和 NPZ/HTML/可选 FBX 导出，不需要平台专用模型配置。
-保留权重配置的 `random_generator_on_gpu: false`，即在 CPU 上使用 seed 42
-生成初始噪声，再传到目标设备。矩阵和注意力计算使用 BF16，归一化、积分、
-CFG 及几何运算保持 FP32；NPU 每次生成时额外关闭 HF32，并在返回或异常后恢复调用前设置。
-
-可选本地提示词改写器沿用上游 bitsandbytes 4-bit 加载，其设备支持独立于动作模型。
-若厂商环境不支持该加载方式，使用 `HYMOTION_PROMPT_HOST` 连接改写服务，
-或在批量推理时传入 `--disable_rewrite --disable_duration_est`。
-单条 prompt 默认关闭改写和时长估计。
-
-## 输出
-
-默认输出为 `save_results/hymotion/result.npz`，包含 `poses`（F × 156 轴角）、`trans`（F × 3）、`mocap_framerate`、`num_frames` 和原生动作张量。
-
-应用集成参考共用的 [Python API 指南](../../docs/ZH_CN/source/getting_started/python_api.md)。
-原模型：[Tencent-Hunyuan/HY-Motion-1.0](https://github.com/Tencent-Hunyuan/HY-Motion-1.0)；许可见[模型许可证](../../lightx2v/models/networks/hymotion/LICENSE.txt)。
+[Tencent-Hunyuan/HY-Motion-1.0](https://github.com/Tencent-Hunyuan/HY-Motion-1.0) · [模型许可证](../../lightx2v/models/networks/hymotion/LICENSE.txt)
