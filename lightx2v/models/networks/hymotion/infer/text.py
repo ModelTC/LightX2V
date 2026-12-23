@@ -2,7 +2,9 @@
 
 import torch
 import torch.nn.functional as F
-from transformers import AutoTokenizer, CLIPTokenizer
+from transformers import AutoTokenizer, CLIPTokenizer, Qwen3Config
+from transformers.masking_utils import create_causal_mask
+from transformers.modeling_attn_mask_utils import _create_4d_causal_attention_mask, _prepare_4d_attention_mask
 from transformers.models.clip.tokenization_clip import BasicTokenizer
 
 from lightx2v.common.ops.attn.torch_sdpa import TorchSDPAWeight
@@ -16,17 +18,21 @@ class CLIPTextInfer:
         self.config = config
         self.attention = TorchSDPAWeight()
 
-    def infer(self, w, ids):
+    def infer(self, w, ids, attention_mask=None):
         cfg = self.config
         x = w.embedding("text_model.embeddings.token_embedding").apply(ids)
         x = x + w.tensors["text_model.embeddings.position_embedding.weight"][: ids.shape[1]]
+        # Match upstream CLIP's explicit additive causal and padding masks.
+        mask = _create_4d_causal_attention_mask(ids.shape, x.dtype, device=x.device)
+        if attention_mask is not None:
+            mask = _prepare_4d_attention_mask(attention_mask, x.dtype) + mask
         heads = cfg["num_attention_heads"]
         b, n, c = x.shape
         for i in range(cfg["num_hidden_layers"]):
             p = f"text_model.encoder.layers.{i}"
             y = w.norm(p + ".layer_norm1", cfg["layer_norm_eps"])(x)
             q, k, v = [w.linear(p + ".self_attn." + t + "_proj")(y).reshape(b, n, heads, c // heads) for t in ("q", "k", "v")]
-            y = self.attention.apply(q, k, v, causal=True).reshape(b, n, c)
+            y = self.attention.apply(q, k, v, attn_mask=mask, causal=False).reshape(b, n, c)
             x = x + w.linear(p + ".self_attn.out_proj")(y)
             y = w.linear(p + ".mlp.fc1")(w.norm(p + ".layer_norm2", cfg["layer_norm_eps"])(x))
             y = y * torch.sigmoid(1.702 * y) if cfg["hidden_act"] == "quick_gelu" else F.gelu(y)
@@ -41,6 +47,7 @@ class CLIPTextInfer:
 class Qwen3TextInfer:
     def __init__(self, config):
         self.config = config
+        self.mask_config = Qwen3Config.from_dict(config, attn_implementation="sdpa")
         self.attention = TorchSDPAWeight()
         self.rope = ROPE_REGISTER["torch_real_rope"](layout="split_half", compute_dtype=torch.bfloat16)
 
@@ -54,8 +61,9 @@ class Qwen3TextInfer:
         phase = positions[:, None] * inv[None]
         phase = torch.cat((phase, phase), dim=-1)
         cos, sin = phase.cos().to(x.dtype)[None, None], phase.sin().to(x.dtype)[None, None]
-        causal = torch.ones(n, n, device=x.device, dtype=torch.bool).tril()
-        allowed = causal[None, None] & padding_mask[:, None, None, :].bool()
+        cache_position = torch.arange(n, device=x.device)
+        mask = create_causal_mask(config=self.mask_config, input_embeds=x, attention_mask=padding_mask, cache_position=cache_position, past_key_values=None, position_ids=cache_position.unsqueeze(0))
+        is_causal = n > 1 and mask is None
         for i in range(cfg["num_hidden_layers"]):
             p = f"model.layers.{i}"
             y = w.rms(p + ".input_layernorm", cfg["rms_norm_eps"])(x)
@@ -70,7 +78,7 @@ class Qwen3TextInfer:
             k = k.repeat_interleave(heads // kv, dim=1).contiguous()
             v = v.repeat_interleave(heads // kv, dim=1).contiguous()
             q = q.contiguous()
-            y = self.attention.apply(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=allowed).reshape(b, n, heads * d)
+            y = self.attention.apply(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask, causal=is_causal).reshape(b, n, heads * d)
             x = x + w.linear(p + ".self_attn.o_proj")(y)
             y = w.rms(p + ".post_attention_layernorm", cfg["rms_norm_eps"])(x)
             y = F.silu(w.linear(p + ".mlp.gate_proj")(y)) * w.linear(p + ".mlp.up_proj")(y)
@@ -124,6 +132,6 @@ class HYTextEncoder:
         ids, mask = batch.input_ids.to(self.device), batch.attention_mask.to(self.device)
         context = self.qwen_infer.infer(weights.qwen, ids, mask)[:, self.crop_start : self.crop_start + self.max_length].contiguous()
         lengths = (mask.sum(-1) - self.crop_start).clamp(min=0, max=self.max_length)
-        clip_batch = self.clip_tokenizer(texts, truncation=True, max_length=weights.clip_config["max_position_embeddings"], padding=True, return_tensors="pt")
-        pooled = self.clip_infer.infer(weights.clip, clip_batch.input_ids.to(self.device))
+        clip_batch = self.clip_tokenizer(texts, truncation=True, max_length=weights.clip_config["max_position_embeddings"], padding=True, return_attention_mask=True, return_tensors="pt")
+        pooled = self.clip_infer.infer(weights.clip, clip_batch.input_ids.to(self.device), clip_batch.attention_mask.to(self.device))
         return pooled.unsqueeze(1), context, lengths
