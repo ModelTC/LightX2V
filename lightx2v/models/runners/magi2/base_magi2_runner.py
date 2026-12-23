@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import os
-import time
 from fractions import Fraction
 from pathlib import Path
 
@@ -15,9 +14,10 @@ from loguru import logger
 
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.runners.base_runner import BaseRunner
-from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.server.metrics import monitor_cli
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.ltx2_media_io import Audio, _prepare_audio_stream, _write_audio
-from lightx2v.utils.profiler import ProfilingContext4DebugL1
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -171,38 +171,55 @@ class Magi2BaseRunner(BaseRunner):
             raise error
 
     def run_pipeline(self, input_info):
-        self.input_info = input_info
-        try:
-            frames_thwc, audio_waveform, fps = self._run_generation(input_info)
-            if self.world_size > 1:
-                dist.barrier()
+        runner_name = self.__class__.__name__
+        with ProfilingContext4DebugL1(
+            "RUN pipeline",
+            recorder_mode=GET_RECORDER_MODE(),
+            metrics_func=monitor_cli.lightx2v_worker_request_duration,
+            metrics_labels=[runner_name],
+        ):
+            if GET_RECORDER_MODE():
+                monitor_cli.lightx2v_worker_request_count.inc()
+            self.input_info = input_info
+            try:
+                frames_thwc, audio_waveform, fps = self._run_generation(input_info)
+                if self.world_size > 1:
+                    dist.barrier()
 
-            if input_info.return_result_tensor:
-                if self.is_main_process:
-                    return {
-                        "video": frames_thwc,
-                        "audio": audio_waveform,
-                        "fps": fps,
-                        "sampling_rate": int(self.config.get("audio_sampling_rate", 44100)),
-                    }
+                if input_info.return_result_tensor:
+                    result = (
+                        {
+                            "video": frames_thwc,
+                            "audio": audio_waveform,
+                            "fps": fps,
+                            "sampling_rate": int(self.config.get("audio_sampling_rate", 44100)),
+                        }
+                        if self.is_main_process
+                        else {"video": None, "audio": None}
+                    )
+                    if GET_RECORDER_MODE():
+                        monitor_cli.lightx2v_worker_request_success.inc()
+                    return result
+
+                out_path = input_info.save_result_path
+                if self.is_main_process and out_path:
+                    with ProfilingContext4DebugL2("Finish Audio-Video Output"):
+                        logger.info("🎬 Start to save video 🎬")
+                        save_av_mp4(
+                            frames_thwc=frames_thwc,
+                            fps=fps,
+                            audio_waveform=audio_waveform,
+                            audio_sample_rate=int(self.config.get("audio_sampling_rate", 44100)),
+                            output_path=out_path,
+                            video_codec_options=self.config.get("video_codec_options"),
+                        )
+                        self.record_output("video", out_path)
+                    logger.info(f"✅ Video saved successfully to: {out_path} ✅")
+                if GET_RECORDER_MODE():
+                    monitor_cli.lightx2v_worker_request_success.inc()
                 return {"video": None, "audio": None}
-
-            out_path = input_info.save_result_path
-            if self.is_main_process and out_path:
-                t_mux = time.perf_counter()
-                save_av_mp4(
-                    frames_thwc=frames_thwc,
-                    fps=fps,
-                    audio_waveform=audio_waveform,
-                    audio_sample_rate=int(self.config.get("audio_sampling_rate", 44100)),
-                    output_path=out_path,
-                    video_codec_options=self.config.get("video_codec_options"),
-                )
-                self.record_output("video", out_path)
-                logger.info(f"[{self.config.get('model_cls', 'magi2')}] saved video to {out_path} (fps={fps}, av_mux={time.perf_counter() - t_mux:.2f}s)")
-            return {"video": None, "audio": None}
-        finally:
-            self.end_run()
+            finally:
+                self.end_run()
 
     def _validate_warmup_support(self) -> None:
         model_cls = self.config.get("model_cls", "magi2")
@@ -228,7 +245,6 @@ class Magi2BaseRunner(BaseRunner):
     def run_warmup(self) -> None:
         raise NotImplementedError
 
-    @ProfilingContext4DebugL1("Warmup")
     def warmup(self) -> None:
         if not self.config.get("warmup", False):
             return
@@ -236,13 +252,14 @@ class Magi2BaseRunner(BaseRunner):
         model_cls = self.config.get("model_cls", "magi2")
         logger.info(f"[Warmup] Starting {model_cls} warmup...")
         fork_kwargs = {"devices": [self.device], "device_type": self.device.type} if self.device.type != "cpu" else {"devices": []}
-        try:
-            with torch.random.fork_rng(**fork_kwargs):
-                self.run_warmup()
-                if self.world_size > 1:
-                    dist.barrier()
-        finally:
-            self.clear_warmup_state()
+        with ProfilingContext4DebugL1("Warmup"):
+            try:
+                with torch.random.fork_rng(**fork_kwargs):
+                    self.run_warmup()
+                    if self.world_size > 1:
+                        dist.barrier()
+            finally:
+                self.clear_warmup_state()
         logger.info(f"[Warmup] {model_cls} warmup completed")
         self._maybe_freeze_gc()
 

@@ -6,7 +6,6 @@ from __future__ import annotations
 import base64
 import io
 import os
-import time
 from contextlib import suppress
 
 import torch
@@ -35,9 +34,12 @@ from lightx2v.models.networks.magi2.references import (
     prepare_reference_video,
     split_groups,
 )
-from lightx2v.models.runners.magi2.base_magi2_runner import Magi2BaseRunner, torch_device_module
+from lightx2v.models.runners.magi2.base_magi2_runner import Magi2BaseRunner
 from lightx2v.models.schedulers.magi2 import Magi2EulerScheduler
 from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2_turbo_vae
+from lightx2v.server.metrics import monitor_cli
+from lightx2v.utils.envs import GET_RECORDER_MODE
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
 
@@ -90,6 +92,7 @@ class Magi2Runner(Magi2BaseRunner):
         if self.model is not None:
             self.model.set_scheduler(self.scheduler)
 
+    @ProfilingContext4DebugL2("Load models")
     def load_model(self) -> None:
         self.model = Magi2Model(
             model_path=self.config["base_ckpt"],
@@ -199,23 +202,23 @@ class Magi2Runner(Magi2BaseRunner):
         groups = parse_groups(input_info.reference_groups)
         image_input = getattr(input_info, "image_path", "")
 
-        torch_device_module.reset_peak_memory_stats(self.device)
-        t_total_start = time.perf_counter()
-        timings: dict[str, float] = {}
+        # 1-2. Encode prompt + multimodal references on rank 0 -> broadcast.
+        with ProfilingContext4DebugL2("Run Encoders"):
+            with ProfilingContext4DebugL1(
+                "Run Text Encoder",
+                recorder_mode=GET_RECORDER_MODE(),
+                metrics_func=monitor_cli.lightx2v_run_text_encode_duration,
+                metrics_labels=["Magi2Runner"],
+            ):
+                text_embeds = self.text_encoder.encode(prompt, groups)
 
-        def _mark(name: str, t0: float) -> float:
-            torch_device_module.synchronize(self.device)
-            timings[name] = time.perf_counter() - t0
-            return time.perf_counter()
-
-        # 1. Encode prompt + multimodal reference groups via Qwen3.5-27B on rank 0 -> broadcast.
-        t0 = time.perf_counter()
-        text_embeds = self.text_encoder.encode(prompt, groups)
-        t0 = _mark("text_encode", t0)
-
-        # 2. Encode first frame and reference images/videos/audios on rank 0 -> broadcast.
-        cond = self._encode_media_conditions(image_input=image_input, groups=groups, width=width, height=height)
-        t0 = _mark("media_encode", t0)
+            with ProfilingContext4DebugL1(
+                "Run VAE Encoder",
+                recorder_mode=GET_RECORDER_MODE(),
+                metrics_func=monitor_cli.lightx2v_run_vae_encoder_image_duration,
+                metrics_labels=["Magi2Runner"],
+            ):
+                cond = self._encode_media_conditions(image_input=image_input, groups=groups, width=width, height=height)
 
         refs = Magi2References(
             audios=[t.to(self.device) for t in cond["ref_audios"]],
@@ -240,8 +243,7 @@ class Magi2Runner(Magi2BaseRunner):
             audio_latent_fps=float(self.config.get("audio_latent_fps", MAGI2_AUDIO_LATENT_FPS)),
             time_pos_fps=float(self.config.get("time_pos_fps", MAGI2_TIME_POS_FPS)),
         )
-        if self.is_main_process:
-            logger.info(f"[magi2] {width}x{height}, {video_t_len} video / {audio_len} audio / {text_embeds.shape[0]} text ({seq.valid} valid, {seq.total} padded tokens), steps={steps}, seed={seed}")
+        logger.info(f"[magi2] {width}x{height}, {video_t_len} video / {audio_len} audio / {text_embeds.shape[0]} text ({seq.valid} valid, {seq.total} padded tokens), steps={steps}, seed={seed}")
 
         first_frame_latent = None if cond["first_frame"] is None else cond["first_frame"].to(self.device)
         self.scheduler.init_request(
@@ -258,65 +260,68 @@ class Magi2Runner(Magi2BaseRunner):
         )
 
         # 3. Euler denoising loop (no CFG, dual video/audio shifts, clean first-frame hold).
-        step_times: list[float] = []
-        for step_idx in range(steps):
-            self.check_stop()
-            t_step = time.perf_counter()
-            video_t, audio_t = self.scheduler.prepare_step(step_idx)
-            pred_v, pred_a = self.model.infer(
-                seq=seq,
-                video_tokens=self.scheduler.video_latents,
-                video_t_per_frame=video_t,
-                audio_tokens=self.scheduler.audio_latents,
-                audio_t=audio_t,
-            )
-            self.scheduler.step(step_idx, pred_v, pred_a)
-            torch_device_module.synchronize(self.device)
-            dt_step = time.perf_counter() - t_step
-            step_times.append(dt_step)
-            if self.is_main_process:
-                logger.info(f"[magi2] step {step_idx + 1}/{steps}: infer_main cost {dt_step:.3f}s")
+        with ProfilingContext4DebugL2("Run DiT"):
+            for step_idx in range(steps):
+                with ProfilingContext4DebugL1(
+                    "Run Dit every step",
+                    recorder_mode=GET_RECORDER_MODE(),
+                    metrics_func=monitor_cli.lightx2v_run_per_step_dit_duration,
+                    metrics_labels=[step_idx + 1, steps],
+                ):
+                    self.check_stop()
+                    logger.info(f"==> step_index: {step_idx + 1} / {steps}")
+
+                    with ProfilingContext4DebugL1("step_pre"):
+                        video_t, audio_t = self.scheduler.prepare_step(step_idx)
+
+                    with ProfilingContext4DebugL1("🚀 infer_main"):
+                        pred_v, pred_a = self.model.infer(
+                            seq=seq,
+                            video_tokens=self.scheduler.video_latents,
+                            video_t_per_frame=video_t,
+                            audio_tokens=self.scheduler.audio_latents,
+                            audio_t=audio_t,
+                        )
+
+                    with ProfilingContext4DebugL1("step_post"):
+                        self.scheduler.step(step_idx, pred_v, pred_a)
         del seq
-        t0 = _mark("denoise", t0)
         clear_magi2_runtime_caches()
 
-        # 4. Decode Video (TurboVAED parallel windowing or Wan2.2 VAE) + append copy of last frame (249 -> 250).
+        # 4-5. Decode Video (TurboVAED / Wan2.2 VAE) and Audio (εar-VAE).
         t_lat, h_lat, w_lat = grid
         assert self.scheduler.video_latents is not None
         video_grid_5d = self.scheduler.video_latents.reshape(t_lat, h_lat, w_lat, -1).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
 
-        if video_decoder == "turbo":
-            if not self.config.get("vae_decode_parallel", True) and not self.is_main_process:
-                frames_thwc = None
-            else:
-                assert self.turbo_vae is not None
-                frames_thwc = self.turbo_vae.decode_to_uint8(video_grid_5d, parallel=bool(self.config.get("vae_decode_parallel", True)))
-        else:
-            if not self.is_main_process:
-                frames_thwc = None
-            else:
-                assert self.video_vae is not None
-                frames_thwc = self.video_vae.decode_to_uint8(video_grid_5d)
+        with ProfilingContext4DebugL1(
+            "Run VAE Decoder",
+            recorder_mode=GET_RECORDER_MODE(),
+            metrics_func=monitor_cli.lightx2v_run_vae_decode_duration,
+            metrics_labels=["Magi2Runner"],
+        ):
+            with ProfilingContext4DebugL1("Run Video VAE Decoder"):
+                if video_decoder == "turbo":
+                    if not self.config.get("vae_decode_parallel", True) and not self.is_main_process:
+                        frames_thwc = None
+                    else:
+                        assert self.turbo_vae is not None
+                        frames_thwc = self.turbo_vae.decode_to_uint8(video_grid_5d, parallel=bool(self.config.get("vae_decode_parallel", True)))
+                else:
+                    if not self.is_main_process:
+                        frames_thwc = None
+                    else:
+                        assert self.video_vae is not None
+                        frames_thwc = self.video_vae.decode_to_uint8(video_grid_5d)
 
-        if frames_thwc is not None:
-            # Official MAGI-2 appends one copy of the last decoded frame (249 -> 250 frames for 10s @ 25fps).
-            frames_thwc = torch.cat([frames_thwc, frames_thwc[-1:].clone()], dim=0)
-        t0 = _mark("video_decode", t0)
+                if frames_thwc is not None:
+                    # Official MAGI-2 appends one copy of the last decoded frame (249 -> 250 frames for 10s @ 25fps).
+                    frames_thwc = torch.cat([frames_thwc, frames_thwc[-1:].clone()], dim=0)
 
-        # 5. Decode Audio via εar-VAE on rank 0.
-        audio_waveform = None
-        if self.is_main_process and self.scheduler.audio_latents is not None and self.scheduler.audio_latents.numel() > 0:
-            assert self.audio_vae is not None
-            audio_waveform = self.audio_vae.decode(self.scheduler.audio_latents)
-        _mark("audio_decode", t0)
-
-        timings["total"] = time.perf_counter() - t_total_start
-        if self.is_main_process:
-            peak_gb = torch_device_module.max_memory_allocated(self.device) / (1024**3)
-            reserved_gb = torch_device_module.max_memory_reserved(self.device) / (1024**3)
-            summary = " ".join(f"{k}={v:.2f}s" for k, v in timings.items())
-            steady = f" steady_step={sum(step_times[2:]) / len(step_times[2:]):.3f}s" if len(step_times) > 2 else ""
-            logger.info(f"[magi2] stage timings: {summary}{steady} peak_alloc={peak_gb:.2f}GiB peak_reserved={reserved_gb:.2f}GiB")
+            audio_waveform = None
+            with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
+                if self.is_main_process and self.scheduler.audio_latents is not None and self.scheduler.audio_latents.numel() > 0:
+                    assert self.audio_vae is not None
+                    audio_waveform = self.audio_vae.decode(self.scheduler.audio_latents)
 
         return frames_thwc, audio_waveform, MAGI2_FPS
 
@@ -357,8 +362,7 @@ class Magi2Runner(Magi2BaseRunner):
         shapes = self._resolve_warmup_shapes()
         for warmup_index, shape in enumerate(shapes):
             seconds, aspect_ratio, size = shape
-            if self.is_main_process:
-                logger.info(f"[Warmup] magi2 round {warmup_index + 1}/{len(shapes)}: task={warmup_task} seconds={seconds} aspect_ratio={aspect_ratio} size={list(size)}")
+            logger.info(f"[Warmup] magi2 round {warmup_index + 1}/{len(shapes)}: task={warmup_task} seconds={seconds} aspect_ratio={aspect_ratio} size={list(size)}")
             info = self._prepare_warmup_inputs(warmup_index, shape, warmup_task)
             try:
                 self._run_generation(info, override_steps=self._WARMUP_STEP_COUNT)

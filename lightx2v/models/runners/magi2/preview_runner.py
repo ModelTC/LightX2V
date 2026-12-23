@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import time
 from contextlib import suppress
 
 import torch
@@ -29,6 +28,9 @@ from lightx2v.models.runners.magi2.base_magi2_runner import Magi2BaseRunner, tor
 from lightx2v.models.runners.magi2.preview_config import MAGI2_NEGATIVE_PROMPT
 from lightx2v.models.schedulers.magi2 import Magi2Scheduler, apply_guidance
 from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2_turbo_vae
+from lightx2v.server.metrics import monitor_cli
+from lightx2v.utils.envs import GET_RECORDER_MODE
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
 
@@ -71,6 +73,7 @@ class Magi2PreviewRunner(Magi2BaseRunner):
     def init_scheduler(self) -> None:
         self.scheduler = Magi2Scheduler(self.config)
 
+    @ProfilingContext4DebugL2("Load models")
     def load_model(self) -> None:
         self.preview_model = Magi2PreviewModel(
             model_path=self.config["preview_ckpt"],
@@ -186,95 +189,115 @@ class Magi2PreviewRunner(Magi2BaseRunner):
         neg_embeds: torch.Tensor | None,
         ref_patches: torch.Tensor | None,
         ref_special: torch.Tensor | None,
+        stage_name: str | None = None,
     ) -> None:
         assert self.scheduler is not None
         assert self.scheduler.timesteps is not None
         use_guidance = neg_embeds is not None and (video_scale > 1.0 or audio_scale > 1.0)
         extra_ref = {"ref_patches": ref_patches, "ref_special": ref_special} if ref_patches is not None else {}
 
-        for step_idx in range(steps):
-            self.check_stop()
-            step_t = self.scheduler.timesteps[step_idx].to(self.device)
-            video = self.scheduler.video_latents
-            audio = self.scheduler.audio_latents
-            assert video is not None
+        with ProfilingContext4DebugL2("Run DiT"):
+            for step_idx in range(steps):
+                with ProfilingContext4DebugL1(
+                    "Run Dit every step",
+                    recorder_mode=GET_RECORDER_MODE(),
+                    metrics_func=monitor_cli.lightx2v_run_per_step_dit_duration,
+                    metrics_labels=[step_idx + 1, steps],
+                ):
+                    self.check_stop()
+                    if stage_name:
+                        logger.info(f"==> {stage_name} step_index: {step_idx + 1} / {steps}")
+                    else:
+                        logger.info(f"==> step_index: {step_idx + 1} / {steps}")
 
-            if not use_guidance:
-                t_cond = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
-                pred_v, pred_a = model(
-                    video_latents=video,
-                    audio_latents=audio,
-                    text_embeds=prompt_embeds,
-                    layout=layout_cond,
-                    coords=coords_cond,
-                    timestep=t_cond,
-                    **extra_ref,
-                )
-            elif self.cfg_group is not None and self.cfg_p_size == 2:
-                assert layout_uncond is not None and coords_uncond is not None and neg_embeds is not None
-                if self.cfg_rank == 0:
-                    t_local = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
-                    local_v, local_a = model(
-                        video_latents=video,
-                        audio_latents=audio,
-                        text_embeds=prompt_embeds,
-                        layout=layout_cond,
-                        coords=coords_cond,
-                        timestep=t_local,
-                        **extra_ref,
-                    )
-                else:
-                    t_local = build_timesteps(layout=layout_uncond, video_t=step_t, audio_t=step_t)
-                    local_v, local_a = model(
-                        video_latents=video,
-                        audio_latents=audio,
-                        text_embeds=neg_embeds,
-                        layout=layout_uncond,
-                        coords=coords_uncond,
-                        timestep=t_local,
-                        **extra_ref,
-                    )
-                v_pair = torch.empty((2, *local_v.shape), dtype=local_v.dtype, device=local_v.device)
-                dist.all_gather_into_tensor(v_pair, local_v.contiguous(), group=self.cfg_group)
-                cond_v, uncond_v = v_pair[0], v_pair[1]
-                if local_a is not None:
-                    a_pair = torch.empty((2, *local_a.shape), dtype=local_a.dtype, device=local_a.device)
-                    dist.all_gather_into_tensor(a_pair, local_a.contiguous(), group=self.cfg_group)
-                    cond_a, uncond_a = a_pair[0], a_pair[1]
-                else:
-                    cond_a, uncond_a = None, None
-                pred_v = apply_guidance(latent=video, cond=cond_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
-                pred_a = (
-                    apply_guidance(latent=audio, cond=cond_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale) if (cond_a is not None and uncond_a is not None) else cond_a
-                )
-            else:
-                t_c = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
-                cond_v, cond_a = model(
-                    video_latents=video,
-                    audio_latents=audio,
-                    text_embeds=prompt_embeds,
-                    layout=layout_cond,
-                    coords=coords_cond,
-                    timestep=t_c,
-                    **extra_ref,
-                )
-                assert layout_uncond is not None and coords_uncond is not None and neg_embeds is not None
-                t_u = build_timesteps(layout=layout_uncond, video_t=step_t, audio_t=step_t)
-                uncond_v, uncond_a = model(
-                    video_latents=video,
-                    audio_latents=audio,
-                    text_embeds=neg_embeds,
-                    layout=layout_uncond,
-                    coords=coords_uncond,
-                    timestep=t_u,
-                    **extra_ref,
-                )
-                pred_v = apply_guidance(latent=video, cond=cond_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
-                pred_a = (
-                    apply_guidance(latent=audio, cond=cond_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale) if (cond_a is not None and uncond_a is not None) else cond_a
-                )
+                    with ProfilingContext4DebugL1("step_pre"):
+                        step_t = self.scheduler.timesteps[step_idx].to(self.device)
+                        video = self.scheduler.video_latents
+                        audio = self.scheduler.audio_latents
+                        assert video is not None
 
-            self.scheduler.step(step_t, pred_v, pred_a)
+                    with ProfilingContext4DebugL1("🚀 infer_main"):
+                        if not use_guidance:
+                            t_cond = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
+                            pred_v, pred_a = model(
+                                video_latents=video,
+                                audio_latents=audio,
+                                text_embeds=prompt_embeds,
+                                layout=layout_cond,
+                                coords=coords_cond,
+                                timestep=t_cond,
+                                **extra_ref,
+                            )
+                        elif self.cfg_group is not None and self.cfg_p_size == 2:
+                            assert layout_uncond is not None and coords_uncond is not None and neg_embeds is not None
+                            if self.cfg_rank == 0:
+                                t_local = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
+                                local_v, local_a = model(
+                                    video_latents=video,
+                                    audio_latents=audio,
+                                    text_embeds=prompt_embeds,
+                                    layout=layout_cond,
+                                    coords=coords_cond,
+                                    timestep=t_local,
+                                    **extra_ref,
+                                )
+                            else:
+                                t_local = build_timesteps(layout=layout_uncond, video_t=step_t, audio_t=step_t)
+                                local_v, local_a = model(
+                                    video_latents=video,
+                                    audio_latents=audio,
+                                    text_embeds=neg_embeds,
+                                    layout=layout_uncond,
+                                    coords=coords_uncond,
+                                    timestep=t_local,
+                                    **extra_ref,
+                                )
+                            v_pair = torch.empty((2, *local_v.shape), dtype=local_v.dtype, device=local_v.device)
+                            dist.all_gather_into_tensor(v_pair, local_v.contiguous(), group=self.cfg_group)
+                            cond_v, uncond_v = v_pair[0], v_pair[1]
+                            if local_a is not None:
+                                a_pair = torch.empty((2, *local_a.shape), dtype=local_a.dtype, device=local_a.device)
+                                dist.all_gather_into_tensor(a_pair, local_a.contiguous(), group=self.cfg_group)
+                                cond_a, uncond_a = a_pair[0], a_pair[1]
+                            else:
+                                cond_a, uncond_a = None, None
+                            pred_v = apply_guidance(latent=video, cond=cond_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
+                            pred_a = (
+                                apply_guidance(latent=audio, cond=cond_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale)
+                                if (cond_a is not None and uncond_a is not None)
+                                else cond_a
+                            )
+                        else:
+                            t_c = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
+                            cond_v, cond_a = model(
+                                video_latents=video,
+                                audio_latents=audio,
+                                text_embeds=prompt_embeds,
+                                layout=layout_cond,
+                                coords=coords_cond,
+                                timestep=t_c,
+                                **extra_ref,
+                            )
+                            assert layout_uncond is not None and coords_uncond is not None and neg_embeds is not None
+                            t_u = build_timesteps(layout=layout_uncond, video_t=step_t, audio_t=step_t)
+                            uncond_v, uncond_a = model(
+                                video_latents=video,
+                                audio_latents=audio,
+                                text_embeds=neg_embeds,
+                                layout=layout_uncond,
+                                coords=coords_uncond,
+                                timestep=t_u,
+                                **extra_ref,
+                            )
+                            pred_v = apply_guidance(latent=video, cond=cond_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
+                            pred_a = (
+                                apply_guidance(latent=audio, cond=cond_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale)
+                                if (cond_a is not None and uncond_a is not None)
+                                else cond_a
+                            )
+
+                    with ProfilingContext4DebugL1("step_post"):
+                        self.scheduler.step(step_t, pred_v, pred_a)
 
     def _run_generation(self, input_info, *, override_preview_steps: int | None = None, override_refiner_steps: int | None = None):
         assert self.preview_model is not None and self.text_encoder is not None and self.scheduler is not None
@@ -297,39 +320,37 @@ class Magi2PreviewRunner(Magi2BaseRunner):
         negative_prompt = input_info.negative_prompt
         use_guidance = bool(self.config.get("enable_cfg", True))
 
-        torch_device_module.reset_peak_memory_stats(self.device)
-        t_total_start = time.perf_counter()
-        timings: dict[str, float] = {}
-        swap_time = 0.0
-
-        def _mark(name: str, t0: float) -> float:
-            torch_device_module.synchronize(self.device)
-            timings[name] = time.perf_counter() - t0
-            return time.perf_counter()
-
         # Ensure Refiner is offloaded to pinned CPU during Stage 1 when stage_offload is active.
-        t0 = time.perf_counter()
         if self.config.get("stage_offload", True) and self.refiner_model is not None and not self.config.get("cpu_offload", False):
             self.refiner_model.offload_to_cpu()
 
-        ref_patches, ref_latent_hw, ref_patch_counts = self._encode_ref_images(
-            images,
-            preview_height=preview_h,
-            preview_width=preview_w,
-        )
-        prompt_embeds, neg_embeds, ref_special = self.text_encoder.encode(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            use_guidance=use_guidance,
-            num_ref_images=len(ref_patch_counts),
-        )
-        t0 = _mark("text_encode", t0)
+        with ProfilingContext4DebugL2("Run Encoders"):
+            with ProfilingContext4DebugL1(
+                "Run VAE Encoder",
+                recorder_mode=GET_RECORDER_MODE(),
+                metrics_func=monitor_cli.lightx2v_run_vae_encoder_image_duration,
+                metrics_labels=["Magi2PreviewRunner"],
+            ):
+                ref_patches, ref_latent_hw, ref_patch_counts = self._encode_ref_images(
+                    images,
+                    preview_height=preview_h,
+                    preview_width=preview_w,
+                )
+            with ProfilingContext4DebugL1(
+                "Run Text Encoder",
+                recorder_mode=GET_RECORDER_MODE(),
+                metrics_func=monitor_cli.lightx2v_run_text_encode_duration,
+                metrics_labels=["Magi2PreviewRunner"],
+            ):
+                prompt_embeds, neg_embeds, ref_special = self.text_encoder.encode(
+                    prompt=prompt,
+                    negative_prompt=negative_prompt,
+                    use_guidance=use_guidance,
+                    num_ref_images=len(ref_patch_counts),
+                )
 
         if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
             self.preview_model.load_to_device()
-            torch_device_module.synchronize(self.device)
-            swap_time += time.perf_counter() - t0
-            t0 = time.perf_counter()
 
         preview_arch = self.preview_model.arch_config
         preview_thw = _latent_grid(height=preview_h, width=preview_w, frames=_MAGI2_BASE_FRAMES, vae_stride=preview_arch.vae_stride)
@@ -381,7 +402,6 @@ class Magi2PreviewRunner(Magi2BaseRunner):
             ref_patches=ref_patches,
             ref_special=ref_special,
         )
-        t0 = _mark("stage1_preview", t0)
 
         # Stage 2: Refiner (1080p)
         if req_enable_refiner:
@@ -391,10 +411,6 @@ class Magi2PreviewRunner(Magi2BaseRunner):
             if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
                 self.preview_model.offload_to_cpu()
                 self.refiner_model.load_to_device()
-                torch_device_module.synchronize(self.device)
-                swap_time += time.perf_counter() - t0
-                t0 = time.perf_counter()
-            timings["stage_swap"] = swap_time
 
             refiner_arch = self.refiner_model.arch_config
             target_thw = _latent_grid(height=target_h, width=target_w, frames=_MAGI2_BASE_FRAMES, vae_stride=refiner_arch.vae_stride)
@@ -429,11 +445,11 @@ class Magi2PreviewRunner(Magi2BaseRunner):
                 neg_embeds=neg_embeds,
                 ref_patches=None,
                 ref_special=None,
+                stage_name="Stage 2",
             )
 
             if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
                 self.refiner_model.offload_to_cpu()
-            t0 = _mark("stage2_refiner", t0)
 
         use_turbo = bool(self.config.get("use_turbo_vae", True))
         clear_magi2_runtime_caches()
@@ -444,34 +460,34 @@ class Magi2PreviewRunner(Magi2BaseRunner):
         t_lat, h_lat, w_lat = active_grid
         video_grid_5d = self.scheduler.video_latents.reshape(t_lat, h_lat, w_lat, -1).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
 
-        if use_turbo:
-            if not self.config.get("vae_decode_parallel", True) and not self.is_main_process:
-                frames_thwc = None
-            else:
-                assert self.turbo_vae is not None
-                frames_thwc = self.turbo_vae.decode_to_uint8(video_grid_5d, parallel=bool(self.config.get("vae_decode_parallel", True)))
-        else:
-            if not self.is_main_process:
-                frames_thwc = None
-            else:
-                if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
-                    self.preview_model.offload_to_cpu()
-                assert self.image_vae is not None
-                frames_thwc = self.image_vae.decode_to_uint8(video_grid_5d)
-        t0 = _mark("video_decode", t0)
+        with ProfilingContext4DebugL1(
+            "Run VAE Decoder",
+            recorder_mode=GET_RECORDER_MODE(),
+            metrics_func=monitor_cli.lightx2v_run_vae_decode_duration,
+            metrics_labels=["Magi2PreviewRunner"],
+        ):
+            with ProfilingContext4DebugL1("Run Video VAE Decoder"):
+                if use_turbo:
+                    if not self.config.get("vae_decode_parallel", True) and not self.is_main_process:
+                        frames_thwc = None
+                    else:
+                        assert self.turbo_vae is not None
+                        frames_thwc = self.turbo_vae.decode_to_uint8(video_grid_5d, parallel=bool(self.config.get("vae_decode_parallel", True)))
+                else:
+                    if not self.is_main_process:
+                        frames_thwc = None
+                    else:
+                        if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
+                            self.preview_model.offload_to_cpu()
+                        assert self.image_vae is not None
+                        frames_thwc = self.image_vae.decode_to_uint8(video_grid_5d)
 
-        audio_latents = self.scheduler.preview_audio_latents if req_enable_refiner else self.scheduler.audio_latents
-        audio_waveform = None
-        if self.is_main_process and audio_latents is not None and audio_latents.numel() > 0:
-            assert self.audio_vae is not None
-            audio_waveform = self.audio_vae.decode(audio_latents)
-        _mark("audio_decode", t0)
-
-        timings["total"] = time.perf_counter() - t_total_start
-        if self.is_main_process:
-            peak_gb = torch_device_module.max_memory_allocated(self.device) / (1024**3)
-            summary = " ".join(f"{k}={v:.2f}s" for k, v in timings.items())
-            logger.info(f"[magi2-preview] stage timings: {summary} peak_vram={peak_gb:.2f}GiB")
+            audio_latents = self.scheduler.preview_audio_latents if req_enable_refiner else self.scheduler.audio_latents
+            audio_waveform = None
+            with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
+                if self.is_main_process and audio_latents is not None and audio_latents.numel() > 0:
+                    assert self.audio_vae is not None
+                    audio_waveform = self.audio_vae.decode(audio_latents)
 
         fps = float(MAGI2_REFINER_FPS if req_enable_refiner else MAGI2_PREVIEW_FPS)
         return frames_thwc, audio_waveform, fps

@@ -678,7 +678,6 @@ def stream_magi2_units(
     num_modality = arch_config.num_modality
     unit_names = sorted(units, key=unit_sort_key)
     total_units = len(unit_names)
-    is_rank0 = not dist.is_initialized() or dist.get_rank() == 0
     t_start = time.perf_counter()
 
     def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
@@ -739,5 +738,5 @@ def stream_magi2_units(
             else:
                 yield uname, unit_dict
 
-            if is_rank0 and (unit_idx % 10 == 0 or unit_idx == total_units):
+            if unit_idx % 10 == 0 or unit_idx == total_units:
                 logger.info(f"[magi2] loaded {unit_idx}/{total_units} units ({uname}) from {checkpoint_dir} in {time.perf_counter() - t_start:.1f}s")
