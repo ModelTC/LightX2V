@@ -4,7 +4,7 @@ import torch
 from transformers import CLIPTokenizerFast
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
-from lightx2v.models.schedulers.sdxl.euler import SDXLEulerScheduler
+from lightx2v.models.schedulers.sdxl.euler import apply_guidance, prepare_latents, prepare_schedule
 
 from .infer.text import CLIPTextInfer
 from .infer.unet import SDXLUNetInfer
@@ -48,38 +48,76 @@ class SDXLModel(BaseTransformerModel):
     def _seq_parallel_post_process(self, x):
         raise NotImplementedError("SDXL supports single-device inference only")
 
-    def encode(self, text):
-        hidden, pooled = [], None
-        for tokenizer, infer, w in zip(self.tokenizers, self.text_infers, (self.weights.text_encoder, self.weights.text_encoder_2)):
-            ids = tokenizer([text], padding="max_length", max_length=77, truncation=True, return_tensors="pt").input_ids.to(self.device)
-            feature, pooled = infer.infer(w, ids)
+    def encode(self, prompt, prompt_2=None, clip_skip=0, max_length=None):
+        texts = [prompt] if isinstance(prompt, str) else prompt
+        second = prompt_2 or texts
+        second = [second] if isinstance(second, str) else second
+        if not texts or len(texts) != len(second):
+            raise ValueError("Both CLIP encoders require the same nonzero number of prompts")
+        hidden = []
+        weights = (self.weights.text_encoder, self.weights.text_encoder_2)
+        for tokenizer, infer, w, batch in zip(self.tokenizers, self.text_infers, weights, (texts, second)):
+            ids = tokenizer(batch, padding="max_length", max_length=max_length or tokenizer.model_max_length, truncation=True, return_tensors="pt").input_ids.to(self.device)
+            feature, pooled = infer.infer(w, ids, clip_skip)
             hidden.append(feature)
         return torch.cat(hidden, dim=-1), pooled
 
+    def _text_conditioning(self, request, do_cfg):
+        positive, pooled = request.prompt_embeds, request.pooled_prompt_embeds
+        negative, negative_pooled = request.negative_prompt_embeds, request.negative_pooled_prompt_embeds
+        if positive is None:
+            positive, pooled = self.encode(request.prompt, request.prompt_2, request.clip_skip)
+        batch = positive.shape[0]
+        if do_cfg:
+            if negative is None:
+                # Only an omitted negative prompt uses SDXL's all-zero condition.
+                if request.negative_prompt is None and self.weights.force_zeros_for_empty_prompt:
+                    negative, negative_pooled = torch.zeros_like(positive), torch.zeros_like(pooled)
+                else:
+                    first = request.negative_prompt or ""
+                    second = request.negative_prompt_2 or first
+                    first = [first] * batch if isinstance(first, str) else first
+                    second = [second] * batch if isinstance(second, str) else second
+                    negative, negative_pooled = self.encode(first, second, max_length=positive.shape[1])
+            if negative.shape != positive.shape or negative_pooled.shape != pooled.shape:
+                raise ValueError("Positive and negative embeddings must have matching shapes")
+            positive = torch.cat((negative.to(self.device), positive.to(self.device)))
+            pooled = torch.cat((negative_pooled.to(self.device), pooled.to(self.device)))
+        count = request.num_images_per_prompt
+        context = positive.to(self.device, torch.bfloat16).repeat_interleave(count, dim=0)
+        pooled = pooled.to(self.device, torch.bfloat16).repeat_interleave(count, dim=0)
+        return context, pooled, batch * count
+
+    def _time_ids(self, request, batch, do_cfg):
+        original = request.original_size or request.size
+        target = request.target_size or request.size
+        positive = (*original, *(request.crops_coords_top_left or (0, 0)), *target)
+        rows = [positive]
+        if do_cfg:
+            negative = positive
+            if request.negative_original_size is not None and request.negative_target_size is not None:
+                negative = (*request.negative_original_size, *(request.negative_crops_coords_top_left or (0, 0)), *request.negative_target_size)
+            rows.insert(0, negative)
+        # Match the pipeline's per-image ordering and text-embedding precision before FP32 projection.
+        return torch.tensor(rows, device=self.device, dtype=torch.bfloat16).float().repeat(batch, 1)
+
     @torch.no_grad()
-    def generate(self, prompt, negative_prompt, seed, size, steps, cfg_scale):
-        height, width = size
-        if height % 64 or width % 64 or min(height, width) < 128:
-            raise ValueError("SDXL height and width must be >=128 and divisible by 64")
-        positive, pooled = self.encode(prompt)
-        do_cfg = cfg_scale > 1
-        if do_cfg and negative_prompt:
-            negative, negative_pooled = self.encode(negative_prompt)
-        else:
-            negative, negative_pooled = torch.zeros_like(positive), torch.zeros_like(pooled)
-        context = torch.cat((negative, positive)) if do_cfg else positive
-        pooled = torch.cat((negative_pooled, pooled)) if do_cfg else pooled
-        time_ids = torch.tensor([[height, width, 0, 0, height, width]], device=self.device, dtype=torch.float32).repeat(2 if do_cfg else 1, 1)
-        schedule = SDXLEulerScheduler(self.weights.scheduler_config, steps, device=self.device)
-        generator = torch.Generator(device=self.device).manual_seed(seed)
-        latents = torch.randn((1, 4, height // 8, width // 8), device=self.device, dtype=torch.float32, generator=generator)
-        latents = latents * schedule.init_noise_sigma
-        for i, t in enumerate(schedule.timesteps):
-            model_input = schedule.scale_model_input(torch.cat((latents, latents)) if do_cfg else latents, i)
+    def generate(self, request):
+        height, width = request.size
+        scale = self.config["cfg_scale"] if request.guidance_scale is None else request.guidance_scale
+        steps = self.config["infer_steps"] if request.num_inference_steps is None else request.num_inference_steps
+        do_cfg = scale > 1
+        context, pooled, batch = self._text_conditioning(request, do_cfg)
+        time_ids = self._time_ids(request, batch, do_cfg)
+        scheduler, timesteps = prepare_schedule(self.weights.scheduler_config, request, steps, self.device)
+        latents = prepare_latents(request, (batch, 4, height // 8, width // 8), self.device, scheduler.init_noise_sigma)
+        for t in timesteps:
+            model_input = scheduler.scale_model_input(torch.cat((latents, latents)) if do_cfg else latents, t)
             noise = self.infer(dict(sample=model_input.to(torch.bfloat16), timestep=t, context=context, pooled=pooled, time_ids=time_ids)).float()
             if do_cfg:
-                base, conditioned = noise.chunk(2)
-                noise = base + cfg_scale * (conditioned - base)
-            latents = schedule.step(noise, i, latents)
+                noise = apply_guidance(noise, scale, request.guidance_rescale)
+            latents = scheduler.step(noise, t, latents, return_dict=False)[0]
+        if request.output_type == "latent":
+            return latents
         decoded = self.post_infer.infer(self.weights.vae, latents.float() / self.weights.configs["vae"]["scaling_factor"])
         return (decoded / 2 + 0.5).clamp(0, 1)

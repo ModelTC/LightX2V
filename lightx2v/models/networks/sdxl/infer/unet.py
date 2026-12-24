@@ -49,7 +49,7 @@ class SDXLUNetInfer:
             y = w.linear(q + ".ff.net.0.proj")(w.norm(q + ".norm3")(x))
             value, gate = y.chunk(2, dim=-1)
             x = x + w.linear(q + ".ff.net.2")(value * F.gelu(gate))
-        return residual + w.linear(p + ".proj_out")(x).transpose(1, 2).reshape(b, c, h, width)
+        return w.linear(p + ".proj_out")(x).transpose(1, 2).reshape(b, c, h, width).contiguous() + residual
 
     def infer(self, w, sample, timestep, context, pooled, time_ids):
         cfg = self.config
@@ -80,5 +80,5 @@ class SDXLUNetInfer:
                 if i < 2:
                     x = self.spatial_transformer(w, p + f".attentions.{j}", x, context, cfg["attention_head_dim"][2 - i], cfg["transformer_layers_per_block"][2 - i])
             if i < 2:
-                x = w.conv(p + ".upsamplers.0.conv", padding=1).apply(F.interpolate(x, scale_factor=2, mode="nearest"))
+                x = w.conv(p + ".upsamplers.0.conv", padding=1).apply(F.interpolate(x, size=skips[-1].shape[-2:], mode="nearest"))
         return w.conv("conv_out", padding=1).apply(F.silu(group_norm(w, "conv_norm_out", x)))

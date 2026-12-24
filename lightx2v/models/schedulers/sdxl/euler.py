@@ -1,40 +1,43 @@
-"""Euler-discrete schedule matching the official SDXL base scheduler config."""
+"""Diffusers Euler schedule and FP32 classifier-free guidance for SDXL."""
 
-import numpy as np
 import torch
+from diffusers.schedulers.scheduling_euler_discrete import EulerDiscreteScheduler
+from diffusers.utils.torch_utils import randn_tensor
 
 
-class SDXLEulerScheduler:
-    def __init__(self, config, steps, device="cuda"):
-        if config["beta_schedule"] != "scaled_linear" or config["prediction_type"] != "epsilon" or config.get("use_karras_sigmas", False):
-            raise ValueError("Only the official SDXL base Euler schedule is supported")
-        n = config["num_train_timesteps"]
-        if not isinstance(steps, int) or not 1 <= steps <= n:
-            raise ValueError(f"infer_steps must be an integer in [1,{n}]")
-        betas = torch.linspace(config["beta_start"] ** 0.5, config["beta_end"] ** 0.5, n, dtype=torch.float32) ** 2
-        alphas = torch.cumprod(1 - betas, dim=0)
-        training_sigmas = ((1 - alphas) / alphas).sqrt().numpy()
-        spacing = config.get("timestep_spacing", "linspace")
-        if spacing == "leading":
-            timesteps = (np.arange(steps) * (n // steps)).round()[::-1].copy().astype(np.float32)
-            timesteps += config.get("steps_offset", 0)
-        elif spacing == "linspace":
-            timesteps = np.linspace(0, n - 1, steps, dtype=np.float32)[::-1].copy()
-        else:
-            raise ValueError(f"Unsupported timestep spacing: {spacing}")
-        sigmas = np.interp(timesteps, np.arange(n), training_sigmas)
-        # Keep the official CPU FP32 schedule. Network inputs are explicitly
-        # cast to BF16 by the model; the sampling state remains FP32.
-        self.sigmas = torch.tensor(np.concatenate((sigmas, [0])), dtype=torch.float32, device="cpu")
-        self.timesteps = torch.tensor(timesteps, device=device)
-        self.init_noise_sigma = (self.sigmas.max() ** 2 + 1).sqrt() if spacing == "leading" else self.sigmas.max()
+def prepare_schedule(config, request, steps, device):
+    scheduler = EulerDiscreteScheduler.from_config(config)
+    custom = request.timesteps is not None or request.sigmas is not None
+    scheduler.set_timesteps(None if custom else steps, device=device, timesteps=request.timesteps, sigmas=request.sigmas)
+    scheduler.set_begin_index(0)
+    timesteps = scheduler.timesteps
+    if request.denoising_end is not None and 0 < request.denoising_end < 1:
+        n = scheduler.config.num_train_timesteps
+        cutoff = round(n - request.denoising_end * n)
+        timesteps = timesteps[timesteps >= cutoff]
+    return scheduler, timesteps
 
-    def scale_model_input(self, x, index):
-        return x / (self.sigmas[index] ** 2 + 1).sqrt()
 
-    def step(self, noise, index, sample):
-        sigma = self.sigmas[index]
-        current = sample.float()
-        predicted = current - sigma * noise.float()
-        derivative = (current - predicted) / sigma
-        return current + derivative * (self.sigmas[index + 1] - sigma)
+def prepare_latents(request, shape, device, sigma):
+    generator = request.generator
+    if generator is None and request.seed is not None:
+        generator = torch.Generator(device=device).manual_seed(request.seed)
+    if isinstance(generator, list) and len(generator) != shape[0]:
+        raise ValueError("Provide one generator per output image")
+    if request.latents is None:
+        latents = randn_tensor(shape, device=device, dtype=torch.float32, generator=generator)
+    else:
+        if tuple(request.latents.shape) != shape:
+            raise ValueError(f"Expected latents of shape {shape}")
+        latents = request.latents.to(device=device, dtype=torch.float32)
+    return latents * sigma
+
+
+def apply_guidance(noise, scale, rescale):
+    negative, positive = noise.chunk(2)
+    guided = negative + scale * (positive - negative)
+    if rescale > 0:
+        dims = (1, 2, 3)
+        ratio = positive.std(dim=dims, keepdim=True) / guided.std(dim=dims, keepdim=True)
+        guided = rescale * (guided * ratio) + (1 - rescale) * guided
+    return guided

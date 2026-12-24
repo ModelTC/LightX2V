@@ -1,6 +1,6 @@
 """Checkpoint-backed CLIP text inference.
 
-Tokenization is handled by the runner. No transformers model is instantiated.
+The SDXL pipeline passes token IDs without a padding mask.
 """
 
 import torch
@@ -16,16 +16,18 @@ class CLIPTextInfer:
         self.config = config
         self.attention = TorchSDPAWeight()
 
-    def infer(self, w, ids):
+    def infer(self, w, ids, clip_skip=0):
         cfg = self.config
         x = w.embedding("text_model.embeddings.token_embedding").apply(ids)
         x = x + w.tensors["text_model.embeddings.position_embedding.weight"][: ids.shape[1]]
-        penultimate = None
+        selected_layer = cfg["num_hidden_layers"] - 1 - clip_skip
+        if not 0 <= selected_layer < cfg["num_hidden_layers"]:
+            raise ValueError("clip_skip exceeds the CLIP encoder depth")
         heads = cfg["num_attention_heads"]
         b, n, c = x.shape
         for i in range(cfg["num_hidden_layers"]):
-            if i == cfg["num_hidden_layers"] - 1:
-                penultimate = x
+            if i == selected_layer:
+                hidden = x
             p = f"text_model.encoder.layers.{i}"
             y = w.norm(p + ".layer_norm1", cfg["layer_norm_eps"])(x)
             q, k, v = [w.linear(p + ".self_attn." + t + "_proj")(y).reshape(b, n, heads, c // heads) for t in ("q", "k", "v")]
@@ -40,4 +42,4 @@ class CLIPTextInfer:
         pooled = x[torch.arange(b, device=x.device), positions]
         if "text_projection.weight" in w.tensors:
             pooled = w.linear("text_projection")(pooled)
-        return penultimate, pooled
+        return hidden, pooled
