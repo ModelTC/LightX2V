@@ -1,11 +1,13 @@
 {
-    "infer_steps": 12,
-    "mu": 1.25,
-    "std": 2.25,
-    "alpha": 0.25,
-    "num_frames": 1,
-    "use_compile": true,
-    "warmup": true,
-    "cpu_offload": true,
-    "offload_granularity": "block"
+  "infer_steps": 12,
+  "mu": 1.25,
+  "std": 2.25,
+  "alpha": 0.25,
+  "num_frames": 1,
+  "cpu_offload": true,
+  "offload_granularity": "block",
+  "attn_type": "torch_sdpa",
+  "feature_caching": "NoCaching",
+  "use_compile": true,
+  "warmup": true
 }
