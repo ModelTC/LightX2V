@@ -13,7 +13,7 @@ Currently supported backends include:
 - MThreads MUSA
 - Enflame S60 (GCU)
 - Intel XPU
-- iluvatar
+- Iluvatar CoreX
 - T-head PPU
 - Apple MPS
 - Biren SUPA

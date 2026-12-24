@@ -38,7 +38,7 @@ from lightx2v.models.input_encoders.hf.q_linear import (  # noqa E402
 )
 from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, T5_QUANTIZATION_PROFILE, validate_checkpoint  # noqa E402
 from lightx2v_platform.ops.mm.cambricon_mlu.q_linear import MluQuantLinearInt8  # noqa E402
-from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearInt8  # noqa E402
+from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearFp8, IluvatarQuantLinearInt8  # noqa E402
 
 from lightx2v.models.input_encoders.hf.wan.t5.checkpoint import remap_hf_umt5_weights  # noqa: E402
 from lightx2v.models.input_encoders.hf.wan.t5.tokenizer import HuggingfaceTokenizer  # noqa E402
@@ -245,6 +245,7 @@ def t5_linear_layers(quantized, quant_scheme, dtype, tp_group):
             "int8-triton": TritonQuantLinearInt8,
             "fp8-triton": TritonQuantLinearFp8,
             "int8-tmo": MluQuantLinearInt8,
+            "fp8-iluvatar": IluvatarQuantLinearFp8,
             "int8-iluvatar": IluvatarQuantLinearInt8,
         }
         if quant_scheme not in quant_layers:

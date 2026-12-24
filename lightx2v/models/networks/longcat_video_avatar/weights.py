@@ -70,12 +70,12 @@ def linear(prefix, mm_type="Default", *, bias=True):
 class AvatarFP8PhaseLinear(WeightModule):
     """Select the FP8 projection quantized with the active LoRA already merged."""
 
-    def __init__(self, prefix, bias, phase_indices):
+    def __init__(self, prefix, bias, phase_indices, mm_type="fp8-sgl"):
         super().__init__()
         self.merged_weights = {}
         for strengths, index in phase_indices.items():
             phase = f"phase_{index}.{prefix}"
-            projection = linear(phase, "fp8-sgl", bias=bias)
+            projection = linear(phase, mm_type, bias=bias)
             self.add_module(f"phase_{index}", projection)
             self.merged_weights[strengths] = projection
 
@@ -157,9 +157,11 @@ class AvatarWeights(WeightModule):
                 raise ValueError(f"FP8 checkpoint contains LoRA strengths {stored}, requested {list(phases)}")
             phase_indices = {pair: stored.index(pair) for pair in phases}
 
+        mm_type = config["dit_quant_scheme"] if quantized else "Default"
+
         def lora_linear(prefix, groups=1, bias=True):
             if quantized:
-                projection = AvatarFP8PhaseLinear(prefix, bias, phase_indices)
+                projection = AvatarFP8PhaseLinear(prefix, bias, phase_indices, mm_type=mm_type)
             else:
                 projection = AvatarLoRALinear(prefix, groups, bias)
             if phases:
@@ -167,7 +169,6 @@ class AvatarWeights(WeightModule):
             return projection
 
         self.add_module("pre", AvatarPreWeights(tuple(config["patch_size"])))
-        mm_type = config["dit_quant_scheme"] if quantized else "Default"
         self.add_module("blocks", WeightModuleList([AvatarBlockWeights(index, lora_linear, mm_type) for index in range(config["depth"])]))
         self.add_module("final_modulation", linear("final_layer.adaLN_modulation.1", "Default-ForceFp32"))
         self.add_module("final_out", linear("final_layer.linear", "Default-ForceFp32"))

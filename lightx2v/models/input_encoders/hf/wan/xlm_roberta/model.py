@@ -26,7 +26,7 @@ from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.mm.cambricon_mlu.q_linear import MluQuantLinearInt8
-from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearInt8
+from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearFp8, IluvatarQuantLinearInt8
 
 __all__ = [
     "XLMRobertaCLIP",
@@ -118,6 +118,8 @@ class SelfAttention(nn.Module):
                 from lightx2v_platform.ops.mm.ascend_npu.npu_q_linear import NpuQuantLinearInt8
 
                 linear_cls = NpuQuantLinearInt8
+            elif quant_scheme == "fp8-iluvatar":
+                linear_cls = IluvatarQuantLinearFp8
             elif quant_scheme == "int8-iluvatar":
                 linear_cls = IluvatarQuantLinearInt8
             elif quant_scheme == "int8-metax":
@@ -226,6 +228,8 @@ class AttentionBlock(nn.Module):
                 from lightx2v_platform.ops.mm.ascend_npu.npu_q_linear import NpuQuantLinearInt8
 
                 linear_cls = NpuQuantLinearInt8
+            elif quant_scheme == "fp8-iluvatar":
+                linear_cls = IluvatarQuantLinearFp8
             elif quant_scheme == "int8-iluvatar":
                 linear_cls = IluvatarQuantLinearInt8
             elif quant_scheme == "int8-metax":

@@ -636,7 +636,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         attn_type: str = "torch_sdpa",
     ) -> None:
         super().__init__()
-        if quant_scheme not in {None, *GGUF_BLOCK_TYPES, "fp8-f16-accum", "fp8-f32-accum", "fp8-musa", "fp8-sgl"}:
+        if quant_scheme not in {None, *GGUF_BLOCK_TYPES, "fp8-f16-accum", "fp8-f32-accum", "fp8-musa", "fp8-sgl", "fp8-iluvatar"}:
             raise NotImplementedError(f"Unsupported MiniMax-H3 video VAE quantization scheme: {quant_scheme!r}")
         if attn_type not in {"torch_sdpa", "sage_attn2", "flash_attn3", "minimax_h3_xpu_cute", "aiter_attn"}:
             raise ValueError(f"Unsupported MiniMax-H3 video VAE attention type: {attn_type!r}; expected torch_sdpa, sage_attn2, flash_attn3, minimax_h3_xpu_cute, or aiter_attn")
@@ -760,6 +760,8 @@ class MiniMaxH3VideoVAE(nn.Module):
             from lightx2v.models.input_encoders.hf.q_linear import MusaQuantLinearFp8 as linear_cls
         elif self.quant_scheme == "fp8-sgl":
             from lightx2v.models.input_encoders.hf.q_linear import SglQuantLinearFp8 as linear_cls
+        elif self.quant_scheme == "fp8-iluvatar":
+            from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearFp8 as linear_cls
         else:
             raise RuntimeError(f"Cannot create linear for quantization scheme {self.quant_scheme!r}")
 
