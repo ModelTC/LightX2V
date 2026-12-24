@@ -32,8 +32,6 @@ class _CheckpointContract:
     numeric_fields: tuple[tuple[str, float], ...]
     not_found_prefix: str = ""
     single_file_subject: str | None = None
-    profile_name: str = "quantization_profile"
-    include_actual_profile: bool = False
 
 
 _CONTRACTS = {
@@ -46,8 +44,6 @@ _CONTRACTS = {
     H3_QUANTIZATION_PROFILE: _CheckpointContract(
         (("weight_qmax", WEIGHT_QMAX),),
         "No safetensors weights found in FP8 checkpoint",
-        profile_name="quantization profile",
-        include_actual_profile=True,
     ),
     EDENLIVE_PROXY_QUANTIZATION_PROFILE: _CheckpointContract(
         (("weight_qmax", WEIGHT_QMAX), ("activation_qmax", ACTIVATION_QMAX)),
@@ -65,7 +61,7 @@ def validate_checkpoint(checkpoint_path, *, profile):
 
     if contract.single_file_subject is not None:
         # ProxyDINO checkpoints are single files and retain their public error text.
-        with safe_open(str(checkpoint_path), framework="pt", device="cpu") as checkpoint:
+        with safe_open(checkpoint_path, framework="pt", device="cpu") as checkpoint:
             metadata = checkpoint.metadata()
         validate_fp8_f16_accum_metadata(
             metadata,
@@ -80,8 +76,6 @@ def validate_checkpoint(checkpoint_path, *, profile):
         quantization_profile=profile,
         numeric_fields=contract.numeric_fields,
         not_found_prefix=contract.not_found_prefix,
-        profile_name=contract.profile_name,
-        include_actual_profile=contract.include_actual_profile,
     )
 
 
@@ -91,20 +85,12 @@ def validate_fp8_f16_accum_metadata(
     subject,
     quantization_profile,
     numeric_fields,
-    profile_name="quantization_profile",
-    include_actual_profile=False,
 ):
     """Check the model's profile and reduced-range numeric contract."""
     metadata = metadata or {}
     actual_profile = metadata.get("quantization_profile")
     if actual_profile != quantization_profile:
-        if profile_name == "quantization_profile":
-            message = f"{subject} requires {profile_name}={quantization_profile!r}"
-        else:
-            message = f"{subject} requires {profile_name} {quantization_profile!r}"
-        if include_actual_profile:
-            message += f", got {actual_profile!r}"
-        raise ValueError(message)
+        raise ValueError(f"{subject} requires quantization_profile={quantization_profile!r}, got {actual_profile!r}")
 
     for name, expected in numeric_fields:
         try:
@@ -121,8 +107,6 @@ def validate_fp8_f16_accum_checkpoint(
     quantization_profile,
     numeric_fields,
     not_found_prefix,
-    profile_name="quantization_profile",
-    include_actual_profile=False,
 ):
     """Validate one file or every safetensors shard in a checkpoint directory."""
     path = Path(checkpoint_path)
@@ -138,6 +122,4 @@ def validate_fp8_f16_accum_checkpoint(
             subject=filename,
             quantization_profile=quantization_profile,
             numeric_fields=numeric_fields,
-            profile_name=profile_name,
-            include_actual_profile=include_actual_profile,
         )

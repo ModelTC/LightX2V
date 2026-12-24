@@ -236,11 +236,12 @@ LightX2V supports image, video, and world models and provides quantized weights,
 
 <details>
 <summary><strong>🎨 Image Generation &amp; Editing</strong><br><br>
-<a href="scripts/moss_image/README.md">MOSS-Image</a> · <a href="scripts/minimax_h3_image/README.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README.md">Z-Image</a> · <a href="scripts/longcat/README.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
+<a href="scripts/ideogram46/README.md">Ideogram 4.6 dev</a> · <a href="scripts/moss_image/README.md">MOSS-Image</a> · <a href="scripts/minimax_h3_image/README.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README.md">Z-Image</a> · <a href="scripts/longcat/README.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
 </summary>
 
 | Models / Variants and Weights | Guides / Scripts |
 | --- | --- |
+| [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) (text-to-image and single or multiple reference image editing) | [Guide](scripts/ideogram46/README.md) |
 | [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) / [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) (text-to-image) | [Guide](scripts/moss_image/README.md) |
 | [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) (text-to-image and reference-image generation/editing) | [Guide](scripts/minimax_h3_image/README.md) |
 | [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) / [Qwen-Image-2512](https://huggingface.co/Qwen/Qwen-Image-2512) | [Guide](scripts/qwen_image/README.md) |

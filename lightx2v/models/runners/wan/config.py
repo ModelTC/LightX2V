@@ -1,4 +1,5 @@
 from lightx2v.models.runners.config import load_checkpoint_config, normalize_num_frames
+from lightx2v.utils.model_paths import check_path_exists
 from lightx2v.utils.set_config import merge_config
 
 WAN_DEFAULTS = {
@@ -6,6 +7,16 @@ WAN_DEFAULTS = {
     "patch_size": (1, 2, 2),
     "use_image_encoder": True,
 }
+
+
+def validate_wan_paths(config):
+    if config["model_cls"] == "infinitetalk":
+        if not config.get("adapter_model_path"):
+            raise ValueError("InfiniteTalk requires adapter_model_path in config.")
+        check_path_exists(config["adapter_model_path"])
+        return
+    for key in ("high_noise_original_ckpt", "high_noise_quantized_ckpt", "low_noise_original_ckpt", "low_noise_quantized_ckpt"):
+        check_path_exists(config.get(key))
 
 
 def load_config(deployment_config):

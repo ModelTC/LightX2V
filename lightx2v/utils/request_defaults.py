@@ -43,7 +43,7 @@ def get_request_default_arguments(config):
     return arguments
 
 
-def validate_request_defaults(config, *, arguments=None):
+def validate_request_defaults(config, *, arguments):
     """Validate the namespace and return its values without expanding the config."""
     defaults = config.get("request_defaults", {})
     if not isinstance(defaults, Mapping):
@@ -55,7 +55,6 @@ def validate_request_defaults(config, *, arguments=None):
         return {}
     from lightx2v.utils.request_spec import create_request_model
 
-    arguments = get_request_default_arguments(config) if arguments is None else arguments
     unsupported = defaults.keys() - arguments.keys()
     if unsupported:
         raise ValueError(f"{config['model_cls']} does not support request_defaults fields: {', '.join(sorted(unsupported))}")

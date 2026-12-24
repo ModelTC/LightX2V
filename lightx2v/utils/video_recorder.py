@@ -1,422 +1,249 @@
+"""Queue video and optional PCM audio to FFmpeg over local TCP sockets."""
+
 import os
 import queue
 import socket
 import subprocess
 import threading
 import time
-import traceback
+from pathlib import Path
 
-import numpy as np
 import torch
 from loguru import logger
 
+from lightx2v.utils.audio_io import float_to_pcm16
+from lightx2v.utils.video_io import get_videostream_metadata
 
-def pseudo_random(a, b):
-    x = str(time.time()).split(".")[1]
-    y = int(float("0." + x) * 1000000)
-    return a + (y % (b - a + 1))
+
+def is_livestream(path: str | Path) -> bool:
+    return isinstance(path, str) and path.startswith(("rtmp://", "http://", "https://"))
+
+
+def _listen():
+    listener = socket.create_server(("127.0.0.1", 0), backlog=1)
+    listener.settimeout(0.5)
+    listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return listener
 
 
 class VideoRecorder:
-    def __init__(
-        self,
-        livestream_url: str,
-        fps: float = 16.0,
-    ):
+    def __init__(self, livestream_url: str | Path, fps: float = 16.0, *, sample_rate: int | None = None):
         self.livestream_url = livestream_url
         self.fps = fps
-        self.video_port = pseudo_random(32000, 40000)
+        self.sample_rate = sample_rate
         self.ffmpeg_log_level = os.getenv("FFMPEG_LOG_LEVEL", "error")
-        logger.info(f"VideoRecorder video port: {self.video_port}, ffmpeg_log_level: {self.ffmpeg_log_level}")
-
-        self.width = None
-        self.height = None
-        self.stoppable_t = None
-        self.realtime = True
-
-        # ffmpeg process for video data and push to livestream
+        self.realtime = is_livestream(livestream_url)
+        self.width = self.height = None
+        self._submitted_frames = 0
+        self._playback_end = 0.0
+        self._stream_failed = threading.Event()
         self.ffmpeg_process = None
-
-        # TCP connection objects
-        self.video_socket = None
-        self.video_conn = None
-        self.video_thread = None
-
-        # queue for send data to ffmpeg process
+        self.returncode = None
+        self._error = None
+        self.video_socket = self.video_thread = None
+        self.audio_socket = self.audio_thread = None
         self.video_queue = queue.Queue()
+        self.audio_queue = queue.Queue() if self.sample_rate is not None else None
 
-    def init_sockets(self):
-        # TCP socket for send and recv video data
-        self.video_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.video_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.video_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.video_socket.bind(("127.0.0.1", self.video_port))
-        self.video_socket.listen(1)
+    def __enter__(self):
+        return self
 
-    def video_worker(self):
+    def __exit__(self, exc_type, exc, traceback):
+        if exc_type is None:
+            self.stop()
+        else:
+            self.abort()
+
+    def _stream(self, listener, batches, send):
+        # FFmpeg can fail before connecting, e.g. when an encoder is unavailable.
+        process = self.ffmpeg_process
         try:
-            logger.info("Waiting for ffmpeg to connect to video socket...")
-            self.video_conn, _ = self.video_socket.accept()
-            logger.info(f"Video connection established from {self.video_conn.getpeername()}")
-            fail_time, max_fail_time = 0, 10
-            packet_secs = 1.0 / self.fps
-            while True:
+            while process.poll() is None:
                 try:
-                    if self.video_queue is None:
-                        break
-                    data = self.video_queue.get()
-                    if data is None:
-                        logger.info("Video thread received stop signal")
-                        break
-
-                    # Convert to numpy and scale to [0, 255], convert RGB to BGR for OpenCV/FFmpeg
-                    for i in range(data.shape[0]):
-                        t0 = time.time()
-                        frame = (data[i] * 255).clamp(0, 255).to(torch.uint8).cpu().numpy()
-                        try:
-                            self.video_conn.sendall(frame.tobytes())
-                        except (BrokenPipeError, OSError, ConnectionResetError) as e:
-                            logger.info(f"Video connection closed, stopping worker: {type(e).__name__}")
-                            return
-                        if self.realtime:
-                            time.sleep(max(0, packet_secs - (time.time() - t0)))
-
-                    fail_time = 0
-                except (BrokenPipeError, OSError, ConnectionResetError):
-                    logger.info("Video connection closed during queue processing")
+                    connection, _ = listener.accept()
                     break
-                except Exception:
-                    logger.error(f"Send video data error: {traceback.format_exc()}")
-                    fail_time += 1
-                    if fail_time > max_fail_time:
-                        logger.error(f"Video push worker thread failed {fail_time} times, stopping...")
-                        break
-        except Exception:
-            logger.error(f"Video push worker thread error: {traceback.format_exc()}")
-        finally:
-            logger.info("Video push worker thread stopped")
+                except socket.timeout:
+                    continue
+            else:
+                raise RuntimeError(f"FFmpeg exited before connecting (exit code {process.returncode})")
+            with connection:
+                for batch in iter(batches.get, None):
+                    send(connection, batch)
+        except Exception as exc:
+            # FFmpeg can exit successfully after receiving only a prefix of the stream.
+            if self._error is None:
+                self._error = exc
+            self._stream_failed.set()
 
-    def start_ffmpeg_process_local(self):
-        """Start ffmpeg process that connects to our TCP sockets"""
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-fflags",
-            "nobuffer",
-            "-analyzeduration",
-            "0",
-            "-probesize",
-            "32",
-            "-flush_packets",
-            "1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-color_range",
-            "pc",
-            "-colorspace",
-            "rgb",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "iec61966-2-1",
-            "-r",
-            str(self.fps),
-            "-s",
-            f"{self.width}x{self.height}",
-            "-i",
-            f"tcp://127.0.0.1:{self.video_port}",
-            "-b:v",
-            "4M",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
-            "-g",
-            f"{self.fps}",
-            "-pix_fmt",
-            "yuv420p",
-            "-f",
-            "mp4",
-            self.livestream_url,
-            "-y",
-            "-loglevel",
-            self.ffmpeg_log_level,
-        ]
-        try:
-            self.ffmpeg_process = subprocess.Popen(ffmpeg_cmd)
-            logger.info(f"FFmpeg streaming started with PID: {self.ffmpeg_process.pid}")
-            logger.info(f"FFmpeg command: {' '.join(ffmpeg_cmd)}")
-        except Exception as e:
-            logger.error(f"Failed to start FFmpeg: {e}")
+    def _send_video(self, connection, images):
+        interval = 1.0 / self.fps
+        for i, image in enumerate(images):
+            start = time.monotonic()
+            frame = (image * 255).clamp_(0, 255).to(torch.uint8).cpu().numpy()
+            connection.sendall(frame.tobytes())
+            # Audio/video batches are already paced by the segment scheduler.
+            if self.realtime and (self.sample_rate is None or i + 1 < len(images)):
+                time.sleep(max(0, interval - (time.monotonic() - start)))
 
-    def start_ffmpeg_process_rtmp(self):
-        """Start ffmpeg process that connects to our TCP sockets"""
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-f",
-            "rawvideo",
-            "-re",
-            "-pix_fmt",
-            "rgb24",
-            "-r",
-            str(self.fps),
-            "-s",
-            f"{self.width}x{self.height}",
-            "-i",
-            f"tcp://127.0.0.1:{self.video_port}",
-            "-b:v",
-            "2M",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
-            "-g",
-            f"{self.fps}",
-            "-pix_fmt",
-            "yuv420p",
-            "-f",
-            "flv",
-            self.livestream_url,
-            "-y",
-            "-loglevel",
-            self.ffmpeg_log_level,
-        ]
-        try:
-            self.ffmpeg_process = subprocess.Popen(ffmpeg_cmd)
-            logger.info(f"FFmpeg streaming started with PID: {self.ffmpeg_process.pid}")
-            logger.info(f"FFmpeg command: {' '.join(ffmpeg_cmd)}")
-        except Exception as e:
-            logger.error(f"Failed to start FFmpeg: {e}")
+    @staticmethod
+    def _send_audio(connection, audio):
+        connection.sendall(float_to_pcm16(audio).cpu().numpy().tobytes())
 
-    def start_ffmpeg_process_whip(self):
-        """Start ffmpeg process that connects to our TCP sockets"""
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-re",
-            "-fflags",
-            "nobuffer",
-            "-analyzeduration",
-            "0",
-            "-probesize",
-            "32",
-            "-flush_packets",
-            "1",
-            "-f",
-            "rawvideo",
-            "-re",
-            "-pix_fmt",
-            "rgb24",
-            "-r",
-            str(self.fps),
-            "-s",
-            f"{self.width}x{self.height}",
-            "-i",
-            f"tcp://127.0.0.1:{self.video_port}",
-            "-b:v",
-            "2M",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
-            "-g",
-            f"{self.fps}",
-            "-pix_fmt",
-            "yuv420p",
-            "-threads",
-            "1",
-            "-bf",
-            "0",
-            "-f",
-            "whip",
-            self.livestream_url,
-            "-y",
-            "-loglevel",
-            self.ffmpeg_log_level,
-        ]
-        try:
-            self.ffmpeg_process = subprocess.Popen(ffmpeg_cmd)
-            logger.info(f"FFmpeg streaming started with PID: {self.ffmpeg_process.pid}")
-            logger.info(f"FFmpeg command: {' '.join(ffmpeg_cmd)}")
-        except Exception as e:
-            logger.error(f"Failed to start FFmpeg: {e}")
+    def _local_output_options(self):
+        options = ["-b:v", "4M", "-preset", "ultrafast"] if self.sample_rate is None else ["-preset", "medium"]
+        return ["-pix_fmt", "yuv420p", *options, "-tune", "zerolatency", "-g", str(max(1, round(self.fps))), "-f", "mp4"]
+
+    def _start_ffmpeg(self):
+        local = not self.realtime
+        whip = self.realtime and self.livestream_url.startswith("http")
+        command = ["ffmpeg"]
+        if self.realtime and self.sample_rate is not None:
+            command.append("-re")
+        if whip or (local and self.sample_rate is not None):
+            # On rawvideo, nobuffer discards the first frame during probing.
+            if self.sample_rate is not None:
+                command.extend(["-fflags", "nobuffer"])
+            command.extend(["-analyzeduration", "0", "-probesize", "32", "-flush_packets", "1"])
+
+        if self.sample_rate is not None:
+            command.extend(["-f", "s16le", "-ar", str(self.sample_rate), "-ac", "1"])
+            if whip:
+                command.extend(["-ch_layout", "mono"])
+            command.extend(["-i", f"tcp://127.0.0.1:{self.audio_socket.getsockname()[1]}"])
+
+        command.extend(["-f", "rawvideo"])
+        if not local:
+            command.append("-re")
+        command.extend(["-pix_fmt", "rgb24"])
+        if local:
+            command.extend(["-color_range", "pc", "-colorspace", "rgb", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1"])
+        command.extend(["-r", str(self.fps), "-s", f"{self.width}x{self.height}", "-i", f"tcp://127.0.0.1:{self.video_socket.getsockname()[1]}"])
+
+        if self.sample_rate is not None:
+            command.extend(["-ar", "48000", "-c:a", "libopus", "-ac", "2"] if whip else ["-ar", "44100"])
+        command.extend(["-c:v", "libx264"])
+        if local:
+            command.extend(self._local_output_options())
+        else:
+            command.extend(["-pix_fmt", "yuv420p", "-b:v", "2M", "-preset", "ultrafast", "-tune", "zerolatency", "-g", str(max(1, round(self.fps)))])
+            if whip:
+                command.extend(["-threads", "1", "-bf", "0"])
+            command.extend(["-f", "whip" if whip else "flv"])
+        command.extend([self.livestream_url, "-y", "-loglevel", self.ffmpeg_log_level])
+        self.ffmpeg_process = subprocess.Popen(command)
 
     def start(self, width: int, height: int):
-        self.set_video_size(width, height)
-        duration = 1.0
-        self.pub_video(torch.zeros((int(self.fps * duration), height, width, 3), dtype=torch.float16))
-        time.sleep(duration)
+        self.pub_video(torch.zeros((int(self.fps), height, width, 3), dtype=torch.float16))
+        time.sleep(1)
 
     def set_video_size(self, width: int, height: int):
-        if self.width is not None and self.height is not None:
+        if self._error is not None:
+            raise self._error
+        if self.width is not None:
             assert self.width == width and self.height == height, "Video size already set"
             return
-        self.width = width
-        self.height = height
-        self.init_sockets()
-        if self.livestream_url.startswith("rtmp://"):
-            self.start_ffmpeg_process_rtmp()
-        elif self.livestream_url.startswith("http"):
-            self.start_ffmpeg_process_whip()
-        else:
-            self.start_ffmpeg_process_local()
-            self.realtime = False
-        self.video_thread = threading.Thread(target=self.video_worker)
+        self.width, self.height = width, height
+        self.video_socket = _listen()
+        if self.audio_queue is not None:
+            self.audio_socket = _listen()
+
+        self._start_ffmpeg()
+        if self.audio_queue is not None:
+            self.audio_thread = threading.Thread(target=self._stream, args=(self.audio_socket, self.audio_queue, self._send_audio))
+            self.audio_thread.start()
+        self.video_thread = threading.Thread(target=self._stream, args=(self.video_socket, self.video_queue, self._send_video))
         self.video_thread.start()
 
-    # Publish ComfyUI Image tensor to livestream
     def pub_video(self, images: torch.Tensor):
-        N, height, width, C = images.shape
-        assert C == 3, "Input must be [N, H, W, C] with C=3"
-
-        logger.info(f"Publishing video [{N}x{width}x{height}]")
-
+        _, height, width, channels = images.shape
+        assert channels == 3, "Input must be [N, H, W, C] with C=3"
         self.set_video_size(width, height)
-        self.video_queue.put(images)
-        logger.info(f"Published {N} frames")
+        self._enqueue(images)
 
-        self.stoppable_t = time.time() + N / self.fps + 3
+    def _enqueue(self, images, audios=None):
+        if audios is not None:
+            self.audio_queue.put(audios)
+        self.video_queue.put(images)
+        if self.realtime:
+            duration = len(images) / self.fps if audios is None else audios.numel() / self.sample_rate
+            self._playback_end = max(time.monotonic(), self._playback_end) + duration
+        else:
+            self._submitted_frames += len(images)
+
+    def _finish_ffmpeg(self):
+        process = self.ffmpeg_process
+        if process is None:
+            return
+        try:
+            process.wait(timeout=10 if self.realtime else 30)
+        except subprocess.TimeoutExpired:
+            if self._error is None:
+                self._error = TimeoutError("FFmpeg did not finish before shutdown")
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        self.returncode = process.returncode
+        self.ffmpeg_process = None
 
     def stop(self, wait=True):
-        if wait and self.stoppable_t:
-            t = self.stoppable_t - time.time()
-            if t > 0:
-                logger.warning(f"Waiting for {t} seconds to stop ...")
-                time.sleep(t)
-            self.stoppable_t = None
+        if wait and self._playback_end and self._error is None:
+            # Apply the playback grace period once, after all queued batches.
+            self._stream_failed.wait(timeout=max(0, self._playback_end + 3 - time.monotonic()))
+        self._playback_end = 0.0
 
-        # Send stop signals to queues
-        if self.video_queue:
-            self.video_queue.put(None)
+        # Each worker signals EOF after draining its own queue.
+        for pending in (self.audio_queue, self.video_queue):
+            if pending is not None:
+                pending.put(None)
+        for thread in (self.audio_thread, self.video_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=30)
+                if thread.is_alive() and self._error is None:
+                    self._error = TimeoutError(f"{thread.name} did not stop after 30s")
 
-        # Wait for threads to finish processing queued data (increased timeout)
-        queue_timeout = 30  # Increased from 5s to 30s to allow sufficient time for large video frames
-        if self.video_thread and self.video_thread.is_alive():
-            self.video_thread.join(timeout=queue_timeout)
-            if self.video_thread.is_alive():
-                logger.error(f"Video push thread did not stop after {queue_timeout}s")
+        local_recording = not self.realtime and self.ffmpeg_process is not None
+        try:
+            self._finish_ffmpeg()
+        finally:
+            for listener in (self.audio_socket, self.video_socket):
+                if listener is not None:
+                    listener.close()
+            self.audio_socket = self.video_socket = None
+            self.audio_queue = self.video_queue = None
+        if self._error is not None:
+            raise self._error
+        if self.returncode:
+            raise RuntimeError(f"FFmpeg exited with code {self.returncode}")
+        if local_recording:
+            # A successful FFmpeg exit can still leave an empty or truncated file.
+            _, frame_count, _, _ = get_videostream_metadata(self.livestream_url)
+            if not frame_count or frame_count != self._submitted_frames:
+                raise RuntimeError(f"Expected {self._submitted_frames} video frames, got {frame_count}")
+        return self.returncode
 
-        # Shutdown connections to signal EOF to FFmpeg
-        # shutdown(SHUT_WR) will wait for send buffer to flush, no explicit sleep needed
-        if self.video_conn:
-            try:
-                self.video_conn.getpeername()
-                self.video_conn.shutdown(socket.SHUT_WR)
-                logger.info("Video connection shutdown initiated")
-            except OSError:
-                # Connection already closed, skip shutdown
-                pass
-
-        if self.ffmpeg_process:
-            is_local_file = not self.livestream_url.startswith(("rtmp://", "http"))
-            # Local MP4 files need time to write moov atom and finalize the container
-            timeout_seconds = 30 if is_local_file else 10
-            logger.info(f"Waiting for FFmpeg to finalize file (timeout={timeout_seconds}s, local_file={is_local_file})")
-            logger.info(f"FFmpeg output: {self.livestream_url}")
-
-            try:
-                returncode = self.ffmpeg_process.wait(timeout=timeout_seconds)
-                if returncode == 0:
-                    logger.info(f"FFmpeg process exited successfully (exit code: {returncode})")
-                else:
-                    logger.warning(f"FFmpeg process exited with non-zero code: {returncode}")
-            except subprocess.TimeoutExpired:
-                logger.warning(f"FFmpeg process did not exit within {timeout_seconds}s, sending SIGTERM...")
+    def abort(self):
+        """Discard queued frames without masking the original inference exception."""
+        if self._error is None:
+            self._error = RuntimeError("Recording aborted")
+        process = self.ffmpeg_process
+        try:
+            if process is not None and process.poll() is None:
+                process.terminate()
                 try:
-                    self.ffmpeg_process.terminate()  # SIGTERM
-                    returncode = self.ffmpeg_process.wait(timeout=5)
-                    logger.warning(f"FFmpeg process terminated with SIGTERM (exit code: {returncode})")
+                    process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    logger.error("FFmpeg process still running after SIGTERM, killing with SIGKILL...")
-                    self.ffmpeg_process.kill()
-                    self.ffmpeg_process.wait()  # Wait for kill to complete
-                    logger.error("FFmpeg process killed with SIGKILL")
-            finally:
-                self.ffmpeg_process = None
-
-        if self.video_conn:
-            try:
-                self.video_conn.close()
-            except Exception as e:
-                logger.debug(f"Error closing video connection: {e}")
-            finally:
-                self.video_conn = None
-
-        if self.video_socket:
-            try:
-                self.video_socket.close()
-            except Exception as e:
-                logger.debug(f"Error closing video socket: {e}")
-            finally:
-                self.video_socket = None
-
-        if self.video_queue:
-            while self.video_queue.qsize() > 0:
-                try:
-                    self.video_queue.get_nowait()
-                except:  # noqa
-                    break
-        self.video_queue = None
-        logger.info("VideoRecorder stopped and resources cleaned up")
+                    process.kill()
+        except OSError as exc:
+            logger.warning("Failed to terminate FFmpeg: {}", exc)
+        try:
+            self.stop(wait=False)
+        except Exception as exc:
+            if exc is not self._error:
+                logger.warning("Failed to clean up recording: {}", exc)
 
     def __del__(self):
-        self.stop(wait=False)
-
-
-def create_simple_video(frames=10, height=480, width=640):
-    video_data = []
-    for i in range(frames):
-        frame = np.zeros((height, width, 3), dtype=np.float32)
-        stripe_height = height // 8
-        colors = [
-            [1.0, 0.0, 0.0],  # 红色
-            [0.0, 1.0, 0.0],  # 绿色
-            [0.0, 0.0, 1.0],  # 蓝色
-            [1.0, 1.0, 0.0],  # 黄色
-            [1.0, 0.0, 1.0],  # 洋红
-            [0.0, 1.0, 1.0],  # 青色
-            [1.0, 1.0, 1.0],  # 白色
-            [0.5, 0.5, 0.5],  # 灰色
-        ]
-        for j, color in enumerate(colors):
-            start_y = j * stripe_height
-            end_y = min((j + 1) * stripe_height, height)
-            frame[start_y:end_y, :] = color
-        offset = int((i / frames) * width)
-        frame = np.roll(frame, offset, axis=1)
-        frame = torch.tensor(frame, dtype=torch.float32)
-        video_data.append(frame)
-    return torch.stack(video_data, dim=0)
-
-
-if __name__ == "__main__":
-    fps = 16
-    width = 640
-    height = 480
-
-    recorder = VideoRecorder(
-        # livestream_url="rtmp://localhost/live/test",
-        # livestream_url="https://reverse.st-oc-01.chielo.org/10.5.64.49:8000/rtc/v1/whip/?app=live&stream=ll_test_video&eip=127.0.0.1:8000",
-        livestream_url="/path/to/output_video.mp4",
-        fps=fps,
-    )
-
-    secs = 10  # 10秒视频
-    interval = 1
-
-    for i in range(0, secs, interval):
-        logger.info(f"{i} / {secs} s")
-
-        num_frames = int(interval * fps)
-        images = create_simple_video(num_frames, height, width)
-        logger.info(f"images: {images.shape} {images.dtype} {images.min()} {images.max()}")
-
-        recorder.pub_video(images)
-        time.sleep(interval)
-    recorder.stop()
+        if self.video_socket is not None:
+            self.abort()

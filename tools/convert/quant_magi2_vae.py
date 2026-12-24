@@ -17,7 +17,7 @@ from safetensors.torch import load_file, save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from lightx2v.utils.quant_utils import quant_naive_inplace  # noqa: E402
+from tools.convert.quant_magi2 import quantize  # noqa: E402
 
 VAE_WEIGHTS = (
     "turbo_vae/model.safetensors",
@@ -40,7 +40,7 @@ def quantize_vae_weights(state: dict[str, torch.Tensor]) -> int:
         axis = 1 if transposed else 0
         channels = tensor.movedim(axis, 0)
         matrix = channels.flatten(1).to(dtype=torch.float32, copy=True)
-        quantized, scale = quant_naive_inplace(matrix, torch.float8_e4m3fn)
+        quantized, scale = quantize(matrix, device="cpu")
         state[key] = quantized.view(channels.shape).movedim(0, axis).contiguous()
         scale_shape = [1] * tensor.ndim
         scale_shape[axis] = tensor.shape[axis]

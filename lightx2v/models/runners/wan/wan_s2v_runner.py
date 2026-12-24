@@ -73,13 +73,13 @@ class WanS2VRunner(WanRunner):
 
     def _vae_encode(self, video):
         video = video.to(device=AI_DEVICE, dtype=self.vae_encoder.dtype)
-        with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+        with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
             return self.vae_encoder.encode(video)
 
     def _vae_encode_pose_cond(self, video):
         """Align Wan2.2 load_pose_cond: bf16 pixels in, fp32 VAE autocast, float latent out."""
         video = video.to(device=AI_DEVICE, dtype=self.param_dtype)
-        with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+        with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
             latents = [self.vae_encoder.model.encode(u.unsqueeze(0), self.vae_encoder.scale).float().squeeze(0) for u in video]
         return torch.stack(latents)
 
@@ -242,7 +242,7 @@ class WanS2VRunner(WanRunner):
             if offload:
                 self.vae_encoder.to_cuda()
 
-            with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+            with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
                 ref_latents = self.vae_encoder.encode(inputs["ref_pixel_values"]).unsqueeze(0)
                 motion_latents = self.vae_encoder.encode(inputs["motion_latents"]).unsqueeze(0)
             if offload:
@@ -326,7 +326,7 @@ class WanS2VRunner(WanRunner):
                     with ProfilingContext4DebugL1("Run VAE Encoder (motion update)"):
                         if offload:
                             self.vae_encoder.to_cuda()
-                        with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+                        with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
                             motion_latents = self.vae_encoder.encode(videos_last_frames).unsqueeze(0)
                         if offload:
                             self.vae_encoder.to_cpu()
@@ -350,7 +350,7 @@ class WanS2VRunner(WanRunner):
         if self.input_info.save_result_path is not None and is_main_process():
             out_path = self.input_info.save_result_path
             save_to_video(self.gen_video_final, out_path, fps=self.config["fps"], method="ffmpeg")
-            mux_audio_from_video(self.input_info.audio_path, out_path, select_default_audio=True)
+            mux_audio_from_video(self.input_info.audio_path, out_path, audio_map=None)
             logger.info(f"Video saved to {out_path}")
         return {"video": None}
 

@@ -12,6 +12,8 @@ import torch
 from PIL import Image
 from loguru import logger
 
+from lightx2v.utils.video_io import resize_rgb_frames
+
 from .packing import (
     AUDIO_CHANNELS,
     AUDIO_TAG,
@@ -358,13 +360,9 @@ def resample_reference_frames(frames: np.ndarray, fps: float) -> np.ndarray:
 
 
 def prepare_reference_frames(frames: np.ndarray, num_frames: int) -> np.ndarray:
-    if frames.ndim != 4 or frames.shape[-1] != 3:
-        raise ValueError(f"Reference video must be [F,H,W,3], got {tuple(frames.shape)}")
-    frames = frames[:num_frames]
-    height, width = resolve_canvas_size(frames.shape[2], frames.shape[1])
-    if frames.shape[1:3] == (height, width):
-        return frames
-    return np.stack([np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS)) for frame in frames])
+    _, source_height, source_width, _ = frames.shape
+    height, width = resolve_canvas_size(source_width, source_height)
+    return resize_rgb_frames(frames[:num_frames], height, width, workers=1)
 
 
 def sample_reference_video_frames(frames: np.ndarray) -> tuple[list[np.ndarray], list[float]]:

@@ -4,16 +4,15 @@ import torch
 from loguru import logger
 from safetensors import safe_open
 
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_LORA_DTYPE
 from lightx2v.utils.lora_loader import LoRALoader
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 class LoraAdapter:
-    def __init__(self, model, model_prefix=None):
+    def __init__(self, model, key_mapping_rules=None):
         self.model = model
-        self.lora_metadata = {}
-        self.lora_loader = LoRALoader(model_prefix=model_prefix)
+        self.lora_loader = LoRALoader(key_mapping_rules=key_mapping_rules)
         self.lora_dtype = GET_LORA_DTYPE()
         logger.info("LoRA merge computation dtype: {}", self.lora_dtype)
         self.device = torch.device(AI_DEVICE) if not self.model.config.get("cpu_offload", False) else torch.device("cpu")
@@ -29,19 +28,21 @@ class LoraAdapter:
             logger.error("Model does not have 'original_weight_dict'. Cannot apply LoRA.")
             return False
 
+        model_name = model_type or type(self.model).__name__
         for lora_config in lora_configs:
-            lora_weights = self._load_lora_file(lora_config["path"])
+            path = lora_config["path"]
+            lora_weights = self._load_lora_file(path)
             lora_strength = lora_config.get("strength", 1.0)
-            self.lora_loader.apply_lora(
+            applied = self.lora_loader.apply_lora(
                 weight_dict=self.model.original_weight_dict,
                 lora_weights=lora_weights,
                 strength=lora_strength,
                 lora_dtype=self.lora_dtype,
             )
-            if model_type is not None:
-                logger.info(f"Successfully applied LoRA to {model_type} model: {lora_config['path']} (strength: {lora_strength})")
+            if applied:
+                logger.info("Applied {} LoRA adjustments to {} from {} (strength={})", applied, model_name, path, lora_strength)
             else:
-                logger.info(f"Successfully applied LoRA to model: {lora_config['path']} (strength: {lora_strength})")
+                logger.warning("No LoRA weights from {} were applied to {}", path, model_name)
             del lora_weights
             gc.collect()
 

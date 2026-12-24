@@ -4,7 +4,6 @@ from collections.abc import Generator, Iterator, Mapping
 from fractions import Fraction
 from io import BytesIO
 from itertools import chain
-from pathlib import Path
 
 import av
 import numpy as np
@@ -15,7 +14,7 @@ from torch._prims_common import DeviceLikeType
 from tqdm import tqdm
 
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
-from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, atomic_video_output
 
 DEFAULT_IMAGE_CRF = 33
 
@@ -36,25 +35,16 @@ _BT709_RGB_TO_YUV = torch.tensor(
 
 
 def resize_aspect_ratio_preserving(image: torch.Tensor, long_side: int) -> torch.Tensor:
-    """
-    Resize image preserving aspect ratio (filling target long side).
-    Preserves the input dimensions order.
-    Args:
-        image: Input image tensor with shape (F (optional), H, W, C)
-        long_side: Target long side size.
-    Returns:
-        Tensor with shape (F (optional), H, W, C) F = 1 if input is 3D, otherwise input shape[0]
-    """
-    height, width = image.shape[-3:2]
+    """Resize to the requested long side, preserving HWC or FHWC layout."""
+    if long_side <= 0:
+        raise ValueError("long_side must be positive")
+    height, width = image.shape[-3:-1]
     max_side = max(height, width)
-    scale = long_side / float(max_side)
-    target_height = int(height * scale)
-    target_width = int(width * scale)
+    target_height = max(1, height * long_side // max_side)
+    target_width = max(1, width * long_side // max_side)
     resized = resize_and_center_crop(image, target_height, target_width)
-    # rearrange and remove batch dimension
-    result = rearrange(resized, "b c f h w -> b f h w c")[0]
-    # preserve input dimensions
-    return result[0] if result.shape[0] == 1 else result
+    frames = rearrange(resized, "1 c f h w -> f h w c")
+    return frames[0] if image.ndim == 3 else frames
 
 
 def resize_and_center_crop(tensor: torch.Tensor, height: int, width: int) -> torch.Tensor:
@@ -116,18 +106,12 @@ def load_image_conditioning(
     return image
 
 
-def load_video_conditioning(video_path: str, height: int, width: int, frame_cap: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    """
-    Loads a video from a path and preprocesses it for conditioning.
-    Note: The video is resized to the nearest multiple of 2 for compatibility with video codecs.
-    """
-    frames = decode_video_from_file(path=video_path, frame_cap=frame_cap, device=device)
-    result = None
-    for f in frames:
-        frame = resize_and_center_crop(f.to(torch.float32), height, width)
-        frame = normalize_latent(frame, device, dtype)
-        result = frame if result is None else torch.cat([result, frame], dim=2)
-    return result
+def load_video_conditioning(video_path: str, height: int, width: int, frame_cap: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor | None:
+    frames = []
+    for frame in decode_video_from_file(path=video_path, frame_cap=frame_cap, device=device):
+        frame = resize_and_center_crop(frame.float(), height, width)
+        frames.append(normalize_latent(frame, device, dtype))
+    return torch.cat(frames, dim=2) if frames else None
 
 
 def decode_image(image_path: str) -> np.ndarray:
@@ -237,8 +221,6 @@ def encode_video(
     output_path: str,
     video_chunks_number: int,
     video_codec_options: Mapping[str, str] | None = DEFAULT_X264_OPTIONS,
-    *,
-    show_progress: bool = True,
 ) -> None:
     if isinstance(video, torch.Tensor):
         video = iter([video])
@@ -247,14 +229,13 @@ def encode_video(
 
     _, height, width, _ = first_chunk.shape
 
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    with av.open(output_path, mode="w") as container:
+    with atomic_video_output(output_path) as temporary, av.open(temporary, mode="w") as container:
         stream = add_x264_stream(container, fps, width, height, video_codec_options)
 
         if audio is not None:
             audio_stream = _prepare_audio_stream(container, audio.sampling_rate)
 
-        for video_chunk in tqdm(chain((first_chunk,), video), total=video_chunks_number, disable=not show_progress):
+        for video_chunk in tqdm(chain((first_chunk,), video), total=video_chunks_number):
             video_chunk_cpu = video_chunk.to("cpu").numpy()
             for frame_array in video_chunk_cpu:
                 frame = av.VideoFrame.from_ndarray(frame_array, format="rgb24")
@@ -316,10 +297,7 @@ def encode_video_ltx25(
     height = first_chunk.shape[-2] * 2 // 3
     width = first_chunk.shape[-1]
 
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    container = av.open(output_path, mode="w")
-    success = False
-    try:
+    with atomic_video_output(output_path) as temporary, av.open(temporary, mode="w") as container:
         stream = container.add_stream(
             "libx264",
             rate=int(fps),
@@ -351,11 +329,6 @@ def encode_video_ltx25(
 
         if audio is not None:
             _write_audio(container, audio_stream, audio)
-        success = True
-    finally:
-        container.close()
-        if not success:
-            Path(output_path).unlink(missing_ok=True)
     logger.info(f"Video saved to {output_path}")
 
 
@@ -373,6 +346,8 @@ def _audio_frame_to_float(frame: av.AudioFrame) -> np.ndarray:
     """Convert an audio frame to a float32 ndarray with values in [-1, 1] and shape (channels, samples)."""
     fmt = frame.format.name
     arr = frame.to_ndarray().astype(np.float32)
+    if fmt in ("u8", "u8p"):
+        arr = arr - 128.0
     if fmt in _INT_FORMAT_MAX:
         arr = arr / _INT_FORMAT_MAX[fmt]
     if not frame.format.is_planar:
@@ -382,83 +357,35 @@ def _audio_frame_to_float(frame: av.AudioFrame) -> np.ndarray:
     return arr
 
 
-def get_videostream_metadata(path: str) -> tuple[float, int, int, int]:
-    """Read video stream metadata: (fps, num_frames, width, height).
-    If frame count is missing in the container, decodes the stream to count frames.
-    """
-    container = av.open(path)
-    try:
-        video_stream = next(s for s in container.streams if s.type == "video")
-        fps = float(video_stream.average_rate)
-        num_frames = video_stream.frames or 0
-        if num_frames == 0:
-            num_frames = sum(1 for _ in container.decode(video_stream))
-        width = video_stream.codec_context.width
-        height = video_stream.codec_context.height
-        return fps, num_frames, width, height
-    finally:
-        container.close()
-
-
 def decode_audio_from_file(path: str, device: torch.device, start_time: float = 0.0, max_duration: float | None = None) -> Audio | None:
-    """Decodes audio from a file, optionally seeking to a start time and limiting duration.
-    Args:
-        path: Path to the audio/video file containing an audio stream.
-        device: Device to place the resulting tensor on.
-        start_time: Start time in seconds to begin reading audio from.
-        max_duration: Maximum audio duration in seconds. If None, reads to end of stream.
-    Returns:
-        An Audio object with waveform of shape (1, channels, samples), or None if no audio stream.
-    """
-    container = av.open(path)
-    try:
-        audio_stream = next(s for s in container.streams if s.type == "audio")
-    except StopIteration:
-        container.close()
-        return None
-
-    sample_rate = audio_stream.rate
-    start_pts = int(start_time / audio_stream.time_base)
-    end_time = start_time + max_duration if max_duration else audio_stream.duration * audio_stream.time_base
-    container.seek(start_pts, stream=audio_stream)
-
-    samples = []
-    first_frame_time = None
-    for frame in container.decode(audio=0):
-        if frame.pts is None:
-            continue
-        frame_time = float(frame.pts * audio_stream.time_base)
-        frame_end = frame_time + frame.samples / frame.sample_rate
-        if frame_end < start_time:
-            continue
-        if frame_time > end_time:
-            break
-        if first_frame_time is None:
-            first_frame_time = frame_time
-        samples.append(_audio_frame_to_float(frame))
-
-    container.close()
+    """Decode a window in seconds from the first decoded sample as [1, channels, samples]."""
+    with av.open(path) as container:
+        if not container.streams.audio:
+            return None
+        stream = container.streams.audio[0]
+        sample_rate = stream.rate
+        # Count samples because stream timestamps can start late or use a coarse time base.
+        skip = max(0, round(start_time * sample_rate))
+        remaining = None if max_duration is None else round(max_duration * sample_rate)
+        if remaining is not None and remaining <= 0:
+            return None
+        samples = []
+        for frame in container.decode(stream):
+            if skip >= frame.samples:
+                skip -= frame.samples
+                continue
+            chunk = _audio_frame_to_float(frame)[..., skip:]
+            skip = 0
+            samples.append(chunk[..., :remaining])
+            if remaining is not None:
+                remaining -= samples[-1].shape[-1]
+                if remaining == 0:
+                    break
 
     if not samples:
         return None
-
     audio = np.concatenate(samples, axis=-1)
-
-    # Trim samples that fall outside the requested [start_time, start_time + max_duration] window.
-    # Audio codecs decode in fixed-size frames whose boundaries may not align with the requested
-    # time range, so the first frame can start before start_time and the last frame can end after
-    # start_time + max_duration.
-    skip_samples = round((start_time - first_frame_time) * sample_rate)
-    if skip_samples > 0:
-        audio = audio[..., skip_samples:]
-
-    if max_duration is not None:
-        max_samples = round(max_duration * sample_rate)
-        audio = audio[..., :max_samples]
-
-    waveform = torch.from_numpy(audio).to(device).unsqueeze(0)
-
-    return Audio(waveform=waveform, sampling_rate=sample_rate)
+    return Audio(waveform=torch.from_numpy(audio).to(device).unsqueeze(0), sampling_rate=sample_rate)
 
 
 def decode_video_from_file(path: str, frame_cap: int, device: DeviceLikeType) -> Generator[torch.Tensor]:

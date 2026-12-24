@@ -8,11 +8,6 @@ try:
 except ImportError:
     ops = None
 
-try:
-    from lightx2v.utils.quant_utils import IntegerQuantizer
-except ImportError:
-    IntegerQuantizer = None
-
 
 @PLATFORM_MM_WEIGHT_REGISTER("int8-vllm-hygon-dcu")
 class MMWeightWint8channelAint8channeldynamicVllmHygonDcu(MMWeightQuantTemplate):
@@ -41,19 +36,6 @@ class MMWeightWint8channelAint8channeldynamicVllmHygonDcu(MMWeightQuantTemplate)
         self.load_func = self.load_int8_perchannel_sym
         self.weight_need_transpose = False
         self.act_quant_func = self.act_quant_int8_perchannel_sym_vllm
-
-    def load_int8_perchannel_sym(self, weight_dict):
-        """Load INT8 per-channel symmetric quantized weights."""
-        if self.config.get("weight_auto_quant", False):
-            if IntegerQuantizer is None:
-                raise ImportError("IntegerQuantizer not available. Please ensure lightx2v.utils.quant_utils is available.")
-            self.weight = weight_dict[self.weight_name].to(torch.float32)
-            w_quantizer = IntegerQuantizer(8, True, "per_channel")
-            self.weight, self.weight_scale, _ = w_quantizer.real_quant_tensor(self.weight)
-            self.weight = self.weight.to(torch.int8)
-            self.weight_scale = self.weight_scale.to(torch.float32)
-        else:
-            self.load_quantized(weight_dict)
 
     def act_quant_int8_perchannel_sym_vllm(self, x):
         """Activation quantization using vLLM's scaled_int8_quant."""

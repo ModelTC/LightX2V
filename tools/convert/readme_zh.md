@@ -54,8 +54,8 @@
 ### LoRA 参数
 - `--lora_path`：LoRA 路径（可多个，空格分隔）
 - `--lora_strength`：LoRA 强度（可多个，默认 1.0）
-- `--alpha`：LoRA alpha（可多个）
-- `--lora_key_convert`：LoRA key 转换模式：`auto`（默认）/ `same` / `convert`
+- `--lora_alpha` 可为所有 LoRA 指定同一个 alpha，或为每个 LoRA 分别指定。MiniMax-H3 必须提供此参数。
+- `--lora_key_convert` 默认为 `auto`，与 `convert` 一样跟随模型的 `--direction`。选择 `same` 或未指定方向时，先匹配完整目标键名。若未命中，则去掉一层 `diffusion_model.`、`model.` 或 `unet.` 前缀后再次匹配。
 
 ### 保存参数
 - `--single_file`：保存为单文件（大模型占用内存高）
@@ -317,7 +317,7 @@ python converter.py \
 ```
 
 #### 2.4 LoRA Key 转换模式
-自动检测（推荐）
+跟随模型的转换方向（默认）
 ```bash
 python converter.py \
     --source /path/to/model/ \

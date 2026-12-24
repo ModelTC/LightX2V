@@ -3,7 +3,6 @@
 import gc
 import math
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -23,6 +22,7 @@ from lightx2v.models.video_encoders.hf.minimax_h3 import MiniMaxH3VideoVAE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.utils.video_io import resize_rgb_frames
 
 # Released SolarRenderer tools/omni_preencode.py represents a still as a video.
 SOLAR_STILL_REFERENCE_FRAMES = 13
@@ -34,18 +34,15 @@ def main_rank():
 
 def fit_frames(frames, height, width):
     source_height, source_width = frames.shape[1:3]
-    if (source_height, source_width) == (height, width):
-        return np.ascontiguousarray(frames)
     if source_width / source_height > width / height:
-        crop_width = round(source_height * width / height)
+        crop_width = max(1, round(source_height * width / height))
         offset = (source_width - crop_width) // 2
         frames = frames[:, :, offset : offset + crop_width]
     else:
-        crop_height = round(source_width * height / width)
+        crop_height = max(1, round(source_width * height / width))
         offset = (source_height - crop_height) // 2
         frames = frames[:, offset : offset + crop_height]
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        return np.stack(list(pool.map(lambda frame: np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS)), frames)))
+    return resize_rgb_frames(frames, height, width, workers=16)
 
 
 def broadcast_tensor(value):

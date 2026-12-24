@@ -1,10 +1,7 @@
-import datetime
 import json
 import os
-import random
 import subprocess
 import threading
-import time
 import traceback
 from collections import deque
 from copy import deepcopy
@@ -15,13 +12,9 @@ import torch
 import torch.distributed as dist
 import zmq
 from loguru import logger
-
-try:
-    from bson import BSON
-except ImportError:
-    BSON = None
-    logger.warning("BSON is not installed")
 from scipy.signal import resample
+
+from lightx2v.utils.va_reader import broadcast_audio_data, pcm_to_float
 
 
 class AudioInfo:
@@ -34,9 +27,6 @@ class AudioInfo:
 
     def is_spec_equal(self, other: "AudioInfo") -> bool:
         return self.sample_fmt == other.sample_fmt and self.sample_rate == other.sample_rate and self.channel_count == other.channel_count
-
-    def duration(self) -> datetime.timedelta:
-        return datetime.timedelta(seconds=self.sample_count / self.sample_rate)
 
     def __str__(self):
         return "AudioInfo(sample_count={}, sample_rate={}, channel_count={}, sample_fmt={}, pts={})".format(self.sample_count, self.sample_rate, self.channel_count, self.sample_fmt, self.pts)
@@ -93,18 +83,17 @@ class ChatAdapter:
         config_schema_path: str,
         seg_duration: float,
         model_runner,
-        huoshan_tts_voice_type,
-        stream_config: dict,
     ):
+        self.chatter_proc = None
+        self.recv_thread = None
+        self.context = None
         assert os.path.exists(omni_work_dir), f"OMNI work directory {omni_work_dir} does not exist"
         self.omni_work_dir = omni_work_dir
-        self.stream_config = stream_config
         self.context = zmq.Context()
         self.w2f_socket = self.context.socket(zmq.PULL)
         self.w2f_url = ChatAdapter.select_and_bind(self.w2f_socket)
         self.f2w_socket = self.context.socket(zmq.PUSH)
         self.f2w_url = ChatAdapter.select_and_bind(self.f2w_socket)
-        self.recv_thread = None
         self.audio_buffer = ByteBuffer()
         self.audio_info = None
         self.chat_server_cmd = [
@@ -123,25 +112,18 @@ class ChatAdapter:
             *config_files,
         ]
         override_config = {}
-        if huoshan_tts_voice_type is not None:
-            logger.info(f"Use Huoshan TTS voice type: {huoshan_tts_voice_type}")
-            override_config["TTS"] = {
-                "default_voice_info": {
-                    "voice_type": huoshan_tts_voice_type,
-                    "provider": "huoshan_stream_tts",
-                }
-            }
-        system_prompt = stream_config.get("system_prompt", "")
-        if system_prompt:
-            override_config["model"] = {"system_prompt": system_prompt}
-            logger.info(f"Omni use custom system prompt: {system_prompt}")
+        if model_runner is not None:
+            request = model_runner.input_info
+            voice_type = request.audio_path.get("huoshan_tts_voice_type")
+            if voice_type is not None:
+                override_config["TTS"] = {"default_voice_info": {"voice_type": voice_type, "provider": "huoshan_stream_tts"}}
+            system_prompt = request.stream_config.get("system_prompt")
+            if system_prompt:
+                override_config["model"] = {"system_prompt": system_prompt}
         with open(config_schema_path, "r") as f:
             schema = json.load(f)
         jsonschema.validate(instance=override_config, schema=schema)
-        if override_config is not None:
-            self.chat_server_cmd.extend(["--override-config", json.dumps(override_config)])
-        self.chatter_proc = None
-
+        self.chat_server_cmd.extend(["--override-config", json.dumps(override_config)])
         self.seg_duration = seg_duration
         self.reset_prev = False
         self.status = "blank"
@@ -160,20 +142,8 @@ class ChatAdapter:
 
     @staticmethod
     def select_and_bind(socket: zmq.Socket) -> str:
-        # randomly select a port between 1024 and 6553
-        retry_count = 20
-        err = None
-        while retry_count > 0:
-            try:
-                port = random.randint(1024, 65535)
-                # port = 5555
-                url = f"tcp://localhost:{port}"
-                socket.bind(url)
-                return url
-            except zmq.error.ZMQError as e:
-                retry_count -= 1
-                err = e
-        raise err
+        port = socket.bind_to_random_port("tcp://127.0.0.1")
+        return f"tcp://127.0.0.1:{port}"
 
     # immediate switch to status, discard prev_bytes, set immediate_switch to 1
     def immediate_switch_to(self, status):
@@ -202,57 +172,60 @@ class ChatAdapter:
             self.model_runner.pause_signal = True
             logger.warning(f"Model runner set pause signal for action switch & blank status")
 
-    def recv_loop(self):
-        while True:
-            try:
+    def recv_loop(self, decode):
+        try:
+            while True:
                 message = self.w2f_socket.recv()
-            except Exception:
-                logger.error(f"Error receiving message: {traceback.format_exc()}")
-                break
-            try:
-                message = BSON.decode(message)
-                msg_type = message["type"]
-                # logger.debug("Received message type: {}".format(msg_type))
-                if msg_type == "AgentAudio":
-                    audio = message["audio"]
-                    if audio["type"] != "Pcm":
-                        logger.error("Unsupported audio type: {}".format(audio["type"]))
-                        continue
-                    pcm_data = audio["data"]
-                    audio_info = AudioInfo(audio["info"])
-                    # logger.debug("Received audio with duration: {}".format(audio_info.duration()))
-                    if self.audio_info is None:
-                        self.audio_info = audio_info
-                    else:
-                        # check if the audio info is the same
-                        if not self.audio_info.is_spec_equal(audio_info):
-                            raise ValueError("Audio info mismatch")
-                    self.audio_buffer.add(pcm_data)
-                    # if status is blank and has voice, set immediate switch to 1
-                    if self.status == "blank" and self.has_voice(self.seg_duration):
+                try:
+                    message = decode(message)
+                    msg_type = message["type"]
+                    if msg_type == "AgentAudio":
+                        audio = message["audio"]
+                        if audio["type"] != "Pcm":
+                            logger.error("Unsupported audio type: {}".format(audio["type"]))
+                            continue
+                        pcm_data = audio["data"]
+                        audio_info = AudioInfo(audio["info"])
+                        if self.audio_info is None:
+                            self.audio_info = audio_info
+                        else:
+                            # check if the audio info is the same
+                            if not self.audio_info.is_spec_equal(audio_info):
+                                raise ValueError("Audio info mismatch")
+                        self.audio_buffer.add(pcm_data)
+                    elif msg_type == "AgentStartPlay":
+                        logger.debug("Received AgentStartPlay, create new audio buffer")
+                        self.audio_buffer = ByteBuffer()
+                    elif msg_type == "AgentEndPlay":
+                        logger.debug("Received AgentEndPlay, mark audio finished")
+                        self.audio_buffer.mark_finished()
+                    elif msg_type == "ClearAgentAudio":
+                        logger.warning("Received ClearAgentAudio, clear audio buffer")
+                        self.audio_buffer = ByteBuffer()
+                        self.audio_info = None
+                        if self.status == "voice":
+                            self.status = "blank"
+                    if msg_type in ("AgentAudio", "AgentEndPlay") and self.status == "blank" and self.has_voice(self.seg_duration):
                         self.immediate_switch_to("voice")
-                elif msg_type == "AgentStartPlay":
-                    logger.debug("Received AgentStartPlay, create new audio buffer")
-                    self.audio_buffer = ByteBuffer()
-                elif msg_type == "AgentEndPlay":
-                    logger.debug("Received AgentEndPlay, mark audio finished")
-                    self.audio_buffer.mark_finished()
-                elif msg_type == "ClearAgentAudio":
-                    logger.warning("Received ClearAgentAudio, clear audio buffer")
-                    self.audio_buffer = None
-                    self.audio_info = None
-                    if self.status == "voice":
-                        self.status = "blank"
-                        # self.immediate_switch_to("blank")
-            except Exception as e:
-                logger.error("Error decoding message: {}, continue".format(e))
-                continue
-        logger.warning("recv loop interrupted")
+                except Exception as e:
+                    logger.error("Error decoding message: {}, continue".format(e))
+        except zmq.ContextTerminated:
+            pass
+        except Exception:
+            logger.exception("Error receiving message")
+        finally:
+            self.w2f_socket.close(linger=0)
 
     def start(self):
+        try:
+            from bson import BSON
+        except ImportError as exc:
+            raise ImportError("Omni streaming requires PyMongo's bson.BSON. Check for a conflicting standalone bson package.") from exc
+
         self.launch_chat_server()
-        self.recv_thread = threading.Thread(target=self.recv_loop)
-        self.recv_thread.start()
+        thread = threading.Thread(target=self.recv_loop, args=(BSON.decode,))
+        thread.start()
+        self.recv_thread = thread
 
     def has_voice(self, duration) -> bool:
         if self.audio_info is None or self.audio_buffer.current_size == 0:
@@ -272,7 +245,6 @@ class ChatAdapter:
 
         # the actual sample count fetched
         sample_count = len(pcm_data) // (self.audio_info.channel_count * 2)
-        # logger.debug("Fetched {} bytes audio".format(sample_count))
         # logger.debug("After fetch, there are {} bytes left".format(self.audio_buffer.current_size))
         audio_info = deepcopy(self.audio_info)
         audio_info.sample_count = sample_count
@@ -280,12 +252,26 @@ class ChatAdapter:
 
     def stop(self):
         self.model_runner = None
-        if self.chatter_proc is not None:
-            self.chatter_proc.terminate()
-            self.chatter_proc.wait()
-            self.chatter_proc = None
-        self.w2f_socket.close()
-        self.f2w_socket.close()
+        try:
+            if self.chatter_proc is not None:
+                self.chatter_proc.terminate()
+                try:
+                    self.chatter_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.chatter_proc.kill()
+                    self.chatter_proc.wait()
+                self.chatter_proc = None
+        finally:
+            if self.context is not None:
+                if self.recv_thread is None:
+                    self.context.destroy(linger=0)
+                else:
+                    # Interrupt recv() and let its owning thread close the PULL socket.
+                    self.f2w_socket.close(linger=0)
+                    self.context.term()
+                    self.recv_thread.join()
+                    self.recv_thread = None
+                self.context = None
 
     def __del__(self):
         self.stop()
@@ -300,14 +286,11 @@ class OmniVAReader:
         segment_duration: float = 5.0625,
         sample_rate: int = 16000,
         audio_channels: int = 1,
-        buffer_size: int = 1,
         prev_duration: float = 0.3125,
         target_rank: int = 0,
         model_runner=None,
-        huoshan_tts_voice_type=None,
-        stream_config: dict = {},
-        **kwargs,
     ):
+        self.chat_adapter = None
         self.rank = rank
         self.world_size = world_size
         self.stream_url = stream_url
@@ -321,19 +304,15 @@ class OmniVAReader:
         self.prev_seg_chunk = None
 
         self.target_rank = target_rank % self.world_size
-        self.flag_tensor = torch.tensor([0], dtype=torch.int32).to(device="cuda")
+        self.size_tensor = torch.empty(1, dtype=torch.int32, device="cuda")
         self.valid_duration_tensor = torch.tensor([0], dtype=torch.float32).to(device="cuda")
         self.immediate_switch_tensor = torch.tensor([0], dtype=torch.int32).to(device="cuda")
-        chunk_size = int(self.segment_duration * self.sample_rate) * 2
-        self.audio_tensor = torch.zeros(chunk_size, dtype=torch.uint8, device="cuda")
-        self.chat_adapter = None
+        self.audio_tensor = torch.zeros(self.all_seg_sample_count * 2, dtype=torch.uint8, device="cuda")
         self.model_runner = model_runner
-        self.huoshan_tts_voice_type = huoshan_tts_voice_type
-        self.stream_config = stream_config
 
         assert self.audio_channels == 1, "Only mono audio is supported for OmniVAReader"
-        logger.info(f"VAReader initialized for stream: {stream_url} target_rank: {self.target_rank}")
-        logger.info(f"Audio duration per chunk: {segment_duration}s, sample rate: {sample_rate}Hz")
+        logger.info(f"VAReader initialized for stream: {self.stream_url} target_rank: {self.target_rank}")
+        logger.info(f"Audio duration per chunk: {self.segment_duration}s, sample rate: {self.sample_rate}Hz")
 
     def init_omni_env(self):
         self.omni_work_dir = os.getenv("OMNI_WORK_DIR", "/path/of/seko_chatter/")
@@ -360,50 +339,15 @@ class OmniVAReader:
                 config_schema_path=self.config_schema_path,
                 seg_duration=self.segment_duration,
                 model_runner=self.model_runner,
-                huoshan_tts_voice_type=self.huoshan_tts_voice_type,
-                stream_config=self.stream_config,
             )
             self.chat_adapter.start()
             logger.info(f"OmniVAReader {self.rank}/{self.world_size} started successfully")
-        else:
-            logger.info(f"OmniVAReader {self.rank}/{self.world_size} wait only")
-        if self.world_size > 1:
-            logger.info(f"OmniVAReader {self.rank}/{self.world_size} wait barrier")
-            dist.barrier()
-            logger.info(f"OmniVAReader {self.rank}/{self.world_size} end barrier")
 
-    def braodcast_audio_data(self, audio_data):
-        if self.rank == self.target_rank:
-            if audio_data is None:
-                self.flag_tensor.fill_(0)
-            else:
-                self.flag_tensor.fill_(1)
-                self.audio_tensor.copy_(torch.frombuffer(bytearray(audio_data), dtype=torch.uint8))
-                # logger.info(f"rank {self.rank} send audio_tensor: {self.audio_tensor.shape}")
-
-        dist.broadcast(self.flag_tensor, src=self.target_rank)
-        if self.flag_tensor.item() == 0:
-            return None
-
-        dist.broadcast(self.audio_tensor, src=self.target_rank)
-        if self.rank != self.target_rank:
-            # logger.info(f"rank {self.rank} recv audio_tensor: {self.audio_tensor.shape}")
-            audio_data = self.audio_tensor.cpu().numpy().tobytes()
-        return audio_data
-
-    def braodcast_valid_duration(self, valid_duration):
+    def broadcast_valid_duration(self, valid_duration):
         if self.rank == self.target_rank:
             self.valid_duration_tensor.fill_(valid_duration)
         dist.broadcast(self.valid_duration_tensor, src=self.target_rank)
         return self.valid_duration_tensor.item()
-
-    def bytes_to_ndarray(self, audio_data):
-        if audio_data is None:
-            return None
-        audio_data = np.frombuffer(audio_data, dtype=np.int16)
-        audio_data = audio_data.astype(np.float32) / 32768.0
-        # logger.info(f"Got segment audio rank={self.rank}: {audio_data.shape} {audio_data.dtype} {audio_data.min()} {audio_data.max()}")
-        return audio_data
 
     def convert_pcm_s16le_to_mono_resampled(self, audio_data, audio_info):
         audio = np.frombuffer(audio_data, dtype=np.int16)
@@ -413,13 +357,12 @@ class OmniVAReader:
         if audio_info.channel_count > 1:
             audio = audio.reshape(-1, audio_info.channel_count).mean(axis=1)
 
-        # logger.info(f"audio: {audio.shape} {audio.dtype} {audio.min()} {audio.max()}")
         if audio_info.sample_rate != self.sample_rate:
             sample_count = int(len(audio) * self.sample_rate / audio_info.sample_rate)
-            audio = resample(audio, sample_count).astype(np.int16)
-            # logger.info(f"resampled audio: {audio.shape} {audio.dtype} {audio.min()} {audio.max()} {sample_count}")
-        logger.warning(f"valid audio: {audio.shape} {audio.dtype} {audio.min()} {audio.max()} {sample_count}")
-        return audio, sample_count
+            if sample_count == 0:
+                return np.empty(0, dtype=np.int16), 0
+            audio = resample(audio, sample_count).clip(-32768, 32767)
+        return audio.astype(np.int16, copy=False), sample_count
 
     def prepare_audio_data(self, chat_audio_result):
         sample_count = 0
@@ -440,13 +383,11 @@ class OmniVAReader:
         # pad 0 to the audio to make it the same length as all_seg_sample_count
         if sample_count < self.all_seg_sample_count:
             pad_count = self.all_seg_sample_count - sample_count
-            # logger.info(f"pad {pad_count} samples to audio")
             audio = np.pad(audio, (0, pad_count), mode="constant", constant_values=0)
             sample_count = len(audio)
 
         # update prev seg chunk
-        self.prev_seg_chunk = audio[-self.prev_seg_sample_count :]
-        # logger.info(f"audio: {audio.shape} {audio.dtype} {audio.min()} {audio.max()} {sample_count}, prev seg chunk: {self.prev_seg_chunk.shape}")
+        self.prev_seg_chunk = audio[-self.prev_seg_sample_count :] if self.prev_seg_sample_count else None
         return audio.tobytes(), valid_duration
 
     def get_fetch_duration(self):
@@ -468,10 +409,9 @@ class OmniVAReader:
             logger.warning(f"segment duration changed: {self.segment_duration} -> {segment_duration}")
         self.segment_duration = segment_duration
         self.all_seg_sample_count = int(self.segment_duration * self.sample_rate)
-        chunk_size = int(self.segment_duration * self.sample_rate) * 2
-        self.audio_tensor = torch.zeros(chunk_size, dtype=torch.uint8, device="cuda")
+        self.audio_tensor = torch.zeros(self.all_seg_sample_count * 2, dtype=torch.uint8, device="cuda")
         if self.chat_adapter is not None:
-            self.chat_adapter.seg_duration = segment_duration
+            self.chat_adapter.seg_duration = self.segment_duration
 
     def get_audio_segment(self, fetch_duration: float = None, prev_duration: float = None):
         audio_data = None
@@ -483,7 +423,6 @@ class OmniVAReader:
         if self.rank == self.target_rank:
             try:
                 fetch_duration = self.get_fetch_duration()
-                # logger.info(f"Get segment, fetch_duration: {fetch_duration}")
                 if self.chat_adapter.status == "voice":
                     audio_result = self.chat_adapter.get_audio(fetch_duration)
                     audio_data, valid_duration = self.prepare_audio_data(audio_result)
@@ -495,11 +434,11 @@ class OmniVAReader:
                     audio_data, valid_duration = self.prepare_audio_data(None)
             except Exception as e:
                 logger.warning(f"Failed to get voice segment: {e}")
-                return None, 0
+                audio_data, valid_duration = None, 0
         if self.world_size > 1:
-            audio_data = self.braodcast_audio_data(audio_data)
-            valid_duration = self.braodcast_valid_duration(valid_duration)
-        audio_data = self.bytes_to_ndarray(audio_data)
+            audio_data = broadcast_audio_data(audio_data, self.audio_tensor, self.size_tensor, self.target_rank)
+            valid_duration = self.broadcast_valid_duration(valid_duration)
+        audio_data = pcm_to_float(audio_data)
         return audio_data, valid_duration
 
     def get_immediate_switch(self):
@@ -565,43 +504,35 @@ class SekoAROmniVAReader(OmniVAReader):
         rank: int,
         world_size: int,
         stream_url: str,
-        latent_per_chunk: int = 3,
-        audio_window_secs: float = 1.0,
-        look_ahead_secs: float = 0.0,
-        video_fps: float = 16,
+        model_runner,
+        video_fps: float,
         sample_rate: int = 16000,
         audio_channels: int = 1,
         target_rank: int = 0,
-        model_runner=None,
-        huoshan_tts_voice_type=None,
-        stream_config: dict = {},
-        **kwargs,
     ):
+        self.chat_adapter = None
         self.rank = rank
         self.world_size = world_size
         self.stream_url = stream_url
         self.sample_rate = sample_rate
 
         self.audio_channels = audio_channels
-        self.latent_per_chunk = latent_per_chunk
-        self.audio_window_secs = audio_window_secs
-        self.look_ahead_secs = look_ahead_secs
+        config = model_runner.config
+        self.latent_per_chunk = config["ar_config"]["num_frame_per_chunk"]
+        self.audio_window_secs = config.get("audio_window", 1.0)
+        self.look_ahead_secs = config.get("look_ahead", 0.0)
         self.video_fps = video_fps
 
         self.target_rank = target_rank % self.world_size
-        self.origin_flag_tensor = torch.tensor([0], dtype=torch.int32).to(device="cuda")
-        self.latent_flag_tensor = torch.tensor([0], dtype=torch.int32).to(device="cuda")
+        self.size_tensor = torch.empty(1, dtype=torch.int32, device="cuda")
         self.valid_duration_tensor = torch.tensor([0], dtype=torch.float32).to(device="cuda")
         self.immediate_switch_tensor = torch.tensor([0], dtype=torch.int32).to(device="cuda")
 
-        self.chat_adapter = None
         self.model_runner = model_runner
-        self.huoshan_tts_voice_type = huoshan_tts_voice_type
-        self.stream_config = stream_config
 
         assert self.audio_channels == 1, "Only mono audio is supported for OmniVAReader"
         self.initAR()
-        logger.info(f"VAReader initialized for stream: {stream_url} target_rank: {self.target_rank}")
+        logger.info(f"VAReader initialized for stream: {self.stream_url} target_rank: {self.target_rank}")
 
     def initAR(self):
         # ref: https://github.com/ModelTC/LightX2V/blob/main/lightx2v/models/input_encoders/hf/seko_audio/audio_adapter.py#L267-L280
@@ -636,13 +567,17 @@ class SekoAROmniVAReader(OmniVAReader):
         self.segment_duration = ((self.latent_per_chunk - 1) * 4 + 1) / self.video_fps + self.look_ahead_secs
         # 后续每次取 12/fps 秒的音频
         self.other_fetch_duration = self.latent_per_chunk * 4 / self.video_fps
-        self.chunk_idx = 0
-        self.last_chunk_audios = None
+        self._reset_audio_history()
 
         # 当前chunk的原音频，每个chunk合成的视频长度固定，对应音频长度为: 12/fps
         self.origin_audio_tensor = torch.zeros(int(self.sample_rate * self.other_fetch_duration) * 2, dtype=torch.uint8, device="cuda")
         # 当前chunk内各个latent对应的音频段，用于audio encode 计算
         self.latent_audio_tensor = torch.zeros(self.latent_per_chunk * int(self.sample_rate * self.audio_window_secs) * 2, dtype=torch.uint8, device="cuda")
+
+    def _reset_audio_history(self):
+        self.chunk_idx = 0
+        self.history_start = 0
+        self.audio_history = np.empty(0, dtype=np.int16)
 
     # 获取当前latent对应的边界索引帧序号
     def get_latent_idxs(self, i, base_idx):
@@ -658,13 +593,11 @@ class SekoAROmniVAReader(OmniVAReader):
         # 当前 latent 音频段上界索引
         look_ahead_secs = (latent_idx * 4 + 1) / self.video_fps + self.look_ahead_secs
         look_ahead_idx = int(look_ahead_secs * self.sample_rate)
-        # logger.debug(f"latent [{latent_idx}]: center_secs: {center_secs} ahead_sec: {look_ahead_secs} {left_idx} {right_idx} {look_ahead_idx}")
 
-        # 对齐当前缓存的所有音频的起始位置（只缓存了最多两个chunk的音频）
+        # 对齐当前缓存的起始位置
         left_idx -= base_idx
         right_idx -= base_idx
         look_ahead_idx -= base_idx
-        # logger.debug(f"latent [{latent_idx}]: {left_idx} {right_idx} {look_ahead_idx}")
         return left_idx, right_idx, look_ahead_idx
 
     # 获取当前chunk对应的原始音频的开始和结束索引帧
@@ -674,19 +607,13 @@ class SekoAROmniVAReader(OmniVAReader):
         start_secs = end_secs - (self.latent_per_chunk * 4) / self.video_fps
         start_idx = int(start_secs * self.sample_rate)
         end_idx = int(end_secs * self.sample_rate)
-        # logger.debug(f"chunk {self.chunk_idx} start_secs: {start_secs} end_secs: {end_secs} {start_idx} {end_idx}")
-        # 对齐当前缓存的所有音频的起始位置（只缓存了最多两个chunk的音频）
+        # 对齐当前缓存的起始位置
         start_idx -= base_idx
         end_idx -= base_idx
-        # logger.debug(f"chunk {self.chunk_idx} adjusted: {start_idx} {end_idx}")
         return start_idx, end_idx
 
     def prepare_ar_audios(self, merged_audio, origin_audios, latent_audios):
-        # 当前chunk音频的上一个chunk音频的开始时间，用于对齐音频初始位置
-        last_chunk_start_secs = 0
-        if self.chunk_idx > 1:
-            last_chunk_start_secs = self.segment_duration + (self.chunk_idx - 2) * self.other_fetch_duration
-        base_idx = int(last_chunk_start_secs * self.sample_rate)
+        base_idx = self.history_start
         audio_length = len(merged_audio)
 
         # 构造原始音频，用于合成最终视频
@@ -694,7 +621,6 @@ class SekoAROmniVAReader(OmniVAReader):
         pad_idx = max(-start_idx, 0)
         real_start = max(start_idx, 0)
         real_len = min(end_idx, audio_length) - real_start
-        # logger.debug(f"origin audios pad_idx: {pad_idx} real_start: {real_start} real_len: {real_len}")
         origin_audios[pad_idx : pad_idx + real_len] = merged_audio[real_start : real_start + real_len]
 
         # 构造 latent 音频，用于 audio encode
@@ -703,7 +629,6 @@ class SekoAROmniVAReader(OmniVAReader):
             pad_idx = max(-left_idx, 0)
             real_start = max(left_idx, 0)
             real_len = min(look_ahead_idx, right_idx, audio_length) - real_start
-            # logger.debug(f"latent audios {i} pad_idx: {pad_idx} real_start: {real_start} real_len: {real_len}")
             latent_audios[i, pad_idx : pad_idx + real_len] = merged_audio[real_start : real_start + real_len]
 
     def prepare_audio_data(self, chat_audio_result):
@@ -734,43 +659,32 @@ class SekoAROmniVAReader(OmniVAReader):
             audio = np.pad(audio, (0, pad_count), mode="constant", constant_values=0)
             valid_duration -= pad_count / self.sample_rate
 
-        # if is not the first segment, concat with previous segment
-        if self.last_chunk_audios is not None:
-            # logger.debug(f"concat {self.last_chunk_audios.shape} with {audio.shape}")
-            merged_audio = np.concatenate([self.last_chunk_audios, audio])
-        else:
-            merged_audio = audio
+        merged_audio = np.concatenate((self.audio_history, audio)) if self.audio_history.size else audio
         self.prepare_ar_audios(merged_audio, origin_audios, latent_audios)
-        # logger.debug(
-        #     f"chunk[{self.chunk_idx}] origin_audios: {origin_audios.shape} {origin_audios.dtype} {origin_audios.min()} {origin_audios.max()} latent_audios: {latent_audios.shape} {latent_audios.dtype} {latent_audios.min()} {latent_audios.max()} {sample_count}, valid_duration: {valid_duration}"
-        # )
 
-        # update prev seg chunk
-        self.last_chunk_audios = audio
+        # 下一块的首个 latent 窗口可能跨越多个历史块，同时保留播放所需的原始音频。
         self.chunk_idx += 1
+        origin_start, _ = self.get_chunk_origin_idxs(self.history_start)
+        window_start, _, _ = self.get_latent_idxs(0, self.history_start)
+        drop = max(0, min(origin_start, window_start))
+        self.audio_history = merged_audio[drop:].copy()
+        self.history_start += drop
         return origin_audios.tobytes(), latent_audios.tobytes(), valid_duration
 
     def get_fetch_duration(self):
-        fetch_duration = self.segment_duration
-        # after immediate switch, reset prev seg chunk
         if self.chat_adapter is not None and self.chat_adapter.reset_prev:
             self.chat_adapter.reset_prev = False
-            self.chunk_idx = 0
-            self.last_chunk_audios = None
+            self._reset_audio_history()
             logger.warning(f"Reset prev seg chunk")
-        # first segment, fetch segment_duration, else fetch self.other_fetch_duration
-        if self.chunk_idx > 0 and self.last_chunk_audios is not None:
-            fetch_duration = self.other_fetch_duration
-        return fetch_duration
+        return self.segment_duration if self.chunk_idx == 0 else self.other_fetch_duration
 
     def get_audio_segment(self):
         origin_audio = None
         latent_audio = None
         valid_duration = 0
-        try:
-            if self.rank == self.target_rank:
+        if self.rank == self.target_rank:
+            try:
                 fetch_duration = self.get_fetch_duration()
-                # logger.info(f"Get segment, fetch_duration: {fetch_duration}")
                 if self.chat_adapter.status == "voice":
                     audio_result = self.chat_adapter.get_audio(fetch_duration)
                     origin_audio, latent_audio, valid_duration = self.prepare_audio_data(audio_result)
@@ -778,80 +692,22 @@ class SekoAROmniVAReader(OmniVAReader):
                     if audio_result is None:
                         logger.info(f"Think all voice segments inferred, naturally switch to blank")
                         self.chat_adapter.status = "blank"
-                        self.chunk_idx = 0
-                        self.last_chunk_audios = None
+                        self._reset_audio_history()
                 else:
                     origin_audio, latent_audio, valid_duration = self.prepare_audio_data(None)
 
-            if self.world_size > 1:
-                origin_audio = self.braodcast_audio_data(origin_audio, self.origin_audio_tensor, self.origin_flag_tensor)
-                latent_audio = self.braodcast_audio_data(latent_audio, self.latent_audio_tensor, self.latent_flag_tensor)
-                valid_duration = self.braodcast_valid_duration(valid_duration)
+            except Exception:
+                logger.warning(f"Failed to get voice segment: {traceback.format_exc()}")
+                origin_audio, latent_audio, valid_duration = None, None, 0
 
-            origin_audio = self.bytes_to_ndarray(origin_audio)
-            latent_audio = self.bytes_to_ndarray(latent_audio)
-            if latent_audio is not None:
-                # latent_audio: (latent_per_chunk, audio_window * sr)
-                latent_audio = latent_audio.reshape(self.latent_per_chunk, -1)
-            return origin_audio, latent_audio, valid_duration
+        if self.world_size > 1:
+            origin_audio = broadcast_audio_data(origin_audio, self.origin_audio_tensor, self.size_tensor, self.target_rank)
+            latent_audio = broadcast_audio_data(latent_audio, self.latent_audio_tensor, self.size_tensor, self.target_rank)
+            valid_duration = self.broadcast_valid_duration(valid_duration)
 
-        except Exception:
-            logger.warning(f"Failed to get voice segment: {traceback.format_exc()}")
-            return None, None, 0
-
-    def braodcast_audio_data(self, audio_data, audio_tensor, flag_tensor):
-        if self.rank == self.target_rank:
-            if audio_data is None:
-                flag_tensor.fill_(0)
-            else:
-                flag_tensor.fill_(1)
-                audio_tensor.copy_(torch.frombuffer(bytearray(audio_data), dtype=torch.uint8))
-                # logger.info(f"rank {self.rank} send audio_tensor: {self.audio_tensor.shape}")
-
-        dist.broadcast(flag_tensor, src=self.target_rank)
-        if flag_tensor.item() == 0:
-            return None
-
-        dist.broadcast(audio_tensor, src=self.target_rank)
-        if self.rank != self.target_rank:
-            # logger.info(f"rank {self.rank} recv audio_tensor: {self.audio_tensor.shape}")
-            audio_data = audio_tensor.cpu().numpy().tobytes()
-        return audio_data
-
-
-if __name__ == "__main__":
-    WORLD_SIZE = int(os.environ.get("WORLD_SIZE", 1))
-    RANK = int(os.environ.get("RANK", 0))
-    if WORLD_SIZE > 1:
-        dist.init_process_group(backend="nccl")
-        torch.cuda.set_device(dist.get_rank())
-        logger.info(f"Distributed initialized: rank={RANK}, world_size={WORLD_SIZE}")
-
-    reader = OmniVAReader(
-        RANK,
-        WORLD_SIZE,
-        "https://reverse.st-oc-01.chielo.org/10.5.64.49:8000/rtc/v1/whep/?app=publish&stream=test_stream_ll&eip=10.120.114.82:8000",
-        segment_duration=17 / 16,
-        sample_rate=16000,
-        audio_channels=1,
-        prev_duration=1 / 16,
-    )
-    reader.start()
-    fail_count = 0
-    max_fail_count = 100000000
-
-    try:
-        while True:
-            audio_data = reader.get_audio_segment(timeout=1)
-            if audio_data is not None:
-                logger.info(f"Got audio chunk, shape: {audio_data.shape}, range: [{audio_data.min()}, {audio_data.max()}]")
-                fail_count = 0
-            else:
-                fail_count += 1
-                if fail_count > max_fail_count:
-                    logger.warning("Failed to get audio chunk, stop reader")
-                    reader.stop()
-                    break
-            time.sleep(0.95)
-    finally:
-        reader.stop()
+        origin_audio = pcm_to_float(origin_audio)
+        latent_audio = pcm_to_float(latent_audio)
+        if latent_audio is not None:
+            # latent_audio: (latent_per_chunk, audio_window * sr)
+            latent_audio = latent_audio.reshape(self.latent_per_chunk, -1)
+        return origin_audio, latent_audio, valid_duration

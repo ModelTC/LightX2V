@@ -56,16 +56,6 @@ class WanDancerRunner(WanRunner):
             model.apply_merged_lora(lora_configs)
         return model
 
-    def load_image_encoder(self):
-        # Reuse Wan's exact CLIP loader; Dancer's public task is s2v but its DiT is I2V.
-        with self.config.temporarily_unlocked():
-            task = self.config["task"]
-            self.config["task"] = "i2v"
-            try:
-                return super().load_image_encoder()
-            finally:
-                self.config["task"] = task
-
     def _vae_config(self):
         offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))
         return {
