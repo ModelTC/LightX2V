@@ -1,4 +1,5 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -e
 lightx2v_path="$(cd "$(dirname "$0")/../.." && pwd)"
 model_path="${MODEL_PATH:-$lightx2v_path/weights/sdxl}"
 save_result_path="${SAVE_RESULT_PATH:-$lightx2v_path/save_results/sdxl/result.png}"

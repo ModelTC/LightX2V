@@ -1,6 +1,7 @@
 from lightx2v.models.runners.request_args import COMMON
 from lightx2v.utils.request_spec import Argument, RequestSpec
 
+OUTPUT_EXTENSIONS = {"pil": ".png", "np": ".npy", "pt": ".pt", "latent": ".pt"}
 TEXT = {name: Argument(type=str | list[str], help="One prompt or a JSON array of prompts.") for name in ("prompt", "prompt_2", "negative_prompt", "negative_prompt_2")}
 CONDITIONING = {
     name: Argument(type=list[int], help="Height and width, or top and left crop coordinates.")
@@ -25,7 +26,7 @@ SPECS = {
                 denoising_end=Argument(type=float, gt=0, le=1),
                 guidance_scale=Argument(type=float),
                 guidance_rescale=Argument(type=float, input_info_default=0.0),
-                output_type=Argument(input_info_default="pil", choices=["pil", "np", "pt", "latent"]),
+                output_type=Argument(input_info_default="pil", choices=list(OUTPUT_EXTENSIONS)),
             )
         }
     )
