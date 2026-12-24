@@ -25,6 +25,7 @@ from lightx2v.common.offload.shared_weight_coordinator import coordinate_rank_lo
 from lightx2v.common.offload.shared_weight_map import validate_shared_operator_views
 from lightx2v.utils.envs import *
 from lightx2v.utils.ggml_tensor import load_gguf_sd_ckpt
+from lightx2v.utils.lora_loader import dynamic_lora_key_map
 from lightx2v.utils.quantized_checkpoint import keep_fp32_weight_scale, load_nvfp4_calibration, quantized_checkpoint_dtype
 from lightx2v.utils.utils import *
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -491,25 +492,11 @@ class BaseTransformerModel(ABC):
         else:
             device = str(self.device)
 
-        prefixes_to_remove = ["diffusion_model.", "transformer.", "model.diffusion_model."]
-
-        def remove_prefix(key):
-            return_key = key
-            for prefix in prefixes_to_remove:
-                if key.startswith(prefix):
-                    return_key = key[len(prefix) :]
-            if "lora_A" in return_key:
-                return_key = return_key.replace("lora_A", "lora_down")
-            if "lora_B" in return_key:
-                return_key = return_key.replace("lora_B", "lora_up")
-            return return_key
-
-        if device == "cpu":
-            with safe_open(file_path, framework="pt", device=device) as f:
-                tensor_dict = {remove_prefix(key): f.get_tensor(key).to(dtype).pin_memory() for key in f.keys()}
-        else:
-            with safe_open(file_path, framework="pt", device=device) as f:
-                tensor_dict = {remove_prefix(key): f.get_tensor(key).to(dtype) for key in f.keys()}
+        tensor_dict = {}
+        with safe_open(file_path, framework="pt", device=device) as f:
+            for name, key in dynamic_lora_key_map(tuple(f.keys())).items():
+                tensor = f.get_tensor(key).to(dtype)
+                tensor_dict[name] = tensor.pin_memory() if device == "cpu" else tensor
         return tensor_dict
 
     def _register_lora(self, lora_path, strength):
