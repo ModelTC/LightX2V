@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 
 import rembg
@@ -10,7 +9,7 @@ from lightx2v.models.networks.sf3d.model import SF3DModel
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
 
 
 @RUNNER_REGISTER("sf3d")
@@ -19,11 +18,17 @@ class SF3DRunner(BaseRunner):
         return ".glb"
 
     def init_modules(self):
-        if os.getenv("PLATFORM", "cuda") != "cuda" or not torch.cuda.is_available():
-            raise NotImplementedError("This implementation supports NVIDIA A100 CUDA inference only")
+        if PLATFORM not in ("cuda", "cambricon_mlu", "metax_cuda", "ascend_npu"):
+            raise NotImplementedError(f"SF3D does not support PLATFORM={PLATFORM!r}")
+        backend = getattr(torch, AI_DEVICE)
+        if not backend.is_available():
+            raise RuntimeError(f"SF3D requires an available {AI_DEVICE} device")
         if self.config.get("inference_dtype", "bf16") != "bf16" or GET_DTYPE() != torch.bfloat16:
             raise ValueError("These mixed-precision adapters require inference_dtype=bf16 and DTYPE=BF16")
-        if not torch.cuda.is_bf16_supported():
+        # Some torch_mlu versions do not expose a BF16 capability query.
+        supports_bf16 = getattr(backend, "is_bf16_supported", None)
+        bf16_available = supports_bf16() if supports_bf16 is not None else PLATFORM == "cambricon_mlu"
+        if not bf16_available:
             raise NotImplementedError("This inference implementation requires native BF16 support")
         for key in ("parallel", "cpu_offload", "cpu_offload_numa", "seq_parallel", "cfg_parallel", "use_cuda_graph", "enable_compile", "dit_quantized", "enable_reuse"):
             if self.config.get(key):

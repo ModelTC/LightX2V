@@ -30,6 +30,17 @@ def scale_tensor(dat: Num[Tensor, "... D"], inp_scale: ValidScale, tgt_scale: Va
     return dat
 
 
+def _fold_3x3(columns, height, width):
+    """Sum overlapping 3x3 patches on Ascend without requiring col2im."""
+    batch, channels, _ = columns.shape
+    patches = columns.reshape(batch, channels // 9, 3, 3, height - 2, width - 2)
+    result = columns.new_zeros((batch, channels // 9, height, width))
+    for row in range(3):
+        for col in range(3):
+            result[:, :, row : row + height - 2, col : col + width - 2] += patches[:, :, row, col]
+    return result
+
+
 def dilate_fill(img, mask, iterations=10):
     oldMask = mask.float()
     oldImg = img
@@ -54,7 +65,12 @@ def dilate_fill(img, mask, iterations=10):
         fill_color = (mean_color * new_mask_unfold).view(1, 3 * 3 * 3, -1)
 
         mask_conv = F.conv2d(newMask, mask_kernel, padding=1)  # Get the sum for each kernel patch
-        newImg = F.fold(fill_color, (img.shape[-2], img.shape[-1]), (3, 3)) / mask_conv.clamp(1)
+        height, width = img.shape[-2:]
+        if fill_color.device.type == "npu":
+            summed = _fold_3x3(fill_color, height, width)
+        else:
+            summed = F.fold(fill_color, (height, width), (3, 3))
+        newImg = summed / mask_conv.clamp(1)
 
         diffMask = newMask - oldMask
 

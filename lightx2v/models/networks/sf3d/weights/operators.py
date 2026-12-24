@@ -11,6 +11,7 @@ from lightx2v.utils.registry_factory import (
     LN_WEIGHT_REGISTER,
     MM_WEIGHT_REGISTER,
 )
+from lightx2v_platform.base.global_var import PLATFORM
 
 
 class Linear(nn.Module):
@@ -23,7 +24,13 @@ class Linear(nn.Module):
         self.native_requires_grad = native_requires_grad
 
     def forward(self, x):
-        dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else self.weight.dtype
+        try:
+            dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else self.weight.dtype
+        except (RuntimeError, TypeError):
+            # Older vendor builds may not expose per-device AMP queries.
+            if PLATFORM not in ("cambricon_mlu", "metax_cuda", "ascend_npu"):
+                raise
+            dtype = self.weight.dtype
         if dtype not in self._ops:
             op = MM_WEIGHT_REGISTER["Default"]("weight", "bias" if self.bias is not None else None)
             tensors = {"weight": self.weight.to(dtype)}

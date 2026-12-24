@@ -17,7 +17,7 @@ from .geometry import convert_data, dilate_fill, float32_to_uint8_np, normalize,
 from .image import resize_condition
 from .image_estimator import infer_image_estimator
 from .isosurface import infer_isosurface
-from .mesh import Mesh
+from .mesh import Mesh, TextureBake
 from .network import infer_material, infer_upsample
 from .triplane import detokenize_triplane, embed_triplane
 from .vision import dinov2_image
@@ -86,13 +86,13 @@ def generate_mesh(weights, batch, bake_resolution: int, infer_fn) -> Tuple[List[
                 rets.append(trimesh.Trimesh())
                 continue
             mesh.unwrap_uv()
-            rast = weights.baker.rasterize(mesh.v_tex, mesh.t_pos_idx, bake_resolution)
-            bake_mask = weights.baker.get_mask(rast)
-            pos_bake = weights.baker.interpolate(mesh.v_pos, rast, mesh.t_pos_idx)
+            bake = TextureBake(weights.baker, mesh, bake_resolution)
+            bake_mask = bake.mask
+            pos_bake = bake.interpolate(mesh.v_pos)
             gb_pos = pos_bake[bake_mask]
             tri_query = query_triplane(weights, gb_pos, scene_codes[i])[0]
             decoded = infer_material(weights.decoder, tri_query, exclude=["density", "vertex_offset"])
-            nrm = weights.baker.interpolate(mesh.v_nrm, rast, mesh.t_pos_idx)
+            nrm = bake.interpolate(mesh.v_nrm)
             gb_nrm = F.normalize(nrm[bake_mask], dim=-1)
             decoded["normal"] = gb_nrm
             for k, v in global_dict.items():
@@ -109,7 +109,7 @@ def generate_mesh(weights, batch, bake_resolution: int, infer_fn) -> Tuple[List[
                     if v.shape == f.shape:
                         continue
                     if k == "normal":
-                        tng = weights.baker.interpolate(mesh.v_tng, rast, mesh.t_pos_idx)
+                        tng = bake.interpolate(mesh.v_tng)
                         gb_tng = tng[bake_mask]
                         gb_tng = F.normalize(gb_tng, dim=-1)
                         gb_btng = F.normalize(torch.cross(gb_nrm, gb_tng, dim=-1), dim=-1)

@@ -1,6 +1,10 @@
+from contextlib import nullcontext
+
 import torch
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
+from lightx2v_platform.base.global_var import PLATFORM
+from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 from .infer.backbone import infer_transformer
 from .infer.image import create_intrinsic_from_fov_deg, default_cond_c2w
@@ -11,6 +15,7 @@ from .weights.loader import load_sf3d
 class SF3DModel(BaseTransformerModel):
     def __init__(self, config, device):
         super().__init__(config["model_path"], config, device, model_type="sf3d")
+        self.precision = getattr(PLATFORM_DEVICE_REGISTER[PLATFORM], "native_precision", nullcontext)
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
@@ -52,5 +57,6 @@ class SF3DModel(BaseTransformerModel):
             "intrinsic_cond": self.intrinsic.view(1, 1, 3, 3),
             "intrinsic_normed_cond": self.intrinsic_normalized.view(1, 1, 3, 3),
         }
-        meshes, materials = generate_mesh(self.weights, batch, bake_resolution, self.infer)
+        with self.precision():
+            meshes, materials = generate_mesh(self.weights, batch, bake_resolution, self.infer)
         return meshes[0], materials

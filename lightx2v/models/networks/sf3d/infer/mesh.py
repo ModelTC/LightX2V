@@ -6,6 +6,8 @@ from jaxtyping import Float, Integer
 from torch import Tensor
 from uv_unwrapper import Unwrapper
 
+from lightx2v_platform.base.global_var import PLATFORM
+
 from .geometry import dot
 
 
@@ -106,7 +108,10 @@ class Mesh:
         self,
         island_padding: float = 0.02,
     ) -> Mesh:
-        uv, indices = self.unwrapper(self.v_pos, self.v_nrm, self.t_pos_idx, island_padding)
+        if self.v_pos.device.type in ("mlu", "npu"):
+            uv, indices = self.unwrapper(self.v_pos.cpu(), self.v_nrm.cpu(), self.t_pos_idx.cpu(), island_padding)
+        else:
+            uv, indices = self.unwrapper(self.v_pos, self.v_nrm, self.t_pos_idx, island_padding)
 
         # Do store per vertex UVs.
         # This means we need to duplicate some vertices at the seams
@@ -116,10 +121,26 @@ class Mesh:
             device=individual_vertices.device,
             dtype=self.t_pos_idx.dtype,
         ).reshape(-1, 3)
-        uv_flat = uv[indices].reshape((-1, 2))
+        uv_flat = uv[indices].reshape((-1, 2)).to(self.v_pos.device)
 
         self.v_pos = individual_vertices
         self.t_pos_idx = individual_faces
         self._v_tex = uv_flat
         self._v_nrm = self._compute_vertex_normal()
         self._v_tng = self._compute_vertex_tangent()
+
+
+class TextureBake:
+    """Reuse the same raster and faces for all attributes of a mesh."""
+
+    def __init__(self, baker, mesh, resolution):
+        self.baker = baker
+        # MetaX exposes CUDA tensors but needs the upstream CPU baker too.
+        device = torch.device("cpu") if PLATFORM in ("cambricon_mlu", "metax_cuda", "ascend_npu") else mesh.v_tex.device
+        self.faces = mesh.t_pos_idx.to(device)
+        self.raster = baker.rasterize(mesh.v_tex.to(device), self.faces, resolution)
+        self.mask = baker.get_mask(self.raster).to(mesh.v_pos.device)
+
+    def interpolate(self, attributes):
+        pixels = self.baker.interpolate(attributes.to(self.raster.device), self.raster, self.faces)
+        return pixels.to(attributes.device)
