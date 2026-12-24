@@ -3,6 +3,8 @@
 Preserve checkpoint precision independently of the global DTYPE setting.
 """
 
+from functools import singledispatch
+
 import torch
 from torch import nn
 
@@ -63,22 +65,27 @@ class Norm(nn.Module):
             return self.op.apply(x.float()).to(x.dtype)
 
 
+@singledispatch
 def bind_modules(module):
-    """Bind BF16 matrix operators after loading.
-
-    Normalization and non-matrix buffers (coordinates, frequencies, statistics)
-    retain FP32. Callers own the boundaries around sampling and geometry.
-    """
-
+    """Replace supported layers after loading, including layers nested in containers."""
     for name, child in module.named_children():
-        if isinstance(child, nn.Linear):
-            child.bfloat16()
-            op = Linear(child.weight.detach(), None if child.bias is None else child.bias.detach(), child.weight.requires_grad)
-        elif isinstance(child, nn.LayerNorm):
-            op = Norm(None if child.weight is None else child.weight.detach(), None if child.bias is None else child.bias.detach(), child.eps)
-        elif isinstance(child, nn.RMSNorm):
-            op = Norm(child.weight.detach(), eps=child.eps, rms=True)
-        else:
-            bind_modules(child)
-            continue
-        setattr(module, name, op)
+        setattr(module, name, bind_modules(child))
+    return module
+
+
+@bind_modules.register
+def _bind_linear(module: nn.Linear):
+    module.bfloat16()
+    return Linear(module.weight.detach(), None if module.bias is None else module.bias.detach(), module.weight.requires_grad)
+
+
+@bind_modules.register
+def _bind_layer_norm(module: nn.LayerNorm):
+    weight = None if module.weight is None else module.weight.detach()
+    bias = None if module.bias is None else module.bias.detach()
+    return Norm(weight, bias, module.eps)
+
+
+@bind_modules.register
+def _bind_rms_norm(module: nn.RMSNorm):
+    return Norm(module.weight.detach(), eps=module.eps, rms=True)

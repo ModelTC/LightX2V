@@ -16,14 +16,9 @@ def euler_sample(function, initial, timesteps, method="euler"):
 
 
 def noise_from_seeds(latent: Tensor, seeds: list[int], random_generator_on_gpu: bool = True) -> Tensor:
-    noise_list = []
-    shape = latent.shape
+    device = latent.device if random_generator_on_gpu else torch.device("cpu")
+    noise = []
     for seed in seeds:
-        if random_generator_on_gpu:
-            generator = torch.Generator(device=latent.device).manual_seed(seed)
-            noise_sample = torch.randn(shape, generator=generator, device=latent.device, dtype=latent.dtype)
-        else:
-            generator = torch.Generator().manual_seed(seed)
-            noise_sample = torch.randn(shape, generator=generator, device="cpu", dtype=latent.dtype).to(latent.device)
-        noise_list.append(noise_sample)
-    return torch.cat(noise_list, dim=0)
+        generator = torch.Generator(device=device).manual_seed(seed)
+        noise.append(torch.randn(latent.shape, generator=generator, device=device, dtype=latent.dtype))
+    return torch.cat(noise, dim=0).to(latent.device)

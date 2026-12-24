@@ -1,27 +1,23 @@
 # Modified for LightX2V inference from Tencent HY-Motion-1.0; see LICENSE.txt.
 
-import torch
 from torch import nn
 
 from lightx2v.models.networks.worldmirror.models.layers.mlp import Mlp
 
 from .bricks import ACTIVATIONS, QK_NORMS
-from .encoders import MLPEncoder, ModulateDiT, TimestepEmbeddingEncoder
-from .loader import load_object
+from .encoders import FinalLayer, MLPEncoder, ModulateDiT, TimestepEmbeddingEncoder
 from .positional_encoding import RotaryEmbedding
+from .token_refiner import SingleTokenRefiner
 
 
 class MMBaseBlock(nn.Module):
-    def __init__(self, feat_dim: int, num_heads: int, mlp_ratio: float, dropout: float, positional_encoding_cfg: dict, apply_rope_to_single_branch: bool):
+    def __init__(self, feat_dim: int, num_heads: int, mlp_ratio: float, rotary_emb: RotaryEmbedding):
         super().__init__()
         self.feat_dim = feat_dim
         self.num_heads = num_heads
-        self.mlp_ratio = mlp_ratio
-        self.dropout = dropout
         self.head_dim = self.feat_dim // num_heads
         self.mlp_hidden_dim = int(self.feat_dim * mlp_ratio)
-        self.rotary_emb = RotaryEmbedding(num_feats=self.head_dim, **positional_encoding_cfg)
-        self.apply_rope_to_single_branch = apply_rope_to_single_branch
+        self.rotary_emb = rotary_emb
 
 
 class MMDoubleStreamBlock(MMBaseBlock):
@@ -30,16 +26,12 @@ class MMDoubleStreamBlock(MMBaseBlock):
         feat_dim: int,
         num_heads: int,
         mlp_ratio: float,
-        dropout: float,
+        rotary_emb: RotaryEmbedding,
         mlp_act_type: str,
         qk_norm_type: str | None = None,
         qkv_bias: bool = False,
-        positional_encoding_cfg: dict | None = None,
-        apply_rope_to_single_branch: bool = True,
     ):
-        if positional_encoding_cfg is None:
-            positional_encoding_cfg = {"max_seq_len": 5000, "use_real": True}
-        super().__init__(feat_dim, num_heads, mlp_ratio, dropout, positional_encoding_cfg, apply_rope_to_single_branch)
+        super().__init__(feat_dim, num_heads, mlp_ratio, rotary_emb)
         self.motion_mod = ModulateDiT(self.feat_dim, factor=6, act_type="silu")
         self.motion_norm1 = nn.LayerNorm(self.feat_dim, elementwise_affine=False, eps=1e-06)
         motion_qkv_out_dim = self.feat_dim * 3
@@ -66,16 +58,12 @@ class MMSingleStreamBlock(MMBaseBlock):
         feat_dim: int,
         num_heads: int,
         mlp_ratio: float,
-        dropout: float,
+        rotary_emb: RotaryEmbedding,
         mlp_act_type: str,
         qk_norm_type: str | None = None,
         qkv_bias: bool = False,
-        positional_encoding_cfg: dict | None = None,
-        apply_rope_to_single_branch: bool = True,
     ):
-        if positional_encoding_cfg is None:
-            positional_encoding_cfg = {"max_seq_len": 5000, "use_real": True}
-        super().__init__(feat_dim, num_heads, mlp_ratio, dropout, positional_encoding_cfg, apply_rope_to_single_branch)
+        super().__init__(feat_dim, num_heads, mlp_ratio, rotary_emb)
         self.modulation = ModulateDiT(self.feat_dim, factor=3, act_type="silu")
         self.norm = nn.LayerNorm(self.feat_dim, elementwise_affine=False, eps=1e-06)
         qkv_factor = 3
@@ -94,17 +82,14 @@ class HunyuanMotionMMDiT(nn.Module):
         output_dim: int | None = None,
         ctxt_input_dim: int = 4096,
         vtxt_input_dim: int = 256,
-        text_refiner_module: str = "hymotion/network/token_refiner.SingleTokenRefiner",
         text_refiner_cfg: dict | None = None,
         num_layers: int = 12,
         num_heads: int = 16,
         mlp_ratio: float = 4.0,
         mlp_act_type: str = "gelu_tanh",
-        norm_type: str = "layer",
         qk_norm_type: str = "rms",
         qkv_bias: bool = True,
         dropout: float = 0.0,
-        final_layer_module: str = "hymotion/network/encoders.FinalLayer",
         final_layer_cfg: dict | None = None,
         mask_mode: str | None = None,
         apply_rope_to_single_branch: bool = True,
@@ -112,70 +97,33 @@ class HunyuanMotionMMDiT(nn.Module):
         with_long_skip_connection: bool = False,
         time_factor: float = 1.0,
         narrowband_length: float = 2.0,
-        **kwargs,
     ):
-        if text_refiner_cfg is None:
-            text_refiner_cfg = {"num_layers": 2}
-        if final_layer_cfg is None:
-            final_layer_cfg = {"act_type": "silu"}
         super().__init__()
+        if insert_start_token or with_long_skip_connection:
+            raise ValueError("HY-Motion-1.0 has no start token or long skip connection")
+        if num_layers % 3:
+            raise ValueError("HY-Motion requires one double-stream block per two single-stream blocks")
         self.motion_input_dim = input_dim
-        self.ctxt_input_dim = ctxt_input_dim
-        self.vtxt_input_dim = vtxt_input_dim
-        self.feat_dim = feat_dim
-        self.output_dim = output_dim or input_dim
+        self.apply_rope_to_single_branch = apply_rope_to_single_branch
         self.mask_mode = mask_mode
-        self.insert_start_token = insert_start_token
-        self.time_factor = time_factor
         self.narrowband_length = narrowband_length * 30.0
-        if self.insert_start_token:
-            self.start_token = nn.Parameter(torch.randn(1, feat_dim))
-        self.with_long_skip_connection = with_long_skip_connection
-        if self.with_long_skip_connection:
-            from .encoders import FinalLayer
-
-            self.long_skip_net = FinalLayer(feat_dim=feat_dim, out_dim=feat_dim, act_type="silu")
         self.input_encoder = nn.Linear(in_features=input_dim, out_features=feat_dim)
         self.ctxt_encoder = nn.Linear(in_features=ctxt_input_dim, out_features=feat_dim)
         self.vtxt_encoder = MLPEncoder(in_dim=vtxt_input_dim, feat_dim=feat_dim, num_layers=2, act_type="silu")
         self.timestep_encoder = TimestepEmbeddingEncoder(embedding_dim=feat_dim, feat_dim=feat_dim, time_factor=time_factor)
-        if text_refiner_module != "" and text_refiner_module is not None:
-            text_refiner_cfg.update(input_dim=feat_dim, feat_dim=feat_dim, num_heads=num_heads)
-            self.text_refiner = load_object(text_refiner_module, text_refiner_cfg)
-        self.num_layers = num_layers
-        if num_layers % 3:
-            raise ValueError("HY-Motion requires one double-stream block per two single-stream blocks")
-        self.mm_double_blocks_layers = int(num_layers // 3)
-        self.mm_single_blocks_layers = int(num_layers - num_layers // 3)
-        self.double_blocks = nn.ModuleList(
-            [
-                MMDoubleStreamBlock(
-                    feat_dim=feat_dim,
-                    num_heads=num_heads,
-                    mlp_ratio=mlp_ratio,
-                    dropout=dropout,
-                    mlp_act_type=mlp_act_type,
-                    qk_norm_type=qk_norm_type,
-                    qkv_bias=qkv_bias,
-                    apply_rope_to_single_branch=apply_rope_to_single_branch,
-                )
-                for _ in range(self.mm_double_blocks_layers)
-            ]
+        refiner = {"num_layers": 2, **(text_refiner_cfg or {})}
+        self.text_refiner = SingleTokenRefiner(input_dim=feat_dim, feat_dim=feat_dim, num_heads=num_heads, **refiner)
+        self.mm_double_blocks_layers = num_layers // 3
+        block_args = dict(
+            feat_dim=feat_dim,
+            num_heads=num_heads,
+            mlp_ratio=mlp_ratio,
+            rotary_emb=RotaryEmbedding(feat_dim // num_heads),
+            mlp_act_type=mlp_act_type,
+            qk_norm_type=qk_norm_type,
+            qkv_bias=qkv_bias,
         )
-        self.single_blocks = nn.ModuleList(
-            [
-                MMSingleStreamBlock(
-                    feat_dim=feat_dim,
-                    num_heads=num_heads,
-                    mlp_ratio=mlp_ratio,
-                    dropout=dropout,
-                    mlp_act_type=mlp_act_type,
-                    qk_norm_type=qk_norm_type,
-                    qkv_bias=qkv_bias,
-                    apply_rope_to_single_branch=apply_rope_to_single_branch,
-                )
-                for _ in range(self.mm_single_blocks_layers)
-            ]
-        )
-        final_layer_cfg.update(feat_dim=feat_dim, out_dim=self.output_dim)
-        self.final_layer = load_object(final_layer_module, final_layer_cfg)
+        self.double_blocks = nn.ModuleList(MMDoubleStreamBlock(**block_args) for _ in range(self.mm_double_blocks_layers))
+        self.single_blocks = nn.ModuleList(MMSingleStreamBlock(**block_args) for _ in range(num_layers - self.mm_double_blocks_layers))
+        final = {"act_type": "silu", **(final_layer_cfg or {})}
+        self.final_layer = FinalLayer(feat_dim=feat_dim, out_dim=output_dim or input_dim, **final)

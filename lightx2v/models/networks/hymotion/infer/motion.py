@@ -18,24 +18,29 @@ def length_to_mask(lengths: Tensor, max_len: int) -> Tensor:
     return mask
 
 
+def build_attention_mask(weights, motion_mask, text_mask):
+    """Combine fixed motion attention and request padding once before Euler sampling."""
+    valid = torch.cat((motion_mask, text_mask), dim=1)
+    batch, length = valid.shape
+    motion_len = motion_mask.shape[1]
+    mask = torch.zeros((batch, 1, length, length), device=valid.device, dtype=torch.float32)
+    mask[:, :, :motion_len, :motion_len] = weights.motion_mask
+    mask.masked_fill_(~valid[:, None, None, :], float("-inf"))
+    # Text tokens cannot attend to motion tokens.
+    mask[:, :, motion_len:, :motion_len] = float("-inf")
+    return mask
+
+
 @torch.no_grad()
 def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_state_dict, infer_fn, post_infer, use_special_game_feat=False, cfg_group=None):
     device = weights.null_vtxt_feat.device
-    length = num_frames
-    if length > weights.train_frames or length < min(weights.train_frames, 20):
-        length = min(length, weights.train_frames)
-        length = max(length, min(weights.train_frames, 20))
+    length = min(max(num_frames, 20), weights.train_frames)
     repeat = len(seeds)
-    if not weights.uncondition_mode:
-        vtxt_input = hidden_state_dict["text_vec_raw"]
-        ctxt_input = hidden_state_dict["text_ctxt_raw"]
-        ctxt_length = hidden_state_dict["text_ctxt_raw_length"]
-    else:
-        vtxt_input = weights.null_vtxt_feat.expand(repeat, 1, -1)
-        ctxt_input = weights.null_ctxt_input.expand(repeat, 1, -1)
-        ctxt_length = torch.tensor([1]).expand(repeat)
+    vtxt_input = hidden_state_dict["text_vec_raw"]
+    ctxt_input = hidden_state_dict["text_ctxt_raw"]
+    ctxt_length = hidden_state_dict["text_ctxt_raw_length"]
     ctxt_mask_temporal = length_to_mask(ctxt_length, ctxt_input.shape[1])
-    if use_special_game_feat and weights.enable_special_game_feat and not weights.uncondition_mode:
+    if use_special_game_feat and weights.enable_special_game_feat:
         vtxt_input = vtxt_input + weights.special_game_vtxt_feat.to(vtxt_input).expand(repeat, 1, -1)
         ctxt_input = ctxt_input.clone()
         lengths = ctxt_mask_temporal.sum(dim=1).long()
@@ -49,18 +54,15 @@ def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_s
             ctxt_input = torch.cat((ctxt_input, suffix), dim=1)
         # The native pipeline rebuilds the mask from the original lengths after injection.
         ctxt_mask_temporal = length_to_mask(ctxt_length, ctxt_input.shape[1])
-    x_length = torch.LongTensor([length] * repeat).to(device)
+    x_length = torch.full((repeat,), length, device=device, dtype=torch.long)
     x_mask_temporal = length_to_mask(x_length, weights.train_frames)
     text_guidance_scale = cfg_scale if cfg_scale is not None else weights.text_guidance_scale
-    do_classifier_free_guidance = text_guidance_scale > 1.0 and (not weights.uncondition_mode)
+    do_classifier_free_guidance = text_guidance_scale > 1.0
     if cfg_group is not None and not do_classifier_free_guidance:
         raise ValueError("CFG parallelism requires conditional generation with cfg_scale > 1")
     if do_classifier_free_guidance:
         silent_text_feat = weights.null_vtxt_feat.to(vtxt_input.dtype).expand(*vtxt_input.shape)
-        if weights.enable_ctxt_null_feat:
-            silent_ctxt_input = weights.null_ctxt_input.to(ctxt_input.dtype).expand(*ctxt_input.shape)
-        else:
-            silent_ctxt_input = ctxt_input
+        silent_ctxt_input = weights.null_ctxt_input.to(ctxt_input.dtype).expand_as(ctxt_input)
         if cfg_group is None:
             vtxt_input = torch.cat([silent_text_feat, vtxt_input], dim=0)
             ctxt_input = torch.cat([silent_ctxt_input, ctxt_input], dim=0)
@@ -69,9 +71,14 @@ def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_s
         elif dist.get_rank(cfg_group) == 0:
             vtxt_input, ctxt_input = silent_text_feat, silent_ctxt_input
 
+    ctxt_mask_temporal = ctxt_mask_temporal.to(device)
+    attn_mask = build_attention_mask(weights, x_mask_temporal, ctxt_mask_temporal)
+
+    batch_cfg = do_classifier_free_guidance and cfg_group is None
+
     def fn(t: Tensor, x: Tensor) -> Tensor:
-        x_input = torch.cat([x] * 2, dim=0) if do_classifier_free_guidance and cfg_group is None else x
-        inputs = dict(x=x_input, ctxt_input=ctxt_input, vtxt_input=vtxt_input, timesteps=t.expand(x_input.shape[0]), x_mask_temporal=x_mask_temporal, ctxt_mask_temporal=ctxt_mask_temporal)
+        x_input = torch.cat([x] * 2, dim=0) if batch_cfg else x
+        inputs = dict(x=x_input, ctxt_input=ctxt_input, vtxt_input=vtxt_input, timesteps=t.expand(x_input.shape[0]), attn_mask=attn_mask, ctxt_mask_temporal=ctxt_mask_temporal)
         x_pred = infer_fn(inputs)
         if do_classifier_free_guidance:
             if cfg_group is None:
@@ -84,7 +91,7 @@ def generate_motion(weights, text, seeds, num_frames, steps, cfg_scale, hidden_s
         return x_pred
 
     t = torch.linspace(0, 1, steps + 1, device=device)
-    y0 = noise_from_seeds(torch.zeros(1, weights.train_frames, weights._network_module_args["input_dim"], device=device), seeds, random_generator_on_gpu=weights.random_generator_on_gpu)
+    y0 = noise_from_seeds(torch.zeros(1, weights.train_frames, weights.motion_transformer.motion_input_dim, device=device), seeds, random_generator_on_gpu=weights.random_generator_on_gpu)
     sampled = euler_sample(fn, y0, t, **weights._noise_scheduler_cfg)[:, :length, ...].clone()
     output_dict = post_infer(weights, sampled)
     return {**output_dict, "text": text}

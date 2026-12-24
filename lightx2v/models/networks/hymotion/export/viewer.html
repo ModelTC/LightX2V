@@ -359,24 +359,13 @@
     let expectedModelCount = 0;
     let loadedModelCount = 0;
 
-    let ignoreGlobalTrans = false;
     let currentOffsets = [];
 
     const updateFrame = () => {
         if (!infos || currentFrame >= total_frame || !modelsLoaded) return;
 
         const info = infos[currentFrame];
-        let allModelsReady = true;
-
-        info.forEach(smpl_params => {
-            if (!(smpl_params.id in model_mesh)) {
-                allModelsReady = false;
-            }
-        });
-
-        if (!allModelsReady) {
-            return;
-        }
+        if (!info.every(params => params.id in model_mesh)) return;
 
         const offsets = computeOffsets(info.length);
         currentOffsets = offsets;
@@ -385,15 +374,11 @@
             const bones = model_mesh[smpl_params.id];
             const meshContainer = bones[0].parent;
 
-            if (ignoreGlobalTrans) {
-                meshContainer.position.set(-offsets[b], 0, 0);
-            } else {
-                meshContainer.position.set(
-                    smpl_params.Th[0][0] - offsets[b],
-                    smpl_params.Th[0][1],
-                    smpl_params.Th[0][2]
-                );
-            }
+            meshContainer.position.set(
+                smpl_params.Th[0][0] - offsets[b],
+                smpl_params.Th[0][1],
+                smpl_params.Th[0][2]
+            );
 
             var axis = new THREE.Vector3(smpl_params.Rh[0][0], smpl_params.Rh[0][1], smpl_params.Rh[0][2]);
             var angle = axis.length();

@@ -1,10 +1,30 @@
 """Parse the original user TXT/JSON motion-job formats."""
 
 import json
+import os
 import random
 import re
 from collections import Counter
 from pathlib import Path
+
+from lightx2v.utils.request_spec import create_request_model
+
+from .request_spec import SPECS
+
+OutputOptions = create_request_model("HYMotionOutputOptions", {key: SPECS["hymotion"].tasks["t2m"][key] for key in ("seeds", "num_seeds", "output_format")})
+
+
+def validate_inputs(info):
+    OutputOptions.model_validate(info, from_attributes=True, strict=True)
+    if info.seeds == []:
+        raise ValueError("seeds must not be empty")
+    batch = info.input_text_dir is not None
+    if batch and (info.prompt or info.duration is not None or info.output_filename is not None):
+        raise ValueError("Batch prompts, durations and output basenames come from the TXT/JSON entries")
+    if not batch and not isinstance(info.prompt, str) and not (info.disable_rewrite and info.disable_duration_est):
+        raise ValueError("Use TXT/JSON input files to rewrite and estimate each prompt separately")
+    if info.save_result_path and info.output_dir is not None:
+        raise ValueError("Choose output_dir/output_filename or save_result_path")
 
 
 def input_files(path):
@@ -16,14 +36,13 @@ def input_files(path):
     if not path.is_dir():
         raise FileNotFoundError(path)
 
-    def scan(folder, suffix):
-        for entry in folder.iterdir():
-            if entry.is_file() and not entry.name.startswith(".") and entry.suffix.lower() == suffix:
-                yield entry
-            elif entry.is_dir():
-                yield from scan(entry, suffix)
-
-    return [file for suffix in (".json", ".txt") for file in scan(path, suffix)]
+    files = []
+    for folder, _, names in os.walk(path, followlinks=True):
+        for name in names:
+            entry = Path(folder) / name
+            if not name.startswith(".") and entry.suffix.lower() in (".txt", ".json") and entry.is_file():
+                files.append(entry)
+    return files
 
 
 def random_seeds(count):
@@ -32,10 +51,9 @@ def random_seeds(count):
 
 def read_tasks(path, output_dir, num_seeds, seeds=None):
     output_dir = Path(output_dir)
-    if path.suffix.lower() == ".txt":
-        groups = {"": path.read_text(encoding="utf-8").splitlines()}
-    else:
-        groups = json.loads(path.read_text(encoding="utf-8"))
+    is_txt = path.suffix.lower() == ".txt"
+    content = path.read_text(encoding="utf-8")
+    groups = {"": content.splitlines()} if is_txt else json.loads(content)
     tasks = []
     for group, lines in groups.items():
         if "_chn" in group or "GENERATE_PROMPT_FORMAT" in group:
@@ -44,9 +62,10 @@ def read_tasks(path, output_dir, num_seeds, seeds=None):
         if not folder.resolve().is_relative_to(output_dir.resolve()):
             raise ValueError("Input groups must stay inside output_dir")
         for index, line in enumerate(lines):
-            if path.suffix.lower() == ".txt" and not line.strip():
+            line = line.strip()
+            if is_txt and not line:
                 continue
-            parts = line.strip().split("#")
+            parts = line.split("#")
             prompt = parts[0].strip()
             frames = int(parts[1]) if len(parts) > 1 else 100
             identifier = parts[2] if len(parts) > 2 else str(index)

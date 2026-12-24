@@ -1,5 +1,4 @@
 {
     "parallel": {"cfg_p_size": 2},
-    "use_compile": true,
-    "warmup": true
+    "use_compile": true
 }

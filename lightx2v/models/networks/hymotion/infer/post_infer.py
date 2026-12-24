@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from scipy.signal import savgol_filter
 from torch import Tensor
 
-from .geometry import matrix_to_quaternion, quaternion_fix_continuity, quaternion_to_matrix, rot6d_to_rotation_matrix, rotation_matrix_to_angle_axis, rotation_matrix_to_rot6d
+from .geometry import gaussian_kernel1d, matrix_to_quaternion, quaternion_to_matrix, rot6d_to_rotation_matrix, rotation_matrix_to_angle_axis, rotation_matrix_to_rot6d, wavg_quaternion_markley
 
 LEFT_HAND_MEAN_AA = [
     0.1117,
@@ -185,46 +185,6 @@ def infer_body_model(weights, rot6d, transl):
     return vertices + transl[:, None, :], joints
 
 
-def smooth_quats(quats: np.ndarray, sigma: float = 1.0) -> np.ndarray:
-    from .geometry import gaussian_kernel1d, quaternion_fix_continuity, slice_seq_with_padding, wavg_quaternion_markley
-
-    if len(quats) == 0 or sigma <= 0:
-        return quats.copy()
-
-    q_all = quaternion_fix_continuity(torch.from_numpy(quats)).numpy()
-
-    results = q_all.copy()
-    truncate = 4.0
-    lw = int(truncate * float(sigma) + 0.5)
-    weights = gaussian_kernel1d(sigma=sigma, radius=lw)[::-1]
-    kernel_len = len(weights)
-
-    for fr in range(len(q_all)):
-        cur_quats = slice_seq_with_padding(q_all, fr, kernel_len)  # (K,4)
-        ref = cur_quats[kernel_len // 2 : kernel_len // 2 + 1]  # (1,4)
-        dots = (cur_quats * ref).sum(axis=-1, keepdims=True)  # (K,1)
-        cur_quats = np.where(dots < 0.0, -cur_quats, cur_quats)
-
-        results[fr, :] = wavg_quaternion_markley(cur_quats, weights)
-
-    return results.copy()
-
-
-def smooth_rotation(
-    quats: np.ndarray,
-    sigma: float = 1.0,
-) -> np.ndarray:
-    """Smooth batched quaternion sequences shaped [B, F, J, 4]."""
-    from .geometry import quaternion_fix_continuity
-
-    for b in range(quats.shape[0]):
-        for j_idx in range(quats.shape[2]):
-            cur_quats = quats[b, :, j_idx].copy()
-            cur_quats_t = quaternion_fix_continuity(torch.from_numpy(cur_quats)).numpy()
-            quats[b, :, j_idx] = smooth_quats(cur_quats_t, sigma=sigma)
-    return quats
-
-
 def decode_motion_from_latent(weights, latent: Tensor) -> dict[str, Tensor]:
     std = torch.where(weights.std < 0.001, torch.zeros_like(weights.std), weights.std)
     return decode_motion(weights, latent * std + weights.mean)
@@ -237,7 +197,7 @@ def decode_motion(weights, latent_denorm: Tensor) -> dict[str, Tensor]:
     root_rot6d = latent_denorm[..., 3:9].reshape(batch_size, length, 1, 6).clone()
     body_rot6d = latent_denorm[..., 9:135].clone().reshape(batch_size, length, 21, 6)
     rot6d = torch.cat([root_rot6d, body_rot6d], dim=2)
-    rot6d_smooth = smooth_rotation_6d(rot6d, sigma=1.0)
+    rot6d_smooth = smooth_rotation_6d(rot6d)
     root_rotmat = rot6d_to_rotation_matrix(rot6d_smooth[:, :, 0, :])
     transl_smooth = smooth_with_savgol(transl.detach(), window_length=11, polyorder=5)
     vertices_all, joints_all = [], []
@@ -272,19 +232,20 @@ def smooth_with_savgol(input: torch.Tensor, window_length: int = 9, polyorder: i
     return input_smooth
 
 
-def smooth_rotation_6d(input: torch.Tensor, sigma: float = 1.0) -> torch.Tensor:
-    def fix_time_continuity(q: Tensor, time_dim: int = -3):
-        shape = q.shape
-        qv = q.moveaxis(time_dim, 0).contiguous().view(shape[time_dim], -1, 4)
-        qv = quaternion_fix_continuity(qv)
-        return qv.view(shape[time_dim], *shape[:time_dim], *shape[time_dim + 1 :]).moveaxis(0, time_dim)
-
-    RR = rot6d_to_rotation_matrix(input)
-    qq = matrix_to_quaternion(RR)
-    qq_np = fix_time_continuity(qq, time_dim=1).cpu().numpy()
-    qq_s_np = smooth_rotation(qq_np, sigma=sigma)
-    input_smooth = rotation_matrix_to_rot6d(quaternion_to_matrix(torch.from_numpy(qq_s_np)))
-    return input_smooth.to(input.device)
+def smooth_rotation_6d(rotations: Tensor) -> Tensor:
+    """Smooth every joint over the original nine-frame Gaussian window."""
+    quats = matrix_to_quaternion(rot6d_to_rotation_matrix(rotations)).cpu().numpy()
+    radius = 4
+    weights = gaussian_kernel1d(sigma=1.0, radius=radius)
+    padded = np.pad(quats, ((0, 0), (radius, radius), (0, 0), (0, 0)), mode="edge")
+    smoothed = np.empty_like(quats)
+    for batch in range(quats.shape[0]):
+        for joint in range(quats.shape[2]):
+            for frame in range(quats.shape[1]):
+                window = padded[batch, frame : frame + len(weights), joint]
+                smoothed[batch, frame, joint] = wavg_quaternion_markley(window, weights)
+    matrices = quaternion_to_matrix(torch.from_numpy(smoothed))
+    return rotation_matrix_to_rot6d(matrices).to(rotations.device)
 
 
 def construct_smpl_data_dict(rot6d: Tensor, transl: Tensor) -> dict:

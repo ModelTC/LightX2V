@@ -1,28 +1,20 @@
 # Modified for LightX2V inference from Tencent HY-Motion-1.0; see LICENSE.txt.
 
 import torch
-from torch import Tensor, nn
+from torch import nn
 
 from lightx2v.utils.registry_factory import ROPE_REGISTER
 
 
 class RotaryEmbedding(nn.Module):
-    def __init__(self, num_feats: int, max_seq_len: Tensor | int, temperature: int = 10000, use_real: bool = False, theta_rescale_factor: float = 1.0, interpolation_factor: float = 1.0) -> None:
+    """Shared real-valued RoPE tables for all motion and joint attention blocks."""
+
+    def __init__(self, num_feats: int, max_seq_len: int = 5000):
         super().__init__()
         if num_feats % 2:
             raise ValueError("Rotary embeddings require an even head dimension")
-        self.rope = ROPE_REGISTER["torch_real_rope" if use_real else "torch_complex_rope"](layout="interleaved", compute_dtype=torch.float32)
-        if isinstance(max_seq_len, int):
-            max_seq_len = torch.arange(max_seq_len).float()
-        if theta_rescale_factor != 1.0:
-            temperature *= theta_rescale_factor ** (num_feats / (num_feats - 2))
-        dim_t = torch.arange(0, num_feats, 2, dtype=torch.float32)
-        freqs = 1.0 / temperature ** (2 * torch.div(dim_t, 2, rounding_mode="trunc") / num_feats)
-        freqs = torch.outer(max_seq_len.float() * interpolation_factor, freqs)
-        if use_real:
-            freqs_cos = freqs.cos().repeat_interleave(2, dim=1)
-            freqs_sin = freqs.sin().repeat_interleave(2, dim=1)
-            self.freqs_cis = (freqs_cos, freqs_sin)
-        else:
-            freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
-            self.freqs_cis = freqs_cis
+        self.rope = ROPE_REGISTER["torch_real_rope"](layout="interleaved", compute_dtype=torch.float32)
+        dims = torch.arange(0, num_feats, 2, dtype=torch.float32)
+        freqs = torch.outer(torch.arange(max_seq_len, dtype=torch.float32), 1.0 / (10000 ** (dims / num_feats)))
+        self.register_buffer("cos", freqs.cos().repeat_interleave(2, dim=1), persistent=False)
+        self.register_buffer("sin", freqs.sin().repeat_interleave(2, dim=1), persistent=False)

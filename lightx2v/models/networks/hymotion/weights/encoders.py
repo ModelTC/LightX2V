@@ -19,14 +19,11 @@ class MLPEncoder(nn.Module):
 
 
 class FinalLayer(nn.Module):
-    def __init__(self, feat_dim: int, out_dim: int, act_type: str = "gelu", zero_init=False, **kwargs):
+    def __init__(self, feat_dim: int, out_dim: int, act_type: str = "gelu", **kwargs):
         super().__init__()
         self.norm_final = nn.LayerNorm(feat_dim, elementwise_affine=False, eps=1e-06)
         self.adaLN_modulation = ModulateDiT(feat_dim, factor=2, act_type=act_type)
         self.linear = nn.Linear(feat_dim, out_dim, bias=True)
-        if zero_init:
-            nn.init.zeros_(self.linear.weight)
-            nn.init.zeros_(self.linear.bias)
 
 
 class TimestepEmbeddingEncoder(nn.Module):
@@ -44,5 +41,3 @@ class ModulateDiT(nn.Module):
         super().__init__()
         self.act = ACTIVATIONS[act_type]()
         self.linear = nn.Linear(feat_dim, factor * feat_dim, bias=True)
-        nn.init.zeros_(self.linear.weight)
-        nn.init.zeros_(self.linear.bias)

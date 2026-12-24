@@ -69,8 +69,6 @@ def export_motion(result, text, original_text, output_dir, output_filename, outp
     template = files(__package__).joinpath("viewer.html").read_text(encoding="utf-8")
     html = template.replace("{{ smpl_data_json }}", json.dumps(frames, ensure_ascii=False)).replace("{{ caption_html }}", caption_html)
     fbx_files = []
-    if output_format == "fbx" and not fbx_available:
-        logger.warning("FBX SDK or skeleton template is unavailable; returning the native dict/NPZ output")
     if output_format == "fbx" and fbx_available:
         from .fbx import export_fbx
 
@@ -80,4 +78,6 @@ def export_motion(result, text, original_text, output_dir, output_filename, outp
             text_path = path.with_suffix(".txt")
             text_path.write_text(original_text if isinstance(original_text, str) else original_text[index], encoding="utf-8")
             fbx_files.extend((str(path), str(text_path)))
+    elif output_format == "fbx":
+        logger.warning("FBX SDK or skeleton template is unavailable; returning the native dict/NPZ output")
     return dict(motion=result, html=html, fbx_files=fbx_files, npz_files=npz_files, metadata_path=str(metadata_path))

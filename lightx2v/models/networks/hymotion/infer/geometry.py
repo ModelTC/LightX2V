@@ -286,42 +286,11 @@ def angle_axis_to_rotation_matrix(theta: Tensor) -> Tensor:
     return matrix.reshape(*theta.shape[:-1], 3, 3)
 
 
-def quaternion_fix_continuity(q: Tensor) -> Tensor:
-    """Force quaternion continuity across the time dimension by selecting the representation (q or -q) with minimal
-    distance (or, equivalently, maximal dot product) between two consecutive frames."""
-    if q.shape[0] <= 1:
-        return q.clone()  # single frame or empty sequence, no need to process
-
-    result = q.clone()
-    dot_products = torch.sum(q[1:] * q[:-1], dim=-1)
-    flip_mask = dot_products < 0
-    # Accumulate sign flips to preserve continuity across the whole sequence.
-    flip_mask = (torch.cumsum(flip_mask.int(), dim=0) % 2).bool()
-    result[1:][flip_mask] *= -1
-    return result
-
-
 def gaussian_kernel1d(sigma: float, radius: int) -> np.ndarray:
     """Normalized Gaussian weights for the motion smoothing window."""
     x = np.arange(-radius, radius + 1)
     kernel = np.exp(-0.5 / (sigma * sigma) * x**2)
     return kernel / kernel.sum()
-
-
-def slice_seq_with_padding(whole_seq: np.ndarray, middle_idx: int, length: int) -> np.ndarray:
-    whole_seq_padded = whole_seq.copy()
-    if middle_idx - length // 2 < 0:
-        l_pad_len = length // 2 - middle_idx
-        whole_seq_padded = np.concatenate([np.stack([whole_seq_padded[0]] * l_pad_len), whole_seq_padded], axis=0)
-    else:
-        l_pad_len = 0
-    if middle_idx + length - length // 2 > len(whole_seq):
-        r_pad_len = middle_idx + length - length // 2 - len(whole_seq)
-        whole_seq_padded = np.concatenate([whole_seq_padded, np.stack([whole_seq_padded[-1]] * r_pad_len)], axis=0)
-    else:
-        r_pad_len = 0
-    middle_idx_padded = middle_idx + l_pad_len
-    return whole_seq_padded[middle_idx_padded - length // 2 : middle_idx_padded - length // 2 + length]
 
 
 def wavg_quaternion_markley(Q: np.ndarray, weights: np.ndarray) -> np.ndarray:
@@ -349,20 +318,10 @@ def wavg_quaternion_markley(Q: np.ndarray, weights: np.ndarray) -> np.ndarray:
     no. 4 (2007): 1193-1197.
     """
 
-    A = np.zeros((4, 4))
-    M = Q.shape[0]
-    wSum = 0
-
-    for i in range(M):
-        q = Q[i, :]
-        w_i = weights[i]
-        if q[0] < 0:
-            # handle the antipodal configuration
-            q = -q
-        A += w_i * (np.outer(q, q))  # rank 1 update
-        wSum += w_i
-
-    A /= wSum
-
-    # Get the eigenvector corresponding to largest eigen value
-    return np.linalg.eigh(A)[1][:, -1]
+    # The outer product is identical for q and -q, including at sign changes.
+    matrix = np.zeros((4, 4))
+    total = 0.0
+    for q, weight in zip(Q, weights, strict=True):
+        matrix += weight * np.outer(q, q)
+        total += weight
+    return np.linalg.eigh(matrix / total)[1][:, -1]

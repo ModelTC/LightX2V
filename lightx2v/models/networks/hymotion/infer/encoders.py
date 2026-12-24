@@ -31,10 +31,7 @@ def sinusoidal_embedding(timesteps: Tensor, embedding_dim: int, temperature: flo
     half = embedding_dim // 2
     freqs = torch.exp(-torch.log(torch.tensor(temperature)) * torch.arange(start=0, end=half, dtype=torch.float) / half).to(device=timesteps.device)
     args = timesteps[:, None].float() * freqs[None]
-    embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-    if embedding_dim % 2:
-        embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
-    return embedding
+    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
 
 
 def modulate(x: Tensor, shift: Tensor, scale: Tensor) -> Tensor:

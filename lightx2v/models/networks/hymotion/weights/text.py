@@ -33,33 +33,19 @@ def load_tensors(directory, *, device, dtype=None):
     return result
 
 
-class TensorWeights:
-    def __init__(self, tensors):
-        self.tensors = tensors
-        self.operators = {}
-
-    def embedding(self, name):
-        if name not in self.operators:
-            key = name + ".weight"
-            op = EMBEDDING_WEIGHT_REGISTER["Default"](key)
-            op.load({key: self.tensors[key]})
-            self.operators[name] = op
-        return self.operators[name]
-
-    def linear(self, name):
-        if name not in self.operators:
-            self.operators[name] = Linear(self.tensors[name + ".weight"], self.tensors.get(name + ".bias"))
-        return self.operators[name]
-
-    def norm(self, name, eps=1e-5):
-        if name not in self.operators:
-            self.operators[name] = Norm(self.tensors[name + ".weight"], self.tensors[name + ".bias"], eps)
-        return self.operators[name]
-
-    def rms(self, name, eps=1e-6):
-        if name not in self.operators:
-            self.operators[name] = Norm(self.tensors[name + ".weight"], eps=eps, rms=True)
-        return self.operators[name]
+def bind_text_operators(tensors, embedding_name, eps, *, rms):
+    """Bind the token embedding, projection matrices and normalization vectors once."""
+    key = embedding_name + ".weight"
+    embedding = EMBEDDING_WEIGHT_REGISTER["Default"](key)
+    embedding.load({key: tensors.pop(key)})
+    operators = {embedding_name: embedding}
+    for name, weight in tensors.items():
+        if not name.endswith(".weight"):
+            continue
+        layer = name.removesuffix(".weight")
+        bias = tensors.get(layer + ".bias")
+        operators[layer] = Linear(weight, bias) if weight.ndim == 2 else Norm(weight, bias, eps, rms=rms)
+    return operators
 
 
 class HYTextWeights:
@@ -68,7 +54,10 @@ class HYTextWeights:
         self.qwen_config = json.loads((self.qwen_path / "config.json").read_text())
         clip_config = json.loads((self.clip_path / "config.json").read_text())
         self.clip_config = clip_config.get("text_config", clip_config)
-        self.qwen = TensorWeights(load_tensors(self.qwen_path, dtype=torch.bfloat16, device=device))
-        self.qwen.tensors.pop("lm_head.weight", None)
-        self.clip = TensorWeights(load_tensors(self.clip_path, dtype=torch.bfloat16, device=device))
-        self.clip.tensors = {k: v for k, v in self.clip.tensors.items() if k.startswith("text_model.")}
+        qwen = load_tensors(self.qwen_path, dtype=torch.bfloat16, device=device)
+        qwen.pop("lm_head.weight", None)
+        self.qwen = bind_text_operators(qwen, "model.embed_tokens", self.qwen_config["rms_norm_eps"], rms=True)
+        clip = load_tensors(self.clip_path, dtype=torch.bfloat16, device=device)
+        clip = {k: v for k, v in clip.items() if k.startswith("text_model.")}
+        self.clip_positions = clip.pop("text_model.embeddings.position_embedding.weight")
+        self.clip = bind_text_operators(clip, "text_model.embeddings.token_embedding", self.clip_config["layer_norm_eps"], rms=False)

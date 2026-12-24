@@ -6,8 +6,5 @@ from torch import Tensor
 
 def apply_rotary_emb(weights, xq: Tensor, xk: Tensor) -> tuple[Tensor, Tensor]:
     length = xq.shape[1]
-    if isinstance(weights.freqs_cis, tuple):
-        freqs = tuple(t[:length].to(xq.device)[None, :, None, :] for t in weights.freqs_cis)
-    else:
-        freqs = weights.freqs_cis[:length].to(xq.device)[None, :, None, :]
+    freqs = (weights.cos[None, :length, None, :], weights.sin[None, :length, None, :])
     return weights.rope.apply(xq, xk, freqs)

@@ -48,7 +48,7 @@ The seed defaults to 42 and frame count to 120; native output length is clamped 
 
 The example writes `result_000.npz` and `result_meta.json` under `save_results/hymotion`. Each seed produces one numbered NPZ with `gender`, `Rh`, `trans` (F × 3), `poses` (F × 156) and `betas`. Without an explicit path, single prompts use a timestamp under `output/gradio`.
 
-For FBX and prompt TXT files, install `transforms3d` and the Autodesk FBX Python SDK and set `HYMOTION_FBX_TEMPLATE_PATH` to the rigged template (default `$MODEL_PATH/assets/wooden_models/boy_Rigging_smplx_tex.fbx`). Use `--output_format dict` to skip FBX. Single requests return HTML in memory. The service saves it via `get_outputs`. Viewing it requires access to Three.js and WoodenModel assets.
+For FBX and prompt TXT files, install `transforms3d` and the Autodesk FBX Python SDK and set `HYMOTION_FBX_TEMPLATE_PATH` to the rigged template (default `$MODEL_PATH/assets/wooden_models/boy_Rigging_smplx_tex.fbx`). Use `--output_format dict` to skip FBX. Single requests return HTML in memory. Viewing it requires access to Three.js and WoodenModel assets.
 
 For batch input, supply a TXT file (one `prompt#frames#id` per line), a JSON object mapping group names to lists of such lines, or a directory containing these files. Duplicate IDs across files get a file suffix. Within one group of one file, IDs must be unique.
 
@@ -60,7 +60,7 @@ Single prompts disable rewriting and duration estimation by default. Batch mode 
 
 ## Execution modes
 
-The default script uses `configs/hymotion/hymotion.json` with compilation and warmup enabled. Set `use_compile` or `warmup` to `false` independently to disable that feature. Compilation and splitting CFG across devices can change rounding. For eager inference or a backend without compilation support, set `CONFIG_JSON` to a JSON file containing `{"use_compile": false, "warmup": false}`. The following commands select block CPU offload, two-device CFG (guidance scale above 1), or the local server. Run the client in another terminal. It polls the task and prints a download URL for each artifact.
+The default script uses `configs/hymotion/hymotion.json` with compilation enabled. Compilation and splitting CFG across devices can change rounding. For eager inference or a backend without compilation support, set `CONFIG_JSON` to a JSON file containing `{"use_compile": false}`. The following commands select block CPU offload, two-device CFG (guidance scale above 1), or the local server. Run the client in another terminal. It polls the task and prints a download URL for each artifact.
 
 ```bash
 CONFIG_JSON=configs/hymotion/hymotion_offload.json bash scripts/hymotion/run_hymotion.sh

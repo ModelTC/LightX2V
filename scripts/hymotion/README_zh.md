@@ -48,7 +48,7 @@ bash scripts/hymotion/run_hymotion.sh --num_frames 120
 
 示例在 `save_results/hymotion` 下写入 `result_000.npz` 和 `result_meta.json`。每个种子对应一份编号 NPZ，包含 `gender`、`Rh`、`trans`（F × 3）、`poses`（F × 156）和 `betas`。单条输入未指定路径时，默认在 `output/gradio` 下用时间戳命名。
 
-导出 FBX 和提示词 TXT 需要安装 `transforms3d` 和 Autodesk FBX Python SDK，并将 `HYMOTION_FBX_TEMPLATE_PATH` 指向绑定骨骼的模板，默认使用 `$MODEL_PATH/assets/wooden_models/boy_Rigging_smplx_tex.fbx`。传入 `--output_format dict` 可跳过 FBX。单条请求在内存中返回 HTML，服务通过 `get_outputs` 将其写入文件。浏览器需能访问 Three.js 和 WoodenModel 资源。
+导出 FBX 和提示词 TXT 需要安装 `transforms3d` 和 Autodesk FBX Python SDK，并将 `HYMOTION_FBX_TEMPLATE_PATH` 指向绑定骨骼的模板，默认使用 `$MODEL_PATH/assets/wooden_models/boy_Rigging_smplx_tex.fbx`。传入 `--output_format dict` 可跳过 FBX。单条请求在内存中返回 HTML。浏览器需能访问 Three.js 和 WoodenModel 资源。
 
 批量输入支持 TXT（每行 `提示词#帧数#编号`）、JSON（组名映射到同格式的字符串列表）或包含这些文件的目录。不同文件的输出重名时会追加文件序号，同一文件的同一组内编号须唯一。
 
@@ -60,7 +60,7 @@ INPUT_TEXT_DIR=prompts OUTPUT_DIR=save_results/hymotion bash scripts/hymotion/ru
 
 ## 运行方式
 
-脚本默认使用 `configs/hymotion/hymotion.json`，开启编译与预热。可分别将 `use_compile` 或 `warmup` 设为 `false` 来关闭相应功能。编译或双卡拆分 CFG 可能引入浮点舍入差异。复现单卡未编译结果或使用不支持编译的平台时，将 `CONFIG_JSON` 指向内容为 `{"use_compile": false, "warmup": false}` 的文件。下列命令依次展示按块卸载到 CPU、双卡 CFG（引导系数须大于 1）、启动本地服务以及在另一终端提交请求。客户端会轮询任务并打印每个文件的下载链接。
+脚本默认使用 `configs/hymotion/hymotion.json`，开启编译。编译或双卡拆分 CFG 可能引入浮点舍入差异。复现单卡未编译结果或使用不支持编译的平台时，将 `CONFIG_JSON` 指向内容为 `{"use_compile": false}` 的文件。下列命令依次展示按块卸载到 CPU、双卡 CFG（引导系数须大于 1）、启动本地服务以及在另一终端提交请求。客户端会轮询任务并打印每个文件的下载链接。
 
 ```bash
 CONFIG_JSON=configs/hymotion/hymotion_offload.json bash scripts/hymotion/run_hymotion.sh

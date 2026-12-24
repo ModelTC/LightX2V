@@ -11,11 +11,13 @@ SUPPORTED_SETTINGS = {
 }
 
 
+UNSUPPORTED_FEATURES = ("cpu_offload_numa", "use_cuda_graph", "dit_quantized", "enable_reuse")
+
+
 def load_config(deployment_config):
-    return merge_config(
+    config = merge_config(
         {
             "enable_cfg": True,
-            "warmup": False,
             "parallel": False,
             "cpu_offload": False,
             **SUPPORTED_SETTINGS,
@@ -24,3 +26,16 @@ def load_config(deployment_config):
         },
         deployment_config,
     )
+
+    unsupported = [key for key in UNSUPPORTED_FEATURES if config.get(key)]
+    if unsupported:
+        raise NotImplementedError(f"Unsupported HY-Motion features: {', '.join(unsupported)}")
+    steps = config.get("infer_steps", 1)
+    if not isinstance(steps, int) or steps < 1:
+        raise ValueError("infer_steps must be a positive integer")
+    if config.get("cpu_offload") and config.get("offload_granularity", "block") != "block":
+        raise ValueError("HY-Motion offloads transformer blocks")
+    for key, supported in SUPPORTED_SETTINGS.items():
+        if config[key] != supported:
+            raise NotImplementedError(f"HY-Motion requires {key}={supported!r}")
+    return config
