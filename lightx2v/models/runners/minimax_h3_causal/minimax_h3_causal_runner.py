@@ -1,13 +1,18 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
+import numpy as np
 import torch
 import torch.distributed as dist
+from PIL import Image
 from loguru import logger
 
+from lightx2v.common.offload.module_adapter import temporary_device_weights
 from lightx2v.models.audio_encoders.hf.minimax_h3_causal.driving import MiniMaxH3DrivingAudio
 from lightx2v.models.audio_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3StreamingAudioDecoder
 from lightx2v.models.audio_encoders.hf.minimax_h3_causal.vae_graph import MiniMaxH3AudioDecoderGraph
 from lightx2v.models.networks.minimax_h3.packing import unpatchify_video_tokens, video_latent_num_frames
+from lightx2v.models.networks.minimax_h3.packing_ref2av import MAX_REFERENCE_IMAGES, RESIZE_BANDS, MiniMaxH3PreparedReference
 from lightx2v.models.networks.minimax_h3_causal.clean.model import MiniMaxH3CleanModel
 from lightx2v.models.networks.minimax_h3_causal.clean.streaming import GLOBAL_KEY, REFERENCE_KEY, prompt_key
 from lightx2v.models.runners.h3.autoregressive_runner import H3AutoregressiveRunnerMixin
@@ -39,10 +44,11 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
             raise ValueError("MiniMax-H3 causal requires task='refa2v' or 'refa2av'")
         self.generate_audio = config["task"] == "refa2av"
         self.reuse_input_audio = config.get("reuse_input_audio", False)
+        if config.get("cpu_offload") and config.get("offload_granularity") != "block":
+            raise ValueError("Causal H3 DiT CPU offload requires offload_granularity='block'")
         unsupported = [
             key
             for key in (
-                "cpu_offload",
                 "video_vae_shared_cpu_weights",
                 "warmup",
                 "async_vae_decode",
@@ -59,6 +65,9 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         self.audio_decode_graph = None
         self.video_decode_graph = None
         super().__init__(config)
+        # Both PIL and the reference cache consume CPU pixels. Keep their
+        # transfer separate from the encoder's device collectives.
+        self.input_group = dist.new_group(backend="gloo") if dist.is_initialized() and dist.get_world_size() > 1 else None
         # Called on rank 0 with (RGB [1,3,F,H,W], start_frame, is_final).
         # With streaming encoding, RGB is borrowed until the callback returns.
         self.stream_callback = None
@@ -77,7 +86,8 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         if self.config.get("vae_decode_overlap", False):
             self.video_decode_graph = MiniMaxH3VideoDecoderGraph(video_vae)
             logger.info("MiniMax-H3 causal VAE: tile CUDA Graph + DiT overlap enabled")
-        if self.config.get("vae_encoder_cpu_offload", False) and not video_vae.cpu_offload:
+        self.vae_encoder_cpu_offload = self.config.get("vae_encoder_cpu_offload", False) and not video_vae.cpu_offload
+        if self.vae_encoder_cpu_offload:
             video_vae.encoder.cpu()
             video_vae.quant_conv.cpu()
         # The decoder is unused when the output reuses the driving waveform.
@@ -103,36 +113,110 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
 
         video_latent_num_frames(self.request_num_frames)
 
-    def _encode_references(self, references):
-        if self.video_vae.cpu_offload or not self.config.get("vae_encoder_cpu_offload", False):
-            return super()._encode_references(references)
-        try:
-            self.video_vae.encoder.to(self.video_vae.execution_device)
-            self.video_vae.quant_conv.to(self.video_vae.execution_device)
-            return super()._encode_references(references)
-        finally:
-            self.video_vae.encoder.cpu()
-            self.video_vae.quant_conv.cpu()
+    def _vae_encoder_weights(self):
+        vae = self.video_vae
+        return temporary_device_weights(vae.encoder, vae.quant_conv, device=vae.execution_device, enabled=self.vae_encoder_cpu_offload)
 
-    def _get_cached_conditioning(self):
+    def _get_cached_conditioning(self, image_digests):
         if self.reference_cache is None:
-            return None, None
-        cached = self.reference_cache.get(self.prepared_references, prompt=self.input_info.prompt)
-        text, latents = cached if cached is not None else (None, None)
-        hits = [latents is not None, text is not None]
-        if dist.is_initialized():
+            return None, None, None
+        key, text, latents = self.reference_cache.get(self.prepared_references, prompt=self.input_info.prompt, image_digests=image_digests)
+        refs_hit, text_hit = latents is not None, text is not None
+        if self.input_group is not None:
             # All ranks must take the same encoding branches, including
             # after a cancelled/failed request left only some caches filled.
-            flags = torch.tensor(hits, dtype=torch.int32, device=AI_DEVICE)
+            flags = torch.tensor([refs_hit, text_hit], dtype=torch.int32, device=AI_DEVICE)
             dist.all_reduce(flags, op=dist.ReduceOp.MIN)
-            hits = flags.tolist()
-        if not hits[0]:
-            latents = None
-        if not hits[1]:
-            text = None
+            refs_hit, text_hit = flags.tolist()
         if is_main_process():
-            logger.info("H3 reference cache: references={}, global={}", "hit" if hits[0] else "miss", "hit" if hits[1] else "miss")
-        return text, latents
+            logger.info("H3 reference cache: references={}, global={}", "hit" if refs_hit else "miss", "hit" if text_hit else "miss")
+        return key, text if text_hit else None, latents if refs_hit else None
+
+    def _prepare_audio(self):
+        info = self.input_info
+        if self.generate_audio:
+            return self._prepare_reference_audio(info.audio_path)
+        return MiniMaxH3DrivingAudio(
+            self.audio_vae,
+            info.audio_path,
+            num_frames=self.request_num_frames,
+            mono=self.config.get("audio_mono", False),
+            loop=self.config.get("loop_audio", False),
+        )
+
+    def _start_images(self, pool, check_upload):
+        if not is_main_process():
+            return None, None
+        info = self.input_info
+        upload = pool.submit(self.reference_cache.read_images, info.image_path, info.prompt) if check_upload else None
+
+        def prepare():
+            sources = upload.result().sources if upload is not None else info.image_path
+            return self._prepare_references({"image": sources}, resize_pool=pool)
+
+        return pool.submit(prepare), upload
+
+    def _upload_hint(self, upload):
+        # A failed read propagates through the image job with the other input errors.
+        digests = None
+        prefetch = [False, False]
+        if upload is not None and upload.exception() is None:
+            result = upload.result()
+            digests = result.digests
+            prefetch = [result.prefetch_vision, result.prefetch_vae]
+        if self.input_group is not None:
+            dist.broadcast_object_list(prefetch, src=0, group=self.input_group)
+        return digests, *prefetch
+
+    def _stage_inputs(self, vision, vae, *, input_jobs=None):
+        """Stage weights on all ranks, collecting the CPU inputs only during prefetch."""
+        group = self.input_group
+        references = []
+        error = None
+        try:
+            if vision is not None:
+                vision.enter_context(self.text_encoders[0].vision_weights())
+            if vae is not None:
+                vae.enter_context(self._vae_encoder_weights())
+            if input_jobs is not None:
+                images, audio = input_jobs
+                if images is not None:
+                    references = images.result()
+                prepared_audio = audio.result()
+        except Exception as exc:
+            if group is None:
+                raise
+            error = exc
+
+        if group is not None:
+            # All ranks must finish staging before the next pixel, TP or VAE collective.
+            status = [None] * dist.get_world_size(group)
+            sizes = [ref.image.size for ref in references]
+            dist.all_gather_object(status, (str(error) if error is not None else None, sizes), group=group)
+            for rank, (failure, _) in enumerate(status):
+                if failure is not None:
+                    raise RuntimeError(f"H3 input preparation failed on rank {rank}: {failure}") from error
+
+        if input_jobs is None:
+            return
+        if group is not None:
+            self._broadcast_images(references, status[0][1])
+        if self.generate_audio:
+            references.append(prepared_audio)
+        else:
+            self.driving_audio = prepared_audio
+        self.prepared_references = references
+
+    def _broadcast_images(self, references, sizes):
+        main = is_main_process()
+        for index, (width, height) in enumerate(sizes):
+            if main:
+                pixels = torch.from_numpy(np.array(references[index].image))
+            else:
+                pixels = torch.empty((height, width, 3), dtype=torch.uint8)
+            dist.broadcast(pixels, src=0, group=self.input_group)
+            if not main:
+                references.append(MiniMaxH3PreparedReference("image", image=Image.fromarray(pixels.numpy())))
 
     def _run_input_encoder_local_h3(self):
         self.clear_conditioning_state()
@@ -140,33 +224,37 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         info = self.input_info
         if not info.image_path or not info.audio_path or not info.prompt.strip():
             raise ValueError("Causal H3 requires image_path, audio_path, and a global prompt")
+        if len(info.image_path) > MAX_REFERENCE_IMAGES:
+            raise ValueError(f"Causal H3 accepts at most {MAX_REFERENCE_IMAGES} reference images")
         self.motion_by_chunk = prepare_motions(info.motions, prompt=info.prompt, num_frames=self.request_num_frames)
-        reference_sources = {"image": info.image_path}
-        if self.generate_audio:
-            reference_sources["audio"] = [info.audio_path]
-        self.prepared_references = self._prepare_references(reference_sources)
-        if self.generate_audio and sum(reference.kind == "audio" for reference in self.prepared_references) != 1:
-            raise ValueError("RefA2AV requires exactly one voice reference")
         encoder = self.text_encoders[0]
-        text, latents = self._get_cached_conditioning()
-        update_cache = text is None or latents is None
-        if text is None:
-            text = encoder.infer(info.prompt, references=self.prepared_references)
-        # Encode later motions only when their chunk begins.
-        motion = encoder.infer(self.motion_by_chunk[0])
-        if latents is None:
-            latents = self._encode_references(self.prepared_references)
-        if self.reference_cache is not None and update_cache:
-            self.reference_cache.store(self.prepared_references, text, latents, prompt=info.prompt)
+        check_upload = self.reference_cache is not None and (encoder.vision_cpu_offload or self.vae_encoder_cpu_offload)
+
+        # Two input jobs can run alongside the resize workers. Keep TP on this thread.
+        with ThreadPoolExecutor(max_workers=RESIZE_BANDS + 2) as pool, ExitStack() as vision_weights, ExitStack() as vae_weights:
+            audio = pool.submit(self._prepare_audio)
+            images, upload = self._start_images(pool, check_upload)
+            motion = encoder.infer(self.motion_by_chunk[0])
+            digests, prefetch_vision, prefetch_vae = self._upload_hint(upload) if check_upload else (None, True, True)
+            vision = vision_weights if encoder.vision_cpu_offload else None
+            vae = vae_weights if self.vae_encoder_cpu_offload else None
+            self._stage_inputs(vision if prefetch_vision else None, vae if prefetch_vae else None, input_jobs=(images, audio))
+
+            key, text, latents = self._get_cached_conditioning(digests)
+            encode_global = text is None
+            # Unchanged uploads can still miss after cropping or audio clipping.
+            missing_vision = vision if encode_global and not prefetch_vision else None
+            missing_vae = vae if latents is None and not prefetch_vae else None
+            if missing_vision is not None or missing_vae is not None:
+                self._stage_inputs(missing_vision, missing_vae)
+
+            if encode_global:
+                text = encoder.infer(info.prompt, references=self.prepared_references, prefetched_vision=vision)
+            if latents is None:
+                latents = self._encode_references(self.prepared_references)
+        if key is not None and encode_global:
+            self.reference_cache.store(key, self.prepared_references, text, latents, prompt=info.prompt, image_digests=digests)
         self.condition_video_latents, self.condition_audio_latents = latents
-        if not self.generate_audio:
-            self.driving_audio = MiniMaxH3DrivingAudio(
-                self.audio_vae,
-                info.audio_path,
-                num_frames=self.request_num_frames,
-                mono=self.config.get("audio_mono", False),
-                loop=self.config.get("loop_audio", False),
-            )
         return {"text_encoder_output": text, "motion_text_output": motion}
 
     def clear_conditioning_state(self):
@@ -304,6 +392,9 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                 self.end_run()
 
     def close(self):
+        if self.input_group is not None:
+            dist.destroy_process_group(self.input_group)
+            self.input_group = None
         if self.audio_decode_graph is not None:
             self.audio_decode_graph.clear()
         if self.reference_cache is not None:

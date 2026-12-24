@@ -2,6 +2,7 @@
 
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any
@@ -28,7 +29,9 @@ from .packing import (
     resolve_canvas_size,
 )
 
+REFERENCE_OVERLAP = 5
 REFERENCE_IMAGE_SHORT_EDGE = 2048
+RESIZE_BANDS = 8
 REFERENCE_IMAGE_RESIZE_MODES = ("match", "max", "diffusers", "crop")
 DEFAULT_REFERENCE_IMAGE_RESIZE_MODE = "diffusers"
 QWEN_VIDEO_SAMPLE_FPS = 2
@@ -88,7 +91,7 @@ def _decode_skipping_invalid_packets(av, container, stream):
         logger.warning("Skipped {} undecodable {} packet(s) in MiniMax-H3 reference {}", skipped, stream.type, container.name)
 
 
-def _decode_reference_soundtrack(av, container, stream) -> tuple[torch.Tensor, int]:
+def _decode_reference_soundtrack(av, container, stream, max_duration=None) -> tuple[torch.Tensor, int]:
     """Decode one container stream as planar float at its native rate."""
 
     sample_rate = int(stream.codec_context.sample_rate)
@@ -98,12 +101,17 @@ def _decode_reference_soundtrack(av, container, stream) -> tuple[torch.Tensor, i
         rate=sample_rate,
     )
     chunks = []
+    limit = math.ceil(max_duration * sample_rate) if max_duration is not None else None
+    samples = 0
     for frame in _decode_skipping_invalid_packets(av, container, stream):
         chunks.extend(torch.from_numpy(value.to_ndarray()) for value in resampler.resample(frame))
+        samples += frame.samples
+        if limit is not None and samples >= limit:
+            break
     chunks.extend(torch.from_numpy(value.to_ndarray()) for value in resampler.resample(None))
     if not chunks:
         raise ValueError("The MiniMax-H3 reference audio stream contains no samples")
-    return torch.cat(chunks, dim=-1).to(torch.float32), sample_rate
+    return torch.cat(chunks, dim=-1)[:, :limit].to(torch.float32), sample_rate
 
 
 def _rotate_reference_frames(frames, rotation):
@@ -169,7 +177,7 @@ def decode_reference_video(media, *, max_frames_at_24fps=None) -> tuple[np.ndarr
     return _rotate_reference_frames(np.stack(frames), rotation), frame_rate, soundtrack
 
 
-def decode_reference_audio(media) -> tuple[torch.Tensor, int]:
+def decode_reference_audio(media, *, max_duration=None, optional_stream=False) -> tuple[torch.Tensor, int] | None:
     """Decode a local audio reference at the sample rate it carries."""
 
     path = os.fspath(media)
@@ -182,8 +190,10 @@ def decode_reference_audio(media) -> tuple[torch.Tensor, int]:
 
     with av.open(path) as container:
         if not container.streams.audio:
+            if optional_stream:
+                return None
             raise ValueError(f"No audio stream to decode in {path}")
-        return _decode_reference_soundtrack(av, container, container.streams.audio[0])
+        return _decode_reference_soundtrack(av, container, container.streams.audio[0], max_duration)
 
 
 def _temporal_position_span(num_latent_frames: int) -> float:
@@ -288,7 +298,24 @@ def build_ref2av_packed_sequence(
     )
 
 
-def prepare_reference_image(image: Image.Image, *, target_width: int, target_height: int, mode: str) -> Image.Image:
+def _resize_bands(image, size, pool):
+    width, height = size
+    # H3 canvas heights are multiples of 32. Resize boxes on the full image
+    # so Lanczos can sample across the boundaries between output bands.
+    band_height = height // RESIZE_BANDS
+    source_height = image.height / RESIZE_BANDS
+
+    def resize(index):
+        box = (0, index * source_height, image.width, (index + 1) * source_height)
+        return image.resize((width, band_height), Image.Resampling.LANCZOS, box=box)
+
+    output = Image.new("RGB", size)
+    for index, band in enumerate(pool.map(resize, range(RESIZE_BANDS))):
+        output.paste(band, (0, index * band_height))
+    return output
+
+
+def prepare_reference_image(image: Image.Image, *, target_width: int, target_height: int, mode: str, resize_pool: ThreadPoolExecutor | None = None) -> Image.Image:
     width, height = image.size
     if min(width, height, target_width, target_height) <= 0:
         raise ValueError(f"Reference and target dimensions must be positive, got {width}x{height} -> {target_width}x{target_height}")
@@ -313,7 +340,11 @@ def prepare_reference_image(image: Image.Image, *, target_width: int, target_hei
         else:
             scale = REFERENCE_IMAGE_SHORT_EDGE / min(width, height)
         size = tuple(max(CANVAS_MULTIPLE, round(edge * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE) for edge in image.size)
-    return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
+    if image.size == size:
+        return image
+    if resize_pool is None:
+        return image.resize(size, Image.Resampling.LANCZOS)
+    return _resize_bands(image, size, resize_pool)
 
 
 def resample_reference_frames(frames: np.ndarray, fps: float) -> np.ndarray:

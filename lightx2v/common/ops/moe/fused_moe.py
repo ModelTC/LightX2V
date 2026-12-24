@@ -983,8 +983,6 @@ class TorchGroupedMMFusedMoE(_TorchFusedMoE):
     ) -> torch.Tensor:
         if not hasattr(torch, "_grouped_mm"):
             raise RuntimeError("this PyTorch build does not provide torch._grouped_mm")
-        if not permuted_input.is_cuda:
-            raise ValueError("torch_grouped_mm requires CUDA tensors")
 
         offsets = counts.cumsum(0, dtype=torch.int32)
         projected = torch._grouped_mm(

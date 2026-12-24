@@ -2,6 +2,7 @@ import gc
 import json
 import os
 import shutil
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -13,10 +14,12 @@ from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
 from lightx2v.utils.global_paras import CALIB
+from lightx2v.utils.image_io import save_rgb_image
 from lightx2v.utils.input_info import ShapeState
 from lightx2v.utils.profiler import *
 from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_image, save_to_video, wan_vae_to_comfy
+from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_video, wan_vae_to_comfy
+from lightx2v.utils.video_io import publish_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -73,6 +76,12 @@ class DefaultRunner(BaseRunner):
             self.reuse_inputs_path(self.reuse_cache_stage_dir),
         )
 
+    def get_local_output_path(self):
+        path = self.input_info.save_result_path
+        if self.input_info.return_result_tensor or not path or path.startswith(("http://", "https://", "rtmp://")):
+            return None
+        return path
+
     def prepare_reuse_output(self):
         self.reuse_cache_dir = None
         self.reuse_cache_stage_dir = None
@@ -80,17 +89,16 @@ class DefaultRunner(BaseRunner):
         self.previous_result_path = None
         self.work_result_path = None
 
-        output_path = self.input_info.save_result_path
-        local_output = bool(output_path) and not output_path.startswith(("http://", "https://", "rtmp://"))
-        reuse_cache_enabled = self.enable_reuse and local_output and not self.input_info.return_result_tensor
-        if self.reuse and not reuse_cache_enabled:
-            raise ValueError(f"{type(self).__name__} reuse requires a local output and return_result_tensor=false")
-        if not reuse_cache_enabled:
+        if not self.enable_reuse:
             return
 
-        self.final_result_path = os.path.abspath(os.path.expanduser(output_path))
-        self.reuse_cache_dir = os.path.abspath(os.path.expanduser(self.reuse_cache_path))
-        self.reuse_cache_stage_dir = f"{self.reuse_cache_dir}.tmp"
+        output_path = self.get_local_output_path()
+        if output_path is not None:
+            self.final_result_path = Path(output_path).resolve()
+            self.reuse_cache_dir = os.path.abspath(os.path.expanduser(self.reuse_cache_path))
+            self.reuse_cache_stage_dir = f"{self.reuse_cache_dir}.tmp"
+        elif self.reuse:
+            raise ValueError(f"{type(self).__name__} reuse requires a local output and return_result_tensor=false")
 
     def stage_reuse_cache(self):
         if self.reuse_cache_dir is None:
@@ -115,7 +123,7 @@ class DefaultRunner(BaseRunner):
         if is_main_process():
             with open(os.path.join(self.reuse_cache_stage_dir, "manifest.json"), "w", encoding="utf-8") as f:
                 json.dump(
-                    {"reuse_key": self.reuse_key(), "result_path": self.final_result_path},
+                    {"reuse_key": self.reuse_key(), "result_path": str(self.final_result_path)},
                     f,
                     ensure_ascii=False,
                     sort_keys=True,
@@ -133,7 +141,7 @@ class DefaultRunner(BaseRunner):
         try:
             os.replace(self.reuse_cache_stage_dir, self.reuse_cache_dir)
             if self.work_result_path is not None:
-                os.replace(self.work_result_path, self.final_result_path)
+                publish_video(self.work_result_path, self.final_result_path)
         except Exception:
             shutil.rmtree(self.reuse_cache_dir, ignore_errors=True)
             if cache_backed_up:
@@ -146,8 +154,8 @@ class DefaultRunner(BaseRunner):
             return
         if self.reuse_cache_stage_dir:
             shutil.rmtree(self.reuse_cache_stage_dir, ignore_errors=True)
-        if self.work_result_path and os.path.exists(self.work_result_path):
-            os.remove(self.work_result_path)
+        if self.work_result_path is not None:
+            self.work_result_path.unlink(missing_ok=True)
 
     def warmup(self):
         if not self.config.get("warmup", False):
@@ -480,6 +488,19 @@ class DefaultRunner(BaseRunner):
     def get_output_fps(self):
         return getattr(self.input_info, "output_fps", None) or self.config.get("fps", 16)
 
+    def save_image_tensor(self, image: torch.Tensor, output_path: str | Path, *, channels_first: bool = True):
+        """Save one RGB(A) image (CHW by default, HWC if channels_first=False), either uint8 or normalized to [0, 1]."""
+        method = self.config.get("save_image_method", "opencv")
+        with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {output_path}", time_unit="ms"):
+            pixels = image.detach()
+            if channels_first:
+                pixels = pixels.permute(1, 2, 0)
+            if pixels.is_floating_point():
+                # Use a private buffer so in-place conversion leaves the decoder output intact.
+                pixels = pixels.to(dtype=torch.float32, copy=True, memory_format=torch.contiguous_format)
+                pixels = pixels.mul_(255).round_().clamp_(0, 255).to(torch.uint8)
+            save_rgb_image(pixels.cpu().numpy(), output_path, method)
+
     def process_images_after_vae_decoder(self):
         return_result_tensor = self.input_info.return_result_tensor
         save_result = self.input_info.save_result_path is not None
@@ -508,7 +529,7 @@ class DefaultRunner(BaseRunner):
 
         if sr_from_image_only:
             logger.info("🖼 Start to save SR image (image_path input, no video_path) 🖼")
-            save_to_image(self.gen_video_final, out_path, method=self.config.get("save_image_method", "opencv"))
+            self.save_image_tensor(self.gen_video_final[0], out_path, channels_first=False)
             logger.info(f"✅ Image saved successfully to: {out_path} ✅")
         else:
             logger.info(f"🎬 Start to save video 🎬")

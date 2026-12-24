@@ -1,9 +1,6 @@
 import gc
 
-import cv2
-import numpy as np
 import torch
-from PIL import Image
 from loguru import logger
 from transformers import AutoProcessor
 
@@ -12,11 +9,11 @@ from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.hidream_o1_image.scheduler import HidreamO1ImageScheduler
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
-from lightx2v.utils.image_io import save_image
 from lightx2v.utils.input_info import ImageState
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.utils.utils import is_main_process
 
 
 def _get_tokenizer(processor):
@@ -260,12 +257,8 @@ class HidreamO1ImageRunner(DefaultRunner):
         if self.input_info.return_result_tensor:
             self.end_run()
             return {"images": [image]}
-        if save_result_path:
-            method = self.config.get("save_image_method", "opencv")
-            with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {save_result_path}", time_unit="ms"):
-                pixels = (image.detach().cpu().float().numpy() * 255).clip(0, 255).round().astype(np.uint8)
-                image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-                save_image(image, save_result_path, method)
+        if save_result_path and is_main_process():
+            self.save_image_tensor(image, save_result_path, channels_first=False)
             logger.info(f"HiDream image saved successfully to: {save_result_path}")
 
         if GET_RECORDER_MODE():

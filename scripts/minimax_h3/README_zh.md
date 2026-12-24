@@ -18,9 +18,81 @@
 
 启动时须指定 `--model-variant`：`fl2av` 支持表中前四种任务，`ref2av` 支持参考任务。请求通过 `task` 选择任务，基础分支切换任务无需重新加载。两个分支可共用推理 JSON，LoRA 和量化权重须与分支匹配。
 
+## 视频编辑
+
+选择要保留的场景，然后使用对应的 `--model_cls` 和同名 JSON。两个入口都接受一段驱动视频和一张或多张参考图，任务为 `ref2av`。
+
+| 模型与配置 | 编辑效果 | 示例脚本 |
+| --- | --- | --- |
+| [`minimax_h3_animate`](../../configs/minimax_h3/minimax_h3_animate.json) | 动作迁移。保留参考图中的人物和场景，跟随视频里的动作、节奏和互动。 | [动作迁移](run_minimax_h3_animate.sh) |
+| [`minimax_h3_replace`](../../configs/minimax_h3/minimax_h3_replace.json) | 人物替换。用参考图中的人物替换视频中的指定角色，保留视频的场景、运镜和表演。 | [人物替换](run_minimax_h3_replace.sh) |
+
+### 准备共用权重
+
+两个入口都使用 FL2VA + Ref2VA 混合底模、Pika Flex 1.0（强度 1.0）和 Character Swap v1.5（强度 0.5），用 LCM 推理 6 步。保留原生 H3 的 `transformer_ref` 权重分片和索引。在仓库根目录执行一次以下命令，合并 LoRA 并生成共用的 AdaLN 缓存。
+
+```bash
+export H3_MODEL_PATH=/path/to/MiniMax-H3
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+
+hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
+  --local-dir "$H3_MODEL_PATH/editing"
+hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH"
+hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" \
+  --config_json configs/minimax_h3/minimax_h3_animate.json
+```
+
+### 离线推理
+
+以下示例运行时保留参考图的场景。要保留视频场景并替换人物，将 `model` 改为 `minimax_h3_replace`。
+
+```bash
+model=minimax_h3_animate
+python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "configs/minimax_h3/$model.json" \
+  --video_path driving.mp4 --image_path character.png --save_result_path "$model.mp4"
+```
+
+也可以沿用上面设置的 `H3_MODEL_PATH`，通过脚本传入相同的编辑参数。
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_animate.sh --video_path driving.mp4 --image_path character.png --save_result_path animate.mp4
+bash scripts/minimax_h3/run_minimax_h3_replace.sh --video_path driving.mp4 --image_path character.png --save_result_path replace.mp4
+```
+
+默认按 24 fps 处理整段视频，保留原声，种子为 42。输出按驱动视频的宽高比选择 768p 画布，宽高对齐到 32 的倍数。可用 `--size 768 1344` 指定高、宽，或用 `--num_frames 240` 只处理前 10 秒。
+
+剩余超过 141 帧时，每段处理 124 帧，向前推进 119 帧。下一段复用上一段末尾 5 帧对应的两个视频 latent。拼接时裁掉重复帧和尾段补帧。
+
+多人场景可传 `--image_path first.png second.png`，在 `--prompt` 里用 `<Picture 1>` 和 `<Picture 2>` 指明角色。默认每段共用同一条提示词。要按段描述动作，可按顺序传入每段的完整提示词，例如 240 帧用 `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"`。参见[提示词编写指南](../../.agents/skills/h3-video-edit/SKILL.md)。
+
+### HTTP 服务
+
+在准备好权重的终端中启动服务。以下示例运行人物替换。
+
+```bash
+model=minimax_h3_replace
+python -m lightx2v.server --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "configs/minimax_h3/$model.json" \
+  --host 127.0.0.1 --port 8000
+```
+
+在另一个终端提交服务端可访问的路径。`image_path`、`video_path` 和可选的 `window_prompts` 均为数组。
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/tasks/video/ -H 'Content-Type: application/json' \
+  -d '{"video_path":["/data/driving.mp4"],"image_path":["/data/character.png"],"save_result_path":"replace.mp4"}'
+```
+
+用 `GET /v1/tasks/{task_id}/status` 查看进度，完成后通过 `GET /v1/tasks/{task_id}/result` 下载 MP4。
+
 ## AdaLN 缓存
 
-AdaLN 缓存会预先保存推理中可复用的计算结果，减少重复计算。**示例配置已启用缓存，首次推理或启动服务前需先生成；已有匹配缓存可跳过。**
+上面的两个编辑入口共用准备命令生成的 AdaLN 缓存。普通 `minimax_h3` 推理和服务可按以下步骤生成缓存。已有匹配缓存时可跳过。
 
 1. **确认缓存配置。** 推理 JSON 中保留以下字段（示例配置已包含）：
 
@@ -62,7 +134,7 @@ bash scripts/minimax_h3/run_minimax_h3_fl2av.sh
 bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 ```
 
-基础配置使用 SageAttention2 和 SGL；注意力、量化和并行配置须与设备及已安装算子匹配。
+单卡 BF16 基础配置使用 SageAttention2 和 SGL。下表中的 29 步 BF16 多卡配置为 DiT 和 VAE 解码启用 FlashAttention 3。SP4 将 VAE 常驻显卡，TP2 和 TP2 × SP2 将 VAE 卸载到 CPU。使用 CUDA IPC 时，同一序列并行组内的 GPU 须位于同一台机器并支持彼此直接访问显存。
 
 通过 `--config_json` 选择配置，下表列出 `configs/minimax_h3/` 中的代表配置。单卡使用对应任务脚本；SP、TP 和混合并行参考 `run_minimax_h3_t2av_parallel.sh`，其他任务同步设置分支、任务及输入。
 
@@ -71,9 +143,9 @@ bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 | `minimax_h3.json` | 单 GPU BF16 |
 | `minimax_h3_compile.json` | 编译并在启动时预热 |
 | `minimax_h3_block_offload.json` | 单 GPU BF16，分块卸载 |
-| `minimax_h3_sp.json` | SP4 |
+| `minimax_h3_sp.json` | SP4，使用 CUDA IPC |
 | `minimax_h3_tp.json` | TP2 |
-| `minimax_h3_tp_sp.json` | TP2 × SP2 |
+| `minimax_h3_tp_sp.json` | TP2 × SP2，使用 CUDA IPC |
 | `fp8/minimax_h3.json` | 单 GPU DiT FP8 |
 | `distill/4steps/minimax_h3_bf16_4step.json` | 单 GPU BF16，四步 LoRA |
 | `distill/4steps/minimax_h3_fp8_4step.json` | SP4，FP8 + 四步 LoRA |
@@ -303,6 +375,6 @@ python scripts/minimax_h3/server/post_ref2av.py
 ## 请求参数与启动配置
 
 - **启动与请求**：启动时设置模型路径、分支、权重／LoRA、算子、卸载、并行、编译和预热；通过 Python、CLI 或 POST 传入 `prompt`、媒体路径、`seed` 和输出路径。
-- **输出规格**：JSON 的 `request_defaults` 子字典提供 `num_frames`、`size` 的默认值，请求可覆盖。`size` 为 `[高度, 宽度]`，宽高须为 32 的倍数。帧数向上对齐到 `17*n+5`（如 125 → 141），对齐后须在 22–362 帧之间。输出为 MP4，包含 24 FPS 视频和 32 kHz 立体声音频。
+- **输出规格**：JSON 的 `request_defaults` 子字典提供 `num_frames`、`size` 的默认值，请求可覆盖。`size` 为 `[高度, 宽度]`，宽高须为 32 的倍数。普通 `minimax_h3` 生成的帧数向上对齐到 `17*n+5`（如 125 → 141），对齐后须在 22–362 帧之间。输出为 MP4，包含 24 FPS 视频和 32 kHz 立体声音频。
 - **随机种子**：`seed` 省略或传 `null` 时使用 42；可指定包含 0 在内的非负整数。
 - **结果保存**：CLI 不指定输出路径时跳过保存。服务的 `save_result_path` 建议使用 `./minimax_h3_t2av.mp4` 等相对路径，按服务输出目录解析；省略或传 `null` 时跳过保存，已保存的结果可下载。
