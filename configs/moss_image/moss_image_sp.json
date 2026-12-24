@@ -1,0 +1,7 @@
+{
+  "parallel": {"seq_p_size": 2},
+  "attn_type": "torch_sdpa",
+  "use_compile": true,
+  "warmup": true,
+  "request_defaults": {"size": [1024, 1024]}
+}

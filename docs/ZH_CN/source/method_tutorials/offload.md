@@ -10,6 +10,8 @@ Offload 在 GPU、CPU 内存以及可选的磁盘之间搬运权重，降低 GPU
 | `offload_granularity: "block"` | 按需搬运 Transformer block |
 | `offload_granularity: "phase"` | 按每个 Transformer block 内的 self-attention、cross-attention、FFN 阶段卸载和预取权重 |
 | `t5_cpu_offload` | 卸载 Wan 的 T5 编码器 |
+| `text_encoder_resident_blocks` | Wan T5 或 MiniMax-H3 文本编码器启用分块卸载时，在两次编码之间保留在 GPU 上的层数。默认值为 0，所有层均按需传输。 |
+| `text_encoder_release_block_offload_buffers` | 设为 `true` 后，每次文本编码结束都会释放常驻层，下次调用时重新加载。MiniMax-H3 还会释放传输缓冲区。 |
 | `clip_cpu_offload` | 卸载使用 CLIP 的模型变体的编码器 |
 | `lazy_load` | 在支持的配置中启用从磁盘按需加载 |
 | `num_disk_workers` | lazy loading 的磁盘加载线程数 |
@@ -44,7 +46,7 @@ Wan 静态 LoRA 合并不能与 `lazy_load` 或量化 DiT 同时使用。组合�
 }
 ```
 
-该选项默认为 `false`，不支持与 lazy loading、张量并行、LoRA、共享权重、contiguous offload，以及 NVFP4/GGUF/Marlin/`fp8-pertensor` 特殊存储路径组合。仍需满足对应后端的硬件和权重要求。
+设为 `true` 时必须成功绑定 NUMA 节点。Qwen 蒸馏预设使用 `"auto"`。若 GPU NUMA 拓扑、节点绑定或 System V IPC 不可用，或 IPC 权限、段大小及配额限制导致共享内存段创建失败，则回退到普通 CPU block offload。内存不足、段挂接、CUDA 注册或资源清理失败时仍会报错。默认值为 `false`。普通（非分层）Qwen Image T2I/I2I 使用非量化 DiT 时，可在启动时将 LoRA 在线合并到 CPU 权重，再将合并结果放入 NUMA 本地内存。同一进程的后续请求复用这组权重。其他 LoRA 模式、lazy loading、张量并行、共享权重、contiguous offload 及 NVFP4/GGUF/Marlin/`fp8-pertensor` 特殊存储路径暂不支持。仍需满足对应后端的硬件和权重要求。
 
 使用结束后调用 `runner.close()`；Python pipeline 可在 `finally` 中调用 `pipeline.runner.close()`。具体约束见[服务端 NUMA 说明](https://github.com/ModelTC/LightX2V/blob/main/lightx2v/server/README.md#numa-local-cpu-offload-weights)。
 

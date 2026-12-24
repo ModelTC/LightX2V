@@ -1,0 +1,16 @@
+{
+    "cpu_offload": true,
+    "offload_granularity": "block",
+    "cpu_weight_store": "wan21",
+    "infer_steps": 2,
+    "self_attn_1_type": "torch_sdpa",
+    "cross_attn_1_type": "torch_sdpa",
+    "t5_rms_norm_type": "torch",
+    "enable_cfg": false,
+    "sample_guide_scale": 1,
+    "sample_shift": 5,
+    "request_defaults": {
+        "size": [128, 128],
+        "num_frames": 5
+    }
+}

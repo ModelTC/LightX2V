@@ -1,7 +1,6 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 import gc
 import os
-import subprocess
 
 import numpy as np
 import torch
@@ -12,14 +11,14 @@ from torchvision import transforms
 from lightx2v.models.input_encoders.hf.wan.s2v.audio_encoder import AudioEncoder
 from lightx2v.models.networks.wan.s2v_model import WanS2VModel
 from lightx2v.models.networks.wan.s2v_utils import get_size_less_than_area
-from lightx2v.models.runners.request_fields import COMMON_REQUEST_FIELDS, PROMPT_FIELDS
+from lightx2v.models.runners.wan.input_info import WanAudioState
 from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.s2v.s2v_scheduler import WanS2VScheduler
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process, save_to_video
+from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 try:
@@ -28,37 +27,10 @@ except ImportError:
     VideoReader = None
 
 
-def merge_video_audio(video_path: str, audio_path: str):
-    tmp_path = video_path + ".tmp.mp4"
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        video_path,
-        "-i",
-        audio_path,
-        "-c:v",
-        "copy",
-        "-c:a",
-        "copy",
-        "-shortest",
-        tmp_path,
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if res.returncode != 0:
-        # Fallback to aac re-encoding if stream copy fails (e.g., for WAV inputs)
-        cmd[9] = "aac"
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    os.replace(tmp_path, video_path)
-
-
 @RUNNER_REGISTER("wan2.2_s2v")
 class WanS2VRunner(WanRunner):
+    input_info_state = WanAudioState
     supported_lora_modes = ("merge",)
-
-    supported_request_fields_by_task = {
-        "s2v": COMMON_REQUEST_FIELDS | PROMPT_FIELDS | {"audio_path", "image_path", "pose_video_path"},
-    }
 
     def __init__(self, config):
         config.setdefault("fps", 16)
@@ -377,15 +349,8 @@ class WanS2VRunner(WanRunner):
             return {"video": self.gen_video_final}
         if self.input_info.save_result_path is not None and is_main_process():
             out_path = self.input_info.save_result_path
-            os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
             save_to_video(self.gen_video_final, out_path, fps=self.config["fps"], method="ffmpeg")
-            audio_path = getattr(self.input_info, "audio_path", None)
-            if audio_path and os.path.isfile(audio_path):
-                try:
-                    merge_video_audio(out_path, audio_path)
-                    logger.info(f"Muxed audio from {audio_path}")
-                except Exception as exc:
-                    logger.warning(f"Audio mux failed: {exc}")
+            mux_audio_from_video(self.input_info.audio_path, out_path, select_default_audio=True)
             logger.info(f"Video saved to {out_path}")
         return {"video": None}
 

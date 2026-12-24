@@ -3,6 +3,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from lightx2v.common.ops.norm.rms_norm_weight import apply_qk_rms_norm
+from lightx2v.common.ops.silu_mul import fused_silu_mul
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.utils.registry_factory import ROPE_REGISTER
 
@@ -59,7 +60,7 @@ class QwenImage21TransformerInfer(BaseTransformerInfer):
         # Short sequences are launch-bound; eager Torch is faster there.
         if self.use_fused_block_ops and x.shape[0] >= self.fused_block_min_tokens:
             x, h = self.block_ops.fused_residual_norm_scale(x, block.out.apply(attention), gate1, scale2, block.norm2.eps)
-            hidden = self.block_ops.fused_silu_mul(block.gate.apply(h), block.up.apply(h))
+            hidden = fused_silu_mul(block.gate.apply(h), block.up.apply(h))
             return self.block_ops.fused_residual_add(x, block.down.apply(hidden), gate2)
 
         x = x + gate1 * block.out.apply(attention)
