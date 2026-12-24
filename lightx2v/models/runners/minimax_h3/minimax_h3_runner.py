@@ -326,10 +326,11 @@ class MiniMaxH3Runner(DefaultRunner):
                 logger.info(f"MiniMax-H3 spatiotemporal-tile VAE encode parallel enabled over {world_size} ranks")
             else:
                 logger.info("MiniMax-H3 VAE encode parallel disabled for single-rank inference")
+        tile_batch_size = self.config.get("vae_decode_tile_batch_size", 1)
+        video_vae.set_decode_tile_batch_size(tile_batch_size)
         if self.config.get("vae_decode_parallel", False):
             world_size = dist.get_world_size() if dist.is_initialized() else 1
             if world_size > 1:
-                tile_batch_size = self.config.get("vae_decode_tile_batch_size", 1)
                 video_vae.enable_decode_parallel(tile_batch_size=tile_batch_size)
                 logger.info(f"MiniMax-H3 VAE tile parallelism enabled over {world_size} ranks, up to {tile_batch_size} tiles per decoder call")
             else:
