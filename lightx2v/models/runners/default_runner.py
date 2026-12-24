@@ -475,15 +475,15 @@ class DefaultRunner(BaseRunner):
 
     @ProfilingContext4DebugL1("Run VAE Decoder Stream", recorder_mode=GET_RECORDER_MODE(), metrics_func=monitor_cli.lightx2v_run_vae_decode_duration, metrics_labels=["DefaultRunner"])
     def run_vae_decoder_stream(self, latents):
-        if self.config.get("lazy_load", False) or self.config.get("unload_modules", False):
+        unload = self.config.get("lazy_load", False) or self.config.get("unload_modules", False)
+        if unload:
             self.vae_decoder = self.load_vae_decoder()
-
-        for frame_segment in self.vae_decoder.decode_stream(latents.to(GET_DTYPE())):
-            yield frame_segment
-
-        if self.config.get("lazy_load", False) or self.config.get("unload_modules", False):
-            del self.vae_decoder
-            self.maybe_empty_cache()
+        try:
+            yield from self.vae_decoder.decode_stream(latents.to(GET_DTYPE()))
+        finally:
+            if unload:
+                del self.vae_decoder
+                self.maybe_empty_cache()
 
     def get_output_fps(self):
         return getattr(self.input_info, "output_fps", None) or self.config.get("fps", 16)

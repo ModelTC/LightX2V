@@ -73,9 +73,10 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         ``None`` selects QKV-only attention; passing only ``aux_q=None`` selects
         the q-only cross-attention form. Set ``aux_first=True`` when auxiliary
         tokens precede the A2A tokens in the attention sequence.
-        For padded self-attention without auxiliary tokens, ``valid_seq_len``
-        is the number of real rows before the global sequence's trailing
-        padding. Padding is excluded from attention and restored for A2A.
+        For padded self-attention, ``valid_seq_len`` counts real rows in the
+        gathered main sequence, excluding any auxiliary prefix. Auxiliary
+        tokens require ``aux_first=True`` so padding stays at the end.
+        Padding is excluded from attention and restored for A2A.
         This interface supports one logical Q sequence and one logical KV
         sequence only. Packed-varlen batches are not supported.
         ``tensor_fusion`` packs Q/K/V into one Ulysses communication payload.
@@ -105,10 +106,12 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         rank = dist.get_rank(seq_p_group)
         self._validate_inputs(q, k, v, aux_q, aux_k, aux_v, world_size)
         if valid_seq_len is not None:
-            if aux_k is not None:
-                raise ValueError("valid_seq_len requires Ulysses self-attention without auxiliary tokens.")
             if not 0 < valid_seq_len <= q.shape[0] * world_size:
                 raise ValueError("valid_seq_len must be within the gathered sequence length.")
+            if aux_k is not None:
+                if aux_q is None or not aux_first:
+                    raise ValueError("valid_seq_len requires self-attention with auxiliary tokens first.")
+                valid_seq_len = aux_q.shape[0] + valid_seq_len
 
         if a2a_backend is None:
             a2a_backend = self.default_a2a_backend

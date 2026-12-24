@@ -3,7 +3,7 @@ from abc import ABCMeta, abstractmethod
 
 import torch
 
-from lightx2v.utils.quant_utils import FloatQuantizer, IntegerQuantizer
+from lightx2v.utils.quant_utils import quantize_weight_per_channel
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.offload import copy_to_cpu
 from lightx2v_platform.ops.offload.weight_storage import StorageDescription, WeightStorage, require_dtype
@@ -266,21 +266,13 @@ class MMWeightQuantTemplate(MMWeightTemplate):
 
     def load_fp8_perchannel_sym(self, weight_dict):
         if self.config.get("weight_auto_quant", False):
-            self.weight = weight_dict[self.weight_name].to(torch.float32)
-            w_quantizer = FloatQuantizer("e4m3", True, "per_channel")
-            self.weight, self.weight_scale, _ = w_quantizer.real_quant_tensor(self.weight)
-            self.weight = self.weight.to(torch.float8_e4m3fn)
-            self.weight_scale = self.weight_scale.to(torch.float32)
+            self.weight, self.weight_scale = quantize_weight_per_channel(weight_dict[self.weight_name], torch.float8_e4m3fn)
         else:
             self.load_quantized(weight_dict)
 
     def load_int8_perchannel_sym(self, weight_dict):
         if self.config.get("weight_auto_quant", False):
-            self.weight = weight_dict[self.weight_name].to(torch.float32)
-            w_quantizer = IntegerQuantizer(8, True, "per_channel")
-            self.weight, self.weight_scale, _ = w_quantizer.real_quant_tensor(self.weight)
-            self.weight = self.weight.to(torch.int8)
-            self.weight_scale = self.weight_scale.to(torch.float32)
+            self.weight, self.weight_scale = quantize_weight_per_channel(weight_dict[self.weight_name], torch.int8)
         else:
             self.load_quantized(weight_dict)
 
