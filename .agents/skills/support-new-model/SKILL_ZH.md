@@ -42,6 +42,8 @@ description: 为 LightX2V 原生接入新的推理模型或任务，覆盖 check
 
 为 CPU 权重 offload、多卡并行推理、编译和启动预热四项能力提供可运行的配置。每份配置都要匹配目标 checkpoint 和任务。新模型的常规、并行、offload 和蒸馏推理配置均默认设置 `"use_compile": true` 和 `"warmup": true`，两个开关可独立覆盖。保持框架公共默认值不变。做 eager 对照时，在同一份配置的测试副本中临时关闭两个开关，无需单独交付编译或预热 JSON。
 
+`configs/<model>/` 下的启动 JSON 参考 [MiniMax-H3](../../../configs/minimax_h3/minimax_h3.json) 或 [MiniMax-H3-Image](../../../configs/minimax_h3_image/minimax_h3_image.json) 的同类配置。通用字段沿用相同的名称、层级和相对顺序。每级缩进两个空格，每行一个字段，短数组写在一行。各变体都要显式保留 `attn_type`、`feature_caching` 等适用的通用字段，即使使用默认值也要写出。按模型和目标设备选择注意力后端，关闭特征缓存时写 `"feature_caching": "NoCaching"`。`rms_type`、`rope_type`、`enable_cfg` 等按模型实际支持的能力配置。
+
 CLI 和服务脚本沿用同类模型的写法，可参考 `scripts/minimax_h3_image/`。
 
 - 在 `scripts/<model>/` 下放置 `run_<model>_<task>.sh`、`README.md` 和 `README_zh.md`。在 `server/` 下放置 `start_server.sh` 和可直接运行的请求脚本（如 `post_<task>.py`）。请求脚本按当前 Spec 提交最小有效请求。启动命令或配置不同时，可用 `_sp2`、`_dmd2` 等后缀区分脚本。
