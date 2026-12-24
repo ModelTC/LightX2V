@@ -13,7 +13,7 @@ def main():
     from lightx2v.models.runners.runner_factory import build_runner
     from lightx2v.utils.config_logging import print_config, print_request
     from lightx2v.utils.parallel import configure_nccl_graph, init_parallel
-    from lightx2v.utils.profiler import ProfilingContext4DebugL1
+    from lightx2v.utils.profiler import ProfilingContext4DebugL1, profile_pipeline_ops
     from lightx2v.utils.utils import validate_config_paths
     from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
@@ -34,7 +34,8 @@ def main():
             get_model_spec(startup_config["model_cls"]).prepare_runner(runner, args)
             input_info = runner.prepare_request(request_data)
             print_request(input_info, runner.get_supported_request_fields(input_info.task))
-            runner.run_request(input_info)
+            with profile_pipeline_ops(enabled=os.getenv("LIGHTX2V_PROFILE_OPS") == "1"):
+                runner.run_request(input_info)
     finally:
         try:
             if runner is not None:

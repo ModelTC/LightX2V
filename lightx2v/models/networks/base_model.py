@@ -211,6 +211,10 @@ class BaseTransformerModel(ABC):
             tensors[key] = {"shape": info["shape"], "dtype": info["dtype"]}
         return tensors
 
+    def _make_dummy_weight(self, key, shape, dtype, device):
+        factory = torch.randn if dtype.is_floating_point else torch.zeros
+        return factory(shape, dtype=dtype, device=device)
+
     def _load_dummy_ckpt(self, unified_dtype, sensitive_layer):
         """Generate random weight dict by reading safetensors metadata, without loading actual pretrained data.
 
@@ -256,7 +260,7 @@ class BaseTransformerModel(ABC):
                 original_dtype = SAFETENSORS_DTYPE_MAP.get(st_dtype_str)
                 if original_dtype is not None and not original_dtype.is_floating_point:
                     dtype = original_dtype
-                weight_dict[key] = torch.randn(shape, dtype=dtype, device=dummy_device) if dtype.is_floating_point else torch.zeros(shape, dtype=dtype, device=dummy_device)
+                weight_dict[key] = self._make_dummy_weight(key, shape, dtype, dummy_device)
 
         return weight_dict
 

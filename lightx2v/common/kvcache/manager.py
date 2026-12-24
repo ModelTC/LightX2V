@@ -80,12 +80,14 @@ def build_self_attn_kv_cache(
 
 
 class KVCacheManager:
-    def __init__(self, config, device=torch.device("cuda"), sp_group=None):
+    def __init__(self, config, device=torch.device("cuda"), sp_group=None, *, tensor_num_heads=None, sequence_head_padding=0):
         self.config = config
         self.ar_config = config.get("ar_config", {})
         self.dtype = GET_DTYPE()
         self.device = device
         self.sp_group = sp_group
+        self._tensor_num_heads = tensor_num_heads
+        self.sequence_head_padding = sequence_head_padding
         self.sp_head_sharded_kv = False
         self.cache_num_heads = self.tensor_num_heads
         self.self_attn_kv_cache = None
@@ -98,6 +100,8 @@ class KVCacheManager:
 
     @property
     def tensor_num_heads(self) -> int:
+        if self._tensor_num_heads is not None:
+            return self._tensor_num_heads
         if self.config.get("tensor_parallel", False):
             group = self.config["device_mesh"].get_group(mesh_dim="tensor_p")
             return self.config["num_heads"] // dist.get_world_size(group)
@@ -177,10 +181,11 @@ class KVCacheManager:
         self.ref_tokens_global = self.ref_num_frames * self.frame_seq_length
         # SP caches hold every token and shard the attention heads.
         world_size = dist.get_world_size(self.sp_group) if self.sp_group is not None else 1
-        if self.tensor_num_heads % world_size:
-            raise ValueError(f"TP-local num_heads={self.tensor_num_heads} must be divisible by SP world_size={world_size}.")
+        attention_heads = self.tensor_num_heads + self.sequence_head_padding
+        if attention_heads % world_size:
+            raise ValueError(f"TP-local num_heads={attention_heads} must be divisible by SP world_size={world_size}.")
         self.sp_head_sharded_kv = world_size > 1
-        self.cache_num_heads = self.tensor_num_heads // world_size
+        self.cache_num_heads = attention_heads // world_size
         self.ref_tokens = self.ref_tokens_global
         self.local_attn_size = self.ar_config.get("local_attn_size", -1)
         self.sink_size = self.ar_config.get("sink_size", 0)

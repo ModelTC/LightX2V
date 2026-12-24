@@ -42,6 +42,24 @@ class NpuDevice:
         return tensor.t().to(device, non_blocking=non_blocking).t()
 
     @staticmethod
+    def copy_block_weight(destination, source, non_blocking=False):
+        # Direct H2D copies of transposed views can block the host on Ascend.
+        # Copy in contiguous storage order and keep the original GEMM view.
+        if (
+            source.device.type == "cpu"
+            and destination.device.type == "npu"
+            and source.dtype == destination.dtype == torch.bfloat16
+            and source.ndim == 2
+            and source.shape == destination.shape
+            and source.stride() == destination.stride()
+            and not source.is_contiguous()
+            and source.t().is_contiguous()
+        ):
+            destination.t().copy_(source.t(), non_blocking=non_blocking)
+            return destination
+        return destination.copy_(source, non_blocking=non_blocking)
+
+    @staticmethod
     def init_parallel_env():
         dist.init_process_group(backend="hccl")
         torch.npu.set_device(dist.get_rank())

@@ -1,7 +1,8 @@
 import asyncio
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from functools import wraps
 
 import torch
@@ -15,6 +16,32 @@ torch_device_module = getattr(torch, AI_DEVICE)
 _excluded_time_local = threading.local()
 _no_sync_local = threading.local()
 _memory_profile_local = threading.local()
+
+
+@dataclass
+class _OpsMeasurement:
+    result: dict | None = None
+
+
+def profile_pipeline_ops(*, enabled: bool):
+    """Log the logical ops observed in one CLI request."""
+    if not enabled:
+        return nullcontext()
+
+    from lightx2v.utils.ops_profile import pipeline_ops_scope
+
+    return pipeline_ops_scope(AI_DEVICE)
+
+
+def profile_ops(tag: str, *, enabled: bool = True):
+    """Count inference ops and measure device completion within this synchronous Python scope."""
+    measurement = _OpsMeasurement()
+    if not enabled:
+        return nullcontext(measurement)
+
+    from lightx2v.utils.ops_profile import ops_scope
+
+    return ops_scope(tag, measurement, device_type=AI_DEVICE)
 
 
 def _get_excluded_time_stack():

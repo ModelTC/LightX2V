@@ -18,8 +18,8 @@ import triton.language as tl
 
 try:
     from triton.language.extra.cuda import libdevice
-except ModuleNotFoundError:
-    # MUSA Triton has no CUDA libdevice module; keep the optional FP8 kernel
+except ImportError:
+    # MUSA and MLU Triton can lack CUDA libdevice. Keep the optional FP8 kernel
     # importable and use Triton's backend-neutral math implementation.
     class _Libdevice:
         tanh = staticmethod(tl.math.tanh)
