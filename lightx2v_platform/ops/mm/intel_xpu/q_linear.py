@@ -54,13 +54,13 @@ class IntelXpuQuantLinearFp8(nn.Module):
         Forward pass with FP8 → FP16 dequantization
 
         Args:
-            input_tensor: Input tensor, shape [batch, seq_len, in_features] or [1, batch, in_features]
+            input_tensor: Input tensor, shape [seq_len, in_features] or [1, seq_len, in_features]
 
         Returns:
-            Output tensor, shape [batch, seq_len, out_features] or [1, batch, out_features]
+            Output tensor, shape [seq_len, out_features] or [1, seq_len, out_features]
         """
 
-        # Handle T5-style input: [1, batch, features] → [batch, features]
+        # Handle T5-style input: [1, seq_len, features] → [seq_len, features]
         squeeze_output = False
         if input_tensor.dim() == 3 and input_tensor.shape[0] == 1:
             input_tensor = input_tensor.squeeze(0)
@@ -70,13 +70,13 @@ class IntelXpuQuantLinearFp8(nn.Module):
         if input_tensor.dtype != self.dtype:
             input_tensor = input_tensor.to(self.dtype)
 
+        bias = self.bias.to(self.dtype) if self.bias is not None else None
         if sycl_kernels is not None:
-            output = sycl_kernels.onednn_w8a16_fp8(input_tensor, self.weight, self.weight_scale.to(torch.float))
+            output = sycl_kernels.onednn_w8a16_fp8(input_tensor, self.weight, self.weight_scale.to(torch.float), bias)
         else:
             # Dequantize weight: FP8 → FP16
             weight_fp16 = self.weight.to(self.dtype) * self.weight_scale.to(self.dtype)
-            bias_fp16 = self.bias.to(self.dtype) if self.bias is not None else None
-            output = torch.nn.functional.linear(input_tensor, weight_fp16, bias_fp16)
+            output = torch.nn.functional.linear(input_tensor, weight_fp16, bias)
 
         # Restore original shape if needed
         if squeeze_output:
@@ -84,25 +84,15 @@ class IntelXpuQuantLinearFp8(nn.Module):
 
         return output
 
-    def _apply(self, fn):
-        """
-        Override _apply to handle device movement (CPU ↔ XPU)
+    def _apply(self, fn, recurse=True):
+        # Parent module casts must preserve the stored weight, scale and bias dtypes.
+        def preserve_dtype(tensor):
+            transformed = fn(tensor)
+            if transformed.dtype != tensor.dtype:
+                return tensor.to(device=transformed.device)
+            return transformed
 
-        This is called when .to(device) or .cuda() is invoked.
-        """
-        for module in self.children():
-            module._apply(fn)
-
-        def maybe_cast(t):
-            if t is not None and t.device != fn(t).device:
-                return fn(t)
-            return t
-
-        self.weight = maybe_cast(self.weight)
-        self.weight_scale = maybe_cast(self.weight_scale)
-        self.bias = maybe_cast(self.bias)
-
-        return self
+        return super()._apply(preserve_dtype, recurse=recurse)
 
     def __repr__(self):
         return f"IntelXpuQuantLinearFp8(in_features={self.in_features}, out_features={self.out_features}, bias={self.bias is not None}, dtype={self.dtype})"

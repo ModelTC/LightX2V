@@ -8,13 +8,14 @@ import torchaudio
 
 from lightx2v.models.audio_encoders.hf.minimax_h3.audio_vae import MiniMaxH3AudioEncoderCache
 from lightx2v.models.networks.minimax_h3.packing import audio_latent_num_frames
+from lightx2v.utils.audio_io import load_audio_file
 
 
 class MiniMaxH3DrivingAudio:
     def __init__(self, vae, path, *, num_frames, mono=False, loop=False):
         self.vae = vae
         self.mono = mono
-        waveform, sample_rate = torchaudio.load(path)
+        waveform, sample_rate = load_audio_file(path)
         if not waveform.numel() or not torch.isfinite(waveform).all():
             raise ValueError("RefA2V driving audio must contain finite samples")
         if mono:

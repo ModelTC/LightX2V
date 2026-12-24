@@ -374,7 +374,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                 return None, None
             finally:
                 # Drain all request streams before ExitStack releases decoder tensors.
-                torch.cuda.synchronize()
+                getattr(torch, AI_DEVICE).synchronize()
 
     def run_vae_decoder(self, video, audio_rows):
         # Local work was drained by run_segment; rendezvous before saving.

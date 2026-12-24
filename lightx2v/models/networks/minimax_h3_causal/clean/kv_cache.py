@@ -14,8 +14,9 @@ from .streaming import CleanCacheKey, MiniMaxH3CleanStreamingPlan
 class MiniMaxH3CleanKVCache:
     """One selective KV cache for conditions and clean media history.
 
-    Resident layers reuse per-layer attention workspaces and fixed-size chunk
-    slots. Offloaded layers share one workspace and allocate only live KV rows.
+    By default, each layer has its own attention workspace and fixed-size chunk
+    slots. Compact mode shares one workspace across layers and stores only live
+    chunk KV rows. Each layer keeps its own KV history.
     """
 
     def __init__(
@@ -23,10 +24,10 @@ class MiniMaxH3CleanKVCache:
         *,
         num_blocks: int,
         plan: "MiniMaxH3CleanStreamingPlan",
-        block_offload: bool = False,
+        compact: bool,
     ) -> None:
         self.plan = plan
-        self.block_offload = block_offload
+        self.compact = compact
         self._retire_chunk = None
         self._buffers: list[dict["CleanCacheKey", tuple[torch.Tensor, torch.Tensor]]] = [{} for _ in range(num_blocks)]
         self._prefix_keys: tuple["CleanCacheKey", ...] = ()
@@ -40,7 +41,7 @@ class MiniMaxH3CleanKVCache:
         self._chunk_slot = 0
         self._chunk_storage = [None] * num_blocks
         self._prompt_storage = [None] * num_blocks
-        self._workspaces = [None] * (1 if block_offload else num_blocks)
+        self._workspaces = [None] * (1 if compact else num_blocks)
         self._prefix_owners: list[int | None] = []
         _, _, audio_start, audio_end = plan.chunk_specs.unbind(dim=1)
         max_audio_rows = AUDIO_CHANNELS * int((audio_end - audio_start).max())
@@ -69,7 +70,7 @@ class MiniMaxH3CleanKVCache:
             rows = self.plan.entry_position_ids(entry_key).shape[0]
             self._workspace_capacity = max(self._workspace_capacity, self._base_capacity + rows)
         elif persist and kind == "chunk":
-            if self.block_offload:
+            if self.compact:
                 # The bridge stays live. The oldest recent video has its last read
                 # in this commit; each layer can release it before the next runs.
                 full = [key for key in prefix_keys if key[0] == "chunk"]
@@ -93,7 +94,7 @@ class MiniMaxH3CleanKVCache:
     def _write_slot(self, shape, block_idx, *, device, dtypes):
         """Reserve raw KV independently of the mutable attention workspace."""
         kind = self._entry_key[0]
-        if kind == "chunk" and not self.block_offload:
+        if kind == "chunk" and not self.compact:
             if shape[0] > self._chunk_rows:
                 raise ValueError("CleanAR chunk exceeds its reserved history slot")
             storage = self._chunk_storage[block_idx]
@@ -149,7 +150,7 @@ class MiniMaxH3CleanKVCache:
         stored = self._write_slot(shape, block_idx, device=device, dtypes=dtypes) if self._persist else None
         transposed_v = isinstance(attention, SageAttn2Weight) and dtype == dtypes[0] == dtypes[1] and attention.supports_pretransposed_v(device, dtype, shape[2])
         capacity = max(self._workspace_capacity, end)
-        workspace_idx = 0 if self.block_offload else block_idx
+        workspace_idx = 0 if self.compact else block_idx
         workspace = self._workspaces[workspace_idx]
         if workspace is None or workspace[0].shape[0] < capacity or (workspace[1].ndim == 4) != transposed_v:
             workspace_shape = (capacity, *shape[1:])
