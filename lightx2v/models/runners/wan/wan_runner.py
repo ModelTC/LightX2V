@@ -1187,6 +1187,27 @@ class MultiModelStruct:
 class Wan22MoeRunner(WanRunner):
     _SUPPORTS_GENERIC_WARMUP = True
 
+    def get_supported_tasks(self):
+        if (
+            self.config["task"] == "i2v"
+            and self.config.get("distill_method") == "dmd2"
+            and not self.config.get("use_image_encoder", True)
+            and not self.config.get("enable_reuse")
+            and not self.config.get("disagg_mode")
+        ):
+            return ("i2v", "flf2v")
+        return super().get_supported_tasks()
+
+    def prepare_request(self, request_data):
+        if request_data.get("task") is None:
+            request_data = dict(request_data, task=self.config["task"])
+        return super().prepare_request(request_data)
+
+    def run_input_encoder(self):
+        if self.input_info.task == "flf2v":
+            return self._run_input_encoder_local_flf2v()
+        return self._run_input_encoder_local_i2v()
+
     def __init__(self, config):
         super().__init__(config)
         if self.config.get("dit_quantized", False) and self.config.get("high_noise_quantized_ckpt", None):

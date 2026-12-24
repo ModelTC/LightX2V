@@ -13,6 +13,7 @@ from safetensors.torch import save_file
 from lightx2v.common.ops.mm.mm_weight import MMWeight
 from lightx2v.models.networks.minimax_h3.adaln_cache import (
     _block_key,
+    _expected_norm_out_shape,
     _expected_table_shape,
     _norm_out_key,
     _timesteps_from_bits,
@@ -169,6 +170,31 @@ def build_cache_tables(spec: dict, checkpoint: _CheckpointTensors) -> dict[str, 
     return cache_tables
 
 
+@torch.inference_mode()
+def build_pruned_h3_cache_tables(spec, source_path):
+    """Evaluate the published pruned H3 time curve at the scheduled timesteps."""
+    tables = {}
+    with safe_open(source_path, framework="pt", device="cpu") as source:
+        curve = source.get_tensor("adaln_t_table").to(device=AI_DEVICE, dtype=torch.float32)
+        coordinates = {}
+        for entry in spec["entries"]:
+            t = _timesteps_from_bits(entry["timestep_bits"], AI_DEVICE)
+            index = t.clamp(0, 1) * (len(curve) - 1)
+            row = index.floor().long().clamp(max=len(curve) - 2)
+            coordinates[entry["name"]] = torch.lerp(curve[row], curve[row + 1], (index - row).unsqueeze(1))
+        for block in range(spec["num_layers"] + 1):
+            final = block == spec["num_layers"]
+            prefix = "final_layer.adaln_proj.linear" if final else f"blocks.{block}.adaln_proj.linear"
+            weight = source.get_tensor(f"{prefix}.weight").to(device=AI_DEVICE, dtype=torch.float32)
+            bias = source.get_tensor(f"{prefix}.bias").to(device=AI_DEVICE, dtype=torch.float32)
+            for entry in spec["entries"]:
+                key = _norm_out_key(entry) if final else _block_key(block, entry)
+                shape = _expected_norm_out_shape(spec, entry) if final else _expected_table_shape(spec, entry)
+                values = F.linear(coordinates[entry["name"]], weight, bias)
+                tables[key] = values.reshape(shape).to(device="cpu", dtype=torch.bfloat16)
+    return tables
+
+
 def _cache_exists_error(cache_path: Path) -> FileExistsError:
     return FileExistsError(f"MiniMax-H3 AdaLN cache path already exists: {cache_path}. Use --overwrite to regenerate and replace the existing cache.")
 
@@ -187,15 +213,18 @@ def build_persistent_adaln_cache(config, *, overwrite: bool = False) -> Path:
     cache_path, spec = resolve_adaln_cache(config)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     _remove_existing_cache(cache_path, overwrite)
-    plan = cache_plan(config)
-    files = checkpoint_files(config["dit_original_ckpt"])
-    checkpoint = _CheckpointTensors(files, plan.checkpoint_layout)
     logger.info("Building MiniMax-H3 AdaLN cache on {}: {}", AI_DEVICE, cache_path)
 
     # Generate and validate in a temporary directory, then publish the cache.
     with tempfile.TemporaryDirectory(prefix=".building-", dir=cache_path.parent) as stage:
         stage_path = Path(stage)
-        tables = build_cache_tables(spec, checkpoint)
+        if config.get("premerged_loras"):
+            source_path = Path(config["model_path"]) / config["hybrid_checkpoint"]
+            tables = build_pruned_h3_cache_tables(spec, source_path)
+        else:
+            plan = cache_plan(config)
+            files = checkpoint_files(config["dit_original_ckpt"])
+            tables = build_cache_tables(spec, _CheckpointTensors(files, plan.checkpoint_layout))
         save_file(tables, stage_path / "adaln_cache.safetensors")
         with (stage_path / "manifest.json").open("w", encoding="utf-8") as handle:
             json.dump(spec, handle, ensure_ascii=False, indent=2, sort_keys=True)
