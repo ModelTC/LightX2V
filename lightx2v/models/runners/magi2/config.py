@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 from lightx2v.utils.set_config import merge_config
@@ -41,6 +42,7 @@ def load_config(deployment_config: dict) -> dict:
 
     config = {
         "model_cls": "magi2",
+        "attn_type": "flash_attn3",
         "use_turbo_vae": True,
         "vae_decode_parallel": True,
         "text_encoder_cpu_offload": True,
@@ -71,6 +73,8 @@ def load_config(deployment_config: dict) -> dict:
         },
     }
     config = merge_config(config, deployment_config)
+    if config["attn_type"] not in ("flash_attn3", "sage_attn2"):
+        raise ValueError(f"MAGI-2 attn_type must be 'flash_attn3' or 'sage_attn2', got {config['attn_type']!r}")
 
     # Resolve component checkpoints (official directory layout with explicit per-component overrides).
     config["base_ckpt"] = _require_path(
@@ -100,6 +104,22 @@ def load_config(deployment_config: dict) -> dict:
             config.get("turbo_vae_ckpt") or os.path.join(model_path, "turbo_vae"),
             "turbo_vae checkpoint",
         )
+
+    # A quantized directory must not silently load as BF16 without its scales.
+    for component, path_key in (("dit", "base_ckpt"), ("text_encoder", "text_encoder_ckpt")):
+        index = os.path.join(config[path_key], "model.safetensors.index.json")
+        if not os.path.isfile(index):
+            continue
+        with open(index, encoding="utf-8") as f:
+            scheme = json.load(f).get("metadata", {}).get("quant_scheme")
+        if scheme not in (None, "fp8-sgl"):
+            raise ValueError(f"Unsupported MAGI-2 {component} quantization scheme {scheme!r}")
+        configured = config.get(f"{component}_quant_scheme")
+        if configured not in (None, "Default", scheme) or config.get(f"{component}_quantized", bool(scheme)) != bool(scheme):
+            raise ValueError(f"{component} quantization settings do not match {index} (scheme={scheme!r})")
+        if scheme:
+            config[f"{component}_quant_scheme"] = scheme
+            config[f"{component}_quantized"] = True
 
     arch = resolve_magi2_arch_config(config["base_ckpt"], config)
 

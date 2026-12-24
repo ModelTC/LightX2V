@@ -20,6 +20,7 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /path/t
 ### Precision, Parallelism & Offload
 
 - **Precision**: Requires `DTYPE=BF16` (the default in `scripts/base/base.sh`). Sensitive projections, RMSNorms, mHC coefficients, and MoE routers remain FP32 internally; `SENSITIVE_LAYER_DTYPE` does not need to be changed.
+- **DiT attention** — Set `attn_type` at the top level of the BF16 or FP8 config. The default is `"flash_attn3"`. To use SageAttention2, set `"attn_type": "sage_attn2"` and install a compatible `sageattention` build with `return_lse=True` support. LightX2V uses the log-sum-exp values from `apply_with_lse` to account for MAGI-2's attention sinks. Changing `attn_type` only affects the single-stage DiT. Qwen, the VAEs and Preview keep their existing attention paths. Keep `parallel.seq_p_attn_type` set to `"ulysses"`.
 - **Parallelism**
   - Official MAGI-2 uses no CFG (`parallel.cfg_p_size=1`). On 8 GPUs, all ranks use Ulysses sequence parallelism (`parallel.seq_p_size=8`) and Multi-Head MoE expert parallelism (`parallel.ep_size=8`). Turbo-VAED decodes temporal windows in parallel by default (`vae_decode_parallel=true`).
   - For both MAGI-2 and Preview, set `ep_size` and `overlap_ep` inside `parallel`. By default, `ep_size` matches `seq_p_size` and `overlap_ep` is enabled to overlap EP communication with computation.
@@ -30,6 +31,27 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /path/t
   - **8×240GB GPUs** ([magi2_8gpu_sp8_ep8.json](../../configs/magi2/magi2_8gpu_sp8_ep8.json)): Full-resident DiT (`"cpu_offload": false`) with resident VAEs (`"vae_cpu_offload": false`).
   - **Contiguous block offload**: Defaults to per-tensor async copies (`"cpu_offload_block_contiguous": false`). Set `"cpu_offload_block_contiguous": true` together with `"cpu_offload": true` and `"offload_granularity": "block"` to pack each offloaded block into one contiguous pinned host buffer and copy it with a single async DMA per block.
 - **Compile & Warmup**: Both `"use_compile": true` and `"warmup": true` are enabled by default in the config JSONs and can be disabled independently by setting either key to `false`.
+
+### MAGI-2 FP8 on eight H100 GPUs
+
+With a converted model directory, run the command below. It uses SP8, EP8, block offload and 16 sampling steps. Override `VIDEO_SECONDS`, `INFER_STEPS`, `PROMPT` or `SAVE_PATH` for one request.
+
+```bash
+MODEL_PATH=/data/models/magi2-fp8 bash scripts/magi2/run_magi2_t2av_8gpu_fp8.sh
+```
+
+To convert a full-precision checkpoint, choose a separate empty output directory and run both commands from the repository root. The first command also supports single-process Python. Use `--resume` only for interrupted conversions from the same source.
+
+```bash
+src=/path/to/MAGI-2-Dev
+dst=/path/to/new-magi2-fp8
+torchrun --standalone --nproc_per_node=8 tools/convert/quant_magi2.py --model_path "$src" --output_path "$dst"
+python tools/convert/quant_magi2_vae.py --model_path "$src" --output_path "$dst"
+```
+
+- The [FP8 config](../../configs/magi2/magi2_8gpu_sp8_ep8_fp8_offload.json) uses `fp8-sgl` and requires compatible `sgl_kernel` and Triton with Gluon support. Keep `DTYPE=BF16`. The loader reads quantization metadata from the DiT and Qwen indexes.
+- Quantized DiT, Qwen and εar-VAE linears use E4M3 weights per output channel and dynamic per-token activation scales. Routed experts use SGL input quantization with MAGI-2 Gluon/Triton FP8 grouped matrix multiplication. Routers, mHC and normalization retain higher precision.
+- Most VAE convolution weights use FP8 storage. On H100 they are dequantized once at load time. Turbo uses BF16 convolution and Wan and εar use FP32 convolution. Use these checkpoints with the LightX2V loader for the single-stage MAGI-2 model.
 
 ### CLI Inference
 

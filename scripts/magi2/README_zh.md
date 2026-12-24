@@ -20,6 +20,7 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /path/t
 ### 精度、并行与 Offload 说明
 
 - **计算精度**：要求 `DTYPE=BF16`（`scripts/base/base.sh` 默认值）。敏感投影、RMSNorm、mHC 系数与 MoE Router 内部固定保持 FP32，无需额外设置 `SENSITIVE_LAYER_DTYPE`。
+- **DiT 注意力后端** 在 BF16 或 FP8 配置的顶层设置 `attn_type`，默认值为 `"flash_attn3"`。如需使用 SageAttention2，将其改成 `"attn_type": "sage_attn2"`，并安装支持 `return_lse=True` 的 `sageattention`。LightX2V 使用 `apply_with_lse` 返回的 LSE 修正输出，以保留 MAGI-2 的 Attention Sink。`attn_type` 仅影响正式版 DiT，Qwen、VAE 和 Preview 的注意力实现保持不变。序列并行配置 `parallel.seq_p_attn_type` 保持为 `"ulysses"`。
 - **并行策略**
   - MAGI-2 正式版不使用 CFG（`parallel.cfg_p_size=1`）。8 卡配置采用 Ulysses 序列并行（`parallel.seq_p_size=8`）与 Multi-Head MoE 专家并行（`parallel.ep_size=8`）。Turbo-VAED 解码默认按时间窗 8 卡并行（`vae_decode_parallel=true`）。
   - 正式版与 Preview 的 `ep_size` 和 `overlap_ep` 都放在 `parallel` 字典中。`ep_size` 默认等于 `seq_p_size`，`overlap_ep` 默认开启，允许 EP 通信与计算重叠。
@@ -30,6 +31,27 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /path/t
   - **8×240GB 显卡**（[magi2_8gpu_sp8_ep8.json](../../configs/magi2/magi2_8gpu_sp8_ep8.json)）：DiT 全常驻（`"cpu_offload": false`），VAE 常驻（`"vae_cpu_offload": false`）。
   - **连续内存块 Offload**：默认关闭（`"cpu_offload_block_contiguous": false`），按张量异步拷贝。如需单次 DMA 整块异步传输，可在配置 JSON 中配合 `"cpu_offload": true` 与 `"offload_granularity": "block"` 设置 `"cpu_offload_block_contiguous": true`。
 - **编译与预热**：配置 JSON 默认同时开启 `"use_compile": true` 与 `"warmup": true`，两者均可在配置中单独设为 `false` 关闭。
+
+### MAGI-2 FP8（8 × H100）
+
+已有 FP8 目录时，直接运行以下命令。配置沿用 SP8、EP8、按块卸载和 16 步采样。`VIDEO_SECONDS`、`INFER_STEPS`、`PROMPT` 和 `SAVE_PATH` 仅覆盖本次请求。
+
+```bash
+MODEL_PATH=/data/models/magi2-fp8 bash scripts/magi2/run_magi2_t2av_8gpu_fp8.sh
+```
+
+从原版权重转换时，使用独立的空输出目录，在仓库根目录运行下面两条命令。第一条命令可改用单进程 Python。仅在同一批转换中断后使用 `--resume` 跳过已完成的分片。
+
+```bash
+src=/path/to/MAGI-2-Dev
+dst=/path/to/new-magi2-fp8
+torchrun --standalone --nproc_per_node=8 tools/convert/quant_magi2.py --model_path "$src" --output_path "$dst"
+python tools/convert/quant_magi2_vae.py --model_path "$src" --output_path "$dst"
+```
+
+- [FP8 配置](../../configs/magi2/magi2_8gpu_sp8_ep8_fp8_offload.json) 使用 `fp8-sgl`，需要兼容的 `sgl_kernel` 和支持 Gluon 的 Triton。保留 `DTYPE=BF16`。加载器会读取 DiT 和 Qwen 索引中的量化标记。
+- DiT、Qwen 和 εar-VAE 的量化线性层使用每输出通道 E4M3 权重和逐 token 动态量化。路由专家使用 SGL 量化输入和 MAGI-2 的 Gluon/Triton FP8 分组矩阵乘。路由器、mHC 和归一化保留高精度。
+- 三个 VAE 的主要卷积权重以 FP8 保存。H100 上加载时一次性反量化，Turbo 以 BF16 卷积，Wan 和 εar 以 FP32 卷积。该格式供 LightX2V 的正式版 MAGI-2 加载器使用。
 
 ### 命令行推理
 

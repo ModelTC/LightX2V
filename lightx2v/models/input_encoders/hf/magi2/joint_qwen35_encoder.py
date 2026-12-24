@@ -30,6 +30,7 @@ from lightx2v.common.offload.module_adapter import (
     NativeModuleBlockSource,
     temporary_device_weights,
 )
+from lightx2v.models.input_encoders.hf.q_linear import SglQuantLinearFp8
 from lightx2v.models.networks.magi2.references import (
     FFMPEG,
     MAX_REFERENCE_SECONDS,
@@ -145,6 +146,32 @@ def _map_qwen_key(raw_key: str) -> str | None:
     return name
 
 
+class _QwenSglLinear(SglQuantLinearFp8):
+    """Keep Qwen's 2-D visual and 3-D language projections in their original shapes."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = x.reshape(1, -1, self.in_features).contiguous()
+        return super().forward(tokens).reshape(*x.shape[:-1], self.out_features)
+
+
+def _install_fp8_linears(model: Qwen3_5Model, weight_map: dict[str, str]) -> set[str]:
+    from lightx2v.models.input_encoders.hf.q_linear import sgl_kernel
+
+    if sgl_kernel is None:
+        raise ImportError("MAGI-2 text_encoder_quant_scheme=fp8-sgl requires sgl_kernel")
+
+    scales = {_map_qwen_key(key) for key in weight_map if key.endswith(".weight_scale")}
+    quantized = set()
+    for name, module in list(model.named_modules()):
+        if not isinstance(module, torch.nn.Linear) or f"{name}.weight_scale" not in scales:
+            continue
+        model.set_submodule(name, _QwenSglLinear(module.in_features, module.out_features, bias=module.bias is not None))
+        quantized.add(f"{name}.weight")
+    if not quantized:
+        raise ValueError("MAGI-2 text_encoder_quant_scheme=fp8-sgl requires Qwen FP8 weights with per-channel scales")
+    return quantized
+
+
 class Magi2JointQwen35Encoder:
     """Official MAGI-2 joint prompt/reference Qwen3.5-27B encoder on rank 0 with low-VRAM block streaming.
 
@@ -160,11 +187,15 @@ class Magi2JointQwen35Encoder:
         param_dtype: torch.dtype = torch.bfloat16,
         cpu_offload: bool = True,
         load_workers: int = 4,
+        quant_scheme: str | None = None,
     ) -> None:
         import transformers
 
         if transformers.__version__ != TRANSFORMERS_VERSION:
             logger.warning(f"[magi2] official MAGI-2 text encoder expects transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}; features may differ across versions")
+        if quant_scheme not in (None, "fp8-sgl"):
+            raise ValueError(f"Unsupported MAGI-2 text_encoder_quant_scheme: {quant_scheme}")
+        self.quant_scheme = quant_scheme
         self.checkpoint_dir = checkpoint_dir
         self.device = device
         self.param_dtype = param_dtype
@@ -200,11 +231,12 @@ class Magi2JointQwen35Encoder:
         cfg.text_config._attn_implementation = "sdpa"
         cfg.vision_config._attn_implementation = "sdpa"
 
+        weight_map = _read_weight_map(self.checkpoint_dir)
         with torch.device("meta"):
             model = Qwen3_5Model(cfg)
+            fp8_weights = _install_fp8_linears(model, weight_map) if self.quant_scheme == "fp8-sgl" else set()
 
         required_keys = set(model.state_dict().keys())
-        weight_map = _read_weight_map(self.checkpoint_dir)
         by_shard: dict[str, list[tuple[str, str]]] = defaultdict(list)
         for src_key, path in weight_map.items():
             dst_key = _map_qwen_key(src_key)
@@ -236,7 +268,12 @@ class Magi2JointQwen35Encoder:
 
         target_device = torch.device("cpu") if self.cpu_offload else self.device
         for k in list(state.keys()):
-            t = state.pop(k).to(device=target_device, dtype=self.param_dtype)
+            t = state.pop(k)
+            if (k in fp8_weights) != (t.dtype == torch.float8_e4m3fn):
+                raise ValueError(f"Qwen checkpoint dtype {t.dtype} for {k} does not match text_encoder_quant_scheme={self.quant_scheme}")
+            # Slot copies must retain the FP8 weights and the corresponding FP32 scales.
+            dtype = torch.float32 if k.endswith(".weight_scale") else self.param_dtype
+            t = t.to(device=target_device, dtype=torch.float8_e4m3fn if k in fp8_weights else dtype)
             if self.cpu_offload and k.startswith("language_model.layers.") and t.device.type == "cpu":
                 t = t.pin_memory()
             state[k] = t
@@ -252,7 +289,10 @@ class Magi2JointQwen35Encoder:
         for p in model.parameters():
             p.requires_grad = False
         self.model = model.eval()
-        logger.info(f"[magi2] loaded multimodal Qwen3.5-27B encoder on rank 0 ({self.active_layers}/{full_layers} active layers + visual tower, cpu_offload={self.cpu_offload})")
+        logger.info(
+            f"[magi2] loaded multimodal Qwen3.5-27B encoder on rank 0 ({self.active_layers}/{full_layers} active layers + visual tower, "
+            f"cpu_offload={self.cpu_offload}, fp8-sgl linears={len(fp8_weights)})"
+        )
 
     def _inputs(self, prompt: str, groups: list[dict]) -> tuple[dict, int]:
         from transformers.video_utils import VideoMetadata

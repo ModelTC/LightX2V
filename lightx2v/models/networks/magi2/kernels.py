@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from functools import lru_cache
 
 import torch
 import torch.distributed as dist
@@ -199,6 +200,31 @@ def swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
     return magi2_swiglu7_interleaved_op(x)
 
 
+def _fp8_sgl_linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    from lightx2v.common.ops.mm.sgl_kernel import sgl_fp8_per_token_quant, sgl_fp8_scaled_mm
+
+    tokens, token_scales = sgl_fp8_per_token_quant(x.contiguous())
+    return sgl_fp8_scaled_mm(tokens, weight, token_scales, scale, x.dtype)
+
+
+@torch.library.custom_op("lightx2v::magi2_modality_fp8_linear", mutates_args=())
+def magi2_modality_fp8_linear_op(x: torch.Tensor, weights: Sequence[torch.Tensor], scales: Sequence[torch.Tensor], modality_ids: torch.Tensor) -> torch.Tensor:
+    # Keep the data-dependent run boundaries out of the compiled block graph.
+    runs = cached_modality_runs(modality_ids)
+    if len(runs) == 1:
+        m = runs[0][2]
+        return _fp8_sgl_linear(x, weights[m], scales[m])
+    out = x.new_empty((x.shape[0], weights[0].shape[1]))
+    for start, count, m in runs:
+        out.narrow(0, start, count).copy_(_fp8_sgl_linear(x.narrow(0, start, count), weights[m], scales[m]))
+    return out
+
+
+@magi2_modality_fp8_linear_op.register_fake
+def _magi2_modality_fp8_linear_fake(x: torch.Tensor, weights: Sequence[torch.Tensor], scales: Sequence[torch.Tensor], modality_ids: torch.Tensor) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weights[0].shape[1]))
+
+
 @torch.library.custom_op("lightx2v::magi2_modality_linear", mutates_args=())
 def magi2_modality_linear_op(
     x: torch.Tensor,
@@ -387,7 +413,7 @@ def _align_scan_kernel(cnt_ptr, off_ptr, npp_ptr, E, BM: tl.constexpr, BLOCK: tl
 
 
 @triton.jit
-def _scatter_bf16_kernel(
+def _scatter_ranked_kernel(
     tok_ptr,
     ids_ptr,
     rank_ptr,
@@ -400,16 +426,22 @@ def _scatter_bf16_kernel(
     TOP_K: tl.constexpr,
     BM: tl.constexpr,
     R: tl.constexpr,
+    tok_scale_ptr=None,
+    a_scale_ptr=None,
 ):
     r = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
     rm = r < n_rows
     d = tl.arange(0, D)
     x = tl.load(tok_ptr + r[:, None] * D + d[None, :], mask=rm[:, None])
+    if tok_scale_ptr is not None:
+        scale = tl.load(tok_scale_ptr + r, mask=rm, other=0.0)
     for k in tl.static_range(TOP_K):
         e = tl.load(ids_ptr + r * TOP_K + k, mask=rm, other=0)
         rk = tl.load(rank_ptr + r * TOP_K + k, mask=rm, other=0)
         dest = tl.load(off_ptr + e, mask=rm, other=0) + rk
         tl.store(a_ptr + dest.to(tl.int64)[:, None] * D + d[None, :], x, mask=rm[:, None])
+        if tok_scale_ptr is not None:
+            tl.store(a_scale_ptr + dest, scale, mask=rm)
         tl.store(pos_ptr + r * TOP_K + k, dest, mask=rm)
         tl.store(blk_e_ptr + dest // BM, e.to(tl.int32), mask=rm & (rk % BM == 0))
 
@@ -478,7 +510,7 @@ def _down_bf16_kernel(
 
 
 @triton.jit
-def _up_swiglu_bf16_ws_kernel(
+def _ranked_up_swiglu_kernel(
     a_ptr,
     w_ptr,
     blk_e_ptr,
@@ -495,6 +527,8 @@ def _up_swiglu_bf16_ws_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     TANH: tl.constexpr = False,
+    x_scale_ptr=None,
+    w_scale_ptr=None,
 ):
     start = tl.program_id(0)
     NT: tl.constexpr = N2 // BN
@@ -502,13 +536,17 @@ def _up_swiglu_bf16_ws_kernel(
     ad = tl.make_tensor_descriptor(a_ptr, shape=[m_max, K], strides=[K, 1], block_shape=[BM, BK])
     wd = tl.make_tensor_descriptor(w_ptr, shape=[num_w_rows, K], strides=[K, 1], block_shape=[BN, BK])
     hd = tl.make_tensor_descriptor(h_ptr, shape=[m_max, N2 // 2], strides=[N2 // 2, 1], block_shape=[BM, BN // 2])
-    for tile in tl.range(start, tiles, NUM_SMS, flatten=True, warp_specialize=True):
+    for tile in tl.range(start, tiles, NUM_SMS, flatten=True, warp_specialize=w_scale_ptr is None):
         pm = tile // NT
         pn = tile % NT
         e = tl.maximum(tl.load(blk_e_ptr + pm), 0)
         acc = tl.zeros([BM, BN], dtype=tl.float32)
         for ki in range(K // BK):
             acc = tl.dot(ad.load([pm * BM, ki * BK]), wd.load([e * N2 + pn * BN, ki * BK]).T, acc)
+        if w_scale_ptr is not None:
+            sx = tl.load(x_scale_ptr + pm * BM + tl.arange(0, BM))
+            sw = tl.load(w_scale_ptr + e * N2 + pn * BN + tl.arange(0, BN))
+            acc = acc * sw[None, :] * sx[:, None]
         g, u = tl.split(tl.reshape(acc, (BM, BN // 2, 2)))
         g = tl.minimum(g, limit)
         u = tl.minimum(tl.maximum(u, -limit), limit)
@@ -525,11 +563,13 @@ def _up_swiglu_bf16_ws_kernel(
             hv = (half * th + half) * (u + 1.0)
         else:
             hv = g * tl.sigmoid(alpha * g) * (u + 1.0)
+        if w_scale_ptr is not None:
+            hv = hv * 8.0
         hd.store([pm * BM, pn * (BN // 2)], hv.to(h_ptr.dtype.element_ty))
 
 
 @triton.jit
-def _down_bf16_ws_kernel(
+def _ranked_down_kernel(
     h_ptr,
     w_ptr,
     blk_e_ptr,
@@ -543,6 +583,7 @@ def _down_bf16_ws_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    w_scale_ptr=None,
 ):
     start = tl.program_id(0)
     NT: tl.constexpr = N // BN
@@ -550,13 +591,21 @@ def _down_bf16_ws_kernel(
     hd = tl.make_tensor_descriptor(h_ptr, shape=[m_max, K], strides=[K, 1], block_shape=[BM, BK])
     wd = tl.make_tensor_descriptor(w_ptr, shape=[num_w_rows, K], strides=[K, 1], block_shape=[BN, BK])
     yd = tl.make_tensor_descriptor(y_ptr, shape=[m_max, N], strides=[N, 1], block_shape=[BM, BN])
-    for tile in tl.range(start, tiles, NUM_SMS, flatten=True, warp_specialize=True):
+    for tile in tl.range(start, tiles, NUM_SMS, flatten=True, warp_specialize=w_scale_ptr is None):
         pm = tile // NT
         pn = tile % NT
         e = tl.maximum(tl.load(blk_e_ptr + pm), 0)
         acc = tl.zeros([BM, BN], dtype=tl.float32)
         for ki in range(K // BK):
-            acc = tl.dot(hd.load([pm * BM, ki * BK]), wd.load([e * N + pn * BN, ki * BK]).T, acc)
+            x = hd.load([pm * BM, ki * BK])
+            w = wd.load([e * N + pn * BN, ki * BK])
+            if w_scale_ptr is not None:
+                acc = tl.dot(x, w.T, acc, max_num_imprecise_acc=128)
+            else:
+                acc = tl.dot(x, w.T, acc)
+        if w_scale_ptr is not None:
+            sw = tl.load(w_scale_ptr + e * N + pn * BN + tl.arange(0, BN))
+            acc = acc * (sw * 0.125)[None, :]
         yd.store([pm * BM, pn * BN], acc.to(y_ptr.dtype.element_ty))
 
 
@@ -609,6 +658,9 @@ if _HAS_GLUON:
     @gluon.jit
     def _gl_up_mma(
         h_desc,
+        blk_e_ptr,
+        x_scale_ptr,
+        w_scale_ptr,
         npp_ptr,
         a_smem,
         b_smem,
@@ -630,14 +682,20 @@ if _HAS_GLUON:
     ):
         nblk = gl.load(npp_ptr) // BM
         NT: gl.constexpr = N2 // BN
-        mma_layout: gl.constexpr = gl.NVMMADistributedLayout(version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, BN, 16])
+        FP8: gl.constexpr = x_scale_ptr is not None
+        mma_layout: gl.constexpr = gl.NVMMADistributedLayout(version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, BN, 32 if FP8 else 16])
         epi = epi_smem.index(CID)
         bi = 0
         tc = 0
         for pm in range(gl.program_id(0), nblk, NUM_SMS):
+            if FP8:
+                e = gl.load(blk_e_ptr + pm)
+                xs = gl.load(x_scale_ptr + pm * BM + gl.arange(0, BM, layout=gl.SliceLayout(1, mma_layout)))
             mbarrier.wait(a_ready, bi & 1)
             for pn in range(CID, NT, 2):
                 it = (bi * NT + pn) * KT
+                if FP8:
+                    ws = gl.load(w_scale_ptr + e * N2 + pn * BN + gl.arange(0, BN, layout=gl.SliceLayout(0, mma_layout)))
                 mbarrier.wait(turn.index(CID), tc & 1)
                 acc = gl.zeros([BM, BN], gl.float32, mma_layout)
                 for ki in gl.static_range(KT):
@@ -656,6 +714,8 @@ if _HAS_GLUON:
                 acc = warpgroup_mma_wait(0, deps=[acc])
                 mbarrier.arrive(b_empty.index((it + KT - 1) % S))
                 tc += 1
+                if FP8:
+                    acc = acc * ws[None, :] * xs[:, None]
                 g, u = gl.split(gl.reshape(acc, [BM, BN // 2, 2]))
                 g = gl.minimum(g, limit)
                 u = gl.minimum(gl.maximum(u, -limit), limit)
@@ -668,7 +728,11 @@ if _HAS_GLUON:
                     is_pure=True,
                     pack=1,
                 )
-                hv = ((half * th + half) * (u + 1.0)).to(gl.bfloat16)
+                hv = (half * th + half) * (u + 1.0)
+                if FP8:
+                    hv = (hv * 8.0).to(gl.float8e4nv)
+                else:
+                    hv = hv.to(gl.bfloat16)
                 tma.store_wait(0)
                 epi.store(hv)
                 fence_async_shared()
@@ -683,6 +747,8 @@ if _HAS_GLUON:
         w_desc,
         h_desc,
         blk_e_ptr,
+        x_scale_ptr,
+        w_scale_ptr,
         npp_ptr,
         alpha,
         limit,
@@ -694,9 +760,10 @@ if _HAS_GLUON:
         KT: gl.constexpr,
         S: gl.constexpr,
     ):
-        a_smem = gl.allocate_shared_memory(gl.bfloat16, [KT, BM, BK], a_desc.layout)
-        b_smem = gl.allocate_shared_memory(gl.bfloat16, [S, BN, BK], w_desc.layout)
-        epi_smem = gl.allocate_shared_memory(gl.bfloat16, [2, BM, BN // 2], h_desc.layout)
+        dtype: gl.constexpr = gl.float8e4nv if x_scale_ptr is not None else gl.bfloat16
+        a_smem = gl.allocate_shared_memory(dtype, [KT, BM, BK], a_desc.layout)
+        b_smem = gl.allocate_shared_memory(dtype, [S, BN, BK], w_desc.layout)
+        epi_smem = gl.allocate_shared_memory(dtype, [2, BM, BN // 2], h_desc.layout)
         a_ready = gl.allocate_shared_memory(gl.int64, [1], mbarrier.MBarrierLayout())
         a_empty = gl.allocate_shared_memory(gl.int64, [1], mbarrier.MBarrierLayout())
         b_ready = gl.allocate_shared_memory(gl.int64, [S, 1], mbarrier.MBarrierLayout())
@@ -712,8 +779,8 @@ if _HAS_GLUON:
         mbarrier.arrive(turn.index(0))
         gl.warp_specialize(
             [
-                (_gl_up_mma, (h_desc, npp_ptr, a_smem, b_smem, epi_smem, a_ready, a_empty, b_ready, b_empty, turn, alpha, limit, 0, NUM_SMS, N2, BM, BN, KT, S)),
-                (_gl_up_mma, (h_desc, npp_ptr, a_smem, b_smem, epi_smem, a_ready, a_empty, b_ready, b_empty, turn, alpha, limit, 1, NUM_SMS, N2, BM, BN, KT, S)),
+                (_gl_up_mma, (h_desc, blk_e_ptr, x_scale_ptr, w_scale_ptr, npp_ptr, a_smem, b_smem, epi_smem, a_ready, a_empty, b_ready, b_empty, turn, alpha, limit, 0, NUM_SMS, N2, BM, BN, KT, S)),
+                (_gl_up_mma, (h_desc, blk_e_ptr, x_scale_ptr, w_scale_ptr, npp_ptr, a_smem, b_smem, epi_smem, a_ready, a_empty, b_ready, b_empty, turn, alpha, limit, 1, NUM_SMS, N2, BM, BN, KT, S)),
                 (_gl_up_load, (a_desc, w_desc, blk_e_ptr, npp_ptr, a_smem, b_smem, a_ready, a_empty, b_ready, b_empty, NUM_SMS, N2, BM, BN, BK, KT, S)),
             ],
             [4, 1],
@@ -729,18 +796,23 @@ def _gluon_up_ok(a: torch.Tensor, w13: torch.Tensor, bm: int) -> bool:
     return _HAS_GLUON and bm == 128 and a.is_cuda and torch.cuda.get_device_capability(a.device)[0] == 9 and k % _GL_BK == 0 and k <= 512 and n2 % (2 * _GL_BN) == 0
 
 
-def _gluon_up(a, w13, blk_e, npp, h, alpha, limit, bm, num_sms):
+def _gluon_up(a, w13, blk_e, npp, h, alpha, limit, bm, num_sms, x_scale=None, w_scale=None):
     k, n2 = a.shape[1], w13.shape[1]
-    stages = 4 if k > 256 else _GL_STAGES
+    fp8 = x_scale is not None
+    bk = 128 if fp8 else _GL_BK
+    stages = 8 if fp8 else (4 if k > 256 else _GL_STAGES)
+    dtype = gl.float8e4nv if fp8 else gl.bfloat16
     lay = gl.NVMMASharedLayout.get_default_for
-    ad = TensorDescriptor.from_tensor(a, [bm, _GL_BK], lay([bm, _GL_BK], gl.bfloat16))
-    wd = TensorDescriptor.from_tensor(w13.view(-1, k), [_GL_BN, _GL_BK], lay([_GL_BN, _GL_BK], gl.bfloat16))
-    hd = TensorDescriptor.from_tensor(h, [bm, _GL_BN // 2], lay([bm, _GL_BN // 2], gl.bfloat16))
+    ad = TensorDescriptor.from_tensor(a, [bm, bk], lay([bm, bk], dtype))
+    wd = TensorDescriptor.from_tensor(w13.view(-1, k), [_GL_BN, bk], lay([_GL_BN, bk], dtype))
+    hd = TensorDescriptor.from_tensor(h, [bm, _GL_BN // 2], lay([bm, _GL_BN // 2], dtype))
     _gl_up_swiglu_kernel[(num_sms,)](
         ad,
         wd,
         hd,
         blk_e,
+        x_scale,
+        w_scale,
         npp,
         alpha,
         limit,
@@ -748,8 +820,8 @@ def _gluon_up(a, w13, blk_e, npp, h, alpha, limit, bm, num_sms):
         N2=n2,
         BM=bm,
         BN=_GL_BN,
-        BK=_GL_BK,
-        KT=k // _GL_BK,
+        BK=bk,
+        KT=k // bk,
         S=stages,
         num_warps=4,
     )
@@ -776,7 +848,10 @@ def magi2_moe_bf16_ranked(
     dn_bn: int = 256,
     dn_bk: int = 64,
     dn_cfg: tuple[int, int] = (8, 3),
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """Process ranked BF16 tokens with BF16 or per-channel FP8 expert weights."""
     dev = tokens.device
     num_sms = _ensure_triton_allocator(dev)
     n, d = tokens.shape
@@ -786,12 +861,22 @@ def magi2_moe_bf16_ranked(
     off = _get_staging_buffer(("moe_off", dev.index), (num_experts,), torch.int32, dev)
     npp = _get_staging_buffer(("moe_npp", dev.index), (1,), torch.int32, dev)
     _align_scan_kernel[(1,)](counts, off, npp, num_experts, BM=bm, BLOCK=triton.next_power_of_2(num_experts), num_warps=8)
-    a = _get_staging_buffer(("moe_a", dev.index), (m_max, d), torch.bfloat16, dev)
+    # Reuse the scatter buffer for the BF16 down-projection output.
+    y = _get_staging_buffer(("moe_a", dev.index), (m_max, d), torch.bfloat16, dev)
+    if w13_scale is not None:
+        from lightx2v.common.ops.mm.sgl_kernel import sgl_fp8_per_token_quant
+
+        x, tok_scale = sgl_fp8_per_token_quant(tokens.contiguous())
+        a = y.view(torch.float8_e4m3fn).view(-1, d)[:m_max]
+        a_scale = _get_staging_buffer(("moe_a_scale", dev.index), (m_max,), torch.float32, dev)
+    else:
+        x, a = tokens.contiguous(), y
+        tok_scale = a_scale = None
     pos = _get_staging_buffer(("moe_pos", dev.index), (n * top_k,), torch.int32, dev)
     blk_e = _get_staging_buffer(("moe_blke", dev.index), (m_max // bm,), torch.int32, dev)
     r_rows = 16
-    _scatter_bf16_kernel[(triton.cdiv(n, r_rows),)](
-        tokens.contiguous(),
+    _scatter_ranked_kernel[(triton.cdiv(n, r_rows),)](
+        x,
         topk_ids,
         ranks,
         off,
@@ -803,17 +888,25 @@ def magi2_moe_bf16_ranked(
         TOP_K=top_k,
         BM=bm,
         R=r_rows,
+        tok_scale_ptr=tok_scale,
+        a_scale_ptr=a_scale,
         num_warps=4,
     )
 
     n2, inter = w13.shape[1], w13.shape[1] // 2
-    h = _get_staging_buffer(("moe_h", dev.index), (m_max, inter), torch.bfloat16, dev)
+    h = _get_staging_buffer(("moe_h", dev.index), (m_max, inter), a.dtype, dev)
+    # SGL grouped GEMM uses blockwise scales. Preserve MAGI's ranked layout and
+    # use per-channel weights directly in the fused Hopper/Blackwell projections.
+    # SwiGLU7 bounds |gate * sigmoid(alpha * gate) * (up + 1)| by 7 * 8.
+    # Multiplying by 8 fills the E4M3 range, so H stays FP8 without a BF16 spill.
+    fp8 = w13_scale is not None
+    if fp8:
+        dn_bn, dn_bk, dn_cfg = 128, 128, (8, 4)
     major = torch.cuda.get_device_capability(dev)[0]
     if major == 9 and _gluon_up_ok(a, w13, bm):
-        _gluon_up(a, w13.contiguous(), blk_e, npp, h, alpha, limit, bm, num_sms)
-        down_kernel, down_cfg = _down_bf16_kernel, dn_cfg
+        _gluon_up(a, w13.contiguous(), blk_e, npp, h, alpha, limit, bm, num_sms, a_scale, w13_scale)
     elif major == 10:
-        _up_swiglu_bf16_ws_kernel[(num_sms,)](
+        _ranked_up_swiglu_kernel[(num_sms,)](
             a,
             w13,
             blk_e,
@@ -828,17 +921,19 @@ def magi2_moe_bf16_ranked(
             N2=n2,
             BM=bm,
             BN=256,
-            BK=min(64, d),
+            BK=128 if fp8 else min(64, d),
             TANH=True,
-            num_warps=4,
+            x_scale_ptr=a_scale,
+            w_scale_ptr=w13_scale,
+            num_warps=8 if fp8 else 4,
             num_stages=4,
         )
-        down_kernel, down_cfg = _down_bf16_ws_kernel, (4, 3)
     else:
-        raise ValueError("magi2_moe_bf16_ranked requires sm90 with Gluon or sm100")
+        raise ValueError("MAGI-2 ranked MoE requires sm90 with Gluon or sm100")
 
-    # a has identical shape (m_max, d) bf16 and is no longer read after the up-projection kernel.
-    y = a
+    down_kernel = _ranked_down_kernel if fp8 or major == 10 else _down_bf16_kernel
+    if major == 10 and not fp8:
+        dn_cfg = (4, 3)
     down_kernel[(num_sms,)](
         h,
         w2,
@@ -853,8 +948,9 @@ def magi2_moe_bf16_ranked(
         BM=bm,
         BN=min(dn_bn, d),
         BK=dn_bk,
-        num_warps=down_cfg[0],
-        num_stages=down_cfg[1],
+        num_warps=dn_cfg[0],
+        num_stages=dn_cfg[1],
+        **({"w_scale_ptr": w2_scale} if fp8 else {}),
     )
     out = torch.empty((n, d), dtype=tokens.dtype, device=dev)
     _combine_kernel[(n,)](y, pos, topk_weights.float().contiguous(), out, D=d, TOP_K=top_k)
@@ -933,58 +1029,46 @@ def magi2_mh_moe_ranked_op(
     score_func: str,
     num_heads: int,
     num_experts: int,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     head_dim = tokens.shape[2]
     inter = w13.shape[1] // 2
+    fp8 = w13.dtype == torch.float8_e4m3fn
+    if fp8 or w13_scale is not None or w2_scale is not None or w2.dtype == torch.float8_e4m3fn:
+        if not fp8 or w2.dtype != w13.dtype or w13_scale is None or w2_scale is None:
+            raise ValueError("MAGI-2 FP8 experts require both E4M3 weight tensors and their per-channel scales")
+        for w, scales in ((w13, w13_scale), (w2, w2_scale)):
+            if not w.is_contiguous() or not scales.is_contiguous() or scales.dtype != torch.float32 or scales.numel() != w.shape[0] * w.shape[1]:
+                raise ValueError("MAGI-2 FP8 experts require contiguous weights and one FP32 scale per output channel")
+        if w13.shape != (num_heads * num_experts, inter * 2, head_dim) or w2.shape != (num_heads * num_experts, head_dim, inter):
+            raise ValueError("MAGI-2 FP8 expert weights do not match the local router shard")
+        if head_dim % 128 or inter % 128:
+            raise ValueError("MAGI-2 FP8 expert dimensions must be multiples of 128")
     if tokens.is_cuda and tokens.dtype == torch.bfloat16 and score_func == "sigmoid" and magi2_moe_ranked_supported(tokens.device, head_dim, inter):
         n_tok, h_local, _ = tokens.shape
-        # Cap the routed intermediate staging buffer (moe_h) so long sequences (e.g. MAGI-2 10s 720p/1080p)
-        # stay within ~2 GiB of MoE scratch VRAM instead of allocating 14+ GiB monolithically.
+        # Keep the routing chunk size identical across dtypes to limit scratch memory.
         max_h_bytes = int(float(os.environ.get("MAGI2_MOE_MAX_H_GB", "2.0")) * (1024**3))
         bytes_per_tok = max(1, h_local * top_k * inter * 2)
         chunk_tok = max(1024, max_h_bytes // bytes_per_tok)
-        if n_tok <= chunk_tok:
-            routed = magi2_route_tokens(
-                tokens,
-                gate3,
-                expert_bias,
-                top_k,
-                route_scale,
-                route_norm,
-                ROUTE_NORM_EPS,
-                torch.int32,
-            )
-            if routed is not None:
-                ids, weights, ranks, counts = routed
-                out = magi2_moe_bf16_ranked(tokens.reshape(-1, head_dim), ids, ranks, counts, weights, w13.bfloat16(), w2.bfloat16())
-                return out.view_as(tokens)
+        out = torch.empty_like(tokens) if n_tok > chunk_tok else None
+        if not fp8:
+            w13, w2 = w13.bfloat16(), w2.bfloat16()
+        for start in range(0, n_tok, chunk_tok):
+            tok_c = tokens[start : start + chunk_tok].contiguous()
+            routed = magi2_route_tokens(tok_c, gate3, expert_bias, top_k, route_scale, route_norm, ROUTE_NORM_EPS, torch.int32)
+            if routed is None:
+                break
+            ids, weights, ranks, counts = routed
+            part = magi2_moe_bf16_ranked(tok_c.reshape(-1, head_dim), ids, ranks, counts, weights, w13, w2, w13_scale=w13_scale, w2_scale=w2_scale).view_as(tok_c)
+            if out is None:
+                return part
+            out[start : start + chunk_tok] = part
+            del part
         else:
-            out = torch.empty_like(tokens)
-            w13_bf16 = w13.bfloat16()
-            w2_bf16 = w2.bfloat16()
-            ok = True
-            for start in range(0, n_tok, chunk_tok):
-                end = min(start + chunk_tok, n_tok)
-                tok_c = tokens[start:end]
-                if not tok_c.is_contiguous():
-                    tok_c = tok_c.contiguous()
-                routed = magi2_route_tokens(
-                    tok_c,
-                    gate3,
-                    expert_bias,
-                    top_k,
-                    route_scale,
-                    route_norm,
-                    ROUTE_NORM_EPS,
-                    torch.int32,
-                )
-                if routed is None:
-                    ok = False
-                    break
-                ids, weights, ranks, counts = routed
-                out[start:end] = magi2_moe_bf16_ranked(tok_c.reshape(-1, head_dim), ids, ranks, counts, weights, w13_bf16, w2_bf16).view_as(tok_c)
-            if ok:
-                return out
+            return out if out is not None else torch.empty_like(tokens)
+    if fp8:
+        raise ValueError("MAGI-2 FP8 routed experts require supported CUDA ranked routing with BF16 tokens and sigmoid scores")
     return _mh_moe_torch_fallback(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
 
 
@@ -1002,6 +1086,8 @@ def _magi2_mh_moe_ranked_fake(
     score_func: str,
     num_heads: int,
     num_experts: int,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.empty_like(tokens)
 
@@ -1029,6 +1115,13 @@ def magi2_ep_moe_overlapped_op(
     score_func: str,
     ep_group_key: int,
     overlap_ep: bool,
+    mod_fc1_scales: Sequence[torch.Tensor],
+    mod_fc2_scales: Sequence[torch.Tensor],
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    merge_scale: torch.Tensor | None = None,
+    shared_fc1_scale: torch.Tensor | None = None,
+    shared_fc2_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     ep_group = _get_process_group(ep_group_key)
     ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
@@ -1037,17 +1130,33 @@ def magi2_ep_moe_overlapped_op(
     head_dim = moe_hidden // num_heads
     gate3 = get_gate_bf16x3(gate_fp32)
 
-    if ep_size == 1:
-        owned = moe_in.view(num_tokens, local_num_heads, head_dim)
-        routed = magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts).reshape(num_tokens, moe_hidden)
-        routed = torch.mm(routed.to(merge_weight.dtype), merge_weight)
-        agnostic = torch.mm(swiglu7_interleaved(torch.mm(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
-        per_mod = magi2_modality_linear_op(
+    def _routed(owned: torch.Tensor) -> torch.Tensor:
+        return magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale)
+
+    def _merge(x: torch.Tensor) -> torch.Tensor:
+        if merge_scale is not None:
+            return _fp8_sgl_linear(x, merge_weight, merge_scale)
+        return torch.mm(x.to(merge_weight.dtype), merge_weight)
+
+    def _shared() -> torch.Tensor:
+        if shared_fc1_scale is not None:
+            hidden = swiglu7_interleaved(_fp8_sgl_linear(h_norm, shared_fc1_weight, shared_fc1_scale))
+            return _fp8_sgl_linear(hidden, shared_fc2_weight, shared_fc2_scale)
+        return torch.mm(swiglu7_interleaved(torch.mm(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
+
+    def _run_per_modality_shared() -> torch.Tensor:
+        if mod_fc1_scales:
+            hidden = swiglu7_interleaved(magi2_modality_fp8_linear_op(h_norm, mod_fc1_weights, mod_fc1_scales, modality_ids))
+            return magi2_modality_fp8_linear_op(hidden, mod_fc2_weights, mod_fc2_scales, modality_ids)
+        return magi2_modality_linear_op(
             swiglu7_interleaved(magi2_modality_linear_op(h_norm, mod_fc1_weights, modality_ids)),
             mod_fc2_weights,
             modality_ids,
         )
-        return routed + agnostic + per_mod
+
+    if ep_size == 1:
+        owned = moe_in.view(num_tokens, local_num_heads, head_dim)
+        return _merge(_routed(owned).reshape(num_tokens, moe_hidden)) + _shared() + _run_per_modality_shared()
 
     heads = moe_in.view(num_tokens, ep_size, local_num_heads, head_dim)
     send_disp = _get_staging_buffer(("ep_send", ep_group_key), (ep_size, num_tokens, local_num_heads, head_dim), heads.dtype, heads.device)
@@ -1057,24 +1166,17 @@ def magi2_ep_moe_overlapped_op(
     if overlap_ep:
         disp_work = dist.all_to_all_single(recv_disp, send_disp, group=ep_group, async_op=True)
         # Overlap EP dispatch with modality-agnostic shared expert.
-        agnostic = torch.mm(swiglu7_interleaved(torch.mm(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
+        agnostic = _shared()
         disp_work.wait()
     else:
         dist.all_to_all_single(recv_disp, send_disp, group=ep_group)
-        agnostic = torch.mm(swiglu7_interleaved(torch.mm(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
+        agnostic = _shared()
 
     owned = recv_disp.reshape(ep_size * num_tokens, local_num_heads, head_dim)
-    moe_out = magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts)
+    moe_out = _routed(owned)
 
     send_undisp = moe_out.view(ep_size, num_tokens, local_num_heads, head_dim).contiguous()
     recv_undisp = _get_staging_buffer(("ep_urecv", ep_group_key), (ep_size, num_tokens, local_num_heads, head_dim), moe_out.dtype, moe_out.device)
-
-    def _run_per_modality_shared() -> torch.Tensor:
-        return magi2_modality_linear_op(
-            swiglu7_interleaved(magi2_modality_linear_op(h_norm, mod_fc1_weights, modality_ids)),
-            mod_fc2_weights,
-            modality_ids,
-        )
 
     if overlap_ep:
         undisp_work = dist.all_to_all_single(recv_undisp, send_undisp, group=ep_group, async_op=True)
@@ -1086,7 +1188,7 @@ def magi2_ep_moe_overlapped_op(
         per_mod = _run_per_modality_shared()
 
     routed_full = recv_undisp.transpose(0, 1).contiguous().view(num_tokens, moe_hidden)
-    routed = torch.mm(routed_full.to(merge_weight.dtype), merge_weight)
+    routed = _merge(routed_full)
     return routed + agnostic + per_mod
 
 
@@ -1113,6 +1215,13 @@ def _magi2_ep_moe_overlapped_fake(
     score_func: str,
     ep_group_key: int,
     overlap_ep: bool,
+    mod_fc1_scales: Sequence[torch.Tensor],
+    mod_fc2_scales: Sequence[torch.Tensor],
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    merge_scale: torch.Tensor | None = None,
+    shared_fc1_scale: torch.Tensor | None = None,
+    shared_fc2_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.empty_like(h_norm)
 
@@ -2268,8 +2377,67 @@ def _run_fa_with_sinks(
     return out
 
 
-@torch.library.custom_op("lightx2v::magi2_fa3_sink_attn_qkv", mutates_args=())
-def magi2_fa3_sink_attn_qkv_op(
+@lru_cache(maxsize=1)
+def get_magi2_sage_attn2():
+    from lightx2v.common.ops.attn.sage_attn import sageattn
+    from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
+
+    if sageattn is None:
+        raise ImportError("MAGI-2 attn_type='sage_attn2' requires sageattention with return_lse support.")
+    return ATTN_WEIGHT_REGISTER["sage_attn2"]()
+
+
+def _run_sage_with_sinks(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sinks_local: torch.Tensor | None,
+    used_tokens: int,
+    softmax_scale: float,
+) -> torch.Tensor:
+    total, heads, dim = q.shape
+    used = used_tokens if 0 < used_tokens <= total else total
+    if used == 0:
+        return torch.empty_like(q)
+
+    # Use one KV head per batch item so Sage's LSE correction for centered K
+    # broadcasts across the corresponding query heads, including with SP < 8.
+    groups = k.shape[1]
+    heads_per_group = heads // groups
+
+    # SageAttention 2.2 uses 32-bit batch offsets. Long sequences with small
+    # SP can exceed that range, so run each independent KV group separately.
+    if groups > 1 and used * heads * dim >= 2**31:
+        result = torch.empty_like(q)
+        for group in range(groups):
+            q_heads = slice(group * heads_per_group, (group + 1) * heads_per_group)
+            kv_head = slice(group, group + 1)
+            sinks = None if sinks_local is None else sinks_local[..., q_heads]
+            result[:, q_heads] = _run_sage_with_sinks(q[:, q_heads], k[:, kv_head], v[:, kv_head], sinks, used, softmax_scale)
+        return result
+
+    out, lse = get_magi2_sage_attn2().apply_with_lse(
+        q[:used].view(used, groups, heads_per_group, dim).transpose(0, 1),
+        k[:used].transpose(0, 1).unsqueeze(2),
+        v[:used].transpose(0, 1).unsqueeze(2),
+        softmax_scale=softmax_scale,
+    )
+    out = out.view(groups, used, heads_per_group, dim)
+    if sinks_local is not None:
+        # A sink contributes exp(sink) only to the softmax denominator.
+        scale = torch.sigmoid(lse.float().view(groups, used, heads_per_group) - sinks_local.float().view(groups, 1, heads_per_group))
+        out.mul_(scale.unsqueeze(-1))
+
+    if groups == 1 and used == total:
+        return out[0]
+    result = torch.empty_like(q)
+    result[:used].view(used, groups, heads_per_group, dim).copy_(out.transpose(0, 1))
+    result[used:].zero_()
+    return result
+
+
+@torch.library.custom_op("lightx2v::magi2_sink_attn_qkv", mutates_args=())
+def magi2_sink_attn_qkv_op(
     qkv: torch.Tensor,
     gate: torch.Tensor,
     q_norm_w: torch.Tensor,
@@ -2285,16 +2453,22 @@ def magi2_fa3_sink_attn_qkv_op(
     eps: float,
     softmax_scale: float,
     sp_group_key: int,
+    attn_type: str = "flash_attn3",
 ) -> torch.Tensor:
     sp_group = _get_process_group(sp_group_key)
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group)
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
-    out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+    if attn_type == "flash_attn3":
+        out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+    elif attn_type == "sage_attn2":
+        out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+    else:
+        raise ValueError(f"Unsupported MAGI-2 attn_type: {attn_type!r}")
     return _fused_sp_out_gate(out, gate, sp_group)
 
 
-@magi2_fa3_sink_attn_qkv_op.register_fake
-def _magi2_fa3_sink_attn_qkv_fake(
+@magi2_sink_attn_qkv_op.register_fake
+def _magi2_sink_attn_qkv_fake(
     qkv: torch.Tensor,
     gate: torch.Tensor,
     q_norm_w: torch.Tensor,
@@ -2310,6 +2484,7 @@ def _magi2_fa3_sink_attn_qkv_fake(
     eps: float,
     softmax_scale: float,
     sp_group_key: int,
+    attn_type: str = "flash_attn3",
 ) -> torch.Tensor:
     return qkv.new_empty((qkv.shape[0], num_q * head_dim))
 

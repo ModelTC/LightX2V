@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import zipfile
 
 import numpy as np
 import torch
@@ -16,7 +17,8 @@ from loguru import logger
 from safetensors.torch import load_file
 from torch import nn
 
-from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE
+from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
+from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE, get_wan22_vae_scale
 from lightx2v.utils.registry_factory import COMPILE_BACKEND_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -641,6 +643,7 @@ def load_magi2_turbo_vae(
 
     state = strip_turbo_vae_state_dict_prefix(raw_ckpt)
     del raw_ckpt
+    restore_vae_weights(state)
     target_device = torch.device("cpu") if cpu_offload else device
     casted = {name: tensor.to(device=target_device, dtype=param_dtype) for name, tensor in state.items() if not name.startswith(_TURBO_TRAINING_PREFIXES)}
     del state
@@ -694,6 +697,27 @@ def resizecrop(image: Image.Image, target_h: int, target_w: int) -> Image.Image:
     return image.crop((left, top, (w + new_w) / 2, (h + new_h) / 2))
 
 
+def _load_wan_vae(path: str, device: torch.device, cpu_offload: bool) -> Wan2_2_VAE:
+    target = torch.device("cpu") if cpu_offload else device
+    # Inspect only the metadata of modern PyTorch checkpoints. Keep Wan's
+    # original loader for all unquantized and legacy checkpoint formats.
+    if os.path.isfile(path) and path.endswith(".pth") and zipfile.is_zipfile(path):
+        state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        if any(isinstance(value, torch.Tensor) and value.dtype == torch.float8_e4m3fn for value in state.values()):
+            restore_vae_weights(state)
+            # Build the original Wan wrapper without reading or initializing
+            # a second 2.7 GiB weight set. Preserve its native convolution layout.
+            with torch.device("meta"):
+                vae = Wan2_2_VAE(z_dim=48, dtype=torch.float32, device="meta", cpu_offload=cpu_offload, dummy_model=True)
+            vae.model.to_empty(device=target)
+            vae.model.load_state_dict(state, strict=True)
+            vae.device = target
+            vae.mean, vae.std, vae.inv_std = get_wan22_vae_scale(vae.dtype, target)
+            vae.scale = [vae.mean, vae.inv_std]
+            return vae
+    return Wan2_2_VAE(vae_path=path, z_dim=48, dtype=torch.float32, device=target, cpu_offload=cpu_offload)
+
+
 class Magi2WanImageVAE:
     """Wrap Wan2.2 48-ch VAE for TI2V reference encoding & fallback non-turbo video decode."""
 
@@ -704,13 +728,7 @@ class Magi2WanImageVAE:
         device: torch.device,
         cpu_offload: bool = False,
     ) -> None:
-        self.vae = Wan2_2_VAE(
-            vae_path=vae_pth,
-            z_dim=48,
-            dtype=torch.float32,
-            device="cpu" if cpu_offload else device,
-            cpu_offload=cpu_offload,
-        )
+        self.vae = _load_wan_vae(os.fspath(vae_pth), device, cpu_offload)
         self.device = device
         self.ref_align = 32
 

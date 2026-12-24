@@ -111,6 +111,7 @@ class Magi2Runner(Magi2BaseRunner):
             device=self.device,
             param_dtype=self.param_dtype,
             cpu_offload=bool(self.config.get("text_encoder_cpu_offload", True)),
+            quant_scheme=self.config.get("text_encoder_quant_scheme"),
         )
 
         # Rank 0 owns Wan2.2 VAE (first-frame, reference media, fallback decode) and εar-VAE.

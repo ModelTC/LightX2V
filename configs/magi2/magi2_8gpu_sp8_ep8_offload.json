@@ -1,4 +1,5 @@
 {
+  "attn_type": "flash_attn3",
   "use_turbo_vae": true,
   "vae_decode_parallel": true,
   "text_encoder_cpu_offload": true,

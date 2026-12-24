@@ -21,12 +21,13 @@ from lightx2v.models.networks.magi2.infer.module_io import (
 )
 from lightx2v.models.networks.magi2.kernels import (
     get_gate_bf16x3,
+    get_magi2_sage_attn2,
     magi2_ep_moe_overlapped_op,
-    magi2_fa3_sink_attn_qkv_op,
     magi2_ffa_block_attn_qkv_op,
     magi2_mh_moe_ranked_op,
     magi2_mhc_pre_norm_fused_op,
     magi2_mhc_sinkhorn_mix_output_op,
+    magi2_sink_attn_qkv_op,
     magi2_v2_mhc_pre_norm_fused_op,
     magi2_v2_mhc_sinkhorn_mix_output_op,
     register_process_group,
@@ -151,8 +152,20 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         moe = mlp_w.moe_mlp
         local_num_heads = arch.moe_num_heads // self.ep_size
 
-        # Zero-overhead fast path for BF16 WeightModules (single compiled graph + overlapped EP).
+        # Keep expert dispatch, independent shared projections and combine in one compiled op.
         if (
+            moe.fp8
+            and not any(
+                mm.has_lora_branch
+                for mm in (
+                    mlp_w.merge_linear,
+                    mlp_w.shared_expert_fc1,
+                    mlp_w.shared_expert_fc2,
+                    *mlp_w.modality_specific_shared_expert_fc1.linears,
+                    *mlp_w.modality_specific_shared_expert_fc2.linears,
+                )
+            )
+        ) or (
             _is_plain_bf16_mm(mlp_w.merge_linear)
             and _is_plain_bf16_mm(mlp_w.shared_expert_fc1)
             and _is_plain_bf16_mm(mlp_w.shared_expert_fc2)
@@ -181,6 +194,13 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 arch.moe_score_func,
                 self.ep_group_key,
                 self.overlap_ep,
+                mlp_w.modality_specific_shared_expert_fc1.fp8_scales if moe.fp8 else [],
+                mlp_w.modality_specific_shared_expert_fc2.fp8_scales if moe.fp8 else [],
+                moe.w13_scale.tensor if moe.fp8 else None,
+                moe.w2_scale.tensor if moe.fp8 else None,
+                mlp_w.merge_linear.weight_scale if moe.fp8 else None,
+                mlp_w.shared_expert_fc1.weight_scale if moe.fp8 else None,
+                mlp_w.shared_expert_fc2.weight_scale if moe.fp8 else None,
             )
 
         # Quantized / LoRA MMWeight path (uses native MMWeight.apply with EP all-to-all overlap).
@@ -205,6 +225,8 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 arch.moe_score_func,
                 local_num_heads,
                 arch.moe_num_experts,
+                moe.w13_scale.tensor if moe.fp8 else None,
+                moe.w2_scale.tensor if moe.fp8 else None,
             ).reshape(num_tokens, moe_hidden)
             routed = mlp_w.merge_linear.apply(routed)
             agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
@@ -238,6 +260,8 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             arch.moe_score_func,
             local_num_heads,
             arch.moe_num_experts,
+            moe.w13_scale.tensor if moe.fp8 else None,
+            moe.w2_scale.tensor if moe.fp8 else None,
         )
         send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()
         recv_undisp = torch.empty_like(send_undisp)
@@ -262,7 +286,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
 
 
 class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
-    """Official MAGI-2 transformer inference (4-stream v2 mHC + GQA FA3+Sink + Dense/MoE MLP)."""
+    """Official MAGI-2 transformer inference (4-stream v2 mHC + GQA with sinks + Dense/MoE MLP)."""
 
     def __init__(
         self,
@@ -273,6 +297,9 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         ep_group: dist.ProcessGroup | None = None,
     ) -> None:
         super().__init__(config, arch, sp_group=sp_group, ep_group=ep_group)
+        self.attn_type = config.get("attn_type", "flash_attn3")
+        if self.attn_type == "sage_attn2":
+            get_magi2_sage_attn2()
         self.mhc_sinkhorn_iters = arch.mhc_sinkhorn_iters
         self.mhc_eps = 1e-12
         self.mhc_rms_eps = 1e-6
@@ -289,7 +316,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         gate = attn_w.linear_g.apply(x, modality_ids)
         sinks_t = attn_w.sinks.tensor.squeeze(0) if attn_w.sinks.tensor.ndim == 2 and attn_w.sinks.tensor.shape[0] == 1 else attn_w.sinks.tensor
         sinks_local = sinks_t[..., self._sink_start : self._sink_end].contiguous()
-        out = magi2_fa3_sink_attn_qkv_op(
+        out = magi2_sink_attn_qkv_op(
             qkv,
             gate,
             attn_w.q_norm.weight,
@@ -305,6 +332,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             attn_w.q_norm.eps,
             self.softmax_scale,
             self.sp_group_key,
+            self.attn_type,
         )
         return attn_w.linear_proj.apply(out, modality_ids)
 
@@ -404,7 +432,7 @@ class Magi2PreviewTransformerInfer(_Magi2BaseTransformerInfer):
         gate = attn_w.linear_g.apply(x, modality_ids)
         sinks_t = attn_w.sinks.tensor.squeeze(0) if attn_w.sinks.tensor.ndim == 2 and attn_w.sinks.tensor.shape[0] == 1 else attn_w.sinks.tensor
         sinks_local = sinks_t[..., self._sink_start : self._sink_end].contiguous()
-        out = magi2_fa3_sink_attn_qkv_op(
+        out = magi2_sink_attn_qkv_op(
             qkv,
             gate,
             attn_w.q_norm.weight,

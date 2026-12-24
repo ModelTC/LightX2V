@@ -6,7 +6,7 @@ from __future__ import annotations
 import torch
 
 from lightx2v.common.modules.weight_module import WeightModule
-from lightx2v.models.networks.magi2.kernels import cached_modality_runs, magi2_modality_linear_op
+from lightx2v.models.networks.magi2.kernels import cached_modality_runs, magi2_modality_fp8_linear_op, magi2_modality_linear_op
 from lightx2v.utils.registry_factory import (
     MM_WEIGHT_REGISTER,
     RMS_WEIGHT_REGISTER,
@@ -136,6 +136,7 @@ class Magi2ModalityLinearWeights(WeightModule):
         self.out_features = out_features
         self.num_modality = num_modality
         self.force_fp32 = force_fp32
+        self.fp8_sgl = not force_fp32 and config.get("dit_quant_scheme") == "fp8-sgl"
         if num_modality == 1:
             self.add_module(
                 "linear",
@@ -170,8 +171,14 @@ class Magi2ModalityLinearWeights(WeightModule):
         expected_rows = self.num_modality * self.out_features
         if stacked.shape[0] != expected_rows:
             raise ValueError(f"{self.weight_name}: expected {expected_rows} stacked rows for {self.num_modality} modalities, got {tuple(stacked.shape)}")
+        scales = weight_dict.pop(self.weight_name + "_scale", None)
+        if scales is not None and scales.shape != (expected_rows, 1):
+            raise ValueError(f"{self.weight_name}: expected {expected_rows} per-channel scales, got {tuple(scales.shape)}")
         for m, chunk in enumerate(stacked.chunk(self.num_modality, dim=0)):
-            weight_dict[modality_weight_name(self.weight_name, m)] = chunk.contiguous()
+            key = modality_weight_name(self.weight_name, m)
+            weight_dict[key] = chunk.contiguous()
+            if scales is not None:
+                weight_dict[key + "_scale"] = scales.narrow(0, m * self.out_features, self.out_features)
 
     def load(self, weight_dict):
         self.split_weight_dict(weight_dict)
@@ -192,10 +199,15 @@ class Magi2ModalityLinearWeights(WeightModule):
         assert self.linears is not None
         return [mm._get_actual_weight() for mm in self.linears]
 
+    @property
+    def fp8_scales(self) -> list[torch.Tensor]:
+        linears = self.linears if self.linears is not None else (self.linear,)
+        return [mm.weight_scale for mm in linears]
+
     def _apply_mm(self, mm_w, x: torch.Tensor) -> torch.Tensor:
         if self.force_fp32:
             return mm_w.apply(x.float())
-        if hasattr(mm_w, "weight") and mm_w.weight is not None and x.dtype != mm_w.weight.dtype:
+        if is_plain_floating_mm(mm_w) and x.dtype != mm_w.weight.dtype:
             x = x.to(mm_w.weight.dtype)
         return mm_w.apply(x)
 
@@ -203,6 +215,8 @@ class Magi2ModalityLinearWeights(WeightModule):
         if self.linear is not None:
             return self._apply_mm(self.linear, x)
         assert self.linears is not None and modality_ids is not None
+        if self.fp8_sgl and not any(mm.has_lora_branch for mm in self.linears):
+            return magi2_modality_fp8_linear_op(x, self.actual_weights, self.fp8_scales, modality_ids)
         if all(is_plain_floating_mm(mm) for mm in self.linears):
             return magi2_modality_linear_op(x, [mm._get_actual_weight() for mm in self.linears], modality_ids)
         runs = cached_modality_runs(modality_ids)
@@ -259,8 +273,12 @@ class Magi2DenseMLPWeights(WeightModule):
 class Magi2MultiHeadMoEWeights(WeightModule):
     """EP-sharded Multi-Head MoE router and expert tensor weights."""
 
-    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False) -> None:
+    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False, fp8: bool = False) -> None:
         super().__init__()
+        self.fp8 = fp8
+        if fp8:
+            self.register_parameter("w13_scale", make_tensor_weight(f"{prefix}.experts.w13_weight_scale", create_cuda_buffer=create_cuda_buffer))
+            self.register_parameter("w2_scale", make_tensor_weight(f"{prefix}.experts.w2_scale", create_cuda_buffer=create_cuda_buffer))
         self.register_parameter("router_gate", make_tensor_weight(f"{prefix}.router.gate", create_cuda_buffer=create_cuda_buffer))
         self.register_parameter("router_expert_bias", make_tensor_weight(f"{prefix}.router.expert_bias", create_cuda_buffer=create_cuda_buffer))
         self.register_parameter("experts_w13", make_tensor_weight(f"{prefix}.experts.w13_weight", create_cuda_buffer=create_cuda_buffer))
@@ -322,4 +340,4 @@ class Magi2MoEMLPWeights(WeightModule):
                 create_cuda_buffer=create_cuda_buffer,
             ),
         )
-        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer))
+        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") == "fp8-sgl"))

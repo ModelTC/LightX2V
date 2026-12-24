@@ -257,6 +257,8 @@ def check_magi2_official_arch(arch_config: Magi2ArchConfig, checkpoint_dir: str)
 
 
 def map_official_key(source_name: str) -> str:
+    if source_name.endswith("_scale"):
+        return map_official_key(source_name.removesuffix("_scale")) + "_scale"
     name = source_name
     if name.startswith("block.layers."):
         name = "blocks." + name[len("block.layers.") :]
@@ -597,7 +599,7 @@ def stream_magi2_units(
         out: dict[str, torch.Tensor] = {}
         with safe_open(path, framework="pt") as handle:
             for source_name, target_name in entries:
-                row_range = shard.row_range if (ep_suffixes and target_name.endswith(ep_suffixes)) else None
+                row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
                 out[target_name] = _read_rows(handle, source_name, row_range=row_range)
         return out
 
@@ -627,16 +629,24 @@ def stream_magi2_units(
                 dtype = torch.float32 if is_fp32_fn(name) else param_dtype
 
                 if mode == "official":
+                    # Per-channel scales follow the same EP slice, modality split and SwiGLU permutation as their weights.
+                    weight_key = name.removesuffix("_scale")
+                    if weight_key != name:
+                        dtype = torch.float32
+                    elif tensor.dtype == torch.float8_e4m3fn:
+                        if f"{name}_scale" not in raw and f"{name}_scale" not in unit_dict:
+                            raise ValueError(f"Missing FP8 channel scales for {name}")
+                        dtype = tensor.dtype
                     if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
                         tensor = tensor.unsqueeze(0)
-                    elif name.endswith(".mlp.up_gate_proj.weight"):
+                    elif weight_key.endswith(".mlp.up_gate_proj.weight"):
                         m_cnt = num_modality if (block_idx is not None and block_idx in mm_set) else 1
                         tensor = _interleave_grouped_gate_up(tensor, num_modality=m_cnt)
-                    elif name.endswith(".mlp.shared_expert_fc1.weight"):
+                    elif weight_key.endswith(".mlp.shared_expert_fc1.weight"):
                         tensor = _interleave_grouped_gate_up(tensor, num_modality=1)
-                    elif name.endswith(".mlp.modality_specific_shared_expert_fc1.weight"):
+                    elif weight_key.endswith(".mlp.modality_specific_shared_expert_fc1.weight"):
                         tensor = _interleave_grouped_gate_up(tensor, num_modality=num_modality)
-                    elif name.endswith(".moe_mlp.experts.w13_weight"):
+                    elif weight_key.endswith(".moe_mlp.experts.w13_weight"):
                         tensor = _interleave_expert_gate_up(tensor)
                 else:
                     if is_preview_rms_norm_key(name):

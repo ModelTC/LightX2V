@@ -15,6 +15,7 @@ from safetensors.torch import load_file
 from torch import nn
 from torch.nn.utils import weight_norm
 
+from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 try:
@@ -265,6 +266,24 @@ def _resolve_ear_vae_weights(model_dir: str) -> str:
     raise FileNotFoundError(f"Could not find ear_vae_44k.pyt under {model_dir}")
 
 
+def _prepare_fp8_linears(model: EAR_VAE, state: dict[str, torch.Tensor]) -> None:
+    from lightx2v.models.input_encoders.hf.q_linear import SglQuantLinearFp8
+
+    class EarSglLinear(SglQuantLinearFp8):
+        # The surrounding audio model operates in FP32. SGL accepts 16-bit
+        # activations, then dynamically quantizes each token to FP8.
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            flat = x.reshape(1, -1, self.in_features).to(torch.bfloat16).contiguous()
+            return super().forward(flat).view(*x.shape[:-1], self.out_features).to(x.dtype)
+
+    count = 0
+    for name, layer in list(model.named_modules()):
+        if isinstance(layer, nn.Linear) and state[name + ".weight"].dtype == torch.float8_e4m3fn:
+            model.set_submodule(name, EarSglLinear(layer.in_features, layer.out_features, bias=layer.bias is not None, dtype=torch.bfloat16))
+            count += 1
+    logger.info(f"[magi2] enabled FP8-SGL on {count} εar-VAE transformer projections")
+
+
 class Magi2EarVAE:
     """εar-VAE wrapper with latent mean/std normalization and optional CPU offload."""
 
@@ -285,6 +304,10 @@ class Magi2EarVAE:
 
         weights_path = _resolve_ear_vae_weights(model_dir)
         state = torch.load(weights_path, map_location="cpu", weights_only=False)
+        use_sgl = torch.device(device).type == "cuda" and any(weight.ndim == 2 and weight.dtype == torch.float8_e4m3fn for weight in state.values())
+        restore_vae_weights(state, keep_fp8_linears=use_sgl)
+        if use_sgl:
+            _prepare_fp8_linears(self.vae, state)
         self.vae.load_state_dict(state, strict=True)
         del state
 
