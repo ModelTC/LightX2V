@@ -1,6 +1,7 @@
 """Audio-driven cropped-video editing on the native Wan2.2 dense lifecycle."""
 
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -50,11 +51,11 @@ class TBDubRunner(Wan22DenseRunner):
                 raise NotImplementedError(f"TBDub does not support {option}; use native resident/model/block offload")
         if config.get("lora_configs"):
             raise NotImplementedError("TBDub is a standalone student; additional LoRA loading has not been validated")
+        self.vram_lock = os.getenv("DUB_VRAM_LOCK")
+        if self.vram_lock and config.get("parallel", False):
+            raise ValueError("DUB_VRAM_LOCK requires a single GPU")
         super().__init__(config)
         self.vae_cls = TBDubVAE
-        self.vram_lock = os.getenv("DUB_VRAM_LOCK")
-        if self.vram_lock and config.get("parallel"):
-            raise ValueError("DUB_VRAM_LOCK is only supported by a single-GPU TBDub worker")
 
     def init_scheduler(self):
         self.scheduler = TBDubScheduler(self.config)
@@ -121,8 +122,28 @@ class TBDubRunner(Wan22DenseRunner):
         self.scheduler.prepare_loop(ref_latents, self.input_info.seed + index, motion)
         return self.run_segment(index)
 
+    @contextmanager
+    def _vram_guard(self):
+        if not self.vram_lock:
+            yield
+            return
+
+        import fcntl
+
+        with open(self.vram_lock, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                self.maybe_empty_cache(force=True)
+
     @torch.no_grad()
     def run_warmup(self):
+        with self._vram_guard():
+            self._warmup()
+        self._maybe_freeze_gc()
+
+    def _warmup(self):
         logger.info("Warming up TBDub at 512x512, one 77-frame conditioning window")
         self.input_info = self.create_input_info({"task": "v2v", "size": [512, 512], "seed": 42})
         self.video_segment_num = 1
@@ -133,7 +154,10 @@ class TBDubRunner(Wan22DenseRunner):
             context = self.prompt_embedding.to(device=AI_DEVICE, dtype=GET_DTYPE())
             latents = self._run_window(0, pixels, features, context, motion=None)
             if is_main_process():
-                self.vae_decoder.decode(latents)
+                if self.vram_lock:
+                    self._decode_frames(latents, self.stride_frames)
+                else:
+                    self.vae_decoder.decode(latents)
             del pixels, features, context, latents
             if is_main_process() and self.config.get("color_correction", True) and self.config.get("tbdub_gpu_color", False):
                 colors = torch.zeros((8, 512, 512, 3), device=AI_DEVICE, dtype=torch.uint8)
@@ -145,9 +169,6 @@ class TBDubRunner(Wan22DenseRunner):
             raise
         finally:
             self.end_run()
-        if self.vram_lock:
-            self.maybe_empty_cache(force=True)
-        self._maybe_freeze_gc()
 
     @staticmethod
     def _pixels(decoded):
@@ -158,28 +179,18 @@ class TBDubRunner(Wan22DenseRunner):
             decoded = self.vae_decoder.decode(latents)[0, :, self.motion_frames : self.motion_frames + frame_count]
             return self._pixels(decoded)
 
-        # The next chunk needs the causal history of the previous one.
-        chunks = []
-        for start in range(0, latents.shape[1], 12):
-            end = start + 12
-            decoded = self.vae_decoder.cached_decode_withflag(latents[:, start:end], start == 0, end >= latents.shape[1])
-            chunks.append(self._pixels(decoded[0]).cpu())
+        chunks = latents.split(12, dim=1)
+        frames = []
+        for i, chunk in enumerate(chunks):
+            decoded = self.vae_decoder.cached_decode_withflag(chunk, i == 0, i == len(chunks) - 1)
+            frames.append(self._pixels(decoded[0]).cpu())
             del decoded
-        return torch.cat(chunks)[self.motion_frames : self.motion_frames + frame_count]
+        return torch.cat(frames)[self.motion_frames : self.motion_frames + frame_count]
 
     @torch.no_grad()
     def run_pipeline(self, input_info):
-        if not self.vram_lock:
+        with self._vram_guard():
             return self._render(input_info)
-
-        import fcntl
-
-        with open(self.vram_lock, "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                return self._render(input_info)
-            finally:
-                self.maybe_empty_cache(force=True)
 
     def _render(self, input_info):
         self.input_info = input_info
@@ -211,8 +222,7 @@ class TBDubRunner(Wan22DenseRunner):
                     segments.append(segment.cpu() if self.video_segment_num > 1 else segment)
             if not deliver_video:
                 return {"video": None, "audio": None}
-            # Decode the stitched latent stream once. Independent per-window
-            # VAE calls discard temporal history and introduce boundary flicker.
+            # Keep the VAE temporal cache across windows to avoid boundary flicker.
             joined = torch.cat(segments, dim=1).to(device=AI_DEVICE, dtype=GET_DTYPE()) if self.video_segment_num > 1 else segments[0]
             # The first latent decodes to one frame, and each subsequent latent
             # adds four. A short final window only needs its causal prefix.
