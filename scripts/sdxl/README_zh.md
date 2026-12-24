@@ -2,12 +2,25 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-在单张 NVIDIA A100 上根据提示词生成图像。下面的命令均从 LightX2V 仓库根目录执行。
+支持在单张 NVIDIA、寒武纪 MLU、沐曦或昇腾设备上根据提示词生成图像。下面的命令均从 LightX2V 仓库根目录执行。
 
 ## 环境与权重
 
-完成 [LightX2V 环境准备](../../docs/ZH_CN/source/getting_started/quickstart.md)。已验证的环境为 PyTorch 2.6.0 / CUDA 12.4、Transformers 5.17.0 / Diffusers 0.40.0。
+完成 [LightX2V 环境准备](../../docs/ZH_CN/source/getting_started/quickstart.md)。NVIDIA A100 的环境为 PyTorch 2.6.0 / CUDA 12.4、Transformers 5.17.0 / Diffusers 0.40.0。
 准备本地 [stabilityai/stable-diffusion-xl-base-1.0](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0)，保留 `unet`、`vae`、`text_encoder`、`text_encoder_2`、`tokenizer`、`tokenizer_2` 和 `scheduler` 子目录。已有权重可直接复用；FP16 权重文件在加载后转换到下面说明的推理精度。
+
+## 选择设备
+
+使用厂商提供的、支持原生 BF16 的 PyTorch 环境。寒武纪需要匹配的 torch_mlu，沐曦需要 MACA，昇腾需要 torch_npu 和 CANN。下列入口共用同一套权重与参数，默认选择一张卡，并将参数转交给统一的 SDXL 推理脚本。使用 Python API 时，请在导入 LightX2V 前设置 `PLATFORM` 和可见设备环境变量。
+
+| 设备 | `PLATFORM` | 可见设备环境变量 | 启动脚本 |
+| --- | --- | --- | --- |
+| NVIDIA A100 | `cuda`（默认） | `CUDA_VISIBLE_DEVICES` | `scripts/sdxl/run_sdxl.sh` |
+| 寒武纪 MLU590 | `cambricon_mlu` | `MLU_VISIBLE_DEVICES` | `scripts/platforms/mlu/run_sdxl.sh` |
+| 沐曦 C500 | `metax_cuda` | `MACA_VISIBLE_DEVICES` 或 `CUDA_VISIBLE_DEVICES` | `scripts/platforms/metax/run_sdxl.sh` |
+| 昇腾 NPU | `ascend_npu` | `ASCEND_RT_VISIBLE_DEVICES` | `scripts/platforms/ascend_npu/run_sdxl.sh` |
+
+昇腾环境需先加载 CANN 的 `set_env.sh`。生成期间临时关闭卷积和矩阵乘法的 HF32，退出时恢复原设置。两项 UNet 优化默认关闭。设置 `LIGHTX2V_SDXL_ASCEND_BSH_ATTN=1` 可为头维度为 64 的 BF16 输入启用 BSH 融合注意力。设置 `LIGHTX2V_SDXL_ASCEND_MIXED_LN=1` 可为形状为 `[2, 1024, 1280]` 的连续 BF16 输入启用混合精度 LayerNorm，要求参数为 FP32 且 epsilon 为 `1e-5`。其余输入沿用默认计算路径。
 
 ## 推理
 

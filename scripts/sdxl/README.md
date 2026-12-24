@@ -2,12 +2,25 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-Generate an image from a prompt on one NVIDIA A100. Run commands from the LightX2V repository root.
+Generate an image from a prompt on one NVIDIA, Cambricon MLU, MetaX or Ascend device. Run commands from the LightX2V repository root.
 
 ## Environment and weights
 
-Complete the [LightX2V environment setup](../../docs/EN/source/getting_started/quickstart.md). The validated environment uses PyTorch 2.6.0 / CUDA 12.4 and Transformers 5.17.0 / Diffusers 0.40.0.
+Complete the [LightX2V environment setup](../../docs/EN/source/getting_started/quickstart.md). The NVIDIA A100 environment uses PyTorch 2.6.0 / CUDA 12.4 and Transformers 5.17.0 / Diffusers 0.40.0.
 Prepare [stabilityai/stable-diffusion-xl-base-1.0](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0) locally, retaining its `unet`, `vae`, `text_encoder`, `text_encoder_2`, `tokenizer`, `tokenizer_2` and `scheduler` subdirectories. Existing downloads can be reused; FP16 checkpoint variants are loaded into the inference precision described below.
+
+## Device selection
+
+Use the vendor PyTorch build with native BF16 support. Keep the matching device extension installed (torch_mlu for Cambricon, MACA for MetaX, torch_npu and CANN for Ascend). Use the same checkpoint and arguments with any launcher below. The wrappers select one visible device by default and forward all arguments to the shared SDXL script. For Python, set `PLATFORM` and the visibility variable before importing LightX2V.
+
+| Device | `PLATFORM` | Visible device | Launcher |
+| --- | --- | --- | --- |
+| NVIDIA A100 | `cuda` (default) | `CUDA_VISIBLE_DEVICES` | `scripts/sdxl/run_sdxl.sh` |
+| Cambricon MLU590 | `cambricon_mlu` | `MLU_VISIBLE_DEVICES` | `scripts/platforms/mlu/run_sdxl.sh` |
+| MetaX C500 | `metax_cuda` | `MACA_VISIBLE_DEVICES` or `CUDA_VISIBLE_DEVICES` | `scripts/platforms/metax/run_sdxl.sh` |
+| Ascend NPU | `ascend_npu` | `ASCEND_RT_VISIBLE_DEVICES` | `scripts/platforms/ascend_npu/run_sdxl.sh` |
+
+On Ascend, source CANN's `set_env.sh` first. Generation temporarily disables HF32 for convolution and matmul and restores both settings on exit. Two optional UNet optimizations are off by default. Set `LIGHTX2V_SDXL_ASCEND_BSH_ATTN=1` for fused BSH attention with BF16 inputs and head dimension 64, or `LIGHTX2V_SDXL_ASCEND_MIXED_LN=1` for contiguous BF16 LayerNorm inputs of shape `[2, 1024, 1280]` with FP32 parameters and epsilon `1e-5`. Other inputs follow the default path.
 
 ## Inference
 

@@ -4,8 +4,10 @@ model_path="${MODEL_PATH:-$lightx2v_path/weights/sdxl}"
 save_result_path="${SAVE_RESULT_PATH:-$lightx2v_path/save_results/sdxl/result.png}"
 
 source "$lightx2v_path/scripts/base/base.sh"
-export PLATFORM=cuda DTYPE=BF16
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+export PLATFORM="${PLATFORM:-cuda}" DTYPE=BF16
+if [[ "$PLATFORM" == cuda ]]; then
+    export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+fi
 
 if [[ -n "$CONFIG_JSON" ]]; then
     set -- --config_json "$CONFIG_JSON" "$@"

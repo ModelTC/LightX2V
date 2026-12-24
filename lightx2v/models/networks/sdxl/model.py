@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -5,6 +6,8 @@ from transformers import CLIPTokenizerFast
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.schedulers.sdxl.euler import apply_guidance, prepare_latents, prepare_schedule
+from lightx2v_platform.base.global_var import PLATFORM
+from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 from .infer.text import CLIPTextInfer
 from .infer.unet import SDXLUNetInfer
@@ -15,6 +18,7 @@ from .weights.loader import SDXLWeights
 class SDXLModel(BaseTransformerModel):
     def __init__(self, config, device):
         super().__init__(config["model_path"], config, device, model_type="sdxl")
+        self.precision = getattr(PLATFORM_DEVICE_REGISTER[PLATFORM], "native_precision", nullcontext)
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
@@ -103,6 +107,10 @@ class SDXLModel(BaseTransformerModel):
 
     @torch.no_grad()
     def generate(self, request):
+        with self.precision():
+            return self._generate(request)
+
+    def _generate(self, request):
         height, width = request.size
         scale = self.config["cfg_scale"] if request.guidance_scale is None else request.guidance_scale
         steps = self.config["infer_steps"] if request.num_inference_steps is None else request.num_inference_steps
