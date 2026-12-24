@@ -3,6 +3,8 @@ from pathlib import Path
 
 import torch
 
+from lightx2v_platform.registry_factory import PLATFORM_LAYERNORM_WEIGHT_REGISTER
+
 from .tensors import TensorWeights, load_tensors
 
 
@@ -19,4 +21,6 @@ class SDXLWeights:
             raise ValueError("This adapter requires stabilityai/stable-diffusion-xl-base-1.0")
         for name in self.configs:
             dtype = torch.float32 if name == "vae" else torch.bfloat16
-            setattr(self, name, TensorWeights(load_tensors(root / name, dtype=dtype, device=device, variant="fp16"), native_requires_grad=True))
+            tensors = load_tensors(root / name, dtype=dtype, device=device, variant="fp16")
+            norm_cls = PLATFORM_LAYERNORM_WEIGHT_REGISTER.get("sdxl_unet") if name == "unet" else None
+            setattr(self, name, TensorWeights(tensors, norm_cls))

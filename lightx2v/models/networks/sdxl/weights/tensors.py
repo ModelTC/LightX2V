@@ -5,10 +5,10 @@ from pathlib import Path
 
 import torch
 
-from lightx2v.utils.registry_factory import CONV2D_WEIGHT_REGISTER, EMBEDDING_WEIGHT_REGISTER
+from lightx2v.utils.registry_factory import CONV2D_WEIGHT_REGISTER, EMBEDDING_WEIGHT_REGISTER, LN_WEIGHT_REGISTER
 from lightx2v.utils.utils import load_safetensors_from_path
 
-from .operators import LayerNorm, Linear
+from .operators import Linear
 
 
 def load_tensors(directory, *, device, dtype=None, variant=None):
@@ -35,10 +35,10 @@ def load_tensors(directory, *, device, dtype=None, variant=None):
 
 
 class TensorWeights:
-    def __init__(self, tensors, native_requires_grad=False):
+    def __init__(self, tensors, norm_cls=None):
         self.tensors = tensors
         self.operators = {}
-        self.native_requires_grad = native_requires_grad
+        self.norm_cls = norm_cls or LN_WEIGHT_REGISTER["torch"]
 
     def embedding(self, name):
         if name not in self.operators:
@@ -50,7 +50,7 @@ class TensorWeights:
 
     def linear(self, name):
         if name not in self.operators:
-            self.operators[name] = Linear(self.tensors[name + ".weight"], self.tensors.get(name + ".bias"), self.native_requires_grad)
+            self.operators[name] = Linear(self.tensors[name + ".weight"], self.tensors.get(name + ".bias"))
         return self.operators[name]
 
     def conv(self, name, stride=1, padding=0):
@@ -64,13 +64,14 @@ class TensorWeights:
 
     def norm(self, name, eps=1e-5):
         if name not in self.operators:
-            self.operators[name] = LayerNorm(self.tensors[name + ".weight"], self.tensors[name + ".bias"], eps)
+            op = self.norm_cls("weight", "bias", eps=eps)
+            op.infer_dtype, op.sensitive_layer_dtype = torch.bfloat16, torch.float32
+            op.load({"weight": self.tensors[name + ".weight"].float(), "bias": self.tensors[name + ".bias"].float()})
+            self.operators[name] = op
         return self.operators[name]
 
     def group_norm(self, name):
-        # There is no general GroupNorm registry in this base revision.
-        # Weights stay separate from the model-specific group_norm call.
         if name not in self.operators:
             bias = self.tensors[name + ".bias"]
-            self.operators[name] = (self.tensors[name + ".weight"].float(), None if bias is None else bias.float())
+            self.operators[name] = (self.tensors[name + ".weight"].float(), bias.float())
         return self.operators[name]

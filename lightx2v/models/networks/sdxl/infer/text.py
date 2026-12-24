@@ -29,14 +29,14 @@ class CLIPTextInfer:
             if i == selected_layer:
                 hidden = x
             p = f"text_model.encoder.layers.{i}"
-            y = w.norm(p + ".layer_norm1", cfg["layer_norm_eps"])(x)
+            y = w.norm(p + ".layer_norm1", cfg["layer_norm_eps"]).apply(x)
             q, k, v = [w.linear(p + ".self_attn." + t + "_proj")(y).reshape(b, n, heads, c // heads) for t in ("q", "k", "v")]
             y = self.attention.apply(q, k, v, causal=True).reshape(b, n, c)
             x = x + w.linear(p + ".self_attn.out_proj")(y)
-            y = w.linear(p + ".mlp.fc1")(w.norm(p + ".layer_norm2", cfg["layer_norm_eps"])(x))
+            y = w.linear(p + ".mlp.fc1")(w.norm(p + ".layer_norm2", cfg["layer_norm_eps"]).apply(x))
             y = y * torch.sigmoid(1.702 * y) if cfg["hidden_act"] == "quick_gelu" else F.gelu(y)
             x = x + w.linear(p + ".mlp.fc2")(y)
-        x = w.norm("text_model.final_layer_norm", cfg["layer_norm_eps"])(x)
+        x = w.norm("text_model.final_layer_norm", cfg["layer_norm_eps"]).apply(x)
         # Legacy CLIP configs use eos_token_id=2 but tokenizer EOS=49407.
         positions = ids.argmax(-1) if cfg["eos_token_id"] == 2 else (ids == cfg["eos_token_id"]).int().argmax(-1)
         pooled = x[torch.arange(b, device=x.device), positions]

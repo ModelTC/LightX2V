@@ -1,12 +1,11 @@
 """SDXL base UNet: residual CNN, spatial transformers and conditioning."""
 
-import os
-
 import torch
 import torch.nn.functional as F
 
 from lightx2v.common.ops.attn.torch_sdpa import TorchSDPAWeight
 from lightx2v.models.networks.hunyuan_image3.infer.utils import timestep_embedding
+from lightx2v_platform.registry_factory import PLATFORM_ATTN_WEIGHT_REGISTER
 
 
 def group_norm(w, p, x, eps=1e-5):
@@ -28,40 +27,13 @@ def resnet(w, p, x, temb=None, eps=1e-5):
 class SDXLUNetInfer:
     def __init__(self, config):
         self.config = config
-        self.attention = TorchSDPAWeight()
-        self.ascend_bsh_attention = os.getenv("LIGHTX2V_SDXL_ASCEND_BSH_ATTN") == "1"
-        self.ascend_mixed_layer_norm = os.getenv("LIGHTX2V_SDXL_ASCEND_MIXED_LN") == "1"
-
-    def transformer_norm(self, w, name, x):
-        norm = w.norm(name)
-        # Only use the mixed-input kernel for the validated Ascend UNet shape.
-        if (
-            self.ascend_mixed_layer_norm
-            and x.device.type == "npu"
-            and not torch.is_grad_enabled()
-            and x.dtype == torch.bfloat16
-            and x.shape == (2, 1024, 1280)
-            and x.is_contiguous()
-            and norm.op.eps == 1e-5
-        ):
-            weight, bias = norm.op._get_actual_weight(), norm.op._get_actual_bias()
-            if all(t is not None and t.dtype == torch.float32 and t.shape == (1280,) for t in (weight, bias)):
-                with torch.autocast("npu", enabled=False):
-                    return F.layer_norm(x, (1280,), weight, bias, norm.op.eps)
-        return norm(x)
+        self.attention = PLATFORM_ATTN_WEIGHT_REGISTER.get("sdxl_unet", TorchSDPAWeight)()
 
     def attend(self, w, p, x, context, heads):
         b, n, c = x.shape
-        q = w.linear(p + ".to_q")(x)
-        k, v = [w.linear(p + ".to_" + t)(context) for t in ("k", "v")]
-        if self.ascend_bsh_attention and q.device.type == "npu" and q.dtype == k.dtype == v.dtype == torch.bfloat16 and c == heads * 64:
-            import torch_npu
-
-            y = torch_npu.npu_fusion_attention(q, k, v, heads, "BSH", scale=64**-0.5, keep_prob=1.0)[0]
-        else:
-            q = q.reshape(b, n, heads, -1)
-            k, v = (t.reshape(b, context.shape[1], heads, -1) for t in (k, v))
-            y = self.attention.apply(q, k, v).reshape(b, n, c)
+        q = w.linear(p + ".to_q")(x).reshape(b, n, heads, -1)
+        k, v = [w.linear(p + ".to_" + t)(context).reshape(b, context.shape[1], heads, -1) for t in ("k", "v")]
+        y = self.attention.apply(q, k, v).reshape(b, n, c)
         return w.linear(p + ".to_out.0")(y)
 
     def spatial_transformer(self, w, p, x, context, heads, depth):
@@ -71,11 +43,11 @@ class SDXLUNetInfer:
         x = w.linear(p + ".proj_in")(x.flatten(2).transpose(1, 2))
         for j in range(depth):
             q = p + f".transformer_blocks.{j}"
-            y = self.transformer_norm(w, q + ".norm1", x)
+            y = w.norm(q + ".norm1").apply(x)
             x = x + self.attend(w, q + ".attn1", y, y, heads)
-            y = self.transformer_norm(w, q + ".norm2", x)
+            y = w.norm(q + ".norm2").apply(x)
             x = x + self.attend(w, q + ".attn2", y, context, heads)
-            y = w.linear(q + ".ff.net.0.proj")(self.transformer_norm(w, q + ".norm3", x))
+            y = w.linear(q + ".ff.net.0.proj")(w.norm(q + ".norm3").apply(x))
             value, gate = y.chunk(2, dim=-1)
             x = x + w.linear(q + ".ff.net.2")(value * F.gelu(gate))
         return w.linear(p + ".proj_out")(x).transpose(1, 2).reshape(b, c, h, width).contiguous() + residual
@@ -100,7 +72,7 @@ class SDXLUNetInfer:
                 x = w.conv(p + ".downsamplers.0.conv", stride=2, padding=1).apply(x)
                 skips.append(x)
         x = resnet(w, "mid_block.resnets.0", x, temb)
-        x = self.spatial_transformer(w, "mid_block.attentions.0", x, context, 20, 10)
+        x = self.spatial_transformer(w, "mid_block.attentions.0", x, context, cfg["attention_head_dim"][-1], cfg["transformer_layers_per_block"][-1])
         x = resnet(w, "mid_block.resnets.1", x, temb)
         for i in range(3):
             p = f"up_blocks.{i}"
