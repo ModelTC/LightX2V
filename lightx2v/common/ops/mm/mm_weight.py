@@ -72,6 +72,8 @@ try:
 except ImportError:
     per_token_quant_int8 = None
 
+from lightx2v.common.ops.mm.triton_gemm import triton_linear
+
 try:
     import sgl_kernel
 except ImportError:
@@ -483,6 +485,26 @@ class MMWeightForceFp32(MMWeight):
                 self.weight = self.weight.to(torch.float32)
             if getattr(self, "bias", None) is not None:
                 self.bias = self.bias.to(torch.float32)
+
+
+@MM_WEIGHT_REGISTER("bf16-triton")
+class MMWeightTriton(MMWeight):
+    """Opt-in linear weight using the persistent descriptor Triton GEMM.
+
+    Supports BF16/FP16 inputs on XPU/CUDA with 16-byte aligned N/K extents; any
+    other contract (LoRA/diff branches, unsupported layout, misaligned shapes,
+    non-2D input) falls back to the ``Default`` ``torch.mm``/``torch.addmm``
+    implementation unchanged.
+    """
+
+    def apply(self, input_tensor):
+        if not self.has_lora_branch and not self.has_diff:
+            weight = self._get_actual_weight()
+            bias = self._get_actual_bias() if getattr(self, "bias", None) is not None else None
+            output = triton_linear(input_tensor, weight, bias)
+            if output is not None:
+                return output
+        return super().apply(input_tensor)
 
 
 class MMWeightQuantTemplate(MMWeightTemplate):
