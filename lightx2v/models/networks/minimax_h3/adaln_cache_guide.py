@@ -2,6 +2,10 @@
 
 TOOL_DIR = "tools/cache_minimax_h3_adaln"
 MODEL_GUIDES = {
+    "solarrenderer": (
+        f"{TOOL_DIR}/run_cache_solarrenderer_adaln.sh",
+        "This script generates separate clip and causal profiles, including causal clean commits.",
+    ),
     "minimax_h3": (
         f"{TOOL_DIR}/run_cache_minimax_h3_adaln.sh",
         "Set --model-variant fl2av for t2av/i2av/l2av/fl2av, or ref2av for ref2av.",
@@ -18,6 +22,8 @@ MODEL_GUIDES = {
 
 
 def get_adaln_cache_guide(model_cls: str) -> str:
+    if model_cls in ("minimax_h3_animate", "minimax_h3_replace"):
+        return f"Run python -m tools.convert.prepare_minimax_h3_edit --model_path <model_root> --config_json configs/minimax_h3/{model_cls}.json"
     guide = MODEL_GUIDES.get(model_cls)
     if guide is None:
         return f"Refer to the .sh files under {TOOL_DIR}/ for AdaLN cache generation."

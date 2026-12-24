@@ -175,7 +175,8 @@ class QuantWeightNVFP4(QuantTemplate):
     def load_fp4_weight(self, w, comfyui_mode=False):
         device = w.device
         w = w.cuda().to(torch.bfloat16)
-        weight_global_scale = (2688.0 / torch.max(torch.abs(w))).to(torch.float32)
+        absmax = w.abs().amax()
+        weight_global_scale = (2688.0 / torch.where(absmax == 0, 1.0, absmax)).to(torch.float32)
         w_q, scales = scaled_nvfp4_quant(w, weight_global_scale)
         w_q, scales = w_q.to(device), scales.to(device)
         self.extra["weight_global_scale"] = weight_global_scale.to(device)

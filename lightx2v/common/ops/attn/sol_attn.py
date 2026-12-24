@@ -315,7 +315,11 @@ class SolAttnWeight(AttnWeightTemplate):
             step_index = getattr(scheduler, "step_index", None)
             if step_index is None:
                 return True, "scheduler.step_index is unavailable"
-            if int(step_index) < self.dense_steps:
+            dense_steps = self.dense_steps
+            if getattr(scheduler, "is_warmup_step", False) and dense_steps < scheduler.infer_steps:
+                # Cover dense then sparse attention within the two synthetic DiT steps.
+                dense_steps = 1
+            if int(step_index) < dense_steps:
                 return True, "warmup_step"
 
         if self.dense_layers:
@@ -401,11 +405,13 @@ class SolAttnWeight(AttnWeightTemplate):
             return _dense_attention(q, k, v, **dense_kwargs)
 
     @staticmethod
-    def _ineligibility_reason(q, k, v, *, drop_rate, attn_mask, causal, cu_seqlens_q, cu_seqlens_kv):
+    def _ineligibility_reason(q, k, v, *, drop_rate, attn_mask, causal, cu_seqlens_q, cu_seqlens_kv, allow_rectangular=False):
         if q.ndim not in (3, 4):
             return f"expected [T,H,D] or [B,T,H,D], got q.ndim={q.ndim}"
-        if q.shape != k.shape or q.shape != v.shape:
-            return "q, k, and v must have the same shape (Sol-Attn is self-attention only)"
+        if k.shape != v.shape or k.ndim != q.ndim or q.shape[:-3] != k.shape[:-3] or q.shape[-2:] != k.shape[-2:]:
+            return "q, k, and v require matching batch and head dimensions, and k and v must share shape"
+        if q.shape != k.shape and not allow_rectangular:
+            return "different query and KV lengths require the rectangular SM120 kernel"
         if q.shape[-1] != HEAD_DIM:
             return f"head dimension must be {HEAD_DIM}, got {q.shape[-1]}"
         if any(tensor.dtype != torch.bfloat16 for tensor in (q, k, v)):
@@ -500,6 +506,7 @@ class SolAttnWeight(AttnWeightTemplate):
             causal=causal,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_kv=cu_seqlens_kv,
+            allow_rectangular=self.compile_mode == "sm120_compile_once" and self.reorder == "none",
         )
         if reason is not None:
             return self._fallback_or_raise(reason, q, k, v, dense_kwargs)

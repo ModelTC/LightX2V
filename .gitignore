@@ -36,3 +36,8 @@ lightx2v_ros/install
 lightx2v_ros/log
 .gitnexus
 lightx2v_kernel/intel_xpu/_cmake_build
+
+/lightx2v_rl/models/
+/lightx2v_rl/data/
+/lightx2v_rl/outputs/
+/lightx2v_rl/.venv-*/

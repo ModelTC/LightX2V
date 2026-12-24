@@ -1,7 +1,5 @@
 {
   "infer_steps": 29,
-  "num_frames": 362,
-  "size": [768, 1344],
   "fps": 24,
   "enable_cfg": false,
   "cpu_offload": true,
@@ -26,10 +24,13 @@
   "dit_quantized_ckpt": "/path/to/minimax_h3_fp8.safetensors",
   "parallel": {
     "seq_p_size": 8,
-    "seq_p_attn_type": "ulysses",
     "seq_p_prepost_backend": "triton",
     "seq_p_tensor_fusion": true,
     "seq_p_head_parallel": true,
     "seq_p_quant_scheme": "fp8"
+  },
+  "request_defaults": {
+    "num_frames": 362,
+    "size": [768, 1344]
   }
 }

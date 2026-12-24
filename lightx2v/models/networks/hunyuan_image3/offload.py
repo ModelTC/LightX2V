@@ -13,6 +13,9 @@ from lightx2v.common.modules.weight_module import WeightModule
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
 from lightx2v.common.ops.mm.mm_weight import MMWeightTP
 from lightx2v.models.networks.hunyuan_image3.weights.transformer_weights import HunyuanImage3TransformerBlock
+from lightx2v_platform.base.global_var import AI_DEVICE
+
+torch_device_module = getattr(torch, AI_DEVICE)
 
 
 def iter_weight_leaves(module):
@@ -146,7 +149,7 @@ class HunyuanImage3BlockOffload:
         self.completion = None
         self.closed = False
         next_slots = {}
-        with torch.cuda.device(self.device):
+        with torch_device_module.device(self.device):
             for index, block in enumerate(blocks):
                 signature = block_signature(block, self.sources[index].tensors)
                 if signature not in self.managers:
@@ -171,8 +174,8 @@ class HunyuanImage3BlockOffload:
     def infer(self, compute_block, hidden_states, pre_infer_out):
         if self.closed:
             raise RuntimeError("HunyuanImage3 block offload has been closed")
-        with torch.cuda.device(self.device):
-            stream = torch.cuda.current_stream(self.device)
+        with torch_device_module.device(self.device):
+            stream = torch_device_module.current_stream(self.device)
             if self.completion is not None:
                 stream.wait_event(self.completion)
             for manager in self.managers.values():
@@ -188,11 +191,11 @@ class HunyuanImage3BlockOffload:
                         pending = self._prefetch(index + 1)
                     hidden_states = compute_block(index, buffer.block, hidden_states, pre_infer_out)
                     manager.record_free(slot, stream)
-                self.completion = torch.cuda.Event()
+                self.completion = torch_device_module.Event()
                 self.completion.record(stream)
                 return hidden_states
             except BaseException:
-                torch.cuda.synchronize(self.device)
+                torch_device_module.synchronize(self.device)
                 for manager in self.managers.values():
                     manager.reset_slots()
                 self.completion = None
@@ -201,7 +204,7 @@ class HunyuanImage3BlockOffload:
     def close(self):
         if self.closed:
             return
-        torch.cuda.synchronize(self.device)
+        torch_device_module.synchronize(self.device)
         self.assignments.clear()
         self.managers.clear()
         self.sources.clear()

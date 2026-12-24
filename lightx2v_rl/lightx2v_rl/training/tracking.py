@@ -7,7 +7,9 @@ receive the original values. No W&B connection is made on module import.
 import json
 import logging
 import math
+import os
 import re
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from numbers import Real
 from pathlib import Path
@@ -43,14 +45,118 @@ TRAIN_METRICS = {
 # The raw per-axis scores and weighted contributions remain in metrics JSONL.
 REWARD_METRICS = {
     "unifiedreward_normalized": "unifiedreward",
+    "hpsv2_1_raw": "hpsv2_1",
     "hpsv3_general_raw": "hpsv3_raw",
+    "hpsv3_standard_raw": "hpsv3_raw",
     "hpsv3_percentile_raw": "hpsv3_percentile",
+    "hpsv3_plus_plus_raw": "hpsv3_plus_plus",
     "videoalign_ta_raw": "videoalign_ta",
     "videoalign_mq_raw": "videoalign_mq",
     "videoalign_vq_raw": "videoalign_vq",
     "unifiedreward_range_clipped": "ur_clipped_fraction",
 }
 VAL_METRIC = re.compile(r"^val-(?:core|aux)/(.+)/([^/]+)/mean@(\d+)$")
+
+
+@contextmanager
+def image_swanlab(config, rank):
+    backend = config.backend
+    flag, project = {
+        "z_image_turbo": ("LIGHTX2V_Z_IMAGE_SWANLAB", "z-image-turbo-rl"),
+        "qwen_image_2512": ("LIGHTX2V_QWEN_2512_SWANLAB", "qwen-image-2512-rl"),
+        "sdxl": ("LIGHTX2V_SDXL_SWANLAB", "lightx2v-rl"),
+    }[backend]
+    if rank != 0 or os.environ.get(flag) != "1":
+        yield None
+        return
+
+    import swanlab
+
+    mode = os.environ.get("SWANLAB_MODE", "online")
+    if mode in {"online", "cloud"}:
+        host = os.environ.get("LIGHTX2V_SWANLAB_HOST") or None
+        key_file = os.environ.get("LIGHTX2V_SWANLAB_KEY_FILE")
+        api_key = os.environ.get("SWANLAB_API_KEY") or None
+        if key_file:
+            api_key = Path(key_file).read_text(encoding="utf-8").strip()
+            if not api_key:
+                raise ValueError("LIGHTX2V_SWANLAB_KEY_FILE points to an empty file.")
+        try:
+            authenticated = swanlab.login(api_key=api_key, host=host, timeout=15)
+        except (swanlab.exceptions.AuthenticationError, ValueError):
+            raise RuntimeError("Could not authenticate to SwanLab. Check the host and configured credentials.") from None
+        if not authenticated:
+            raise RuntimeError("SwanLab did not confirm authentication")
+
+    output = Path(config.training.output_dir)
+    log_dir = Path(os.environ.get("SWANLAB_LOG_DIR", str(output / "swanlab")))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    from lightx2v_rl.rewards.endpoint_pool import normalize_endpoints
+
+    endpoint_key = "multireward_endpoint" if config.reward.get("multireward") else "pickscore_endpoint"
+    endpoints = config.reward.get(endpoint_key)
+    run_config = {
+        "algorithm": config.algorithm,
+        "reward_endpoint_count": len(normalize_endpoints(endpoints)) if endpoints else 0,
+        "rollout_cfg": config.sampling.get("guidance_scale", 1.0),
+    }
+    if backend != "sdxl":
+        run_config.update(
+            rollout_steps=config.sampling.steps,
+            group_size=config.sampling.group_size,
+            multireward_normalization=config.reward.get("multireward_normalization"),
+        )
+        if config.algorithm == "longcat_geo":
+            run_config["sde_steps_range"] = list(config.sampling.sde_steps_range)
+            run_config["loss_reweighting"] = config.fewstep.get("loss_reweighting", "matched")
+            run_config["geo_reweight_multiplier"] = config.fewstep.get("geo_reweight_multiplier", 0.5)
+            if config.reward.get("train_geneval_only", False):
+                run_config["training_reward"] = "geneval"
+        else:
+            run_config["high_noise_pool_size"] = config.training.get("high_noise_pool_size", 4)
+        if config.get("evaluation") and config.evaluation.every_updates:
+            run_config.update(
+                eval_every_updates=config.evaluation.every_updates,
+                eval_sampling_steps=config.evaluation.sampling_steps,
+                eval_cfg=config.evaluation.guidance_scale,
+            )
+            if config.evaluation.get("geneval_only", False):
+                run_config["eval_reward"] = "geneval"
+        if config.reward.get("pickscore_only", False):
+            run_config["training_reward"] = run_config["eval_reward"] = "pickscore"
+        if backend == "qwen_image_2512":
+            run_config["gpus_per_replica"] = config.training.gpus_per_replica
+    else:
+        run_config.update(
+            detach_uncond=config.training.get("detach_uncond", False),
+            eval_cfg=config.evaluation.guidance_scale,
+            eval_sampling_steps=config.evaluation.sampling_steps,
+            eval_batch_size_per_rank=config.evaluation.batch_size,
+            eval_visualizations_per_dataset=config.evaluation.num_visualizations,
+        )
+        if config.algorithm == "longcat_geo":
+            run_config["loss_reweighting"] = "matched"
+            run_config["geo_reweight_multiplier"] = config.training.geo_reweight_multiplier
+    run = swanlab.init(
+        project=os.environ.get("SWANLAB_PROJECT", project),
+        workspace=os.environ.get("SWANLAB_WORKSPACE"),
+        name=os.environ.get("SWANLAB_EXPERIMENT_NAME", output.name),
+        mode=mode,
+        log_dir=str(log_dir),
+        config=run_config,
+        settings=swanlab.Settings(
+            interactive=False,
+            terminal={"proxy_type": "none"},
+            probe={"runtime": False, "git": False, "requirements": False},
+        ),
+    )
+    try:
+        yield run
+    except BaseException as exc:
+        run.finish(state="crashed", error=type(exc).__name__)
+        raise
+    else:
+        run.finish()
 
 
 def compact_metrics(data):

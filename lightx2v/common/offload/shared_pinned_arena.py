@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import errno
 import hashlib
 import json
 import math
@@ -57,8 +58,16 @@ class SysVSharedMemoryError(SharedPinnedArenaError):
     """A System V shared-memory operation failed."""
 
 
+class SysVAllocationUnavailableError(SysVSharedMemoryError):
+    """System V IPC policy or limits prevented the creation of a segment."""
+
+
 class NumaBindingError(SharedPinnedArenaError):
     """Installing a NUMA policy failed."""
+
+    def __init__(self, message: str, *, error_number: int | None = None) -> None:
+        super().__init__(message)
+        self.errno = error_number
 
 
 class CudaHostRegistrationError(SharedPinnedArenaError):
@@ -110,6 +119,8 @@ class TensorSpec:
     shape: tuple[int, ...] | None = None
     stride: tuple[int, ...] | None = None
     storage_offset: int = 0
+    # A fused view spanning these adjacent tensors needs one CUDA registration.
+    register_with_previous: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "dtype", self.dtype.removeprefix("torch."))
@@ -137,6 +148,8 @@ class TensorSpec:
     def validate(self) -> None:
         if not self.name:
             raise ValueError("tensor name must be non-empty")
+        if type(self.register_with_previous) is not bool:
+            raise ValueError(f"{self.name!r}: register_with_previous must be a boolean")
         if type(self.offset) is not int or self.offset < 0:
             raise ValueError(f"{self.name!r}: offset must be non-negative")
         if type(self.nbytes) is not int or self.nbytes < 0:
@@ -179,6 +192,7 @@ class TensorSpec:
             "shape": None if self.shape is None else list(self.shape),
             "stride": None if self.stride is None else list(self.stride),
             "storage_offset": self.storage_offset,
+            **({"register_with_previous": True} if self.register_with_previous else {}),
         }
 
     @classmethod
@@ -188,6 +202,7 @@ class TensorSpec:
             offset=value["offset"],
             nbytes=value["nbytes"],
             dtype=value["dtype"],
+            register_with_previous=value.get("register_with_previous", False),
             storage_shape=tuple(value["storage_shape"]),
             shape=None if value.get("shape") is None else tuple(value["shape"]),
             stride=None if value.get("stride") is None else tuple(value["stride"]),
@@ -242,6 +257,8 @@ class SharedWeightManifest:
         tensors: Mapping[str, torch.Tensor],
         weight_signature: str,
         alignment: int = DEFAULT_MANIFEST_ALIGNMENT,
+        *,
+        preserve_strides: bool = False,
     ) -> "SharedWeightManifest":
         if alignment <= 0:
             raise ValueError("alignment must be positive")
@@ -264,6 +281,7 @@ class SharedWeightManifest:
                     nbytes=nbytes,
                     dtype=_dtype_name(tensor.dtype),
                     storage_shape=tuple(tensor.shape),
+                    stride=tuple(tensor.stride()) if preserve_strides else None,
                 )
             )
             offset += nbytes
@@ -344,7 +362,12 @@ def build_tensor_aware_registration_regions(
         if end > nbytes:
             raise ValueError(f"tensor {spec.name!r} exceeds registration size {nbytes}")
         if spec.nbytes:
-            ranges.append((spec.offset, end))
+            if spec.register_with_previous:
+                if not ranges or ranges[-1][1] > spec.offset:
+                    raise ValueError(f"Fused registration requires ordered storage for {spec.name}")
+                ranges[-1] = (ranges[-1][0], end)
+            else:
+                ranges.append((spec.offset, end))
 
     def crossing(boundary: int) -> tuple[int, int] | None:
         for start, end in ranges:
@@ -669,7 +692,11 @@ class SysVSegment:
         libc = _load_libc()
         shmid = libc.shmget(IPC_PRIVATE, ctypes.c_size_t(size), permissions | IPC_CREAT | IPC_EXCL)
         if shmid < 0:
-            raise SysVSharedMemoryError(_errno_message(f"shmget({size})"))
+            error = ctypes.get_errno()
+            message = _errno_message(f"shmget({size})")
+            if error in (errno.EACCES, errno.EPERM, errno.EINVAL, errno.ENOSPC, errno.ENOSYS):
+                raise SysVAllocationUnavailableError(message)
+            raise SysVSharedMemoryError(message)
         address = None
         segment = None
         try:
@@ -821,9 +848,10 @@ def bind_address_to_numa(address: int, size: int, numa_node: int, *, strict: boo
     if result == 0:
         return True
 
+    error = ctypes.get_errno()
     message = _errno_message(f"mbind({address:#x}, {size}, node={numa_node})")
     if strict:
-        raise NumaBindingError(message)
+        raise NumaBindingError(message, error_number=error)
     warnings.warn(message, RuntimeWarning, stacklevel=2)
     return False
 
@@ -1154,7 +1182,7 @@ class SharedPinnedArena:
                 lifetime.close(remove=True, synchronize_cuda=False)
             except BaseException as cleanup_error:
                 _QUARANTINED_LIFETIMES.append(lifetime)
-                error.add_note(f"arena cleanup also failed: {cleanup_error!r}")
+                raise SharedPinnedArenaError(f"Failed to release new arena after {error!r}") from cleanup_error
             raise
 
     @classmethod

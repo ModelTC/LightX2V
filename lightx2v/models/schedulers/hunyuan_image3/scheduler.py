@@ -11,6 +11,7 @@ class HunyuanImage3Scheduler(BaseScheduler):
         super().__init__(scheduler_config)
         self.flow_shift = config.get("sample_shift", config.get("flow_shift", 1.0))
         self.timesteps = None
+        self.timesteps_r = None
         self.sigmas = None
         self.noise_pred = None
 
@@ -24,7 +25,9 @@ class HunyuanImage3Scheduler(BaseScheduler):
         if self.flow_shift != 1.0:
             sigmas = (self.flow_shift * sigmas) / (1 + (self.flow_shift - 1) * sigmas)
         self.sigmas = sigmas
-        self.timesteps = (sigmas[:-1] * 1000).to(dtype=torch.float32)
+        timesteps = (sigmas * 1000).to(dtype=torch.float32)
+        self.timesteps = timesteps[:-1]
+        self.timesteps_r = timesteps[1:]
 
     def step_pre(self, step_index):
         super().step_pre(step_index)
