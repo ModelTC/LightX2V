@@ -1,5 +1,6 @@
 """Audio-driven cropped-video editing on the native Wan2.2 dense lifecycle."""
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -51,6 +52,9 @@ class TBDubRunner(Wan22DenseRunner):
             raise NotImplementedError("TBDub is a standalone student; additional LoRA loading has not been validated")
         super().__init__(config)
         self.vae_cls = TBDubVAE
+        self.vram_lock = os.getenv("DUB_VRAM_LOCK")
+        if self.vram_lock and config.get("parallel"):
+            raise ValueError("DUB_VRAM_LOCK is only supported by a single-GPU TBDub worker")
 
     def init_scheduler(self):
         self.scheduler = TBDubScheduler(self.config)
@@ -141,10 +145,43 @@ class TBDubRunner(Wan22DenseRunner):
             raise
         finally:
             self.end_run()
+        if self.vram_lock:
+            self.maybe_empty_cache(force=True)
         self._maybe_freeze_gc()
+
+    @staticmethod
+    def _pixels(decoded):
+        return ((decoded.to(GET_DTYPE()).permute(1, 2, 3, 0) + 1) * 127.5).clamp(0, 255).byte()
+
+    def _decode_frames(self, latents, frame_count):
+        if not self.vram_lock:
+            decoded = self.vae_decoder.decode(latents)[0, :, self.motion_frames : self.motion_frames + frame_count]
+            return self._pixels(decoded)
+
+        # The next chunk needs the causal history of the previous one.
+        chunks = []
+        for start in range(0, latents.shape[1], 12):
+            end = start + 12
+            decoded = self.vae_decoder.cached_decode_withflag(latents[:, start:end], start == 0, end >= latents.shape[1])
+            chunks.append(self._pixels(decoded[0]).cpu())
+            del decoded
+        return torch.cat(chunks)[self.motion_frames : self.motion_frames + frame_count]
 
     @torch.no_grad()
     def run_pipeline(self, input_info):
+        if not self.vram_lock:
+            return self._render(input_info)
+
+        import fcntl
+
+        with open(self.vram_lock, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                return self._render(input_info)
+            finally:
+                self.maybe_empty_cache(force=True)
+
+    def _render(self, input_info):
         self.input_info = input_info
         try:
             waveform = load_audio(input_info.audio_path)
@@ -180,8 +217,7 @@ class TBDubRunner(Wan22DenseRunner):
             # The first latent decodes to one frame, and each subsequent latent
             # adds four. A short final window only needs its causal prefix.
             latent_count = 1 + (self.motion_frames + frame_count - 1 + 3) // 4
-            decoded = self.vae_decoder.decode(joined[:, :latent_count])[0, :, self.motion_frames : self.motion_frames + frame_count]
-            frames = ((decoded.to(GET_DTYPE()).permute(1, 2, 3, 0) + 1) * 127.5).clamp(0, 255).byte()
+            frames = self._decode_frames(joined[:, :latent_count], frame_count)
             if self.config.get("color_correction", True):
                 if self.config.get("tbdub_gpu_color", False):
                     chunks = []
