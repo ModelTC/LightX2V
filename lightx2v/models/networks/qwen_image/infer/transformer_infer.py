@@ -16,7 +16,7 @@ except ImportError:
 class QwenImageTransformerInfer(BaseTransformerInfer):
     def __init__(self, config):
         self.config = config
-        self.infer_conditional = True
+        self._cu_seqlens_cache = {}
         self.clean_cuda_cache = self.config.get("clean_cuda_cache", False)
         self.init_compile(config)
 
@@ -30,9 +30,8 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
             logger.info("Using Magi Compile (split: pre-attn / cross-attn eager / post-attn)")
         self.infer_func = self.infer_calculating
 
-        self.attn_type = config.get("attn_type", "flash_attn3")
         self.zero_cond_t = config.get("zero_cond_t", False)
-        self.seq_parallel = config["seq_parallel"]
+        self.seq_parallel = config.get("seq_parallel", False)
         if self.seq_parallel:
             self.seq_p_group = self.config.get("device_mesh").get_group(mesh_dim="seq_p")
             parallel_config = self.config["parallel"]
@@ -58,13 +57,25 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
             self.modulate_select_func = fuse_scale_shift_gate_select01_kernel
         else:
             self.modulate_func = lambda x, scale, shift: x * (1 + scale) + shift
-        self.img_qkv_len1 = None
-        self.cu_seqlens_qkv1 = None
-        self.img_qkv_len2 = None
-        self.cu_seqlens_qkv2 = None
 
     def set_scheduler(self, scheduler):
         self.scheduler = scheduler
+
+    def reset_infer_states(self, blocks, pre_infer_out, infer_condition):
+        if self.seq_parallel:
+            return
+
+        attention = blocks[0].compute_phases[2].calculate
+        image = pre_infer_out.hidden_states
+        length = image.shape[0] + pre_infer_out.encoder_hidden_states.shape[0]
+        device = image.device if getattr(attention, "cu_seqlens_on_device", False) else torch.device("cpu")
+
+        # Positive and negative prompts can alternate between two different lengths.
+        cached = self._cu_seqlens_cache.get(infer_condition)
+        if cached is None or cached[0] != length or cached[1].device != device:
+            cached = (length, torch.tensor([0, length], dtype=torch.int32, device=device))
+            self._cu_seqlens_cache[infer_condition] = cached
+        self.cu_seqlens_qkv = cached[1]
 
     def _modulate(self, x, mod_params, index=None):
         """Apply modulation to input tensor"""
@@ -211,13 +222,12 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
             joint_key = torch.cat([txt_key, img_key], dim=0)
             joint_value = torch.cat([txt_value, img_value], dim=0)
             img_qkv_len = joint_query.shape[0]
-            cu_seqlens_qkv = torch.tensor([0, img_qkv_len], dtype=torch.int32, device="cpu")
             joint_hidden_states = cross_attn_phase.calculate.apply(
                 q=joint_query,
                 k=joint_key,
                 v=joint_value,
-                cu_seqlens_q=cu_seqlens_qkv,
-                cu_seqlens_kv=cu_seqlens_qkv,
+                cu_seqlens_q=self.cu_seqlens_qkv,
+                cu_seqlens_kv=self.cu_seqlens_qkv,
                 max_seqlen_q=img_qkv_len,
                 max_seqlen_kv=img_qkv_len,
             )
@@ -548,19 +558,14 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
             )
 
     def infer(self, block_weights, pre_infer_out):
-        hidden_states = pre_infer_out.hidden_states
-        encoder_hidden_states = pre_infer_out.encoder_hidden_states
-        temb_img_silu = pre_infer_out.temb_img_silu
-        temb_txt_silu = pre_infer_out.temb_txt_silu
-        image_rotary_emb = pre_infer_out.image_rotary_emb
-        image_rotary_positions = pre_infer_out.image_rotary_positions
+        self.reset_infer_states(block_weights.blocks, pre_infer_out, self.scheduler.infer_condition)
         return self.infer_func(
             block_weights.blocks,
-            hidden_states,
-            encoder_hidden_states,
-            temb_img_silu,
-            temb_txt_silu,
-            image_rotary_emb,
-            image_rotary_positions,
+            pre_infer_out.hidden_states,
+            pre_infer_out.encoder_hidden_states,
+            pre_infer_out.temb_img_silu,
+            pre_infer_out.temb_txt_silu,
+            pre_infer_out.image_rotary_emb,
+            pre_infer_out.image_rotary_positions,
             self.scheduler.modulate_index,
         )

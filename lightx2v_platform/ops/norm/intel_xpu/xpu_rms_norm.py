@@ -1,6 +1,9 @@
+from functools import cache
+
 import torch
 
 from lightx2v_platform.ops.norm.norm_template import RMSWeightTemplate
+from lightx2v_platform.ops.utils.intel_xpu import tp_all_reduce_sum_
 from lightx2v_platform.registry_factory import PLATFORM_RMS_WEIGHT_REGISTER
 
 try:
@@ -50,3 +53,33 @@ class IntelXpuRMSWeight(RMSWeightTemplate):
             weight=compute_weight,
             eps=self.eps,
         ).to(input_tensor.dtype)
+
+
+@cache
+def _get_tensor_parallel_rms_class():
+    """Build the subclass after the common TensorParallelFP32 class is registered."""
+    from lightx2v.utils.registry_factory import RMS_WEIGHT_REGISTER
+
+    class TensorParallelRMSWeight(RMS_WEIGHT_REGISTER["TensorParallelFP32"]):
+        def apply(self, input_tensor):
+            input_fp32 = input_tensor.float()
+            local_sum = input_fp32.square().sum(dim=-1, keepdim=True)
+            if self.tp_size > 1 and self.tp_group is not None:
+                tp_all_reduce_sum_(local_sum, self.tp_group, self.tp_size)
+
+            global_hidden_dim = input_tensor.shape[-1] * self.tp_size
+            output = input_fp32 * torch.rsqrt(local_sum / global_hidden_dim + self.eps)
+            weight = self._get_actual_weight()
+            if weight is not None:
+                output = output * weight.float()
+            return output.to(input_tensor.dtype)
+
+    return TensorParallelRMSWeight
+
+
+@PLATFORM_RMS_WEIGHT_REGISTER("IntelTensorParallelFP32")
+class IntelTensorParallelRMSWeight:
+    """Lazily construct the Intel XPU tensor-parallel RMSNorm wrapper."""
+
+    def __new__(cls, *args, **kwargs):
+        return _get_tensor_parallel_rms_class()(*args, **kwargs)

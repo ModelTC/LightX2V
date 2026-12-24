@@ -24,16 +24,19 @@ from lightx2v.models.networks.hunyuan_image3.weights.post_weights import Hunyuan
 from lightx2v.models.networks.hunyuan_image3.weights.pre_weights import HunyuanImage3PreWeights
 from lightx2v.models.networks.hunyuan_image3.weights.transformer_weights import HunyuanImage3TransformerWeights
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
+from lightx2v_platform.base.global_var import AI_DEVICE
+
+torch_device_module = getattr(torch, AI_DEVICE)
 
 
 def _normalize_device_name(device):
     if isinstance(device, int):
-        return f"cuda:{device}"
+        return f"{AI_DEVICE}:{device}"
     device = str(device)
     if device.isdigit():
-        return f"cuda:{device}"
-    if device == "cuda":
-        return f"cuda:{torch.cuda.current_device()}"
+        return f"{AI_DEVICE}:{device}"
+    if device == AI_DEVICE:
+        return f"{AI_DEVICE}:{torch_device_module.current_device()}"
     return device
 
 
@@ -56,9 +59,9 @@ def _resolve_sequence_parallel_pipeline_lane(config, devices):
         raise ValueError(f"HunyuanImage3 sequence parallel uses Wan-style rank/device initialization and currently requires parallel.pipeline_layout='interleaved'; got {layout!r}.")
 
     lane = devices[global_rank::parallel_world_size]
-    expected_device = f"cuda:{torch.cuda.current_device()}"
+    expected_device = f"{AI_DEVICE}:{torch_device_module.current_device()}"
     if lane[0] != expected_device:
-        raise RuntimeError(f"HunyuanImage3 interleaved pipeline lane must start on the CUDA device selected by init_parallel_env: lane={lane}, current_device={expected_device}.")
+        raise RuntimeError(f"HunyuanImage3 interleaved pipeline lane must start on the {AI_DEVICE} device selected by init_parallel_env: lane={lane}, current_device={expected_device}.")
     return lane
 
 
@@ -76,11 +79,11 @@ def resolve_pipeline_devices(config, fallback_device):
         return devices
 
     pipeline_parallel = parallel.get("pipeline_parallel", config.get("pipeline_parallel", True))
-    if pipeline_parallel and torch.cuda.is_available():
-        device_count = torch.cuda.device_count()
+    if pipeline_parallel and torch_device_module.is_available():
+        device_count = torch_device_module.device_count()
         if device_count > 0:
             if config.get("seq_parallel", False):
-                devices = [f"cuda:{idx}" for idx in range(device_count)]
+                devices = [f"{AI_DEVICE}:{idx}" for idx in range(device_count)]
                 return _resolve_sequence_parallel_pipeline_lane(config, devices)
             if config.get("cfg_parallel", False):
                 cfg_p_size = int(config.get("parallel", {}).get("cfg_p_size", 1))
@@ -88,14 +91,14 @@ def resolve_pipeline_devices(config, fallback_device):
                     if not dist.is_available() or not dist.is_initialized():
                         raise RuntimeError("HunyuanImage3 cfg_parallel pipeline split requires an initialized distributed process group.")
                     if device_count % cfg_p_size != 0:
-                        raise ValueError(f"HunyuanImage3 cfg_parallel requires visible CUDA device count ({device_count}) to be divisible by cfg_p_size ({cfg_p_size}).")
+                        raise ValueError(f"HunyuanImage3 cfg_parallel requires visible {AI_DEVICE} device count ({device_count}) to be divisible by cfg_p_size ({cfg_p_size}).")
                     cfg_p_group = config["device_mesh"].get_group(mesh_dim="cfg_p")
                     cfg_p_rank = dist.get_rank(cfg_p_group)
                     devices_per_cfg_rank = device_count // cfg_p_size
                     start = cfg_p_rank * devices_per_cfg_rank
                     stop = start + devices_per_cfg_rank
-                    return [f"cuda:{idx}" for idx in range(start, stop)]
-            return [f"cuda:{idx}" for idx in range(device_count)]
+                    return [f"{AI_DEVICE}:{idx}" for idx in range(start, stop)]
+            return [f"{AI_DEVICE}:{idx}" for idx in range(device_count)]
 
     return [_normalize_device_name(fallback_device)]
 
@@ -127,7 +130,7 @@ class HunyuanImage3Model(BaseTransformerModel):
         super().__init__(model_path, config, device, "hunyuan_image3", lora_path, lora_strength)
         self.block_offload = self.cpu_offload and self.offload_granularity == "block"
         self._validate_offload_config()
-        execution_device = f"cuda:{torch.cuda.current_device()}" if self.block_offload else device
+        execution_device = f"{AI_DEVICE}:{torch_device_module.current_device()}" if self.block_offload else device
         self.pipeline_devices = resolve_pipeline_devices(config, execution_device)
         self.pipeline_parallel = len(set(self.pipeline_devices)) > 1
         self.sequence_parallel_attn_type = self._resolve_sequence_parallel_attn_type()
@@ -331,8 +334,8 @@ class HunyuanImage3Model(BaseTransformerModel):
             raise ValueError("HunyuanImage3 block offload uses the bias-free fused MoE path")
         if self.config.get("shared_cpu_weights", False) and any(self.config.get(key) for key in ("dit_original_ckpt", "transformer_model_path", "adapter_model_path")):
             raise ValueError("HunyuanImage3 shared block loading uses the original indexed checkpoint selected by model_path; checkpoint overrides are not supported")
-        if not torch.cuda.is_available():
-            raise ValueError("HunyuanImage3 block offload currently requires CUDA")
+        if not torch_device_module.is_available():
+            raise ValueError(f"HunyuanImage3 block offload requires an available {AI_DEVICE} device")
         if self.config.get("moe_backend") in ("flashinfer", "multi_micro"):
             from lightx2v.common.ops.moe.fused_moe import FlashInferFusedMoE
 
@@ -456,7 +459,7 @@ class HunyuanImage3Model(BaseTransformerModel):
         return weight_dict
 
     def _init_infer_class(self):
-        if self.config["feature_caching"] != "NoCaching":
+        if self.config.get("feature_caching", "NoCaching") != "NoCaching":
             raise NotImplementedError("HunyuanImage3 native feature caching is not implemented yet.")
         self.pre_infer_class = HunyuanImage3PreInfer
         self.transformer_infer_class = HunyuanImage3TransformerInfer
@@ -712,8 +715,8 @@ class HunyuanImage3Model(BaseTransformerModel):
             # This matches the proven pure-CFG path and avoids an extra
             # cross-device copy immediately before the NCCL collective.
             noise_pred = output["diffusion_prediction"].contiguous()
-            if noise_pred.device.type == "cuda":
-                torch.cuda.set_device(noise_pred.device)
+            if noise_pred.device.type == AI_DEVICE:
+                torch_device_module.set_device(noise_pred.device)
             noise_pred_list = [torch.empty_like(noise_pred) for _ in range(2)]
             dist.all_gather(noise_pred_list, noise_pred, group=cfg_p_group)
             noise_pred_cond = noise_pred_list[0]

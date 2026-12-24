@@ -8,7 +8,7 @@ from lightx2v.common.ops.attn.sol_attn import _morton3d_indices
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.wan.conditioning import has_image_context
 from lightx2v.utils.envs import *
-from lightx2v.utils.registry_factory import *
+from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 from .mxfp8_fuse import WanMxfp8FuseMixin, scaled_mxfp8_modulate_quant
@@ -25,8 +25,9 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
     def __init__(self, config):
         self.config = config
         self.task = config["task"]
-        self.seq_parallel = config["seq_parallel"]
+        self.seq_parallel = config.get("seq_parallel", False)
         self.has_image_context = has_image_context(config)
+
         self.blocks_num = config["num_layers"]
         self.phases_num = 3
         self.has_post_adapter = False
@@ -68,6 +69,8 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             self.seq_p_a2a_backend = "torch"
             self.seq_p_quant_scheme = None
 
+        self._cu_seqlens_key = None
+
         sol_attn_setting = self.config.get("sol_attn_setting", {})
         morton_requested = self.config.get("self_attn_1_type") == "sol_attn" and str(sol_attn_setting.get("reorder", "none")).lower() == "morton3d"
         self._sol_global_morton_enabled = morton_requested and not self.seq_parallel
@@ -87,17 +90,35 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
     def reset_post_adapter_states(self):
         pass
 
-    def reset_infer_states(self, x, context):
-        query_len = x.shape[0]
-        context_len = context.shape[0]
+    def _text_context_len(self):
+        return self.config["text_len"]
 
-        self.self_attn_cu_seqlens_qkv = torch.tensor([0, query_len], dtype=torch.int32)
-        self.cross_attn_cu_seqlens_q = torch.tensor([0, query_len], dtype=torch.int32)
+    def _init_cu_seqlens(self, query_len, context_len, text_len, device):
+        # Backends on the same device can share equal-length offsets.
+        offsets = {}
+
+        def cu_seqlens(attn_type, length):
+            backend = ATTN_WEIGHT_REGISTER.get(self.config.get(attn_type))
+            target = device if getattr(backend, "cu_seqlens_on_device", False) else torch.device("cpu")
+            if (length, target) not in offsets:
+                offsets[length, target] = torch.tensor([0, length], dtype=torch.int32, device=target)
+            return offsets[length, target]
+
+        if not self.seq_parallel:
+            self.self_attn_cu_seqlens_qkv = cu_seqlens("self_attn_1_type", query_len)
+        self.cross_attn_cu_seqlens_q = cu_seqlens("cross_attn_1_type", query_len)
+        self.cross_attn_cu_seqlens_kv = cu_seqlens("cross_attn_1_type", text_len)
         if self.has_image_context:
-            self.image_context_len = context_len - self.config["text_len"]
-            self.cross_attn_cu_seqlens_kv_img = torch.tensor([0, self.image_context_len], dtype=torch.int32)
-            context_len -= self.image_context_len
-        self.cross_attn_cu_seqlens_kv = torch.tensor([0, context_len], dtype=torch.int32)
+            self.image_context_len = context_len - text_len
+            self.cross_attn_cu_seqlens_q_img = cu_seqlens("cross_attn_2_type", query_len)
+            self.cross_attn_cu_seqlens_kv_img = cu_seqlens("cross_attn_2_type", self.image_context_len)
+
+    def reset_infer_states(self, x, context):
+        text_len = self._text_context_len() if self.has_image_context else context.shape[0]
+        key = (x.shape[0], context.shape[0], text_len, x.device)
+        if self._cu_seqlens_key != key:
+            self._init_cu_seqlens(*key)
+            self._cu_seqlens_key = key
 
         if self.has_post_adapter:
             self.reset_post_adapter_states()
@@ -288,6 +309,11 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             q = phase.self_attn_norm_q.apply(self._mxfp8_apply_quantized(phase.self_attn_q, norm1_quant, norm1_scale)).view(s, n, d)
             k = phase.self_attn_norm_k.apply(self._mxfp8_apply_quantized(phase.self_attn_k, norm1_quant, norm1_scale)).view(s, n, d)
             v = self._mxfp8_apply_quantized(phase.self_attn_v, norm1_quant, norm1_scale).view(s, n, d)
+        elif (qkv := getattr(phase, "self_attn_projection_group", None)) is not None:
+            q, k, v = qkv.apply(norm1_out)
+            q = phase.self_attn_norm_q.apply(q).view(s, n, d)
+            k = phase.self_attn_norm_k.apply(k).view(s, n, d)
+            v = v.view(s, n, d)
         else:
             q = phase.self_attn_norm_q.apply(phase.self_attn_q.apply(norm1_out)).view(s, n, d)
             k = phase.self_attn_norm_k.apply(phase.self_attn_k.apply(norm1_out)).view(s, n, d)
@@ -312,6 +338,9 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         }
 
         if self.seq_parallel:
+            if self.seq_p_prepost_backend == "triton":
+                # A fused QKV GEMM returns column slices with a packed row stride.
+                q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
             attn_out, aux_attn_out = phase.self_attn_1_parallel.apply(
                 q=q,
                 k=k,
@@ -348,10 +377,11 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         return y
 
     def infer_cross_attn(self, phase, x, context, y_out, gate_msa):
-        if self.sensitive_layer_dtype != self.infer_dtype:
-            x = x.to(self.sensitive_layer_dtype) + y_out.to(self.sensitive_layer_dtype) * gate_msa.squeeze()
-        else:
-            x.add_(y_out * gate_msa.squeeze())
+        if y_out is not None:
+            if self.sensitive_layer_dtype != self.infer_dtype:
+                x = x.to(self.sensitive_layer_dtype) + y_out.to(self.sensitive_layer_dtype) * gate_msa.squeeze()
+            else:
+                x.add_(y_out * gate_msa.squeeze())
 
         norm3_out = phase.norm3.apply(x)
         if self.has_image_context:
@@ -367,8 +397,9 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
 
         n, d = self.num_heads, self.head_dim
         q = phase.cross_attn_norm_q.apply(phase.cross_attn_q.apply(norm3_out)).view(-1, n, d)
-        k = phase.cross_attn_norm_k.apply(phase.cross_attn_k.apply(context)).view(-1, n, d)
-        v = phase.cross_attn_v.apply(context).view(-1, n, d)
+        kv = getattr(phase, "text_kv", None)
+        k, v = kv.apply(context) if kv is not None else (phase.cross_attn_k.apply(context), phase.cross_attn_v.apply(context))
+        k, v = phase.cross_attn_norm_k.apply(k).view(-1, n, d), v.view(-1, n, d)
 
         attn_out = phase.cross_attn_1.apply(
             q=q,
@@ -388,7 +419,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
                 q=q,
                 k=k_img,
                 v=v_img,
-                cu_seqlens_q=self.cross_attn_cu_seqlens_q,
+                cu_seqlens_q=self.cross_attn_cu_seqlens_q_img,
                 cu_seqlens_kv=self.cross_attn_cu_seqlens_kv_img,
                 max_seqlen_q=q.size(0),
                 max_seqlen_kv=k_img.size(0),
@@ -407,7 +438,8 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         return x, attn_out
 
     def infer_ffn(self, phase, x, attn_out, c_shift_msa, c_scale_msa, c_gate_msa=None):
-        x.add_(attn_out)
+        if attn_out is not None:
+            x.add_(attn_out)
 
         if self.clean_cuda_cache:
             del attn_out
@@ -451,6 +483,8 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         if self.clean_cuda_cache:
             del norm2_out, x
             torch_device_module.empty_cache()
+        if (ffn := getattr(phase, "ffn_gelu", None)) is not None:
+            return ffn.apply(y)
         y = torch.nn.functional.gelu(y, approximate="tanh")
         if self.clean_cuda_cache:
             torch_device_module.empty_cache()

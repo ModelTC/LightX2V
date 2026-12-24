@@ -8,15 +8,15 @@ import torch.nn.functional as F
 from PIL import Image
 
 from lightx2v.models.networks.lora_adapter import LoraAdapter
+from lightx2v.models.networks.neopp.infer.gen_loop import generation_layers
 from lightx2v.models.networks.neopp.model import NeoppModel
 from lightx2v.models.runners.default_runner import DefaultRunner
-from lightx2v.models.runners.request_fields import COMMON_REQUEST_FIELDS
 from lightx2v.models.schedulers.neopp.scheduler import NeoppMoeScheduler
 from lightx2v.utils.envs import *
 from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import NeoppInputInfo
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
+from lightx2v.utils.request_defaults import get_input_value
 from lightx2v.utils.utils import *
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -43,19 +43,9 @@ def build_neopp_model_with_lora(neopp_module, config, model_kwargs, lora_configs
 class NeoppRunner(DefaultRunner):
     supported_lora_modes = ("merge", "separate")
 
-    input_info_cls_by_task = {"t2i": NeoppInputInfo, "i2i": NeoppInputInfo}
-    supported_request_fields_by_task = {
-        "t2i": (COMMON_REQUEST_FIELDS - {"return_result_tensor"}) | {"size"},
-        "i2i": (COMMON_REQUEST_FIELDS - {"return_result_tensor"}) | {"size"},
-    }
-
-    def get_supported_tasks(self):
-        # LightLLM encodes both text and image conditioning into the injected KV.
-        return ("t2i", "i2i")
-
     def resolve_request_seed(self, request_data):
         # Preserve LightLLM's session RNG unless a seed is supplied.
-        return request_data.get("seed")
+        return request_data.get("seed", self.config.get("request_defaults", {}).get("seed"))
 
     def prepare_request(self, request_data):
         if "target_shape" in request_data:
@@ -72,7 +62,7 @@ class NeoppRunner(DefaultRunner):
     def __init__(self, config):
         super().__init__(config)
         self.patch_size = self.config.get("patch_size", 16)
-        self.merge_size = 2
+        self.merge_size = 1 if self.config.get("gen_image_arch") == "patch2d16" else 2
         self.noise_scale_mode = self.config.get("noise_scale_mode", "resolution")
         self.noise_scale = self.config.get("noise_scale", 1.0)
         self.noise_scale_base_image_seq_len = self.config.get("noise_scale_base_image_seq_len", 64)
@@ -81,10 +71,12 @@ class NeoppRunner(DefaultRunner):
         head_dim = llm_config["head_dim"]
         self.inv_freq_t = self._build_inv_freq(head_dim // 2, llm_config["rope_theta"])
         self.inv_freq_hw = self._build_inv_freq(head_dim // 4, llm_config["rope_theta_hw"])
-        self.enable_cfg = self.config.get("enable_cfg", True)
+        self.enable_cfg = self.config.get("enable_cfg", False)
+        self.full_uncond_kv = None
+        self.image_guidance_scale = None
         self.past_key_values_cond = None
         self.past_key_values_uncond = None
-        if self.config["seq_parallel"]:
+        if self.config.get("seq_parallel", False):
             self.seq_p_group = self.config.get("device_mesh").get_group(mesh_dim="seq_p")
         else:
             self.seq_p_group = None
@@ -153,6 +145,12 @@ class NeoppRunner(DefaultRunner):
             else:
                 cos_t_uncond = sin_t_uncond = cos_h_uncond = sin_h_uncond = cos_w_uncond = sin_w_uncond = None
 
+            if self.full_uncond_kv is not None:
+                # All passes have identical spatial coordinates. Only the
+                # temporal position differs with the conditioning prefix.
+                t_full = torch.full_like(indexes_cond[0], self.full_uncond_offset)
+                cos_t_full, sin_t_full = self._compute_rope(t_full.unsqueeze(0), self.inv_freq_t)
+
             if self.seq_p_group is not None:
                 world_size = dist.get_world_size(self.seq_p_group)
                 cur_rank = dist.get_rank(self.seq_p_group)
@@ -178,7 +176,27 @@ class NeoppRunner(DefaultRunner):
                     cos_w_uncond = _pad_and_chunk(cos_w_uncond)
                     sin_w_uncond = _pad_and_chunk(sin_w_uncond)
 
+                if self.full_uncond_kv is not None:
+                    cos_t_full = _pad_and_chunk(cos_t_full)
+                    sin_t_full = _pad_and_chunk(sin_t_full)
+
+            llm_config = self.config["llm_config"]
+            num_loops = self.input_info.num_loops
+            layers = generation_layers(llm_config, num_loops)
+            effective_loops = llm_config.get("num_loops", 1) if num_loops is None else num_loops
+            logger.info(f"Neo generation request: num_loops={effective_loops}, layer_calls={len(layers)}")
             return {
+                "generation_layers": layers,
+                "image_guidance_scale": self.image_guidance_scale,
+                "fully_unconditioned": (
+                    {
+                        "past_key_values_uncond": self.full_uncond_kv,
+                        "generation_layers": layers,
+                        "cos_sin_uncond": (cos_t_full, sin_t_full, cos_h_cond, sin_h_cond, cos_w_cond, sin_w_cond),
+                    }
+                    if self.full_uncond_kv is not None
+                    else None
+                ),
                 "past_key_values_cond": self.past_key_values_cond,
                 "past_key_values_uncond": self.past_key_values_uncond,
                 "cos_sin_cond": (cos_t_cond, sin_t_cond, cos_h_cond, sin_h_cond, cos_w_cond, sin_w_cond),
@@ -186,8 +204,8 @@ class NeoppRunner(DefaultRunner):
             }
 
     def get_latent_shape_with_target_hw(self):
-        target_height = self.input_info.size[0] if self.input_info.size and len(self.input_info.size) == 2 else self.config["size"][0]
-        target_width = self.input_info.size[1] if self.input_info.size and len(self.input_info.size) == 2 else self.config["size"][1]
+        target_height = self.input_info.size[0] if self.input_info.size and len(self.input_info.size) == 2 else get_input_value(self.config, "size")[0]
+        target_width = self.input_info.size[1] if self.input_info.size and len(self.input_info.size) == 2 else get_input_value(self.config, "size")[1]
         latent_shape = [1, 3, target_height, target_width]
         return latent_shape
 
@@ -217,7 +235,20 @@ class NeoppRunner(DefaultRunner):
         self.model.cfg_scale = cfg_scale
         self.model.cfg_norm = cfg_norm
 
-    def set_kvcache(self, to_x2v_cond_kv: torch.Tensor, to_x2v_uncond_kv: torch.Tensor = None):
+    def set_kvcache(
+        self,
+        to_x2v_cond_kv: torch.Tensor,
+        to_x2v_uncond_kv: torch.Tensor = None,
+        *,
+        image_guidance_scale=None,
+        full_uncond_kv=None,
+        full_uncond_offset=None,
+    ):
+        if full_uncond_kv is not None and (not self.enable_cfg or self.config.get("cfg_parallel", False)):
+            raise ValueError("Three-branch editing requires CFG enabled and a single CFG rank")
+        self.image_guidance_scale = image_guidance_scale
+        self.full_uncond_kv = full_uncond_kv.to(AI_DEVICE) if full_uncond_kv is not None else None
+        self.full_uncond_offset = full_uncond_offset
         cfg_p_rank = self._get_cfg_p_rank()
         if cfg_p_rank != 1:
             self.past_key_values_cond = to_x2v_cond_kv.to(AI_DEVICE)
@@ -234,6 +265,8 @@ class NeoppRunner(DefaultRunner):
         return None
 
     def clear_kvcache(self):
+        self.full_uncond_kv = None
+        self.image_guidance_scale = None
         self.past_key_values_cond = None
         self.past_key_values_uncond = None
         self.inputs = {}
@@ -322,3 +355,6 @@ class NeoppRunner(DefaultRunner):
         mean = torch.tensor(mean, device=x.device, dtype=x.dtype).view(1, 3, 1, 1)
         std = torch.tensor(std, device=x.device, dtype=x.dtype).view(1, 3, 1, 1)
         return (x * std + mean).clamp(0, 1)
+
+    def get_outputs(self, input_info, result):
+        return super().get_outputs(input_info, {"image": result})

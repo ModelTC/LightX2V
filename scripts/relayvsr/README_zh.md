@@ -34,6 +34,16 @@ bash scripts/relayvsr/run_relayvsr_x4_sr.sh
 
 x4 模型也支持 2 倍超分：将脚本中的 `--sr_ratio 4` 改为 `--sr_ratio 2` 即可。模型内部先计算 4×，再将结果缩小到 2×。
 
+### 单卡卸载（RTX 4090 系列）
+
+在 [run_relayvsr_x4_offload.sh](run_relayvsr_x4_offload.sh) 中填写仓库路径 `lightx2v_path`、权重目录 `model_path` 和输入视频路径 `video_path`，按需调整 `CUDA_VISIBLE_DEVICES`。然后在仓库根目录运行以下命令。
+
+```bash
+bash scripts/relayvsr/run_relayvsr_x4_offload.sh
+```
+
+脚本使用 [configs/relayvsr/4090/relayvsr_x4_offload.json](../../configs/relayvsr/4090/relayvsr_x4_offload.json)。
+
 ## 2× 用法
 
 修改脚本中的路径后，在仓库根目录运行：
@@ -46,11 +56,11 @@ bash scripts/relayvsr/run_relayvsr_x2_sr.sh
 
 | 配置 | 行为 |
 | --- | --- |
-| `relayvsr_x4.json` | 权重常驻显存 |
-| `relayvsr_x4_block_offload.json` | Wan 按 block 卸载权重，Flash 常驻显存 |
-| `relayvsr_x4_sp.json` | 双卡序列并行 |
+| `relayvsr_x4.json`、`relayvsr_x2.json` | 权重常驻显存 |
+| `4090/relayvsr_x4_offload.json`、`4090/relayvsr_x2_offload.json` | 单卡按 block 卸载 Wan 权重，异步双缓冲卸载全部 Wan 自注意力 KV |
+| `relayvsr_x4_sp.json`、`relayvsr_x2_sp.json` | 双卡序列并行 |
 
-2× 模型提供对应的 `_x2` 配置。在脚本中通过 `--config_json` 选择执行模式。
+在脚本中通过 `--config_json` 选择与 `model_cls` 对应的配置。
 
 所有配置默认开启编译和预热；需要关闭时，在所选配置中将 `use_compile` 和 `warmup` 都设为 `false`。
 

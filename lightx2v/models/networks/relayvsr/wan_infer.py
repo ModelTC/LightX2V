@@ -96,12 +96,16 @@ class RelayWanTransformerInfer(RelayCompileMixin, WanOffloadTransformerInfer):
         if pre_infer_out.adapter_args.get("prepare_cross_kv", False):
             return self.infer_block(block, x, pre_infer_out)
         inputs = pre_infer_out.adapter_args
-        cache = (inputs["cache"].k_cache(block_idx), inputs["cache"].v_cache(block_idx))
-        attention = {"q_rope": inputs["q_rope"], "k_rope": inputs["k_rope"], "cache": cache, "cache_slot": inputs["frame"] % self.relay_config["temporal_context_frames"]}
+        pool = inputs["cache"]
+        slot = inputs["frame"] % self.relay_config["temporal_context_frames"]
+        cache = pool.stage(block_idx, slot, inputs["k_rope"][0].shape[0])
+        attention = {"q_rope": inputs["q_rope"], "k_rope": inputs["k_rope"], "cache": cache, "cache_slot": slot}
         pre_infer_out = replace(pre_infer_out, context=self.cross_cache[block_idx])
         if self.use_compile:
             mark_sequence_dynamic(x, *cache, *inputs["q_rope"], *inputs["k_rope"])
-        return super().run_block(block_idx, block, x, pre_infer_out, attention)
+        x = super().run_block(block_idx, block, x, pre_infer_out, attention)
+        pool.save_slot(block_idx, slot)
+        return x
 
     def infer_block(self, block, x, pre_infer_out, self_attn_kwargs=None):
         if pre_infer_out.adapter_args.get("prepare_cross_kv", False):

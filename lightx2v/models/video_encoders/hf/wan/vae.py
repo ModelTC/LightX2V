@@ -1,5 +1,7 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 
+from contextlib import contextmanager
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -7,6 +9,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from loguru import logger
 
+from lightx2v.models.video_encoders.hf.wan.checkpoint import remap_diffusers_wan_vae_weights, wan_vae_store_layout
 from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
 from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -24,9 +27,9 @@ CACHE_T = 2
 class _CompiledVaeComponent(nn.Module):
     """Normalize chunk strides before entering the compiler's input guards."""
 
-    def __init__(self, module):
+    def __init__(self, module, dynamic=None):
         super().__init__()
-        self.compiled = torch.compile(module, dynamic=None)
+        self.compiled = torch.compile(module, dynamic=dynamic)
 
     def forward(self, x, *args, **kwargs):
         # A one-frame view keeps the channel stride of its source video. Make
@@ -554,6 +557,8 @@ class WanVAE_(nn.Module):
             dropout,
             pruning_rate,
         )
+        self._conv_num = count_conv3d(self.decoder)
+        self.clear_decode_cache()
 
     def forward(self, x):
         mu, log_var = self.encode(x)
@@ -751,23 +756,17 @@ class WanVAE_(nn.Module):
         return out
 
     def decode_stream(self, z, scale):
-        self.clear_decode_cache()
+        # Each stream retains its temporal history when spatial tiles are interleaved.
+        feat_cache = [None] * self._conv_num
 
         # z: [b,c,t,h,w]
         if isinstance(scale[0], torch.Tensor):
             z = z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(1, self.z_dim, 1, 1, 1)
         else:
             z = z / scale[1] + scale[0]
-        iter_ = z.shape[2]
         x = self.conv2(z)
-        for i in range(iter_):
-            self._conv_idx = [0]
-            out = self.decoder(
-                x[:, :, i : i + 1, :, :],
-                feat_cache=self._feat_map,
-                feat_idx=self._conv_idx,
-            )
-            yield out
+        for i in range(x.shape[2]):
+            yield self.decoder(x[:, :, i : i + 1], feat_cache=feat_cache, feat_idx=[0])
 
     def cached_decode(self, z, scale):
         # z: [b,c,t,h,w]
@@ -827,7 +826,6 @@ class WanVAE_(nn.Module):
         self.clear_decode_cache()
 
     def clear_decode_cache(self):
-        self._conv_num = count_conv3d(self.decoder)
         self._conv_idx = [0]
         self._feat_map = [None] * self._conv_num
 
@@ -856,7 +854,7 @@ class WanVAE_(nn.Module):
         return y.transpose(1, 2).to(x)
 
 
-def _video_vae(pretrained_path=None, z_dim=None, device="cpu", cpu_offload=False, dtype=torch.float, load_from_rank0=False, pruning_rate=0.0, dummy_model=False, **kwargs):
+def _video_vae(pretrained_path=None, z_dim=None, device="cpu", cpu_offload=False, dtype=torch.float, load_from_rank0=False, pruning_rate=0.0, dummy_model=False, cpu_weight_store=None, **kwargs):
     """
     Autoencoder3d adapted from Stable Diffusion 1.x, 2.x and XL.
     """
@@ -882,14 +880,23 @@ def _video_vae(pretrained_path=None, z_dim=None, device="cpu", cpu_offload=False
             model = WanVAE_(**cfg)
 
         # load checkpoint
-        weights_dict = load_weights(pretrained_path, cpu_offload=cpu_offload, load_from_rank0=load_from_rank0)
+        if cpu_weight_store:
+            from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+
+            layout = wan_vae_store_layout()
+            checkpoint = attach_checkpoint(cpu_weight_store, pretrained_path, dtype, register_cuda=False, layout=layout.name if layout else "native")
+            weights_dict = checkpoint.tensors
+        else:
+            weights_dict = load_weights(pretrained_path, cpu_offload=cpu_offload, load_from_rank0=load_from_rank0)
+        if "encoder.down_blocks.0.conv1.weight" in weights_dict:
+            weights_dict = remap_diffusers_wan_vae_weights(weights_dict)
         for k in weights_dict.keys():
             if weights_dict[k].dtype != dtype:
                 weights_dict[k] = weights_dict[k].to(dtype)
         model.load_state_dict(weights_dict, assign=True)
 
     # Convert Conv3d weights to channels_last_3d for cuDNN optimization
-    if GET_USE_CHANNELS_LAST_3D():
+    if GET_USE_CHANNELS_LAST_3D() and not cpu_weight_store:
         convert_to_channels_last_3d(model)
         logger.info("VAE: Converted Conv3d weights to channels_last_3d format")
 
@@ -912,6 +919,7 @@ class WanVAE:
         use_cache_vae=False,
         dummy_model=False,
         weight_dtype=None,
+        cpu_weight_store=None,
     ):
         self.dtype = dtype
         self.weight_dtype = dtype if weight_dtype is None else weight_dtype
@@ -1014,20 +1022,25 @@ class WanVAE:
                 load_from_rank0=load_from_rank0,
                 pruning_rate=pruning_rate,
                 dummy_model=dummy_model,
+                cpu_weight_store=cpu_weight_store,
             )
             .eval()
             .requires_grad_(False)
-            .to(device)
-            .to(self.weight_dtype)
         )
+        self._cpu_weight_sources = None
+        if cpu_weight_store:
+            from lightx2v.common.offload.module_adapter import ModuleCPUWeights
+
+            self._cpu_weight_sources = ModuleCPUWeights(self.model)
+        self.model.to(device=device, dtype=self.weight_dtype)
 
     def compile_encoder(self):
         if not isinstance(self.model.encoder, _CompiledVaeComponent):
             self.model.encoder = _CompiledVaeComponent(self.model.encoder)
 
-    def compile_decoder(self):
+    def compile_decoder(self, dynamic=None):
         if not isinstance(self.model.decoder, _CompiledVaeComponent):
-            self.model.decoder = _CompiledVaeComponent(self.model.decoder)
+            self.model.decoder = _CompiledVaeComponent(self.model.decoder, dynamic=dynamic)
 
     def compile(self):
         """Compile native chunks without replacing their temporal cache owner."""
@@ -1060,9 +1073,10 @@ class WanVAE:
         return next(self.model.parameters()).device
 
     def to_cpu(self):
-        self.model.encoder = self.model.encoder.to("cpu")
-        self.model.decoder = self.model.decoder.to("cpu")
-        self.model = self.model.to("cpu")
+        if self._cpu_weight_sources is not None:
+            self._cpu_weight_sources.restore()
+        else:
+            self.model.to("cpu")
         self.mean = self.mean.cpu()
         self.inv_std = self.inv_std.cpu()
         self.scale = [self.mean, self.inv_std]
@@ -1232,34 +1246,43 @@ class WanVAE:
             cur_rank_w,
         )
 
+    @contextmanager
+    def _active_model(self, clear_cache):
+        try:
+            if self.cpu_offload:
+                self.to_cuda()
+            yield
+        except BaseException:
+            # A failed forward can leave feature tensors in the model's Python lists.
+            clear_cache()
+            raise
+        finally:
+            if self.cpu_offload:
+                self.to_cpu()
+
     def encode_local_2d(self, video_chunk, chunk_h, chunk_w, padding_size, world_size_h, world_size_w, cur_rank_h, cur_rank_w):
         """Encode a spatially sharded video prepared by the runner."""
-        if self.cpu_offload:
-            self.to_cuda()
-
-        video_chunk = video_chunk.to(device=self.current_device(), dtype=self.dtype)
-        out = self._encode_dist_2d_local_chunk(
-            video_chunk,
-            chunk_h,
-            chunk_w,
-            padding_size,
-            world_size_h,
-            world_size_w,
-            cur_rank_h,
-            cur_rank_w,
-        )
-
-        if self.cpu_offload:
-            self.to_cpu()
-        return out
+        with self._active_model(self.model.clear_encode_cache):
+            video_chunk = video_chunk.to(device=self.current_device(), dtype=self.dtype)
+            return self._encode_dist_2d_local_chunk(
+                video_chunk,
+                chunk_h,
+                chunk_w,
+                padding_size,
+                world_size_h,
+                world_size_w,
+                cur_rank_h,
+                cur_rank_w,
+            )
 
     def encode(self, video, world_size_h=None, world_size_w=None):
         """
         video: one video with shape [1, C, T, H, W].
         """
-        if self.cpu_offload:
-            self.to_cuda()
+        with self._active_model(self.model.clear_encode_cache):
+            return self._encode(video, world_size_h, world_size_w)
 
+    def _encode(self, video, world_size_h, world_size_w):
         if self.parallel:
             world_size = dist.get_world_size()
             cur_rank = dist.get_rank()
@@ -1291,8 +1314,6 @@ class WanVAE:
             else:
                 out = self.model.encode(video, self.scale).squeeze(0)
 
-        if self.cpu_offload:
-            self.to_cpu()
         return out
 
     def decode_dist(self, zs, world_size, cur_rank, split_dim):
@@ -1589,9 +1610,11 @@ class WanVAE:
         return images
 
     def decode(self, zs):
-        if self.cpu_offload:
-            self.to_cuda()
+        with self._active_model(self.model.clear_decode_cache):
+            images = self._decode(zs)
+            return images.cpu() if self.cpu_offload else images
 
+    def _decode(self, zs):
         if self.parallel:
             world_size = dist.get_world_size()
             cur_rank = dist.get_rank()
@@ -1614,10 +1637,6 @@ class WanVAE:
         else:
             decode_func = self.model.tiled_decode if self.use_tiling else self.model.decode
             images = decode_func(zs.unsqueeze(0), self.scale).clamp_(-1, 1)
-
-        if self.cpu_offload:
-            images = images.cpu()
-            self.to_cpu()
 
         return images
 
@@ -1664,22 +1683,19 @@ class WanVAE:
         if self.cpu_offload:
             self.to_cuda()
 
-        if self.parallel:
-            world_size = dist.get_world_size()
-            cur_rank = dist.get_rank()
-            latent_height, latent_width = zs.shape[2], zs.shape[3]
-
-            world_size_h, world_size_w = self.calculate_2d_grid(latent_height, latent_width, world_size)
-            cur_rank_h = cur_rank // world_size_w
-            cur_rank_w = cur_rank % world_size_w
-            for images in self.decode_dist_2d_stream(zs, world_size_h, world_size_w, cur_rank_h, cur_rank_w):
-                yield images
-        else:
-            for image in self.model.decode_stream(zs.unsqueeze(0), self.scale):
-                yield image.clamp_(-1, 1)
-
-        if self.cpu_offload:
-            self.to_cpu()
+        try:
+            if self.parallel:
+                world_size = dist.get_world_size()
+                cur_rank = dist.get_rank()
+                world_size_h, world_size_w = self.calculate_2d_grid(zs.shape[2], zs.shape[3], world_size)
+                cur_rank_h, cur_rank_w = divmod(cur_rank, world_size_w)
+                yield from self.decode_dist_2d_stream(zs, world_size_h, world_size_w, cur_rank_h, cur_rank_w)
+            else:
+                for image in self.model.decode_stream(zs.unsqueeze(0), self.scale):
+                    yield image.clamp_(-1, 1)
+        finally:
+            if self.cpu_offload:
+                self.to_cpu()
 
     def encode_video(self, vid):
         return self.model.encode_video(vid)

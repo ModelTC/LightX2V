@@ -35,13 +35,6 @@ class TaoMateH3Scheduler(MiniMaxH3Scheduler):
         self.video_timesteps = 1.0 - self.video_sigmas[:-1]
         self.audio_timesteps = 1.0 - self.audio_sigmas[:-1]
         self.infer_steps = 3
-        self.media_time_origin = None
-        self.video_offset = 0
-        self.audio_offset = 0
-        self.video_chunks = []
-        self.audio_chunks = []
-        self.clean_commit = False
-        self.video_anchor = None
 
     def prepare_request(self, *, request_index, video_noise_seed, audio_noise_seed, height, width, text_token_tags, teacher_milestones):
         plan = request_plan(request_index)
@@ -153,8 +146,9 @@ class TaoMateH3Scheduler(MiniMaxH3Scheduler):
 
     def clear(self):
         super().clear()
-        self.video_chunks.clear()
-        self.audio_chunks.clear()
+        self.video_chunks = []
+        self.audio_chunks = []
+        self.clean_commit = False
         self.request_video_noise = None
         self.request_audio_noise = None
         self.teacher_milestones = None

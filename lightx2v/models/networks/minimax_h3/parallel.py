@@ -2,6 +2,7 @@
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from lightx2v.models.networks.minimax_h3.infer.module_io import MiniMaxH3SequenceParallelState
 
@@ -46,44 +47,44 @@ def split_tensor_parallel_weight(key, tensor, tp_size, tp_rank, *, text_refiner_
     return torch.chunk(tensor, tp_size, dim=0)[tp_rank].contiguous()
 
 
-def shard_packed_sequence(pre, group, *, allow_media_prefix=False):
+def packed_row_slice(total_length, group):
     world_size, rank = dist.get_world_size(group), dist.get_rank(group)
-    total_length = pre.hidden_states.shape[0]
-    text_length = pre.text_indices.numel()
-    expected_text_indices = torch.arange(text_length, device=pre.text_indices.device)
-    if not torch.equal(pre.text_indices, expected_text_indices):
-        raise ValueError("MiniMax-H3 sequence parallel requires the conditioner rows to be a contiguous prefix")
-    remainder = total_length % world_size
-    if text_length < remainder and not allow_media_prefix:
-        raise ValueError(f"MiniMax-H3 cannot split packed length {total_length} over {world_size} ranks with only {text_length} prefix rows")
-    aux_length = text_length - ((text_length - remainder) % world_size)
-    if allow_media_prefix:
-        # Dense attention treats media rows in the replicated prefix exactly
-        # like text rows, so short prompts need neither padding nor a mask.
-        aux_length = max(aux_length, remainder)
-    main_length = total_length - aux_length
-    if main_length == 0 and allow_media_prefix:
-        return pre
-    if main_length <= 0 or main_length % world_size:
-        raise ValueError(f"MiniMax-H3 sequence split is invalid: total={total_length}, aux={aux_length}, seq_p_size={world_size}")
-    main_shard_length = main_length // world_size
-    shard_start = aux_length + rank * main_shard_length
-    shard_end = shard_start + main_shard_length
+    length = (total_length + world_size - 1) // world_size
+    return slice(rank * length, (rank + 1) * length)
 
-    def shard(tensor):
-        return torch.cat((tensor[:aux_length], tensor[shard_start:shard_end]), dim=0)
+
+def shard_packed_sequence(pre, group):
+    """Split consecutive packed rows evenly, padding only the transport tail."""
+    # AV projects only the local rows. Other H3 models still supply the full hidden tensor.
+    total_length = pre.timestep_indices.shape[0]
+    if total_length == 0:
+        raise ValueError("MiniMax-H3 cannot shard an empty packed sequence")
+    row_slice = packed_row_slice(total_length, group)
+    shard_length = row_slice.stop - row_slice.start
+    local_timesteps = pre.timestep_indices[row_slice]
+    valid_length = local_timesteps.shape[0]
+    padding = shard_length - valid_length
+
+    if pre.hidden_states.shape[0] == total_length:
+        # A view would keep all packed rows alive through every block.
+        hidden = pre.hidden_states[row_slice]
+        pre.hidden_states = F.pad(hidden, (0, 0, 0, padding)) if padding else hidden.clone()
+    elif pre.hidden_states.shape[0] != shard_length:
+        raise ValueError("Expected either the full packed sequence or the local input shard")
+
+    def pad_rows(rows):
+        return F.pad(rows, (0, 0) * (rows.ndim - 1) + (0, padding)) if padding else rows
 
     pre.sequence_parallel_state = MiniMaxH3SequenceParallelState(
-        aux_length=aux_length,
-        main_shard_length=main_shard_length,
+        valid_seq_len=total_length,
+        local_valid_len=valid_length,
         timestep_indices=pre.timestep_indices,
         adaln_indices=pre.adaln_indices,
         rotary_emb=pre.rotary_emb,
     )
-    pre.hidden_states = shard(pre.hidden_states)
-    pre.timestep_indices = shard(pre.timestep_indices)
-    pre.adaln_indices = shard(pre.adaln_indices)
-    pre.rotary_emb = tuple(shard(tensor) for tensor in pre.rotary_emb)
+    pre.timestep_indices = pad_rows(local_timesteps)
+    pre.adaln_indices = pad_rows(pre.adaln_indices[row_slice])
+    pre.rotary_emb = tuple(pad_rows(tensor[row_slice]) for tensor in pre.rotary_emb)
     return pre
 
 
@@ -91,14 +92,13 @@ def gather_packed_sequence(output, pre, group):
     state = pre.sequence_parallel_state
     if state is None:
         raise RuntimeError("MiniMax-H3 sequence-parallel metadata is missing")
-    local_main = output[state.aux_length :]
-    if local_main.shape[0] != state.main_shard_length:
-        raise RuntimeError(f"MiniMax-H3 local sequence length changed from {state.main_shard_length} to {local_main.shape[0]}")
-    gathered = [torch.empty_like(local_main) for _ in range(dist.get_world_size(group))]
-    dist.all_gather(gathered, local_main.contiguous(), group=group)
-    output = torch.cat((output[: state.aux_length], *gathered), dim=0)
+    shard_length = pre.hidden_states.shape[0]
+    if output.shape[0] != shard_length:
+        raise RuntimeError(f"MiniMax-H3 local sequence length changed from {shard_length} to {output.shape[0]}")
+    gathered = output.new_empty((shard_length * dist.get_world_size(group), *output.shape[1:]))
+    dist.all_gather_into_tensor(gathered, output.contiguous(), group=group)
     pre.timestep_indices = state.timestep_indices
     pre.adaln_indices = state.adaln_indices
     pre.rotary_emb = state.rotary_emb
     pre.sequence_parallel_state = None
-    return output
+    return gathered[: state.valid_seq_len]
