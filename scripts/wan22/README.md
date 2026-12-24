@@ -46,6 +46,20 @@ When switching to a preset with `enable_cfg: false`, remove `--negative_prompt` 
 
 MoE T2V and I2V use different weights. Both TI2V tasks share [wan_ti2v.json](../../configs/wan22/wan_ti2v.json), or [wan_ti2v_4090.json](../../configs/wan22/wan_ti2v_4090.json) for CPU offload with FlashAttention2.
 
+### MIOpen Conv3D tuning on AMD ROCm
+
+Wan2.2 I2V can tune its VAE convolutions into a reusable MIOpen user database. Use the same `MIOPEN_USER_DB_PATH` for both runs. The first run performs exhaustive search and is expected to be much slower; later runs reuse the generated database:
+
+```bash
+export model_path=/path/to/Wan2.2-I2V-A14B
+export MIOPEN_USER_DB_PATH="$HOME/.cache/lightx2v/miopen/wan22_moe_i2v"
+
+bash scripts/platforms/amd_rocm/run_wan22_moe_i2v_miopen.sh tune
+bash scripts/platforms/amd_rocm/run_wan22_moe_i2v_miopen.sh run
+```
+
+Both modes enable PyTorch's cuDNN-compatible backend, which dispatches to MIOpen on ROCm. Only `tune` sets `MIOPEN_FIND_ENFORCE=3`; `run` explicitly clears it. Remove the database directory before `tune` to force a clean retune after changing the GPU architecture, MIOpen build, frame count, or resolution.
+
 Animate scripts preprocess the driving video and reference image before inference. The replacement script defaults to [wan_animate_replace_4090.json](../../configs/wan22/wan_animate_replace_4090.json), which needs quantized DiT/T5/CLIP weights; use [wan_animate_replace.json](../../configs/wan22/wan_animate_replace.json) for original weights. Animate2 takes a reference image and driving video directly; set its component paths in the JSON.
 
 ## Server
