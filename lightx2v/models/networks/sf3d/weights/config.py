@@ -1,13 +1,13 @@
 """Structured checkpoint configuration and weight-module construction."""
 
-import importlib
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 from omegaconf import OmegaConf
 from torch import nn
 
 
-class BaseModule(nn.Module):
+class BaseModule(nn.Module, ABC):
     @dataclass
     class Config:
         pass
@@ -17,13 +17,9 @@ class BaseModule(nn.Module):
         self.cfg = OmegaConf.merge(OmegaConf.structured(self.Config), cfg)
         self.configure()
 
+    @abstractmethod
     def configure(self):
-        raise NotImplementedError
-
-
-def find_class(name):
-    module, cls = name.rsplit(".", 1)
-    return getattr(importlib.import_module(module), cls)
+        pass
 
 
 ACTIVATIONS = {"relu": nn.ReLU, "silu": nn.SiLU}

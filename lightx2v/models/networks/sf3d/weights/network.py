@@ -50,7 +50,6 @@ class MaterialMLP(BaseModule):
     cfg: Config
 
     def configure(self) -> None:
-        assert len(self.cfg.heads) > 0
         heads = {}
         for head in self.cfg.heads:
             head_layers = []

@@ -66,9 +66,7 @@ class FuseBlock(nn.Module):
 
     def __init__(self, dim_z: int, dim_x: int, num_heads: int = 16, qkv_bias: bool = False, attn_drop: float = 0.0, proj_drop: float = 0.0, ff_drop: float = 0.0, norm_x_input: bool = True):
         super().__init__()
-        self.norm_x_input = norm_x_input
-        if self.norm_x_input:
-            self.norm_x = nn.LayerNorm(dim_x)
+        self.norm_x = nn.LayerNorm(dim_x) if norm_x_input else nn.Identity()
         self.attn = CrossAttention(dim_z, kv_dim=dim_x, num_heads=num_heads, qkv_bias=qkv_bias, attn_drop=attn_drop, proj_drop=proj_drop)
         self.norm_z1 = nn.LayerNorm(dim_z)
         self.norm_z2 = nn.LayerNorm(dim_z)

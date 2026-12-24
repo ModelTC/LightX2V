@@ -58,11 +58,7 @@ def openclip_image(w, pixels):
     for i in range(12):
         p = f"transformer.resblocks.{i}"
         y = w.norm(p + ".ln_1")(x)
-        # OpenCLIP stores nn.MultiheadAttention's packed projection names.
         name = p + ".attn.in_proj"
-        if name + ".weight" not in w.tensors:
-            w.tensors[name + ".weight"] = w.tensors[p + ".attn.in_proj_weight"]
-            w.tensors[name + ".bias"] = w.tensors[p + ".attn.in_proj_bias"]
         q, k, v = w.linear(name)(y).reshape(b, n, 3, 12, 64).permute(2, 0, 1, 3, 4).unbind(0)
         y = attention.apply(q, k, v).reshape(b, n, c)
         x = x + w.linear(p + ".attn.out_proj")(y)
@@ -70,6 +66,4 @@ def openclip_image(w, pixels):
         # The saved LAION ViT-B/32 uses GELU (not OpenAI QuickGELU).
         x = x + w.linear(p + ".mlp.c_proj")(F.gelu(y))
     x = w.norm("ln_post")(x[:, 0])
-    if "projection.weight" not in w.tensors:
-        w.tensors["projection.weight"] = w.tensors["proj"].T
     return w.linear("projection")(x)

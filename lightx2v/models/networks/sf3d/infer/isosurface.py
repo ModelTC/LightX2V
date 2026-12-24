@@ -60,7 +60,6 @@ def extract_surface(weights, pos_nx3, sdf_n, tet_fx4):
 
 def infer_isosurface(weights, level, deformation):
     vertices = weights._grid_vertices
-    if deformation is not None:
-        vertices = vertices + (weights.points_range[1] - weights.points_range[0]) / weights.resolution * torch.tanh(deformation)
+    vertices = vertices + (weights.points_range[1] - weights.points_range[0]) / weights.resolution * torch.tanh(deformation)
     positions, faces = extract_surface(weights, vertices, level, weights.indices)
     return Mesh(positions, faces)

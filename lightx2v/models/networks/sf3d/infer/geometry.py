@@ -4,6 +4,8 @@ import torch.nn.functional as F
 from jaxtyping import Float, Int, Num
 from torch import Tensor
 
+from lightx2v_platform.ops.sf3d import fold_3x3
+
 EPS_DTYPE = {
     torch.float16: 1e-4,
     torch.bfloat16: 1e-4,
@@ -30,17 +32,6 @@ def scale_tensor(dat: Num[Tensor, "... D"], inp_scale: ValidScale, tgt_scale: Va
     return dat
 
 
-def _fold_3x3(columns, height, width):
-    """Sum overlapping 3x3 patches on Ascend without requiring col2im."""
-    batch, channels, _ = columns.shape
-    patches = columns.reshape(batch, channels // 9, 3, 3, height - 2, width - 2)
-    result = columns.new_zeros((batch, channels // 9, height, width))
-    for row in range(3):
-        for col in range(3):
-            result[:, :, row : row + height - 2, col : col + width - 2] += patches[:, :, row, col]
-    return result
-
-
 def dilate_fill(img, mask, iterations=10):
     oldMask = mask.float()
     oldImg = img
@@ -65,13 +56,7 @@ def dilate_fill(img, mask, iterations=10):
         fill_color = (mean_color * new_mask_unfold).view(1, 3 * 3 * 3, -1)
 
         mask_conv = F.conv2d(newMask, mask_kernel, padding=1)  # Get the sum for each kernel patch
-        height, width = img.shape[-2:]
-        if fill_color.device.type == "npu":
-            summed = _fold_3x3(fill_color, height, width)
-        else:
-            summed = F.fold(fill_color, (height, width), (3, 3))
-        newImg = summed / mask_conv.clamp(1)
-
+        newImg = fold_3x3(fill_color, *img.shape[-2:]) / mask_conv.clamp(1)
         diffMask = newMask - oldMask
 
         oldMask = newMask
@@ -82,16 +67,12 @@ def dilate_fill(img, mask, iterations=10):
 
 def float32_to_uint8_np(
     x: Float[np.ndarray, "*B H W C"],
-    dither: bool = True,
     dither_mask: Float[np.ndarray, "*B H W C"] | None = None,
-    dither_strength: float = 1.0,
 ) -> Int[np.ndarray, "*B H W C"]:
-    if dither:
-        dither = dither_strength * np.random.rand(*x[..., :1].shape).astype(np.float32) - 0.5
-        if dither_mask is not None:
-            dither = dither * dither_mask
-        return np.clip(np.floor(256.0 * x + dither), 0, 255).astype(np.uint8)
-    return np.clip(np.floor(256.0 * x), 0, 255).astype(np.uint8)
+    dither = np.random.rand(*x[..., :1].shape).astype(np.float32) - 0.5
+    if dither_mask is not None:
+        dither *= dither_mask
+    return np.clip(np.floor(256.0 * x + dither), 0, 255).astype(np.uint8)
 
 
 def convert_data(data):

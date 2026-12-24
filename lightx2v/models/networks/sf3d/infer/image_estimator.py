@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from jaxtyping import Float
 from torch import Tensor, nn
 from torchvision.transforms import Normalize
@@ -10,47 +11,42 @@ from .network import get_activation
 from .vision import openclip_image
 
 
-def infer_image_estimator(weights, cond_image: Float[Tensor, "B 1 H W 3"]) -> dict[str, Any]:
+def _normal(mean, variance, bias):
+    scale = F.softplus(variance)
+    if mean.shape[-1] == 1:
+        return torch.distributions.Normal(mean + bias, scale)
+    return torch.distributions.MultivariateNormal(mean + bias, scale.diag_embed())
+
+
+def _beta(alpha, beta, bias):
+    return torch.distributions.Beta(F.softplus(alpha + bias), F.softplus(beta + bias))
+
+
+_DISTRIBUTIONS = {"normal": _normal, "beta": _beta}
+_STATISTICS = {
+    "mean": lambda dist: dist.mean,
+    "mode": lambda dist: dist.mode,
+    "sample": lambda dist: dist.sample(),
+    "sample_mean": lambda dist: dist.sample([10]).mean(-1),
+}
+
+
+def infer_image_estimator(weights, cond_image: Float[Tensor, "B 1 H W 3"]) -> dict:
     cond_image = nn.functional.interpolate(cond_image.flatten(0, 1).permute(0, 3, 1, 2).contiguous(), size=(224, 224), mode="bilinear", align_corners=False)
     cond_image = Normalize(mean=(0.48145466, 0.4578275, 0.40821073), std=(0.26862954, 0.26130258, 0.27577711))(cond_image)
     image_features = openclip_image(weights.visual_weights, cond_image)
+    distribution = _DISTRIBUTIONS[weights.cfg.distribution]
+    statistic = _STATISTICS[weights.cfg.distribution_eval]
     outputs = {}
-    for head_dict in weights.cfg.heads:
-        head_name = head_dict.name
-        shared_head, d1_h, d2_h = weights.heads[head_name]
-        shared_features = shared_head(image_features)
-        # Distribution parameters/moments are scalar statistics, not GEMMs.
-        d1, d2 = [head(shared_features).squeeze(-1).float() for head in [d1_h, d2_h]]
-        if weights.cfg.distribution == "normal":
-            mean = d1
-            var = d2
-            if mean.shape[-1] == 1:
-                outputs[head_name] = torch.distributions.Normal(mean + head_dict.output_bias, torch.nn.functional.softplus(var))
-            else:
-                outputs[head_name] = torch.distributions.MultivariateNormal(mean + head_dict.output_bias, torch.nn.functional.softplus(var).diag_embed())
-        elif weights.cfg.distribution == "beta":
-            outputs[head_name] = torch.distributions.Beta(torch.nn.functional.softplus(d1 + head_dict.output_bias), torch.nn.functional.softplus(d2 + head_dict.output_bias))
-        else:
-            raise NotImplementedError
-    for head_dict in weights.cfg.heads:
-        head_name = head_dict.name
-        dist = outputs[head_name]
-        if weights.cfg.distribution_eval == "mean":
-            out = dist.mean
-        elif weights.cfg.distribution_eval == "mode":
-            out = dist.mode
-        elif weights.cfg.distribution_eval == "sample_mean":
-            out = dist.sample([10]).mean(-1)
-        elif weights.cfg.distribution_eval == "sample":
-            out = dist.sample()
-        else:
-            raise ValueError(f"Unsupported SF3D material statistic: {weights.cfg.distribution_eval}")
-        outputs[head_name] = get_activation(head_dict.output_activation)(out)
-        outputs[f"{head_name}_dist"] = dist
     for head in weights.cfg.heads:
+        shared, first, second = weights.heads[head.name]
+        features = shared(image_features)
+        # Keep distribution parameters and statistics in FP32.
+        dist = distribution(first(features).squeeze(-1).float(), second(features).squeeze(-1).float(), head.output_bias)
+        value = get_activation(head.output_activation)(statistic(dist))
         if head.shape:
-            outputs[head.name] = outputs[head.name].reshape(*head.shape)
-        if head.add_to_decoder_features:
-            outputs[f"decoder_{head.name}"] = outputs[head.name]
-            del outputs[head.name]
+            value = value.reshape(*head.shape)
+        key = f"decoder_{head.name}" if head.add_to_decoder_features else head.name
+        outputs[key] = value
+        outputs[f"{head.name}_dist"] = dist
     return outputs

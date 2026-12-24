@@ -37,14 +37,14 @@ def infer_basic_block(weights, z, x):
     z_norm = weights.norm1(z)
     z = z + infer_cross_attention(weights.attn1, z_norm, z_norm)
     z_norm = weights.norm2(z)
-    z = z + infer_cross_attention(weights.attn2, z_norm, x if x is not None else z_norm)
+    z = z + infer_cross_attention(weights.attn2, z_norm, x)
     z_norm = weights.norm3(z)
     z = z + infer_feed_forward(weights.ff, z_norm)
     return z
 
 
 def infer_fuse_block(weights, z, x):
-    z = z + infer_cross_attention(weights.attn, weights.norm_z1(z), weights.norm_x(x) if weights.norm_x_input else x)
+    z = z + infer_cross_attention(weights.attn, weights.norm_z1(z), weights.norm_x(x))
     z = z + infer_feed_forward(weights.ff, weights.norm_z2(z))
     return z
 
@@ -64,13 +64,11 @@ def infer_transformer(weights, hidden_states, encoder_hidden_states):
     else:
         triplane_tokens = weights.norm_triplane(hidden_states.permute(0, 2, 1))
     triplane_tokens = weights.proj_triplane(triplane_tokens)
-    if weights.mix_latent:
-        image_tokens = weights.norm_image(encoder_hidden_states)
-        image_tokens = weights.proj_image(image_tokens)
     init_latents = weights.latent_init.expand(hidden_states.shape[0], -1, -1)
     init_latents = weights.norm_latent(init_latents)
     init_latents = weights.proj_latent(init_latents)
     if weights.mix_latent:
+        image_tokens = weights.proj_image(weights.norm_image(encoder_hidden_states))
         latent_tokens = torch.cat([image_tokens, init_latents], dim=1)
     else:
         latent_tokens = init_latents

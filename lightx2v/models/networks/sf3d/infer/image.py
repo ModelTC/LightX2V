@@ -45,7 +45,8 @@ def get_1d_bounds(arr):
 
 def get_bbox_from_mask(mask, thr=0.5):
     masks_for_box = (mask > thr).astype(np.float32)
-    assert masks_for_box.sum() > 0, "Empty mask!"
+    if not masks_for_box.any():
+        raise ValueError("SF3D requires a visible foreground")
     x0, x1 = get_1d_bounds(masks_for_box.sum(axis=-2))
     y0, y1 = get_1d_bounds(masks_for_box.sum(axis=-1))
     return x0, y0, x1, y1
@@ -73,16 +74,13 @@ def resize_foreground(
     return new_image
 
 
-def get_intrinsic_from_fov(fov, H, W, bs=-1):
+def get_intrinsic_from_fov(fov, H, W):
     focal_length = 0.5 * H / np.tan(0.5 * fov)
     intrinsic = np.identity(3, dtype=np.float32)
     intrinsic[0, 0] = focal_length
     intrinsic[1, 1] = focal_length
     intrinsic[0, 2] = W / 2.0
     intrinsic[1, 2] = H / 2.0
-
-    if bs > 0:
-        intrinsic = intrinsic[None].repeat(bs, axis=0)
 
     return torch.from_numpy(intrinsic)
 

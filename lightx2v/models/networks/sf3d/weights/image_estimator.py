@@ -32,7 +32,6 @@ class ClipBasedHeadEstimator(BaseModule):
 
     def configure(self):
         self.visual_weights = None
-        assert len(self.cfg.heads) > 0
         heads = {}
         for head in self.cfg.heads:
             head_layers = []
