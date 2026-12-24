@@ -20,16 +20,18 @@ Set `--model-variant` at startup: `fl2av` supports the first four tasks in the t
 
 ## Video editing
 
-Choose the scene you want to keep, then use the matching `--model_cls` and JSON. Both models take one driving video and one or more reference images for the `ref2av` task.
+Choose the scene you want to keep, then use the matching `--model_cls` and JSON. All four modes take one driving video and one or more reference images for the `ref2av` task.
 
 | Model and config | Result | Example script |
 | --- | --- | --- |
 | [`minimax_h3_animate`](../../configs/minimax_h3/minimax_h3_animate.json) | **Motion transfer** keeps the people and setting from the image and follows the actions, timing and interactions in the video. | [Animate](run_minimax_h3_animate.sh) |
 | [`minimax_h3_replace`](../../configs/minimax_h3/minimax_h3_replace.json) | **Character replacement** replaces selected people with the pictured characters and keeps the video's setting, camera moves and performance. | [Replace](run_minimax_h3_replace.sh) |
+| [`minimax_h3_subject_replace`](../../configs/minimax_h3/minimax_h3_subject_replace.json) | **Subject replacement** Change specific products, outfits, accessories, characters or backgrounds while keeping the shot. | [Subject replacement](run_minimax_h3_subject_replace.sh) |
+| [`minimax_h3_remake`](../../configs/minimax_h3/minimax_h3_remake.json) | **Creative remake** Reshoot the concept with new assets and follow the original camera, transitions and pace. | [Creative remake](run_minimax_h3_remake.sh) |
 
 ### Prepare the shared weights
 
-Both models use the FL2VA + Ref2VA hybrid with Pika Flex 1.0 at strength 1.0 and Character Swap v1.5 at 0.5, sampled in six LCM steps. Keep the native H3 `transformer_ref` shards and index. Run these commands once from the repository root to merge the LoRAs and build the shared AdaLN cache.
+The four presets default to the FL2VA + Ref2VA hybrid with Pika Flex 1.0 at strength 1.0 and Character Swap v1.5 at 0.5, sampled in six LCM steps. Keep the native H3 `transformer_ref` shards and index. Run these commands once from the repository root to merge the LoRAs and build the shared AdaLN cache.
 
 ```bash
 export H3_MODEL_PATH=/path/to/MiniMax-H3
@@ -64,11 +66,94 @@ bash scripts/minimax_h3/run_minimax_h3_animate.sh --video_path driving.mp4 --ima
 bash scripts/minimax_h3/run_minimax_h3_replace.sh --video_path driving.mp4 --image_path character.png --save_result_path replace.mp4
 ```
 
-By default, both models edit the full video at 24 fps with seed 42 and keep its soundtrack. H3 fits the driving video's aspect ratio to a 768p canvas with dimensions divisible by 32. Set the height and width with `--size 768 1344` or limit the edit to the first ten seconds with `--num_frames 240`.
+By default, all four modes edit the full video at 24 fps with seed 42 and keep its soundtrack. H3 fits the driving video's aspect ratio to a 768p canvas with dimensions divisible by 32. Set the height and width with `--size 768 1344` or limit the edit to the first ten seconds with `--num_frames 240`.
 
 While more than 141 frames remain, H3 processes 124 frames and advances by 119. The next window reuses the last five generated frames as two video latents. The runner trims the overlap and any final padding.
 
 For multiple characters, pass `--image_path first.png second.png` and assign `<Picture 1>` and `<Picture 2>` to their roles in `--prompt`. One prompt applies to all windows by default. To describe actions separately, provide one complete prompt per window in playback order, e.g. `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"` for 240 frames. See the [prompt writing guide](../../.agents/skills/h3-video-edit/SKILL.md).
+
+### Map pictures to subjects
+
+Use one `--reference_roles` value per picture. Repeat the exact role for multiple views of one subject. H3 assigns `<Subject N>` in order of first occurrence. The first two pictures below share one handbag, so the sunglasses are `<Subject 2>`. Name the wearer of each outfit and the owner of each accessory explicitly.
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_subject_replace.sh \
+  --video_path street.mp4 --image_path front.png side.png shades.png \
+  --reference_roles 'the green handbag' 'the green handbag' 'the cream sunglasses' \
+  --prompt 'Keep the woman and street. She lifts <Subject 1> and adjusts <Subject 2>.' \
+  --save_result_path street-edit.mp4
+
+bash scripts/minimax_h3/run_minimax_h3_remake.sh \
+  --video_path beverage.mp4 --image_path can.png fruit.png studio.png \
+  --reference_roles 'a pink soda can' 'fresh lychees' 'a pink studio' \
+  --prompt 'In <Subject 3>, orbit <Subject 1> with <Subject 2>. Push into a drop, then pull out to the can landing on a glossy plinth.' \
+  --save_result_path campaign.mp4
+```
+
+- **Subject replacement** uses a full-size guide by default. For a full-clip edit, set `--guide_scale` in (0, 1] to reduce the spatial detail of the source. With `--edit_range 48 120` use the full-size guide. The runner edits frames 48 through 119 and copies the resized driver outside that interval. It skips denoising for windows entirely outside the interval.
+- **Creative remake** passes every guide frame at approximately half the target width and height, aligned to 32 pixels. This reduces source detail while preserving the timeline. Output resolution stays unchanged. Try `--guide_scale 0.25` if the original object keeps reappearing (default 0.5, range (0, 1]). Describe the new staging, camera moves and transitions in the prompt.
+- Both modes accept up to nine pictures. Short instructions expand into the [H3 six-section format](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) with stable picture assignments across windows. For precise shot control use one string per window in `--window_prompts`. To provide complete H3 prompts, begin each with `subject_definitions:` and omit `--reference_roles`.
+
+### Run a full prompt per window
+
+Use the [H3 editing skill](../../.agents/skills/h3-video-edit/SKILL.md) to map the pictures and describe the opening frame. Save the two prompts from the [two-person example](../../.agents/skills/h3-video-edit/references/prompt-patterns.md) as `01.txt` and `02.txt`. The portrait clip has 150 frames at 24 fps. Its first window covers frames 0–123 and the second starts at 119. Pass each prompt as a separate argument.
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_subject_replace.sh \
+  --video_path driving.mp4 --image_path left.png right.png red.png blue.png rooftop.png \
+  --window_prompts "$(cat 01.txt)" "$(cat 02.txt)" \
+  --size 1344 768 --seed 42 --save_result_path swap.mp4
+```
+
+This command uses the hybrid preset and a full-size guide. For an existing native Ref merge and matching AdaLN cache, copy the preset locally to `ref-edit.json`. Set `hybrid_checkpoint` to `transformer_ref`, `dit_original_ckpt` to the merged file and `adaln_cache_dir` to the corresponding cache directory. Keep the actual merge recipe in `premerged_loras`.
+
+The two-person example below used native Ref with Pika Flex 1.0, Character Swap 0.5 and six LCM steps. With `--guide_scale 0.625`, alignment to 32 pixels gives an 832 × 480 guide and a 1344 × 768 output. For product edits with rapid cuts, start with the full-size guide and check each change of packaging.
+
+```bash
+model=minimax_h3_subject_replace
+python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json ref-edit.json \
+  --video_path driving.mp4 --image_path left.png right.png red.png blue.png rooftop.png \
+  --window_prompts "$(cat 01.txt)" "$(cat 02.txt)" \
+  --size 1344 768 --seed 42 --guide_scale 0.625 --save_result_path ref-swap.mp4
+```
+
+### Singularity V3 BF16
+
+Keep the original MiniMax-H3 model directory including the `transformer_ref` shards and index. The converter reads their layout, maps the [full V3 BF16 weights](https://huggingface.co/DataifyResearch/Minimax-h3_Singularity_V3) into the native format and builds the AdaLN cache from V3. Allow about 62 GiB for the download and another 62 GiB per converted checkpoint. An absolute `dit_original_ckpt` can point to another disk.
+
+For **plain Ref2AV**, download V3 and use the unmerged [29-step preset](../../configs/minimax_h3/minimax_h3_singularity_v3.json).
+
+```bash
+hf download DataifyResearch/Minimax-h3_Singularity_V3 Minimax-h3_Singularity_ref2va_v3_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH/editing"
+config=configs/minimax_h3/minimax_h3_singularity_v3.json
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$config"
+python -m lightx2v.infer --model_cls minimax_h3 --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "$config" \
+  --image_path product.png --prompt 'A slow orbit around the product in <Picture 1>.' \
+  --save_result_path product.mp4
+```
+
+For **six-step edits**, download V3 and the two LoRAs above. Start from any of the four edit presets. This example preserves Pika 1.0 and Swap 0.5. All four modes can share the same converted file for a given recipe. Use distinct output names for different recipes.
+
+```bash
+export model=minimax_h3_subject_replace
+python - <<'PYTHON'
+import json, os
+from pathlib import Path
+folder = Path("configs/minimax_h3")
+config = json.loads((folder / (os.environ["model"] + ".json")).read_text())
+config["hybrid_checkpoint"] = "editing/Minimax-h3_Singularity_ref2va_v3_bf16.safetensors"
+config["dit_original_ckpt"] = "editing/singularity_v3_pika6_swap05_bf16.safetensors"
+Path("edit-v3.json").write_text(json.dumps(config, indent=2))
+PYTHON
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json edit-v3.json
+python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json edit-v3.json \
+  --video_path ad.mp4 --image_path product.png --reference_roles 'the bottle on the table' \
+  --save_result_path edit-v3.mp4
+```
 
 ### HTTP service
 
@@ -92,7 +177,7 @@ Poll `GET /v1/tasks/{task_id}/status` and download the MP4 from `GET /v1/tasks/{
 
 ## AdaLN cache
 
-The preparation command above builds the cache for both editing models. For standard `minimax_h3` inference or serving, follow the steps below if you need a new cache.
+The preparation command above builds the cache for all four editing modes. For standard `minimax_h3` inference or serving, follow the steps below if you need a new cache.
 
 1. **Check the cache settings.** Keep these fields in your inference JSON (already included in the example configs):
 

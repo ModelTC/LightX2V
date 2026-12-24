@@ -1,4 +1,4 @@
-"""Prepare a pruned H3 video-edit checkpoint and its AdaLN cache from an edit JSON."""
+"""Prepare a pruned hybrid or full Singularity V3 BF16 checkpoint and its AdaLN cache."""
 
 import argparse
 import fcntl
@@ -15,8 +15,8 @@ import torch
 from safetensors import safe_open
 
 from lightx2v.common.offload.checkpoint_metadata import read_checkpoint_json, read_safetensors_header
+from lightx2v.models.networks.minimax_h3 import EDIT_MODELS
 from lightx2v.models.networks.minimax_h3.adaln_cache import _validate_cache, resolve_adaln_cache
-from lightx2v.models.runners.minimax_h3.edit.config import EDIT_MODELS
 from lightx2v.utils.set_config import build_startup_config
 from tools.cache_minimax_h3_adaln.builder import build_persistent_adaln_cache
 
@@ -27,6 +27,9 @@ _PROJECTION_NAMES = {
     "audio_proj_out": "final_layer.audio_out",
     "context_embedder": "condition_proj",
     "norm_out.norm": "final_layer.norm",
+    "norm_out.linear": "final_layer.adaln_proj.linear",
+    "time_embedder.linear_1": "time_embedder.proj_in",
+    "time_embedder.linear_2": "time_embedder.proj_out",
 }
 _NESTED_NAMES = {
     "token_refiner.refiner_blocks.": "token_refiner.blocks.",
@@ -87,14 +90,15 @@ def _native_parts(key, names, weight):
     return {name: weight}
 
 
-def _checkpoint_layout(transformer):
+def _checkpoint_layout(transformer, *, pruned):
     (index,) = transformer.glob("*.safetensors.index.json")
     weights = read_checkpoint_json(index)["weight_map"]
     shard_headers = {shard: read_safetensors_header(transformer / shard) for shard in set(weights.values())}
     groups = defaultdict(list)
     for name in weights:
-        if not name.startswith(("time_embedder.", "norm_out.linear.")) and ".adaln_proj." not in name:
-            groups[_hybrid_key(name)].append(name)
+        if pruned and (name.startswith(("time_embedder.", "norm_out.linear.")) or ".adaln_proj." in name):
+            continue
+        groups[_hybrid_key(name)].append(name)
     header = {}
     offset = 0
     for names in groups.values():
@@ -110,11 +114,18 @@ def _checkpoint_layout(transformer):
 @torch.inference_mode()
 def prepare_checkpoint(transformer, hybrid_path, adapters, destination, device):
     """Stream the native checkpoint with FP32 merge accumulation and one final cast."""
-    groups, header = _checkpoint_layout(transformer)
+    if destination.resolve() == hybrid_path.resolve():
+        raise ValueError("dit_original_ckpt must be different from hybrid_checkpoint")
+    source = read_safetensors_header(hybrid_path)
+    pruned = "adaln_t_table" in source
+    namespace = "" if pruned else "model.diffusion_model."
+    if not pruned and source.get(namespace + "blocks.0.attn.qkv_proj.weight", {}).get("dtype") != "BF16":
+        raise ValueError("Expected a pruned H3 hybrid or a full Singularity V3 BF16 checkpoint")
+    groups, header = _checkpoint_layout(transformer, pruned=pruned)
     header["__metadata__"] = {
         "format": "pt",
         "original": hybrid_path.name,
-        "quantization": "dequantized ConvRot; BF16 linear weights",
+        "quantization": "dequantized ConvRot; BF16 linear weights" if pruned else "BF16",
         "lora": repr([(path.name, strength) for path, strength in adapters]),
     }
     serialized = json.dumps(header, separators=(",", ":")).encode()
@@ -135,7 +146,7 @@ def prepare_checkpoint(transformer, hybrid_path, adapters, destination, device):
             buffer.write(struct.pack("<Q", len(serialized)))
             buffer.write(serialized)
             for key, names in groups.items():
-                weight = _load_hybrid_weight(hybrid, key, device)
+                weight = _load_hybrid_weight(hybrid, namespace + key, device)
                 prefix = "diffusion_model." + key.removesuffix(".weight")
                 if key.endswith(".weight"):
                     for adapter, keys, remaining, strength in lorapairs:
@@ -165,8 +176,10 @@ def main():
     parser.add_argument("--overwrite", action="store_true", help="Rebuild the merged checkpoint from the current recipe")
     args = parser.parse_args()
     config = read_checkpoint_json(args.config_json)
-    if config.get("model_cls") not in EDIT_MODELS:
-        parser.error(f"Expected a model_cls in {EDIT_MODELS}")
+    if config.get("model_cls") not in ("minimax_h3", *EDIT_MODELS) or config.get("model_variant") != "ref2av":
+        parser.error("Choose a MiniMax-H3 Ref2AV or video editing preset")
+    if not config.get("hybrid_checkpoint") or not config.get("dit_original_ckpt"):
+        parser.error("Specify hybrid_checkpoint and dit_original_ckpt in the preset")
     model_path = args.model_path.expanduser().resolve()
     destination = model_path / config["dit_original_ckpt"]
     destination.parent.mkdir(parents=True, exist_ok=True)
