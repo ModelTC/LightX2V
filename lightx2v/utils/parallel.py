@@ -1,8 +1,37 @@
 """Initialize device communication and parallel execution."""
 
 import os
+from contextlib import contextmanager
 
 from loguru import logger
+
+
+@contextmanager
+def sync_rank_errors(stage: str):
+    """Propagate local failures before the next collective.
+
+    All ranks in the default process group must enter these stages in the same order.
+    """
+    import torch.distributed as dist
+
+    world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+    if world_size == 1:
+        yield
+        return
+
+    errors = [None] * world_size
+    error = None
+    try:
+        yield
+    except BaseException as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        dist.all_gather_object(errors, error)
+
+    for rank, detail in enumerate(errors):
+        if detail is not None:
+            raise RuntimeError(f"{stage} failed on rank {rank}: {detail}")
 
 
 def configure_nccl_graph(config):
