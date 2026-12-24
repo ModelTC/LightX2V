@@ -138,6 +138,11 @@ class AmdRocmDevice:
         return [Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64}, num_stages=2, num_warps=8)]
 
     @staticmethod
+    def rms_norm_triton_tile_limit(device):
+        # 16 rows of 5376 channels (MiniMax-H3) spill vector registers, so the kernel runs slowly and takes seconds to compile.
+        return 8192 if is_rdna4(device) else None
+
+    @staticmethod
     def is_available() -> bool:
         """Check if AMD ROCm is available."""
         return IS_AMD_ROCM and torch.cuda.is_available()
