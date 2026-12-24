@@ -1492,11 +1492,18 @@ def _ulysses_diagnostics(
 
     exchanged_qkv = exchange_qkv()
 
-    def unpack_qkv() -> Any:
-        return prepost.unpack_qkv(exchanged_qkv, q, k, v, aux_q, aux_k, aux_v, rank, world_size, shape["aux_first"])
+    if candidate.get("leaf_family") == "sparse_attention":
+        dense_operator = _sparse_attention_operator(_candidate_backend(candidate), float(case["sparse"]["keep_ratio"]))
+    else:
+        dense_operator = ATTN_WEIGHT_REGISTER[_candidate_backend(candidate)]()
+    allow_strided = getattr(dense_operator, "supports_strided_qkv", False)
 
-    attn_q, attn_k, attn_v = unpack_qkv()
-    fake_attention_output = attn_q.reshape(attn_q.shape[0], -1)
+    def unpack_qkv(packed: Any) -> Any:
+        return prepost.unpack_qkv(packed, q, k, v, aux_q, aux_k, aux_v, rank, world_size, shape["aux_first"], allow_strided=allow_strided)
+
+    attn_q, attn_k, attn_v = unpack_qkv(exchanged_qkv)
+    # Stand in for the dense attention output, outside the timed layout path.
+    fake_attention_output = attn_q.contiguous().view(attn_q.shape[0], -1)
     fake_output, fake_aux_output = split_main_aux_output(
         fake_attention_output,
         shape["sequence"],
@@ -1521,20 +1528,11 @@ def _ulysses_diagnostics(
         return UlyssesAttnWeight._gather_aux(fake_aux_output, world_size, None)
 
     def total_path() -> Any:
-        current_qkv = prepost.pack_qkv(q, k, v, world_size, quant, fusion)
-        current_qkv = UlyssesAttnWeight._exchange_packed(current_qkv, a2a, None)
-        current_q, _, _ = prepost.unpack_qkv(current_qkv, q, k, v, aux_q, aux_k, aux_v, rank, world_size, shape["aux_first"])
-        current_attention_output = current_q.reshape(current_q.shape[0], -1)
-        current_output, current_aux_output = split_main_aux_output(
-            current_attention_output,
-            shape["sequence"],
-            shape["aux_tokens"] if shape["aux_q"] else 0,
-            shape["aux_first"],
-        )
-        current_output = prepost.pack_attn(current_output, local_len, world_size, shard_heads, hidden_dims, quant)
-        current_output = UlyssesAttnWeight._exchange_packed(current_output, a2a, None)
+        current_qkv = UlyssesAttnWeight._exchange_packed(pack_qkv(), a2a, None)
+        unpack_qkv(current_qkv)
+        current_output = UlyssesAttnWeight._exchange_packed(pack_output(), a2a, None)
         current_output = prepost.unpack_attn(current_output, q.dtype, hidden_dims)
-        current_aux_output = UlyssesAttnWeight._gather_aux(current_aux_output, world_size, None)
+        current_aux_output = gather_aux_output()
         return current_output, current_aux_output
 
     def communication_path() -> Any:
@@ -1546,7 +1544,7 @@ def _ulysses_diagnostics(
     segment_fns = {
         "pack_qkv": pack_qkv,
         "exchange_qkv": exchange_qkv,
-        "unpack_qkv": unpack_qkv,
+        "unpack_qkv": lambda: unpack_qkv(exchanged_qkv),
         "pack_output": pack_output,
         "exchange_output": exchange_output,
         "unpack_output": unpack_output,
@@ -1556,10 +1554,6 @@ def _ulysses_diagnostics(
     segments = {name: {**_diagnostic_measure(fn, warmup, iterations, device), "calls_per_attention": 1} for name, fn in segment_fns.items()}
     total = _diagnostic_measure(total_path, warmup, iterations, device)
     communication = _diagnostic_measure(communication_path, warmup, iterations, device)
-    if candidate.get("leaf_family") == "sparse_attention":
-        dense_operator = _sparse_attention_operator(_candidate_backend(candidate), float(case["sparse"]["keep_ratio"]))
-    else:
-        dense_operator = ATTN_WEIGHT_REGISTER[_candidate_backend(candidate)]()
     dense_kwargs = UlyssesAttnWeight._dense_attention_kwargs({"causal": shape["causal"]}, attn_q, attn_k)
 
     def compute_only() -> Any:

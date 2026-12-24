@@ -5,9 +5,11 @@ AMD ROCm provides CUDA-compatible APIs through HIP (Heterogeneous-computing Inte
 This module handles AMD-specific optimizations including:
 - Disabling cudnn for faster VAE convolution
 - sgl_kernel compatibility layer using aiter library (optional; only for the aiter-backed GEMM/RMSNorm path)
+- A single fp8-triton GEMM config on RDNA4 (gfx1200/gfx1201)
 """
 
 import sys
+from functools import cache
 
 import torch
 import torch.distributed as dist
@@ -18,28 +20,23 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 # Detect AMD ROCm platform
 IS_AMD_ROCM = hasattr(torch.version, "hip") and torch.version.hip is not None
 
-# aiter installation info
 AITER_REPO = "https://github.com/ROCm/aiter.git"
-AITER_COMMIT = "a7d3bf8cd47afbaf6a6133c1f12e3b01d2c27b0e"
+AITER_COMMIT = "v0.1.21"
 AITER_INSTALL_CMD = f"""
-# One-line install command for aiter (AMD ROCm optimized kernels):
-git clone {AITER_REPO} /tmp/aiter && \\
-cd /tmp/aiter && \\
-git checkout {AITER_COMMIT} && \\
-pip install -e .
-"""
+# Run in a ROCm PyTorch environment with Triton installed.
+git clone --recursive --branch {AITER_COMMIT} {AITER_REPO} /tmp/aiter &&
+cd /tmp/aiter &&
+AITER_USE_SYSTEM_TRITON=1 pip install --no-build-isolation -e .
+""".strip()
+
+
+@cache
+def is_rdna4(device):
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] in ("gfx1200", "gfx1201")
 
 
 class AiterSglKernelCompat:
-    """
-    Compatibility layer to use aiter with sgl_kernel interface.
-
-    This class wraps aiter functions to match sgl_kernel's API,
-    allowing existing code to work seamlessly on AMD GPUs.
-
-    Note: This is REQUIRED on AMD ROCm as the original sgl_kernel
-    does not support AMD GPUs.
-    """
+    """Expose AITER operations through the sgl_kernel interface on ROCm."""
 
     def __init__(self, aiter_module):
         self._aiter = aiter_module
@@ -49,8 +46,8 @@ class AiterSglKernelCompat:
         self._rms_norm = aiter_module.rms_norm
         logger.info("Using aiter as sgl_kernel backend (AMD ROCm optimized)")
 
-    def rmsnorm(self, input, weight, eps):
-        """RMSNorm compatible with sgl_kernel.rmsnorm(input, weight, eps)"""
+    def rmsnorm(self, input, weight, eps, enable_pdl=False):
+        # sgl_kernel callers pass enable_pdl even on ROCm. Only CUDA uses it.
         return self._rms_norm(input, weight, eps)
 
     def fp8_scaled_mm(self, input_quant, weight, input_scale, weight_scale, dtype, bias=None):
@@ -79,18 +76,12 @@ class AiterSglKernelCompat:
 
 
 def _get_aiter_sgl_kernel():
-    """Get aiter-based sgl_kernel compatibility layer."""
     try:
         import aiter
-
-        return AiterSglKernelCompat(aiter)
-    except ImportError:
-        # aiter is optional: it only backs the aiter_attn / sgl_kernel GEMM +
-        # RMSNorm path. Torch-native paths (e.g. torch._scaled_mm / torch._int_mm
-        # fp8/int8 GEMM, torch_sdpa / SageAttention) run without it. Warn and let
-        # the caller skip the sgl_kernel injection rather than aborting setup.
-        logger.warning(f"aiter not installed; skipping the aiter sgl_kernel/RMSNorm compatibility layer. This is fine for torch-native paths. To enable the aiter-backed path:\n{AITER_INSTALL_CMD}")
+    except ImportError as exc:
+        logger.warning(f"Skipping AITER GEMM/RMSNorm ({exc}). To install AITER, run:\n{AITER_INSTALL_CMD}")
         return None
+    return AiterSglKernelCompat(aiter)
 
 
 @PLATFORM_DEVICE_REGISTER("amd_rocm")
@@ -138,6 +129,15 @@ class AmdRocmDevice:
             logger.info("  - aiter sgl_kernel compatibility layer enabled (RMSNorm, GEMM)")
 
     @staticmethod
+    def fp8_gemm_triton_configs(device):
+        if not is_rdna4(device):
+            return None
+        from triton import Config
+
+        # Only one default candidate fits the 64 KiB per workgroup. Skip tuning for each new sequence length.
+        return [Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64}, num_stages=2, num_warps=8)]
+
+    @staticmethod
     def is_available() -> bool:
         """Check if AMD ROCm is available."""
         return IS_AMD_ROCM and torch.cuda.is_available()
@@ -157,6 +157,7 @@ class AmdRocmDevice:
 # Export constants
 __all__ = [
     "IS_AMD_ROCM",
+    "is_rdna4",
     "AITER_REPO",
     "AITER_COMMIT",
     "AITER_INSTALL_CMD",

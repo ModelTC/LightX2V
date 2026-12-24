@@ -1,0 +1,16 @@
+inherits: base
+algorithm: longcat_geo
+reward:
+  unifiedreward_weight: 0.0
+  pickscore_weight: 1.0
+sampling:
+  sde_steps_range: [0, 3]
+fewstep:
+  loss_reweighting: matched
+  geo_reweight_multiplier: 0.5
+training:
+  rollouts: 1000
+  ratio_clip: 0.00001
+  adv_clip: 5.0
+  reference_kl_beta: 0.0003
+  output_dir: lightx2v_rl/outputs/z_image_turbo_longcat_geo_matched_pickscore

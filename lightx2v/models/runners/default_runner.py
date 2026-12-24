@@ -2,6 +2,7 @@ import gc
 import json
 import os
 import shutil
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -13,14 +14,20 @@ from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
 from lightx2v.utils.global_paras import CALIB
+from lightx2v.utils.image_io import save_rgb_image
+from lightx2v.utils.input_info import ShapeState
 from lightx2v.utils.profiler import *
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_image, save_to_video, wan_vae_to_comfy
+from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_video, wan_vae_to_comfy
+from lightx2v.utils.video_io import publish_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
 
 class DefaultRunner(BaseRunner):
+    input_info_state = ShapeState
+
     def __init__(self, config):
         super().__init__(config)
         self.progress_callback = None
@@ -69,6 +76,12 @@ class DefaultRunner(BaseRunner):
             self.reuse_inputs_path(self.reuse_cache_stage_dir),
         )
 
+    def get_local_output_path(self):
+        path = self.input_info.save_result_path
+        if self.input_info.return_result_tensor or not path or path.startswith(("http://", "https://", "rtmp://")):
+            return None
+        return path
+
     def prepare_reuse_output(self):
         self.reuse_cache_dir = None
         self.reuse_cache_stage_dir = None
@@ -76,17 +89,16 @@ class DefaultRunner(BaseRunner):
         self.previous_result_path = None
         self.work_result_path = None
 
-        output_path = self.input_info.save_result_path
-        local_output = bool(output_path) and not output_path.startswith(("http://", "https://", "rtmp://"))
-        reuse_cache_enabled = self.enable_reuse and local_output and not self.input_info.return_result_tensor
-        if self.reuse and not reuse_cache_enabled:
-            raise ValueError(f"{type(self).__name__} reuse requires a local output and return_result_tensor=false")
-        if not reuse_cache_enabled:
+        if not self.enable_reuse:
             return
 
-        self.final_result_path = os.path.abspath(os.path.expanduser(output_path))
-        self.reuse_cache_dir = os.path.abspath(os.path.expanduser(self.reuse_cache_path))
-        self.reuse_cache_stage_dir = f"{self.reuse_cache_dir}.tmp"
+        output_path = self.get_local_output_path()
+        if output_path is not None:
+            self.final_result_path = Path(output_path).resolve()
+            self.reuse_cache_dir = os.path.abspath(os.path.expanduser(self.reuse_cache_path))
+            self.reuse_cache_stage_dir = f"{self.reuse_cache_dir}.tmp"
+        elif self.reuse:
+            raise ValueError(f"{type(self).__name__} reuse requires a local output and return_result_tensor=false")
 
     def stage_reuse_cache(self):
         if self.reuse_cache_dir is None:
@@ -111,7 +123,7 @@ class DefaultRunner(BaseRunner):
         if is_main_process():
             with open(os.path.join(self.reuse_cache_stage_dir, "manifest.json"), "w", encoding="utf-8") as f:
                 json.dump(
-                    {"reuse_key": self.reuse_key(), "result_path": self.final_result_path},
+                    {"reuse_key": self.reuse_key(), "result_path": str(self.final_result_path)},
                     f,
                     ensure_ascii=False,
                     sort_keys=True,
@@ -129,7 +141,7 @@ class DefaultRunner(BaseRunner):
         try:
             os.replace(self.reuse_cache_stage_dir, self.reuse_cache_dir)
             if self.work_result_path is not None:
-                os.replace(self.work_result_path, self.final_result_path)
+                publish_video(self.work_result_path, self.final_result_path)
         except Exception:
             shutil.rmtree(self.reuse_cache_dir, ignore_errors=True)
             if cache_backed_up:
@@ -142,8 +154,8 @@ class DefaultRunner(BaseRunner):
             return
         if self.reuse_cache_stage_dir:
             shutil.rmtree(self.reuse_cache_stage_dir, ignore_errors=True)
-        if self.work_result_path and os.path.exists(self.work_result_path):
-            os.remove(self.work_result_path)
+        if self.work_result_path is not None:
+            self.work_result_path.unlink(missing_ok=True)
 
     def warmup(self):
         if not self.config.get("warmup", False):
@@ -152,7 +164,7 @@ class DefaultRunner(BaseRunner):
             raise NotImplementedError("Warmup does not support disaggregated inference")
         if self.config.get("unload_modules", False):
             raise NotImplementedError("Warmup does not support unload_modules")
-        if self.config.get("feature_caching", "NoCaching") != "NoCaching":
+        if self.config.get("feature_caching", "NoCaching") not in self.get_warmup_feature_caching_modes():
             raise NotImplementedError("Warmup does not support feature caching")
 
         self.run_warmup()
@@ -160,6 +172,9 @@ class DefaultRunner(BaseRunner):
         torch_device_module.synchronize()
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.barrier()
+
+    def get_warmup_feature_caching_modes(self):
+        return ("NoCaching",)
 
     def run_warmup(self):
         raise NotImplementedError(f"Warmup is not supported for {type(self).__name__}")
@@ -172,7 +187,7 @@ class DefaultRunner(BaseRunner):
             assert self.config.get("cpu_offload", False)
         if hasattr(self, "model") and self.model is not None:
             self.model.set_scheduler(self.scheduler)  # set scheduler to model
-        task = self.config.get("task")
+        task = self.supported_tasks[0] if len(self.supported_tasks) == 1 else None
         if task == "i2v":
             self.run_input_encoder = self._run_input_encoder_local_i2v
         elif task == "flf2v":
@@ -195,7 +210,7 @@ class DefaultRunner(BaseRunner):
         self.config.lock()  # lock config to avoid modification
 
     def set_init_device(self):
-        if self.config["cpu_offload"]:
+        if self.config.get("cpu_offload", False):
             self.init_device = torch.device("cpu")
         else:
             self.init_device = torch.device(AI_DEVICE)
@@ -219,13 +234,13 @@ class DefaultRunner(BaseRunner):
 
     def get_num_frames(self):
         value = getattr(self.input_info, "num_frames", None)
-        return int(self.config["num_frames"] if value is None else value)
+        return int(get_input_value(self.config, "num_frames") if value is None else value)
 
     def get_target_size(self):
         size = getattr(self.input_info, "size", None)
         if size:
             return int(size[0]), int(size[1])
-        return int(self.config["size"][0]), int(self.config["size"][1])
+        return int(get_input_value(self.config, "size")[0]), int(get_input_value(self.config, "size")[1])
 
     def set_progress_callback(self, callback):
         self.progress_callback = callback
@@ -377,7 +392,7 @@ class DefaultRunner(BaseRunner):
         src_video, src_mask, src_ref_images = self.prepare_source(
             [self.input_info.video_path or None],
             [self.input_info.mask_path or None],
-            [ref_images.split(",") if ref_images else None],
+            [ref_images or None],
             (target_width, target_height),
         )
         self.src_ref_images = src_ref_images
@@ -405,8 +420,9 @@ class DefaultRunner(BaseRunner):
             self.model = self.load_transformer()
             self.model.set_scheduler(self.scheduler)
 
+        self.model.scheduler.input_info = self.input_info
         self.model.scheduler.prepare(seed=self.input_info.seed, latent_shape=self.input_info.latent_shape, image_encoder_output=self.inputs["image_encoder_output"])
-        if self.config.get("model_cls") == "wan2.2" and self.config["task"] in ["i2v", "s2v", "rs2v"]:
+        if self.config.get("model_cls") == "wan2.2" and self.input_info.task in ["i2v", "s2v", "rs2v"]:
             self.inputs["image_encoder_output"]["vae_encoder_out"] = None
 
         if hasattr(self, "sr_version") and self.sr_version is not None:
@@ -472,6 +488,19 @@ class DefaultRunner(BaseRunner):
     def get_output_fps(self):
         return getattr(self.input_info, "output_fps", None) or self.config.get("fps", 16)
 
+    def save_image_tensor(self, image: torch.Tensor, output_path: str | Path, *, channels_first: bool = True):
+        """Save one RGB(A) image (CHW by default, HWC if channels_first=False), either uint8 or normalized to [0, 1]."""
+        method = self.config.get("save_image_method", "opencv")
+        with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {output_path}", time_unit="ms"):
+            pixels = image.detach()
+            if channels_first:
+                pixels = pixels.permute(1, 2, 0)
+            if pixels.is_floating_point():
+                # Use a private buffer so in-place conversion leaves the decoder output intact.
+                pixels = pixels.to(dtype=torch.float32, copy=True, memory_format=torch.contiguous_format)
+                pixels = pixels.mul_(255).round_().clamp_(0, 255).to(torch.uint8)
+            save_rgb_image(pixels.cpu().numpy(), output_path, method)
+
     def process_images_after_vae_decoder(self):
         return_result_tensor = self.input_info.return_result_tensor
         save_result = self.input_info.save_result_path is not None
@@ -496,17 +525,17 @@ class DefaultRunner(BaseRunner):
         out_path = self.input_info.save_result_path
         img_in = (getattr(self.input_info, "image_path", None) or "").strip()
         vid_in = (getattr(self.input_info, "video_path", None) or "").strip()
-        sr_from_image_only = self.config.get("task") == "sr" and bool(img_in) and not bool(vid_in)
+        sr_from_image_only = self.input_info.task == "sr" and bool(img_in) and not bool(vid_in)
 
         if sr_from_image_only:
             logger.info("🖼 Start to save SR image (image_path input, no video_path) 🖼")
-            save_to_image(self.gen_video_final, out_path, method=self.config.get("save_image_method", "opencv"))
+            self.save_image_tensor(self.gen_video_final[0], out_path, channels_first=False)
             logger.info(f"✅ Image saved successfully to: {out_path} ✅")
         else:
             logger.info(f"🎬 Start to save video 🎬")
 
             save_to_video(self.gen_video_final, out_path, fps=fps, method="ffmpeg")
-            if self.config.get("task") in ("sr", "animate"):
+            if self.input_info.task in ("sr", "animate"):
                 input_video_path = getattr(self.input_info, "video_path", "")
                 if input_video_path:
                     muxed_path = mux_audio_from_video(

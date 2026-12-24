@@ -34,16 +34,33 @@ def validate_timeout(timeout_seconds):
         raise ValueError("timeout_seconds must be positive and finite")
 
 
-async def post_json(session, endpoint, route, *, payload, content_type, timeout_seconds):
+class RewardHTTPError(RemoteRewardError):
+    def __init__(self, endpoint, status, retry_after, detail=None):
+        message = f"Reward service {endpoint} returned HTTP {status}"
+        super().__init__(f"{message}: {detail}" if detail is not None else message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+async def post_json(session, endpoint, route, *, payload, content_type, timeout_seconds, headers=None, include_error_details=True):
     """Read bounded JSON with explicit HTTP errors and a per-request deadline."""
     normalize_endpoints(endpoint)
     validate_timeout(timeout_seconds)
     url = endpoint.rstrip("/") + route
+    request_headers = {"Content-Type": content_type, **(headers or {})}
     try:
-        async with session.post(url, data=payload, headers={"Content-Type": content_type}, timeout=aiohttp.ClientTimeout(total=timeout_seconds), allow_redirects=False) as response:
+        async with session.post(
+            url,
+            data=payload,
+            headers=request_headers,
+            timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+            allow_redirects=False,
+        ) as response:
             if not 200 <= response.status < 300:
-                detail = (await response.content.read(4096)).decode("utf-8", errors="replace")
-                raise RemoteRewardError(f"Reward service {endpoint} returned HTTP {response.status}: {detail}")
+                detail = None
+                if include_error_details:
+                    detail = (await response.content.read(4096)).decode("utf-8", errors="replace")
+                raise RewardHTTPError(endpoint, response.status, response.headers.get("Retry-After"), detail)
             body = bytearray()
             async for chunk in response.content.iter_chunked(65536):
                 body.extend(chunk)
