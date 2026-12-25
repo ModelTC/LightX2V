@@ -1,82 +1,28 @@
+"""DCU W8A8 with dynamic symmetric activation quantization and INT32 accumulation."""
+
 import torch
 
 from lightx2v_platform.ops.mm.template import MMWeightQuantTemplate
 from lightx2v_platform.registry_factory import PLATFORM_MM_WEIGHT_REGISTER
 
-try:
-    from vllm import _custom_ops as ops
-except ImportError:
-    ops = None
 
-
-@PLATFORM_MM_WEIGHT_REGISTER("int8-vllm-hygon-dcu")
-class MMWeightWint8channelAint8channeldynamicVllmHygonDcu(MMWeightQuantTemplate):
-    """
-    Name: W-int8-channel-sym-A-int8-channel-sym-dynamic-Vllm
-
-    Quant MM:
-        Weight: int8 perchannel sym
-        Act: int8 perchannel dynamic sym
-        Kernel: vllm (blaslt for ROCm/DCU)
-    """
-
-    def __init__(
-        self,
-        weight_name,
-        bias_name,
-        create_cuda_buffer=False,
-        create_cpu_buffer=False,
-        lazy_load=False,
-        lazy_load_file=None,
-        is_post_adapter=False,
-        lora_prefix="diffusion_model.blocks",
-        lora_path="",
-    ):
-        super().__init__(weight_name, bias_name, create_cuda_buffer, create_cpu_buffer, lazy_load, lazy_load_file, is_post_adapter)
+@PLATFORM_MM_WEIGHT_REGISTER("int8-hygon-dcu")
+class MMWeightWint8channelAint8channeldynamicHygonDcu(MMWeightQuantTemplate):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.load_func = self.load_int8_perchannel_sym
-        self.weight_need_transpose = False
-        self.act_quant_func = self.act_quant_int8_perchannel_sym_vllm
-
-    def act_quant_int8_perchannel_sym_vllm(self, x):
-        """Activation quantization using vLLM's scaled_int8_quant."""
-        if ops is None:
-            raise ImportError("vLLM _custom_ops not available. Please install vLLM.")
-        input_tensor_quant, input_tensor_scale, _ = ops.scaled_int8_quant(x, scale=None, azp=None, symmetric=True)
-        return input_tensor_quant, input_tensor_scale
+        self.weight_need_transpose = True
 
     def apply(self, input_tensor):
-        shape = (input_tensor.shape[0], self.weight.shape[1])
-        dtype = input_tensor.dtype
-        device = input_tensor.device
-
-        input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
-
-        # Use ops.blaslt_scaled_mm from vllm for ROCm/DCU instead of torch.ops._C.cutlass_scaled_mm
-        if ops is not None and hasattr(ops, "blaslt_scaled_mm"):
-            # Ensure out_dtype is bfloat16 or float16 as required by blaslt_scaled_mm
-            out_dtype = dtype if dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
-
-            # Ensure input tensor is contiguous for optimal performance
-            input_tensor_quant = input_tensor_quant.contiguous()
-
-            output_tensor = ops.blaslt_scaled_mm(
-                input_tensor_quant,
-                self.weight,
-                input_tensor_scale,
-                self.weight_scale,
-                out_dtype,
-                self.bias if self.bias is not None else None,
-            )
-
-            # Convert back to original dtype if needed
-            if output_tensor.dtype != dtype:
-                output_tensor = output_tensor.to(dtype)
-        else:
-            # Fallback: use manual dequantization and matmul
-            input_dequant = input_tensor_quant.to(dtype) * input_tensor_scale.to(dtype)
-            weight_dequant = self.weight.to(dtype) * self.weight_scale.to(dtype)
-            output_tensor = torch.matmul(input_dequant, weight_dequant)
-            if self.bias is not None:
-                output_tensor = output_tensor + self.bias
-
-        return output_tensor
+        x = input_tensor.reshape(-1, input_tensor.shape[-1])
+        scale = x.float().abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 127.0
+        a = (x.float() / scale).round().clamp(-127, 127).to(torch.int8).contiguous()
+        try:
+            acc = torch._int_mm(a, self.weight).float()
+        except (NotImplementedError, AttributeError):
+            # DCU builds without an integer GEMM operator.
+            acc = a.float() @ self.weight.float()
+        out = acc * scale * self.weight_scale.reshape(1, -1).float()
+        if self.bias is not None:
+            out += self.bias
+        return out.to(input_tensor.dtype).view(*input_tensor.shape[:-1], self.weight.shape[1])

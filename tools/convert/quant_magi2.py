@@ -115,7 +115,7 @@ def main():
     parser.add_argument("--model_path", required=True, type=Path)
     parser.add_argument("--output_path", required=True, type=Path)
     parser.add_argument("--components", nargs="+", default=["text_encoder", "base"], choices=["base", "text_encoder"])
-    parser.add_argument("--scheme", choices=("fp8-sgl", "fp8-f16-accum"), default="fp8-sgl")
+    parser.add_argument("--scheme", choices=("fp8-triton", "fp8-f16-accum", "fp8-sgl"), default="fp8-triton")
     parser.add_argument("--experts", choices=["fp8", "nvfp4"], default="fp8")
     existing = parser.add_mutually_exclusive_group()
     existing.add_argument("--overwrite", action="store_true", help="Replace existing output shards atomically")

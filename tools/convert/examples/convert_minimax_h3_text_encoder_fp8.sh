@@ -11,7 +11,7 @@ export CUDA_VISIBLE_DEVICES=0
 python ${lightx2v_path}/tools/convert/converter.py \
 --source ${source_dir} \
 --output ${output_dir} \
---output_name minimax_h3_text_encoder_fp8_sgl \
+--output_name minimax_h3_text_encoder_fp8 \
 --model_type h3_text_encoder \
 --quantized \
 --linear_type fp8 \

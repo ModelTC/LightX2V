@@ -1,6 +1,5 @@
 """Private transport for native scorers which need different Transformers versions."""
 
-import base64
 import json
 import os
 import socket
@@ -8,11 +7,11 @@ import struct
 import subprocess
 import sys
 import threading
-from io import BytesIO
 
 from lightx2v_rl.paths import REPOSITORY_ROOT
 from lightx2v_rl.rewards.client import RemoteRewardError
 from lightx2v_rl.rewards.common import MAX_REQUEST_BYTES
+from lightx2v_rl.rewards.unifiedreward_model import UnifiedRewardModel
 
 
 def send_frame(sock, payload):
@@ -101,43 +100,6 @@ class RewardProcess:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-
-
-class UnifiedRewardModel:
-    def __init__(self, path):
-        from transformers import AutoModelForImageTextToText, AutoProcessor
-
-        self.processor = AutoProcessor.from_pretrained(path, local_files_only=True)
-        self.model = AutoModelForImageTextToText.from_pretrained(path, dtype="bfloat16", local_files_only=True, use_safetensors=True).eval()
-
-    def score(self, payload, device):
-        import torch
-        from PIL import Image
-
-        from lightx2v_rl.rewards.unifiedreward import parse_response
-
-        task, request = json.loads(payload)
-        content = request["messages"][0]["content"]
-        images_with_text = []
-        for part in content:
-            if part["type"] == "image_url":
-                encoded = part["image_url"]["url"].removeprefix("data:image/jpeg;base64,")
-                with Image.open(BytesIO(base64.b64decode(encoded, validate=True))) as image:
-                    part = {"type": "image", "image": image.convert("RGB")}
-            images_with_text.append(part)
-        messages = [{"role": "user", "content": images_with_text}]
-        inputs = self.processor.apply_chat_template(
-            messages,
-            tokenize=True,
-            return_dict=True,
-            return_tensors="pt",
-            add_generation_prompt=True,
-            enable_thinking=False,
-        ).to(device)
-        with torch.inference_mode():
-            tokens = self.model.generate(**inputs, do_sample=False, max_new_tokens=request["max_tokens"])
-        text = self.processor.tokenizer.decode(tokens[0, inputs.input_ids.shape[-1] :], skip_special_tokens=True)
-        return parse_response(text, task)
 
 
 def serve(fd, options):

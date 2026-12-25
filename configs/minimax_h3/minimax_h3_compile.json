@@ -9,7 +9,7 @@
   "text_encoder_cpu_offload": true,
   "vae_cpu_offload": true,
   "attn_type": "sage_attn2",
-  "rms_type": "sgl-kernel",
+  "rms_type": "rmsnorm-triton",
   "rope_type": "torch_real_rope",
   "feature_caching": "NoCaching",
   "use_compile": true,

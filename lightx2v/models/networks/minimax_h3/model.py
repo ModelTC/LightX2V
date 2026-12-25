@@ -36,16 +36,12 @@ H3_CHANNEL_QUANT_SCHEMES = {
     "fp8-f16-accum",
     "fp8-f32-accum",
     "fp8-musa",
-    "fp8-sgl",
     "fp8-torchao",
     "fp8-triton",
-    "fp8-vllm",
     "fp8-intel-xpu",
     "int8-q8f",
-    "int8-sgl",
     "int8-torchao",
     "int8-triton",
-    "int8-vllm",
     "int8-intel-xpu",
     "int8-convrot",
     "int8-metal",
@@ -114,16 +110,16 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
                 validate_checkpoint(config["dit_quantized_ckpt"], profile=H3_QUANTIZATION_PROFILE)
                 if quant_scheme == "fp8-f32-accum":
                     fp8_accum_gemm(torch.float32)
-                fallback_reason = fp8_f16_accum_mm_unavailable_reason()
-                if fallback_reason is not None:
-                    logger.warning("MiniMax-H3 DiT FP8-F16 accumulation requested but {}; falling back to FP8-SGL", fallback_reason)
                 else:
-                    logger.info(
-                        "MiniMax-H3 DiT {} enabled for Q/K/V, attention output, and FFN projections (weight qmax={}, activation qmax={})",
-                        quant_scheme,
-                        WEIGHT_QMAX,
-                        ACTIVATION_QMAX,
-                    )
+                    reason = fp8_f16_accum_mm_unavailable_reason()
+                    if reason is not None:
+                        raise RuntimeError(f"MiniMax-H3 DiT {quant_scheme} is unavailable: {reason}")
+                logger.info(
+                    "MiniMax-H3 DiT {} enabled for Q/K/V, attention output, and FFN projections (weight qmax={}, activation qmax={})",
+                    quant_scheme,
+                    WEIGHT_QMAX,
+                    ACTIVATION_QMAX,
+                )
         elif config.get("dit_quant_scheme", "Default") != "Default":
             raise ValueError("MiniMax-H3 dit_quant_scheme requires a dit_quantized_ckpt")
         if config.get("cpu_offload", False) and config.get("offload_granularity", "model") not in {"model", "block"}:

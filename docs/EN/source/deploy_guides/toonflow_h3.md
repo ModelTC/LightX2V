@@ -25,7 +25,7 @@ The launch commands below use two H200 GPUs on one Linux host. H3 Image runs on 
 
 ### Prepare the environment, weights, and cache
 
-Activate a CUDA-enabled LightX2V environment and install the required dependencies, or use the official LightX2V Docker image. The example configurations use SageAttention 2. The video configuration also uses `sgl-kernel`, and the Qwen3-VL encoder in H3 Image requires `transformers>=5.15.0`. The host needs enough system RAM for the weights that the chosen configuration offloads to the CPU. [LightX2V installation](../getting_started/quickstart.md)
+Use a CUDA-enabled LightX2V environment or the existing Docker image. The examples use SageAttention 2. From the repository root, run `pip install -e lightx2v_kernel/nvidia/triton` for quantization and normalization in the video configuration. The Qwen3-VL encoder in H3 Image requires `transformers>=5.15.0`. Reserve enough host RAM for the weights offloaded to the CPU. See [LightX2V installation](../getting_started/quickstart.md).
 
 Open two terminals on the GPU host. In each terminal, change to the root of the same LightX2V checkout, activate the same Python environment, and run the shared setup below. If you already have the weights, use your existing model directories. Both services use the single-GPU configurations supplied with the repository.
 

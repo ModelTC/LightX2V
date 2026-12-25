@@ -18,7 +18,7 @@
     "sparsity_ratio": 0.85,
     "operator": "sage2"
   },
-  "rms_type": "sgl-kernel",
+  "rms_type": "rmsnorm-triton",
   "rope_type": "torch_real_rope",
   "feature_caching": "NoCaching",
   "use_compile": true,

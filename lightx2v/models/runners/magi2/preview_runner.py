@@ -12,7 +12,6 @@ from loguru import logger
 
 from lightx2v.models.audio_encoders.hf.magi2 import load_magi2_audio_vae
 from lightx2v.models.input_encoders.hf.magi2 import Magi2Qwen35Encoder, ensure_figure_phrase
-from lightx2v.models.networks.magi2 import Magi2PreviewModel, Magi2RefinerModel
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.packing import (
     AUDIO_LATENT_DIM,
@@ -24,6 +23,8 @@ from lightx2v.models.networks.magi2.packing import (
     build_layout,
     build_timesteps,
 )
+from lightx2v.models.networks.magi2.preview_model import Magi2PreviewModel
+from lightx2v.models.networks.magi2.refiner_model import Magi2RefinerModel
 from lightx2v.models.runners.magi2.base_magi2_runner import Magi2BaseRunner, torch_device_module
 from lightx2v.models.runners.magi2.preview_config import MAGI2_NEGATIVE_PROMPT
 from lightx2v.models.schedulers.magi2 import Magi2Scheduler, apply_guidance

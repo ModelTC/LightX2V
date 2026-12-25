@@ -1,18 +1,53 @@
 """Frame-slot caches for RelayVSR's unrotated Wan and Flash keys/values."""
 
+import weakref
+
 import torch
 
 from .base import BaseKVCachePool
 from .offload import KVCacheOffload
 
 
+def _unregister_host(tensor):
+    torch.cuda.check_error(torch.cuda.cudart().cudaHostUnregister(tensor.data_ptr()))
+
+
+class FrameRingHostBuffer:
+    """Keep one pinned allocation per runner, without retaining GPU rings or frame state."""
+
+    def __init__(self):
+        self._key = None
+        self._tensor = None
+        self._unregister = None
+
+    def acquire(self, resolution, shape, dtype):
+        key = (resolution, shape, dtype)
+        if self._key != key:
+            # Release the previous resolution before allocating the next, including during warmup.
+            self.close()
+            tensor = torch.empty(shape, dtype=dtype, device="cpu")
+            torch.cuda.check_error(torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), tensor.nbytes, 0))
+            self._unregister = weakref.finalize(self, _unregister_host, tensor)
+            self._unregister.atexit = False
+            self._tensor = tensor
+            self._key = key
+        return self._tensor
+
+    def close(self):
+        if self._unregister is not None:
+            self._unregister()
+            self._unregister = self._tensor = self._key = None
+
+
 class _FrameRingTransfer:
     """Copy only the history read by attention and the frame written by the block."""
 
-    def __init__(self, pool, num_layers, frames):
+    def __init__(self, pool, num_layers, frames, host_buffer, resolution):
         self.rings = [(pool.k_cache(i), pool.v_cache(i)) for i in range(2)]
-        self.host = torch.empty((num_layers, 2, *self.rings[0][0].shape), dtype=pool.dtype, device="cpu", pin_memory=True)
         self.tokens_per_frame = pool.cache_size // frames
+        self.host_buffer = host_buffer if host_buffer is not None else FrameRingHostBuffer()
+        # Each request starts at slot zero with no visible history, so old contents need no clearing.
+        self.host = self.host_buffer.acquire(resolution, (num_layers, 2, *self.rings[0][0].shape), pool.dtype)
 
     def ring(self, layer):
         return self.rings[layer % 2]
@@ -39,10 +74,11 @@ class FrameRingKVCachePool(BaseKVCachePool):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._init_kv_buffer()
+        self.transfer = None
         self.offloads = ()
 
-    def offload(self, num_layers, frames):
-        self.transfer = _FrameRingTransfer(self, num_layers, frames)
+    def offload(self, num_layers, frames, *, host_buffer=None, resolution=None):
+        self.transfer = _FrameRingTransfer(self, num_layers, frames, host_buffer, resolution)
         self.write_stream = torch.cuda.Stream(device=self.device)
         self.offloads = tuple(KVCacheOffload(num_layers, (num_layers,), self.device, self.transfer.load, lambda layer: (layer,)) for _ in self.transfer.rings)
 
@@ -76,6 +112,11 @@ class FrameRingKVCachePool(BaseKVCachePool):
             for offload in self.offloads:
                 offload.stream.synchronize()
             self.write_stream.synchronize()
+
+    def close(self):
+        self.sync_all()
+        self.offloads = ()
+        self.transfer = None
 
     def update(self, k, v, layer_id, frame_index):
         span = k.shape[0]

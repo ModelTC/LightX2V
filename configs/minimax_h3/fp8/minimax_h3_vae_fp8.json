@@ -11,7 +11,7 @@
   "vae_cpu_offload": true,
   "vae_sensitive_layer_dtype": "fp32",
   "attn_type": "sage_attn2",
-  "rms_type": "sgl-kernel",
+  "rms_type": "rmsnorm-triton",
   "rope_type": "minimax_h3_triton_rope",
   "feature_caching": "NoCaching",
   "use_compile": true,
@@ -20,11 +20,11 @@
   "audio_flow_shift": 3.0,
   "vae_spatial_scale_factor": 16,
   "dit_quantized": true,
-  "dit_quant_scheme": "fp8-sgl",
+  "dit_quant_scheme": "fp8-triton",
   "dit_quantized_ckpt": "/path/to/minimax_h3_fp8.safetensors",
   "video_vae_quantized": true,
-  "video_vae_quant_scheme": "fp8-sgl",
-  "video_vae_quantized_ckpt": "/path/to/minimax_h3_video_vae_fp8_sgl_bias_fp16.safetensors",
+  "video_vae_quant_scheme": "fp8-triton",
+  "video_vae_quantized_ckpt": "/path/to/minimax_h3_video_vae_fp8_bias_fp16.safetensors",
   "request_defaults": {
     "num_frames": 124,
     "size": [768, 1344]

@@ -64,7 +64,7 @@ class LTX25PreWeights(LTX2PreWeights):
 
 @RMS_WEIGHT_REGISTER("ltx25_fast")
 def ltx25_fast_rms_weight(*args, **kwargs):
-    """Use SGL for weighted Q/K norms and torch-native for block RMSNorm."""
+    """Use Triton for weighted Q/K norms and torch-native for block RMSNorm."""
     weight_name = kwargs.get("weight_name", args[0] if args else None)
-    backend = "torch_native" if weight_name is None else "sgl-kernel"
+    backend = "torch_native" if weight_name is None else "rmsnorm-triton"
     return RMS_WEIGHT_REGISTER[backend](*args, **kwargs)

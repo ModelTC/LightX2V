@@ -51,7 +51,7 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         self.qkv_norm_rope = QKV_NORM_ROPE_REGISTER[self.qkv_norm_rope_type]()
         cuda_triton = AI_DEVICE == "cuda" and torch.version.cuda is not None and fused_qkv.triton is not None
         cuda_bf16 = cuda_triton and self.infer_dtype == GET_SENSITIVE_DTYPE() == torch.bfloat16
-        if cuda_bf16 and not self.use_lora_consumer and self.hidden_size == 5376 and config.get("rms_type", "torch_native") == "sgl-kernel":
+        if cuda_bf16 and not self.use_lora_consumer and self.hidden_size == 5376 and config.get("rms_type", "torch_native") == "rmsnorm-triton":
             from lightx2v.models.networks.minimax_h3.infer.fused_adaln import fused_adaln
 
             self._adaln = fused_adaln

@@ -104,7 +104,7 @@ Qwen-Image block 和四类 phase 不读取逻辑层号。
 - lazy block/phase 自然复用同一 cache；
 - 不设置 `self.block_idx`。
 
-Qwen-Image 当前拒绝 `use_compile=true + one-pass RMSNorm`。配置为 `sgl-kernel` 时仍需检查实际 compile 分支，不能只看 backend 名称。
+Qwen-Image 当前拒绝 `use_compile=true + one-pass RMSNorm`。配置为 `rmsnorm-triton` 时，检查敏感层的精度设置，并通过 trace 核对编译后实际执行的 RMSNorm 算子。
 
 ## LTX2/LTX2.3：显式传递 guider 分支
 

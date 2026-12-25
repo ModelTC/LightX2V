@@ -8,7 +8,7 @@ These notes describe the current repository's implementation boundaries and entr
 
 | Case | Checkpoint and sharing scope | Integration questions it helps answer |
 |---|---|---|
-| Wan | FP8-vllm DiT files split by block; non-block weights remain private | Quantized dtype/scale semantics, block checkpoints, shared adapters |
+| Wan | FP8 DiT files split by block; non-block weights remain private | Quantized dtype/scale semantics, block checkpoints, shared adapters |
 | Qwen Image | Sharded Diffusers BF16 weights; transformer blocks shared, pre/post and other private weights separate | Index/header consistency, manifests spanning shards, strict operator transpose validation |
 | Hunyuan Image 3.0 | Original indexed BF16 checkpoint; shared arena contains all storage-TP slices | TP/SP/CFG combinations, fused MoE buffers, heterogeneous block slots, logical KV-cache layer indices |
 | MiniMax H3 DiT | Original safetensors; selected transformer blocks shared | AdaLN cache filtering, GPU buffer release/rebuild, multicomponent initialization order |
@@ -17,12 +17,12 @@ These notes describe the current repository's implementation boundaries and entr
 
 Weight-sharing scope and block-offload scope can differ within one pipeline. In particular, distinguish the H3 video VAE encoder from its decoder.
 
-## Wan: FP8-vllm adapter
+## Wan: FP8 adapter
 
 Source entry points:
 
 - [model.py](../../../../lightx2v/models/networks/wan/model.py): `WanModel._load_shared_cpu_weights()`.
-- [shared_block_weights.py](../../../../lightx2v/models/networks/wan/shared_block_weights.py): `WanFp8VllmSharedBlockAdapter`.
+- [shared_block_weights.py](../../../../lightx2v/models/networks/wan/shared_block_weights.py): `WanFp8SharedBlockAdapter`.
 - `lightx2v/models/networks/wan/weights/transformer_weights.py`: block weights and CUDA buffers.
 - `lightx2v/models/networks/wan/infer/offload/transformer_infer.py`: `infer_with_blocks_offload()`.
 
@@ -36,7 +36,7 @@ Key functions:
 
 Preserve FP8 scale semantics. The current baseline first casts released FP32 checkpoint scales to the inference dtype, then stores them in FP32 staging tensors. Shared population must reproduce this rounding. Copying original FP32 scales directly into shared FP32 tensors changes results. FP8 weights themselves remain FP8.
 
-The adapter requires `cpu_offload=true`, `offload_granularity=block`, `dit_quantized=true`, and `dit_quant_scheme=fp8-vllm`, with matching inference and sensitive dtypes. `_validate_config()` defines its TP, lazy-loading, online-quantization, and LoRA/adapter restrictions. FP8 checkpoint format and inference dtype are separate concepts: default BF16 inference does not establish support for sharing unquantized BF16 checkpoints or for every Wan family member.
+The adapter requires `cpu_offload=true`, `offload_granularity=block`, `dit_quantized=true`, and `dit_quant_scheme=fp8-triton`, with matching inference and sensitive dtypes. `_validate_config()` defines its TP, lazy-loading, online-quantization, and LoRA/adapter restrictions. FP8 checkpoint format and inference dtype are separate concepts: default BF16 inference does not establish support for sharing unquantized BF16 checkpoints or for every Wan family member.
 
 The entry point is [scripts/wan/inference/shared_offload](../../../../scripts/wan/inference/shared_offload/), with `run_wan_block_shared_offload.sh` and `configs/offload/block/wan_block_shared.json`. Defaults are I2V, NUMA sharing, and eight GPUs with SP8. Set `shared_cpu_weight_scope` to `host` in JSON to switch modes. When changing GPU count, edit the GPU list, process count, and JSON parallel layout together. T2V also needs a matching T2V checkpoint, configuration, and input arguments.
 

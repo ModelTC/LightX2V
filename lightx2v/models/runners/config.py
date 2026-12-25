@@ -1,4 +1,4 @@
-"""Checkpoint metadata readers shared by model configuration loaders."""
+"""Shared checkpoint metadata readers and startup path validation."""
 
 import json
 import os
@@ -9,6 +9,26 @@ from lightx2v.utils.request_defaults import get_input_value, set_input_value
 from lightx2v.utils.set_config import merge_config
 
 CHECKPOINT_SUBFOLDERS = ("", "low_noise_model", "distill_models/low_noise_model", "original", "transformer")
+
+
+def check_path_exists(path):
+    """Check a configured local path, leaving remote sources to their loaders."""
+    if path is None:
+        return
+    path = os.fspath(path)
+    if path and not path.startswith(("http://", "https://", "data:")) and not os.path.exists(path):
+        raise FileNotFoundError(f"File does not exist: {path}")
+
+
+def validate_config_paths(config):
+    """Check the DiT checkpoint selected for inference."""
+    if config.get("disagg_mode") in ("encoder", "decode"):
+        return
+    path = config.get("dit_original_ckpt")
+    # Dummy weights use the original checkpoint's metadata when available.
+    if config.get("dit_quantized", False) and not (config.get("dummy_model", False) and path):
+        path = config.get("dit_quantized_ckpt")
+    check_path_exists(path)
 
 
 def read_config(path):

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 from fractions import Fraction
-from pathlib import Path
 
 import av
 import torch
@@ -18,7 +17,7 @@ from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.ltx2_media_io import Audio, _prepare_audio_stream, _write_audio
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
-from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, atomic_video_output
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -39,12 +38,9 @@ def save_av_mp4(
     if height % 2 or width % 2:
         raise ValueError(f"H.264 requires even dimensions, got {width}x{height}")
 
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     fps_frac = Fraction(25, 2) if abs(fps - 12.5) < 1e-3 else Fraction(int(round(fps)), 1)
 
-    container = av.open(output_path, mode="w")
-    success = False
-    try:
+    with atomic_video_output(output_path) as temporary, av.open(temporary, mode="w") as container:
         options = dict(DEFAULT_X264_OPTIONS if video_codec_options is None else video_codec_options)
         stream = container.add_stream("libx264", rate=fps_frac)
         stream.width = width
@@ -65,11 +61,6 @@ def save_av_mp4(
 
         if audio_stream is not None and audio_waveform is not None:
             _write_audio(container, audio_stream, Audio(waveform=audio_waveform.float().cpu(), sampling_rate=audio_sample_rate))
-        success = True
-    finally:
-        container.close()
-        if not success:
-            Path(output_path).unlink(missing_ok=True)
 
 
 class Magi2BaseRunner(BaseRunner):

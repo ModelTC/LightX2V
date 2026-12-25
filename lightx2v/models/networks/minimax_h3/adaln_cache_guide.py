@@ -1,5 +1,7 @@
 """Shared instructions for setting up the MiniMax-H3 AdaLN cache."""
 
+from lightx2v.models.networks.minimax_h3 import EDIT_MODELS
+
 TOOL_DIR = "tools/cache_minimax_h3_adaln"
 MODEL_GUIDES = {
     "solarrenderer": (
@@ -22,7 +24,7 @@ MODEL_GUIDES = {
 
 
 def get_adaln_cache_guide(model_cls: str) -> str:
-    if model_cls in ("minimax_h3_animate", "minimax_h3_replace"):
+    if model_cls in EDIT_MODELS:
         return f"Run python -m tools.convert.prepare_minimax_h3_edit --model_path <model_root> --config_json configs/minimax_h3/{model_cls}.json"
     guide = MODEL_GUIDES.get(model_cls)
     if guide is None:

@@ -218,13 +218,12 @@ def build_persistent_adaln_cache(config, *, overwrite: bool = False) -> Path:
     # Generate and validate in a temporary directory, then publish the cache.
     with tempfile.TemporaryDirectory(prefix=".building-", dir=cache_path.parent) as stage:
         stage_path = Path(stage)
-        if config.get("premerged_loras"):
+        checkpoint = _CheckpointTensors(checkpoint_files(config["dit_original_ckpt"]), cache_plan(config).checkpoint_layout)
+        if config.get("hybrid_checkpoint") and "time_embedder.linear_1.weight" not in checkpoint.locations:
             source_path = Path(config["model_path"]) / config["hybrid_checkpoint"]
             tables = build_pruned_h3_cache_tables(spec, source_path)
         else:
-            plan = cache_plan(config)
-            files = checkpoint_files(config["dit_original_ckpt"])
-            tables = build_cache_tables(spec, _CheckpointTensors(files, plan.checkpoint_layout))
+            tables = build_cache_tables(spec, checkpoint)
         save_file(tables, stage_path / "adaln_cache.safetensors")
         with (stage_path / "manifest.json").open("w", encoding="utf-8") as handle:
             json.dump(spec, handle, ensure_ascii=False, indent=2, sort_keys=True)

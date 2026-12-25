@@ -10,8 +10,6 @@ from lightx2v.models.networks.z_image.infer.transformer_infer import ZImageTrans
 from lightx2v.models.networks.z_image.weights.post_weights import ZImagePostWeights
 from lightx2v.models.networks.z_image.weights.pre_weights import ZImagePreWeights
 from lightx2v.models.networks.z_image.weights.transformer_weights import ZImageTransformerWeights
-from lightx2v.utils.envs import *
-from lightx2v.utils.utils import *
 
 
 class ZImageTransformerModel(BaseTransformerModel):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Quantize the three MAGI-2 VAE checkpoints to per-channel E4M3 on CPU.
 
-The audio transformer linears use FP8-SGL. The convolution weights use FP8
+The audio transformer linears use FP8 with dynamic per-token activation scales. The convolution weights use FP8
 storage, with a single dequantization at load time for PyTorch convolution.
 """
 

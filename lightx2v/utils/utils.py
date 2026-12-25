@@ -16,7 +16,6 @@ from loguru import logger
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms.functional import resize
 
-from lightx2v.utils.model_paths import check_path_exists, find_torch_model_path, validate_config_paths  # noqa: F401
 from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.video_io import atomic_video_output, write_muxed_mp4, write_rgb_video
 from lightx2v_platform.base.global_var import AI_DEVICE

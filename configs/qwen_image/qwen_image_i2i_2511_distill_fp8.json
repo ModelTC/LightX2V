@@ -9,5 +9,5 @@
     "sample_guide_scale": 4.0,
     "dit_quantized": true,
     "dit_quantized_ckpt": "/path/to/qwen_image_edit_2511_fp8_e4m3fn_scaled_lightning_8steps_v1.0.safetensors",
-    "dit_quant_scheme": "fp8-sgl"
+    "dit_quant_scheme": "fp8-triton"
 }

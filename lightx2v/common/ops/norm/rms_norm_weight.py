@@ -13,18 +13,6 @@ from lightx2v_platform.ops.offload.weight_storage import FloatingWeightStorage, 
 from .compile_ops import mean_square, rms_norm_from_sum, sum_square
 
 try:
-    import sgl_kernel
-    from sgl_kernel.utils import is_arch_support_pdl
-except ImportError:
-    sgl_kernel = None
-    is_arch_support_pdl = None
-
-try:
-    from flashinfer.norm import rmsnorm as flashinfer_rmsnorm
-except ImportError:
-    flashinfer_rmsnorm = None
-
-try:
     from magi_compiler import magi_register_custom_op
 except ImportError:
     magi_register_custom_op = None
@@ -37,30 +25,6 @@ except ModuleNotFoundError as exc:
     if exc.name != "triton":
         raise
     fused_qk_rms_norm = None
-
-
-@torch.library.custom_op(
-    "lightx2v::rmsnorm_flashinfer",
-    mutates_args=(),
-    device_types="cuda",
-)
-def rmsnorm_flashinfer(
-    input_tensor: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-    enable_pdl: bool,
-) -> torch.Tensor:
-    return flashinfer_rmsnorm(input_tensor, weight, eps, enable_pdl=enable_pdl)
-
-
-@rmsnorm_flashinfer.register_fake
-def rmsnorm_flashinfer_fake(
-    input_tensor: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-    enable_pdl: bool,
-) -> torch.Tensor:
-    return torch.empty_like(input_tensor)
 
 
 class RMSWeightTemplate(FloatingWeightStorage, metaclass=ABCMeta):
@@ -370,54 +334,20 @@ class RMSWeightTPTorch(RMSWeightTPFP32):
         return output if weight is None else output * weight
 
 
-@RMS_WEIGHT_REGISTER("sgl-kernel")
-class RMSWeightSgl(RMSWeight):
-    def __init__(
-        self,
-        weight_name,
-        create_cuda_buffer=False,
-        create_cpu_buffer=False,
-        lazy_load=False,
-        lazy_load_file=None,
-        is_post_adapter=False,
-        eps=1e-6,
-        lora_prefix="diffusion_model.blocks",
-        lora_path="",
-    ):
-        super().__init__(
-            weight_name,
-            create_cuda_buffer,
-            create_cpu_buffer,
-            lazy_load,
-            lazy_load_file,
-            is_post_adapter,
-            eps,
-            lora_prefix,
-            lora_path,
-        )
-        self.enable_pdl = is_arch_support_pdl() if is_arch_support_pdl is not None else False
-
+@RMS_WEIGHT_REGISTER("rmsnorm-triton")
+class RMSWeightTriton(RMSWeight):
     def apply(self, input_tensor):
         weight = self._get_actual_weight()
-        if weight is not None and sgl_kernel is not None and self.sensitive_layer_dtype == self.infer_dtype:
-            input_tensor = input_tensor.contiguous()
-            orig_shape = input_tensor.shape
-            input_tensor = input_tensor.view(-1, orig_shape[-1])
-            if torch.compiler.is_compiling() and flashinfer_rmsnorm is not None and input_tensor.dtype in (torch.float16, torch.bfloat16):
-                input_tensor = rmsnorm_flashinfer(input_tensor, weight, self.eps, self.enable_pdl)
-            else:
-                input_tensor = sgl_kernel.rmsnorm(input_tensor, weight, self.eps, enable_pdl=self.enable_pdl)
-            input_tensor = input_tensor.view(orig_shape)
-        else:
-            # sgl_kernel is not available or dtype!=torch.bfloat16/float16, fallback to default implementation
-            if self.sensitive_layer_dtype != self.infer_dtype:
-                input_tensor = input_tensor * torch.rsqrt(input_tensor.float().pow(2).mean(-1, keepdim=True) + self.eps).to(self.infer_dtype)
-            else:
-                input_tensor = input_tensor * torch.rsqrt(input_tensor.pow(2).mean(-1, keepdim=True) + self.eps)
-            if weight is not None:
-                input_tensor = (input_tensor * weight).to(self.infer_dtype)
+        if self.sensitive_layer_dtype != self.infer_dtype:
+            # Keep the checkpoint's original rounding order on sensitive layers.
+            inv = torch.rsqrt(input_tensor.float().square().mean(-1, keepdim=True) + self.eps)
+            output = input_tensor * inv.to(self.infer_dtype)
+            return output if weight is None else (output * weight).to(self.infer_dtype)
+        if not input_tensor.is_cuda:
+            return super().apply(input_tensor)
+        from lightx2v_platform.ops.norm.rms_norm import rms_norm
 
-        return input_tensor
+        return rms_norm(input_tensor, weight, self.eps)
 
 
 @RMS_WEIGHT_REGISTER("fp32_variance")
@@ -734,8 +664,4 @@ class RMSWeightDualNorm3DRope:
 
 
 def apply_projection_norm(norm, projected):
-    if torch.compiler.is_compiling() and type(norm) is RMSWeightSgl and not projected.is_contiguous() and norm.sensitive_layer_dtype == norm.infer_dtype and flashinfer_rmsnorm is not None:
-        # The compiled SGL path already uses this kernel. Its row-stride
-        # support avoids copying slices of the packed projection output.
-        return rmsnorm_flashinfer(projected, norm._get_actual_weight(), norm.eps, norm.enable_pdl)
     return norm.apply(projected)

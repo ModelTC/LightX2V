@@ -9,8 +9,8 @@ import torch
 from loguru import logger
 
 from lightx2v.common.offload.cpu_weight_store import query_store_status, serve
+from lightx2v.models.runners.wan.config import find_torch_model_path, resolve_moe_paths
 from lightx2v.utils.envs import DTYPE_MAP, GET_DTYPE
-from lightx2v.utils.model_paths import find_torch_model_path
 from lightx2v.utils.set_config import build_startup_config
 
 
@@ -68,25 +68,16 @@ def preload_files(config):
             return [path]
         return checkpoint_files(path)
 
-    if config["model_cls"] == "wan2.2_moe":
-        dit_files = []
-        if dit_quantized:
-            for noise in ("high_noise", "low_noise"):
-                dit_files.extend(dit_entries(config.get(f"{noise}_quantized_ckpt") or root / f"{noise}_model"))
-        elif dit := config.get("dit_original_ckpt") or config.get("transformer_model_path"):
-            dit_files.extend(dit_entries(dit))
-        else:
-            for noise in ("high_noise", "low_noise"):
-                dit_files.extend(dit_entries(config.get(f"{noise}_original_ckpt") or root / f"{noise}_model"))
-    elif dit_quantized:
-        dit_files = dit_entries(config.get("dit_quantized_ckpt") or root)
+    dit = config.get("dit_quantized_ckpt") if dit_quantized else config.get("dit_original_ckpt") or config.get("transformer_model_path")
+    if dit:
+        dit_files = dit_entries(dit)
+    elif config["model_cls"] == "wan2.2_moe":
+        high, low = resolve_moe_paths(config)
+        dit_files = dit_entries(high) + dit_entries(low)
+    elif not dit_quantized and config.get("distill_method") and (root / "distill_model.pt").is_file():
+        dit_files = [root / "distill_model.pt"]
     else:
-        dit = config.get("dit_original_ckpt") or config.get("transformer_model_path")
-        legacy_distill = root / "distill_model.pt"
-        if not dit and config.get("distill_method") and legacy_distill.is_file():
-            dit_files = [legacy_distill]
-        else:
-            dit_files = dit_entries(dit or root)
+        dit_files = dit_entries(root)
 
     files = list(dit_files)
     dtypes = dict.fromkeys(dit_files, dit_dtype)

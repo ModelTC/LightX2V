@@ -13,6 +13,8 @@ import triton
 import triton.language as tl
 from torch.utils.weak import WeakTensorKeyDictionary
 
+from lightx2v_platform.ops.mm import w8a8
+
 try:
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
@@ -30,19 +32,11 @@ except ImportError:
     _HAS_GLUON = False
 
 try:
-    from sgl_kernel.flash_attn import flash_attn_varlen_func as _sgl_fa3_varlen_func
-
-    _HAS_SGL_FA3 = True
-except ImportError:
-    _sgl_fa3_varlen_func = None
-    _HAS_SGL_FA3 = False
-
-try:
-    from flash_attn_interface import flash_attn_func as _fa3_func_fallback
+    from flash_attn_interface import flash_attn_func as _fa3_func
 
     _HAS_FA3_INTERFACE = True
 except ImportError:
-    _fa3_func_fallback = None
+    _fa3_func = None
     _HAS_FA3_INTERFACE = False
 
 try:
@@ -231,13 +225,13 @@ def _swiglu7_fp8_kernel(src, dst, scales, width: tl.constexpr, alpha, limit, qma
 def _shared_down(proj, weight, scale, qmax):
     if qmax is None or not proj.is_cuda or not proj.is_contiguous() or proj.size(1) > 16384:
         return _fp8_linear(swiglu7_interleaved(proj), weight, scale, qmax)
-    from lightx2v.common.ops.mm.fp8_f16_accum import cutlass_scaled_fp8_mm_f16_accum
+    from lightx2v.common.ops.mm.fp8_f16_accum import fp8_accum_gemm
 
     rows, width = proj.shape[0], proj.shape[1] // 2
     q = proj.new_empty((rows, width), dtype=torch.float8_e4m3fn)
     s = proj.new_empty((rows,), dtype=torch.float32)
     _swiglu7_fp8_kernel[(rows,)](proj, q, s, width, SWIGLU7_ALPHA, SWIGLU7_LIMIT, qmax, triton.next_power_of_2(width), num_warps=8)
-    return cutlass_scaled_fp8_mm_f16_accum(q, weight, s, scale.float(), proj.dtype, None)
+    return fp8_accum_gemm()(q, weight, s, scale.float(), proj.dtype, None)
 
 
 def _fp8_linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, activation_qmax: float | None) -> torch.Tensor:
@@ -246,10 +240,7 @@ def _fp8_linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, acti
 
         return fp8_f16_accum_linear(x, weight, scale, None, activation_qmax)
 
-    from lightx2v.common.ops.mm.sgl_kernel import sgl_fp8_per_token_quant, sgl_fp8_scaled_mm
-
-    tokens, token_scales = sgl_fp8_per_token_quant(x.contiguous())
-    return sgl_fp8_scaled_mm(tokens, weight, token_scales, scale, x.dtype)
+    return w8a8.fp8_linear(x, weight, scale)
 
 
 @torch.library.custom_op("lightx2v::magi2_modality_fp8_linear", mutates_args=())
@@ -947,13 +938,9 @@ def magi2_moe_bf16_ranked(
         a_scale = storage[packed_bytes : packed_bytes + m_max * (d // 16)].view(torch.float8_e4m3fn)
     elif w13_scale is not None:
         if activation_qmax is not None:
-            from lightx2v.common.ops.mm.triton_kernels import fp8_quantize_range_triton
-
-            x, tok_scale = fp8_quantize_range_triton(tokens, activation_qmax)
+            x, tok_scale = w8a8.fp8_quantize(tokens, qmax=activation_qmax, eps=1e-8)
         else:
-            from lightx2v.common.ops.mm.sgl_kernel import sgl_fp8_per_token_quant
-
-            x, tok_scale = sgl_fp8_per_token_quant(tokens.contiguous())
+            x, tok_scale = w8a8.fp8_quantize(tokens)
         a = y.view(torch.float8_e4m3fn).view(-1, d)[:m_max]
         a_scale = _get_staging_buffer(("moe_a_scale", dev.index), (m_max,), torch.float32, dev)
     else:
@@ -998,8 +985,7 @@ def _ranked_projections(a, a_scale, w13, w13_scale, w2, w2_scale, blk_e, npp, y,
     sm120 = major == 12
     n2, inter = w13.shape[1], w13.shape[1] // 2
     h = a.new_empty((m_max, inter))
-    # SGL grouped GEMM uses blockwise scales. Preserve MAGI's ranked layout and
-    # use per-channel weights directly in the fused Hopper/Blackwell projections.
+    # Preserve MAGI's ranked layout and per-channel scales in the fused projections.
     # SwiGLU7 bounds |gate * sigmoid(alpha * gate) * (up + 1)| by 7 * 8.
     # Map the bound to the requested activation range, avoiding a BF16 spill.
     f16 = activation_qmax is not None
@@ -1273,9 +1259,9 @@ def magi2_ep_moe_overlapped_op(
     def _fc1(weight, scale, rows=slice(None)):
         if xq is None:
             return _fp8_linear(h_norm[rows], weight, scale, activation_qmax)
-        from lightx2v.common.ops.mm.fp8_f16_accum import cutlass_scaled_fp8_mm_f16_accum
+        from lightx2v.common.ops.mm.fp8_f16_accum import fp8_accum_gemm
 
-        return cutlass_scaled_fp8_mm_f16_accum(xq[rows], weight, xs[rows], scale.float(), h_norm.dtype, None)
+        return fp8_accum_gemm()(xq[rows], weight, xs[rows], scale.float(), h_norm.dtype, None)
 
     def _shared() -> torch.Tensor:
         if shared_fc1_scale is not None:
@@ -2505,32 +2491,8 @@ def _run_fa_with_sinks(
     if used <= 0:
         return q.new_zeros(total_tokens, num_heads, head_dim)
 
-    if _HAS_SGL_FA3:
-        sinks_arg = None if sinks_local is None else sinks_local.to(q.dtype).contiguous()
-        out = q.new_empty(total_tokens, num_heads, head_dim)
-        if used < total_tokens:
-            out[used:].zero_()
-        live = _sgl_fa3_varlen_func(
-            q[None, :used],
-            k[None, :used],
-            v[None, :used],
-            cu_seqlens_q=None,
-            cu_seqlens_k=None,
-            max_seqlen_q=used,
-            max_seqlen_k=used,
-            softmax_scale=softmax_scale,
-            causal=False,
-            sinks=sinks_arg,
-            ver=3,
-            out=out[None, :used],
-        )
-        live = live[0] if isinstance(live, tuple) else live
-        if live.data_ptr() != out.data_ptr():
-            out[:used] = live[0]
-        return out
-
-    if _HAS_FA3_INTERFACE:
-        out_raw, lse = _fa3_func_fallback(
+    if _HAS_FA3_INTERFACE and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 9:
+        out_raw, lse, *_ = _fa3_func(
             q[None, :used],
             k[None, :used],
             v[None, :used],
@@ -2539,8 +2501,9 @@ def _run_fa_with_sinks(
             return_attn_probs=True,
         )
         out_raw = out_raw[0]
-        lse_t = lse[0].transpose(0, 1)
         if sinks_local is not None:
+            # A virtual key with logit sink and zero value scales the live attention.
+            lse_t = lse[0].transpose(0, 1)
             scale = torch.sigmoid(lse_t.float() - sinks_local.float().unsqueeze(0)).unsqueeze(-1)
             out_raw = (out_raw.float() * scale).to(q.dtype)
         if used < total_tokens:
@@ -2554,13 +2517,18 @@ def _run_fa_with_sinks(
     repeat = num_heads // k.shape[1]
     k_seg = k[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used]
     v_seg = v[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else v[:used]
-    logits = torch.einsum("qhd,khd->hqk", q[:used].float(), k_seg.float()) * softmax_scale
-    if sinks_local is not None:
-        sink_col = sinks_local.float().view(num_heads, 1, 1).expand(num_heads, used, 1)
-        probs = F.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
-    else:
-        probs = F.softmax(logits, dim=-1)
-    out[:used] = torch.einsum("hqk,khd->qhd", probs, v_seg.float()).to(q.dtype)
+    # Bound the reference path's score buffer for long sequences.
+    k_seg, v_seg = k_seg.float(), v_seg.float()
+    query_rows = max(1, (16 * 1024 * 1024) // (num_heads * used))
+    for start in range(0, used, query_rows):
+        stop = min(start + query_rows, used)
+        logits = torch.einsum("qhd,khd->hqk", q[start:stop].float(), k_seg) * softmax_scale
+        if sinks_local is not None:
+            sink_col = sinks_local.float().view(num_heads, 1, 1).expand(num_heads, stop - start, 1)
+            probs = F.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
+        else:
+            probs = F.softmax(logits, dim=-1)
+        out[start:stop] = torch.einsum("hqk,khd->qhd", probs, v_seg).to(q.dtype)
     return out
 
 

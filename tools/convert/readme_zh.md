@@ -49,7 +49,7 @@
 - `--comfyui_mode`：ComfyUI 兼容模式（仅 int8、fp8）
 - `--full_quantized`：全量化模式（在 ComfyUI 模式下生效）
 
-> 对于 nvfp4、mxfp4、mxfp6、mxfp8，请按 `LightX2V/lightx2v_kernel/nvidia/README.md` 安装算子。
+> 对于 nvfp4、mxfp4、mxfp6、mxfp8，请按 `LightX2V/lightx2v_kernel/nvidia/cuda/README.md` 安装算子。
 
 ### LoRA 参数
 - `--lora_path`：LoRA 路径（可多个，空格分隔）
@@ -412,8 +412,8 @@ python tools/convert/converter.py \
 ```
 
 量化每层 Q/K/V/out 和 FFN gate/up/down，共 224 个矩阵，保留其他参数的原始 dtype。
-推理使用现有 `fp8-sgl` 后端（权重 E4M3 per-channel、激活动态 per-token 量化）。
-需安装支持当前 GPU 的 sgl-kernel。
+推理使用`fp8-triton` 后端（权重 E4M3 per-channel、激活动态 per-token 量化）。
+在仓库根目录执行 `pip install -e lightx2v_kernel/nvidia/triton` 安装算子包。
 
 从 `configs/qwen_image_21/qwen_image_21.json` 复制一份本地配置，加入以下字段即可使用普通 FP8 DiT 权重：
 
@@ -422,7 +422,7 @@ python tools/convert/converter.py \
     "attn_type": "flash_attn2",
     "text_encoder_cpu_offload": true,
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "dit_quantized_ckpt": "/path/to/Qwen-Image-2.1-fp8/qwen_image_21_fp8.safetensors"
 }
 ```
@@ -445,4 +445,4 @@ python tools/convert/converter.py \
 
 该 profile 使用权重 qmax=14。`qwen_image_21_5090_1k.json` 选择 `fp8-f16-accum`，并通过 `dit_fp8_activation_qmax` 设置激活 qmax=7。设置该配置的 checkpoint 路径，以及 `qwen_image_21_t2i_5090_1k.sh` 的项目和原模型路径后运行。
 推荐配置还需设置 `text_encoder_quantized_ckpt`；QwenVL 转换命令见 [convert_qwen_image_21_text_encoder_fp8 的注释](converter.py)。
-需要 lightx2v-kernel-nvidia（或兼容的旧版 lightx2v-kernel wheel）提供 SM120 FP16 累加算子；启动时拒绝普通 FP8 checkpoint 和不具备该算子的环境。增大激活 qmax 可能使 FP16 累加溢出，调整后需重新验证数值和画质。
+需要 lightx2v-kernel-nvidia-cuda提供 SM120 FP16 累加算子；启动时拒绝普通 FP8 checkpoint 和不具备该算子的环境。增大激活 qmax 可能使 FP16 累加溢出，调整后需重新验证数值和画质。

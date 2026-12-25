@@ -9,7 +9,7 @@ def prepare_h3_config(config):
     config.setdefault("fps", 24)
     if config.get("dit_quantized_ckpt"):
         config["dit_quantized"] = True
-        config["dit_quant_scheme"] = {"fp8": "fp8-q8f", "int8": "int8-q8f"}.get(config.get("dit_quant_scheme"), config.get("dit_quant_scheme", "Default"))
+        config.setdefault("dit_quant_scheme", "Default")
 
 
 def load_config(deployment_config):

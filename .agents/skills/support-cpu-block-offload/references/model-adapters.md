@@ -8,7 +8,7 @@
 
 | 案例 | checkpoint 与共享范围 | 适合参考的接入问题 |
 |---|---|---|
-| Wan | 按 block 分文件的 FP8-vllm DiT；non-block 权重私有 | 量化 dtype／scale 语义、分块 checkpoint、共享 adapter |
+| Wan | 按 block 分文件的 FP8 DiT；non-block 权重私有 | 量化 dtype／scale 语义、分块 checkpoint、共享 adapter |
 | Qwen Image | Diffusers BF16 分片；transformer blocks 共享、pre/post 等私有 | index/header 一致性、跨 shard manifest、严格算子转置校验 |
 | Hunyuan Image 3.0 | 原始 BF16 indexed checkpoint；共享 arena 包含全部 storage-TP slices | TP／SP／CFG 组合、MoE 融合缓冲、异构 block slots 与逻辑 KV cache 层号 |
 | MiniMax H3 DiT | 原始 safetensors；选中的 transformer blocks 共享 | AdaLN cache 过滤、GPU 缓冲释放重建、多组件初始化顺序 |
@@ -17,12 +17,12 @@
 
 同一 pipeline 中“权重共享范围”和“block offload 范围”可以不同，尤其要区分 H3 视频 VAE encoder 与 decoder。
 
-## Wan：FP8-vllm adapter
+## Wan：FP8 adapter
 
 源码入口：
 
 - [model.py](../../../../lightx2v/models/networks/wan/model.py)：`WanModel._load_shared_cpu_weights()`。
-- [shared_block_weights.py](../../../../lightx2v/models/networks/wan/shared_block_weights.py)：`WanFp8VllmSharedBlockAdapter`。
+- [shared_block_weights.py](../../../../lightx2v/models/networks/wan/shared_block_weights.py)：`WanFp8SharedBlockAdapter`。
 - `lightx2v/models/networks/wan/weights/transformer_weights.py`：block 权重与 CUDA buffer。
 - `lightx2v/models/networks/wan/infer/offload/transformer_infer.py`：`infer_with_blocks_offload()`。
 
@@ -36,7 +36,7 @@
 
 特别保留 FP8 scale 的数值语义：当前基线会先将发布 checkpoint 的 FP32 scale 转为 inference dtype，再保存为 FP32 staging。共享填充必须复现这一舍入过程；直接把原 FP32 scale 拷入共享 FP32 tensor 会改变结果。FP8 权重本身保持 FP8。
 
-当前 adapter 要求 `cpu_offload=true`、`offload_granularity=block`、`dit_quantized=true`、`dit_quant_scheme=fp8-vllm`，并要求推理和 sensitive dtype 相同。其 TP、lazy、在线量化、LoRA／adapter 限制由 `_validate_config()` 定义。FP8 checkpoint 格式与推理 dtype 是不同概念；默认 BF16 推理不等于支持未量化 BF16 checkpoint 共享，也不能推断全部 Wan 家族已支持共享。
+当前 adapter 要求 `cpu_offload=true`、`offload_granularity=block`、`dit_quantized=true`、`dit_quant_scheme=fp8-triton`，并要求推理和 sensitive dtype 相同。其 TP、lazy、在线量化、LoRA／adapter 限制由 `_validate_config()` 定义。FP8 checkpoint 格式与推理 dtype 是不同概念；默认 BF16 推理不等于支持未量化 BF16 checkpoint 共享，也不能推断全部 Wan 家族已支持共享。
 
 启动入口在 [scripts/wan/inference/shared_offload](../../../../scripts/wan/inference/shared_offload/)，统一脚本为 `run_wan_block_shared_offload.sh`，配置沿用 `configs/offload/block/wan_block_shared.json`。默认 I2V、NUMA + 8 卡 SP8；将 JSON 中的 `shared_cpu_weight_scope` 改为 `host` 切换模式。改卡数时同时编辑显卡列表、进程数和 JSON 并行布局。T2V 还需匹配的 T2V checkpoint、配置和输入参数。
 

@@ -20,7 +20,7 @@ cd /path/to/LightX2V
 bash scripts/minimax_h3/inference/shared_offload/run_minimax_h3_block_shared_offload.sh
 ```
 
-Base tasks require `transformer/`, `text_encoder/`, `tokenizer/`, `processor/`, `vae/`, and `audio_vae/` in the model directory. The dedicated Ref2AV variant also requires `transformer_ref/`. The default setup uses original BF16 weights, SageAttention2, SGL, and Triton kernels.
+Base tasks require `transformer/`, `text_encoder/`, `tokenizer/`, `processor/`, `vae/`, and `audio_vae/` in the model directory. The dedicated Ref2AV variant also requires `transformer_ref/`. The default setup uses original BF16 weights, SageAttention2 and Triton kernels.
 
 ## Prepare the AdaLN cache
 

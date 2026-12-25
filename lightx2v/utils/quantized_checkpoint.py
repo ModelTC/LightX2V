@@ -4,7 +4,7 @@ import torch
 
 
 def keep_fp32_weight_scale(key, scheme):
-    return key.endswith("weight_scale") and scheme in ("int8-metal", "int8-triton", "int8-rocm", "fp8-musa")
+    return key.endswith("weight_scale") and scheme in ("fp8-triton", "int8-triton", "int8-metal", "int8-rocm", "fp8-musa")
 
 
 def quantized_checkpoint_dtype(key, source_dtype, infer_dtype, sensitive_dtype, sensitive_layers, *, keep_fp32_scale):

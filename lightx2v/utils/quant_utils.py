@@ -149,11 +149,11 @@ def quantize_weight_per_channel(weight: torch.Tensor, dtype: torch.dtype) -> tup
     return quantized.to(dtype), scales
 
 
-def quant_fp8_vllm(input_tensor):
-    from vllm import _custom_ops as ops
+def quant_fp8(input_tensor):
+    from lightx2v_platform.ops.mm.w8a8 import fp8_quantize
 
-    return ops.scaled_fp8_quant(input_tensor, scale=None, scale_ub=None, use_per_token_if_dynamic=True)
+    return fp8_quantize(input_tensor)
 
 
-def dequant_fp8_vllm(input_tensor_fp8, input_tensor_scale, dtype):
+def dequant_fp8(input_tensor_fp8, input_tensor_scale, dtype):
     return input_tensor_fp8.to(dtype) * input_tensor_scale.to(dtype)

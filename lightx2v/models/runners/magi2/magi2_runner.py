@@ -15,7 +15,6 @@ from loguru import logger
 
 from lightx2v.models.audio_encoders.hf.magi2 import Magi2EarVAE, load_magi2_ear_vae
 from lightx2v.models.input_encoders.hf.magi2 import Magi2JointQwen35Encoder
-from lightx2v.models.networks.magi2 import Magi2Model
 from lightx2v.models.networks.magi2.infer.feature_caching.taylor_cache import Magi2TaylorCache
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.magi2_packing import (
@@ -27,6 +26,7 @@ from lightx2v.models.networks.magi2.magi2_packing import (
     latent_lengths,
     resolve_wh,
 )
+from lightx2v.models.networks.magi2.model import Magi2Model
 from lightx2v.models.networks.magi2.references import (
     load_image,
     load_reference_audio,

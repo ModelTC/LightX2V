@@ -10,6 +10,6 @@
     "cpu_offload": true,
     "offload_granularity": "model",
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "dit_quantized_ckpt": "/path/to/qwen_fp8.safetensors"
 }

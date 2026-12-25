@@ -139,7 +139,7 @@
 
 ## ▶️ 运行方式
 
-根据测试方案选择配置文件和敏感层精度。`model_path` 指向对应分辨率的基础模型目录。FP8 方案需将 JSON 中的 `dit_quantized_ckpt` 替换为与 `fp8-sgl` 匹配的 DiT 量化权重文件或目录；蒸馏方案使用对应的 StepDistill-CfgDistill 权重。
+根据测试方案选择配置和敏感层精度。`model_path` 指向对应分辨率的基础模型目录。使用当前版本复测 FP8 时，将 `dit_quant_scheme` 设为 `fp8-triton`，并将 `dit_quantized_ckpt` 指向匹配的 DiT 量化权重文件或目录。蒸馏配置需搭配对应的 StepDistill-CfgDistill 权重。
 
 | 分辨率 | 命令行尺寸 | 随机种子 |
 |:-------|:-----------|:---------|

@@ -107,7 +107,7 @@ def _rms_weight(config, weight_name, create_cuda_buffer=False, create_cpu_buffer
             lora_prefix=lora_prefix,
             lora_path=lora_path,
         )
-    return RMS_WEIGHT_REGISTER[config.get("rms_norm_type", "sgl-kernel")](
+    return RMS_WEIGHT_REGISTER[config.get("rms_norm_type", "rmsnorm-triton")](
         weight_name,
         create_cuda_buffer,
         create_cpu_buffer,
@@ -366,7 +366,7 @@ class WanSelfAttention(WeightModule):
 
         self.lazy_load = lazy_load
         self.lazy_load_file = lazy_load_file
-        self.attn_rms_norm_type = self.config.get("rms_norm_type", "sgl-kernel")
+        self.attn_rms_norm_type = self.config.get("rms_norm_type", "rmsnorm-triton")
         rope = ROPE_REGISTER[config.get("rope_type", "flashinfer_rope")](layout="interleaved", compute_dtype=torch.float32)
         if config.get("rope_chunk", False):
             rope = ROPE_REGISTER["chunked_rope"](inner=rope, chunk_size=config.get("rope_chunk_size", 100))
@@ -624,7 +624,7 @@ class WanCrossAttention(WeightModule):
         self.config = config
         self.lazy_load = lazy_load
         self.lazy_load_file = lazy_load_file
-        self.attn_rms_norm_type = self.config.get("rms_norm_type", "sgl-kernel")
+        self.attn_rms_norm_type = self.config.get("rms_norm_type", "rmsnorm-triton")
 
         self.add_module(
             "norm3",

@@ -17,7 +17,7 @@ Before changing code, record the target model's configuration and key outputs wi
 
 Select the intended NVIDIA device in the entry point. Set `PLATFORM=cuda` explicitly when needed to avoid inheriting an NPU platform from the shell. CUDA examples use `CUDA_VISIBLE_DEVICES`; do not combine NPU environment selection into the same launcher.
 
-Hold the main dtype, sensitive-layer dtype, and quantization scheme constant when comparing variants. The current Wan CUDA example uses FP8-vLLM weights with BF16 computation, while the Qwen example uses original BF16 weights. These are [model examples](model-examples_en.md), not restrictions requiring all CUDA weights to use FP8 or BF16.
+Hold the main dtype, sensitive-layer dtype, and quantization scheme constant when comparing variants. The current Wan CUDA example uses FP8 weights with BF16 computation, while the Qwen example uses original BF16 weights. These are [model examples](model-examples_en.md), not restrictions requiring all CUDA weights to use FP8 or BF16.
 
 Before adding a quantization scheme, check that the operator's `describe_storage()` matches its loading behavior, especially transposition, scale/bias precision, and auxiliary device state. An existing quantized compute kernel does not establish a contiguous-layout storage contract.
 

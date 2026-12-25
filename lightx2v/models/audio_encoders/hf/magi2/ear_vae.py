@@ -267,21 +267,19 @@ def _resolve_ear_vae_weights(model_dir: str) -> str:
 
 
 def _prepare_fp8_linears(model: EAR_VAE, state: dict[str, torch.Tensor]) -> None:
-    from lightx2v.models.input_encoders.hf.q_linear import SglQuantLinearFp8
+    from lightx2v.models.input_encoders.hf.q_linear import QuantLinearFp8
 
-    class EarSglLinear(SglQuantLinearFp8):
-        # The surrounding audio model operates in FP32. SGL accepts 16-bit
-        # activations, then dynamically quantizes each token to FP8.
+    class EarFp8Linear(QuantLinearFp8):
+        # Keep the audio model in FP32 around BF16 projections with FP8 inputs.
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            flat = x.reshape(1, -1, self.in_features).to(torch.bfloat16).contiguous()
-            return super().forward(flat).view(*x.shape[:-1], self.out_features).to(x.dtype)
+            return super().forward(x.to(torch.bfloat16)).to(x.dtype)
 
     count = 0
     for name, layer in list(model.named_modules()):
         if isinstance(layer, nn.Linear) and state[name + ".weight"].dtype == torch.float8_e4m3fn:
-            model.set_submodule(name, EarSglLinear(layer.in_features, layer.out_features, bias=layer.bias is not None, dtype=torch.bfloat16))
+            model.set_submodule(name, EarFp8Linear(layer.in_features, layer.out_features, bias=layer.bias is not None, dtype=torch.bfloat16))
             count += 1
-    logger.info(f"[magi2] enabled FP8-SGL on {count} εar-VAE transformer projections")
+    logger.info(f"[magi2] enabled FP8 on {count} εar-VAE transformer projections")
 
 
 class Magi2EarVAE:
@@ -304,9 +302,9 @@ class Magi2EarVAE:
 
         weights_path = _resolve_ear_vae_weights(model_dir)
         state = torch.load(weights_path, map_location="cpu", weights_only=False)
-        use_sgl = torch.device(device).type == "cuda" and any(weight.ndim == 2 and weight.dtype == torch.float8_e4m3fn for weight in state.values())
-        restore_vae_weights(state, keep_fp8_linears=use_sgl)
-        if use_sgl:
+        use_fp8_linears = torch.device(device).type == "cuda" and any(weight.ndim == 2 and weight.dtype == torch.float8_e4m3fn for weight in state.values())
+        restore_vae_weights(state, keep_fp8_linears=use_fp8_linears)
+        if use_fp8_linears:
             _prepare_fp8_linears(self.vae, state)
         self.vae.load_state_dict(state, strict=True)
         del state

@@ -139,7 +139,7 @@ All LightX2V configurations use Wan2.1 I2V, SageAttention2, and 81 output frames
 
 ## ▶️ Running a Benchmark
 
-Select the configuration file and sensitive layer precision for the benchmark. Set `model_path` to the base model directory for the chosen resolution. For FP8 configurations, replace `dit_quantized_ckpt` in the JSON with the DiT quantized weight file or directory compatible with `fp8-sgl`. Distilled configurations require the corresponding StepDistill-CfgDistill weights.
+Select the configuration and sensitive layer precision for the benchmark. Set `model_path` to the base model directory for that resolution. To rerun FP8 on the current checkout, set `dit_quant_scheme` to `fp8-triton` and point `dit_quantized_ckpt` at the matching quantized DiT file or directory. Distilled configurations require the corresponding StepDistill-CfgDistill weights.
 
 | Resolution | Size Arguments | Seed |
 |:-----------|:---------------|:-----|

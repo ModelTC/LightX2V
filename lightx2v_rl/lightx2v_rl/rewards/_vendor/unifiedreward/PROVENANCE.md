@@ -17,7 +17,7 @@ Source file SHA-256:
 Model: `CodeGoat24/UnifiedReward-Edit-qwen35-9b`, revision
 `31acd924c34fa3afdd31e787803a589a0f40c384`.
 
-Serving: pinned `vllm==0.20.2`, `transformers==5.5.4`. The native
-Qwen3.5 model implementation and launch flags were checked against the vLLM
-`v0.20.2` tag. Dependency resolution was validated for Python 3.12, Linux
-x86_64/glibc 2.35. GPU model inference has not been run on the development host.
+Serving uses the same local Transformers 5.5.4 model and processor for HTTP
+and colocated scoring. See `requirements/unifiedreward.txt` for the isolated
+environment. Each HTTP replica runs on one GPU with greedy generation,
+thinking disabled, and one or two inline JPEGs in the original order.

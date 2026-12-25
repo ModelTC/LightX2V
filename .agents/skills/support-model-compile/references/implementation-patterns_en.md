@@ -102,7 +102,7 @@ Qwen-Image blocks and their four phase types are independent of the logical laye
 - Lazy block and phase reuse the same cache.
 - The dispatcher requires no `self.block_idx` state.
 
-Qwen-Image currently rejects `use_compile=true` with one-pass RMSNorm. For an `sgl-kernel` config, check the actual compile branch as well as the backend name.
+Qwen-Image currently rejects `use_compile=true` with one-pass RMSNorm. For `rmsnorm-triton`, check the sensitive-layer dtype and use a trace to verify which RMSNorm kernel runs after compilation.
 
 ## LTX2 and LTX2.3 guider branches
 

@@ -17,7 +17,7 @@ class HunyuanVideo15TransformerWeights(WeightModule):
         self.task = config["task"]
         self.mm_type = config.get("dit_quant_scheme", "Default")
         self.layer_norm_type = config.get("layer_norm_type", "Triton")
-        self.rms_norm_type = config.get("rms_norm_type", "sgl-kernel")
+        self.rms_norm_type = config.get("rms_norm_type", "rmsnorm-triton")
         self.double_blocks_num = config["mm_double_blocks_depth"]
         self.register_offload_buffers(config)
         self.add_module("double_blocks", WeightModuleList([MMDoubleStreamBlock(i, self.task, self.config, block_prefix="double_blocks") for i in range(self.double_blocks_num)]))
@@ -94,7 +94,7 @@ class MMDoubleStreamBlockImgBranch(WeightModule):
 
         self.mm_type = config.get("dit_quant_scheme", "Default")
         self.layer_norm_type = config.get("layer_norm_type", "Triton")
-        self.rms_norm_type = config.get("rms_norm_type", "sgl-kernel")
+        self.rms_norm_type = config.get("rms_norm_type", "rmsnorm-triton")
 
         self.add_module(
             "img_mod",
@@ -229,7 +229,7 @@ class MMDoubleStreamBlockTxtBranch(WeightModule):
 
         self.mm_type = config.get("dit_quant_scheme", "Default")
         self.layer_norm_type = config.get("layer_norm_type", "Triton")
-        self.rms_norm_type = config.get("rms_norm_type", "sgl-kernel")
+        self.rms_norm_type = config.get("rms_norm_type", "rmsnorm-triton")
 
         self.add_module(
             "txt_mod",

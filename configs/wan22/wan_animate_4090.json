@@ -15,11 +15,11 @@
     "replace_flag": false,
     "fps": 30,
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "t5_quantized": true,
-    "t5_quant_scheme": "fp8",
+    "t5_quant_scheme": "fp8-triton",
     "clip_quantized": true,
-    "clip_quant_scheme": "fp8",
+    "clip_quant_scheme": "fp8-triton",
     "request_defaults": {
         "num_frames": 77
     }

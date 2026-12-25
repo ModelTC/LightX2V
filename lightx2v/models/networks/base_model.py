@@ -28,8 +28,10 @@ from lightx2v.utils.envs import GET_DTYPE, GET_LORA_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.ggml_tensor import load_gguf_sd_ckpt
 from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.quantized_checkpoint import keep_fp32_weight_scale, load_nvfp4_calibration, quantized_checkpoint_dtype
-from lightx2v.utils.utils import broadcast_weights, torch_device_module
+from lightx2v.utils.utils import broadcast_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
+
+torch_device_module = getattr(torch, AI_DEVICE)
 
 SAFETENSORS_DTYPE_MAP = {
     "F64": torch.float64,
@@ -148,18 +150,14 @@ class BaseTransformerModel(ABC):
             "fp8-musa",
             "fp8-triton",
             "int8-triton",
-            "fp8-vllm",
-            "int8-vllm",
             "int8-metal",
-            "int8-vllm-hygon-dcu",
+            "int8-hygon-dcu",
             "fp8-q8f",
             "int8-q8f",
             "int8-convrot",
             "fp8-b128-deepgemm",
             "fp8-f16-accum",
             "fp8-f32-accum",
-            "fp8-sgl",
-            "int8-sgl",
             "int8-torchao",
             "fp8-torchao",
             "nvfp4",

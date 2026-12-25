@@ -11,7 +11,7 @@ from lightx2v.utils.envs import *
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
-from .mxfp8_fuse import WanMxfp8FuseMixin, scaled_mxfp8_modulate_quant
+from .mxfp8_fuse import WanMxfp8FuseMixin
 from .triton_ops import fuse_scale_shift_kernel
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -297,7 +297,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
                     module_names=("self_attn_q", "self_attn_k", "self_attn_v"),
                 )
             if self._can_reuse_self_attn_mxfp8_quant(phase, norm1_out, scale_msa, shift_msa):
-                norm1_quant, norm1_scale = scaled_mxfp8_modulate_quant(norm1_out, scale_msa, shift_msa)
+                norm1_quant, norm1_scale = self._mxfp8_gemm.scaled_mxfp8_modulate_quant(norm1_out, scale_msa, shift_msa)
             else:
                 norm1_out = self.modulate_func(norm1_out, scale=scale_msa, shift=shift_msa).squeeze()
 

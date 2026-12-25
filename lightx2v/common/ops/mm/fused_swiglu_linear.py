@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from lightx2v.common.ops.mm.fp8_f16_accum import validate_fp8_f16_accum_qmax
+from lightx2v_platform.ops.mm.w8a8 import validate_fp8
 
 
 @triton.jit
@@ -20,7 +21,7 @@ def _swiglu_quant_kernel(
     activation_dtype: tl.constexpr,
     block: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     columns = tl.arange(0, block)
     value = tl.load(value_ptr + row * value_row_stride + columns, columns < width, 0).to(tl.float32)
     gate = tl.load(gate_ptr + row * gate_row_stride + columns, columns < width, 0).to(tl.float32)
@@ -50,6 +51,7 @@ def _validate_inputs(value, gate, qmax):
 def fused_swiglu_quant_fp8_f16_accum(value: torch.Tensor, gate: torch.Tensor, qmax: float) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize SwiGLU output without materializing its BF16/FP16 tensor."""
     _validate_inputs(value, gate, qmax)
+    validate_fp8(value.device)
     quantized = torch.empty(value.shape, dtype=torch.float8_e4m3fn, device=value.device)
     scales = torch.empty(value.shape[0], dtype=torch.float32, device=value.device)
     if value.shape[0]:

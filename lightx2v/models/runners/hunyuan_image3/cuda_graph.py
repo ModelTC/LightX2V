@@ -235,10 +235,9 @@ class HunyuanImage3ARCudaGraphController:
         self._capture_stream.synchronize()
         self._tp_barrier()
 
-        with self.config["parallel_context"].custom_all_reduce_capture():
-            with torch.cuda.graph(entry.graph, pool=self._pool, stream=self._capture_stream):
-                entry.logits = self.model.infer_ar_prepared(entry.pre_infer_out)["logits"][:, -1, :]
-            current_stream.wait_stream(self._capture_stream)
+        with torch.cuda.graph(entry.graph, pool=self._pool, stream=self._capture_stream):
+            entry.logits = self.model.infer_ar_prepared(entry.pre_infer_out)["logits"][:, -1, :]
+        current_stream.wait_stream(self._capture_stream)
         self._tp_barrier()
         self._entries[key] = entry
         logger.info(

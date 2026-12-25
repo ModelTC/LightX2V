@@ -30,7 +30,7 @@ from lightx2v.common.offload.module_adapter import (
     NativeModuleBlockSource,
     temporary_device_weights,
 )
-from lightx2v.models.input_encoders.hf.q_linear import F16AccumQuantLinearFp8, SglQuantLinearFp8
+from lightx2v.models.input_encoders.hf.q_linear import F16AccumQuantLinearFp8, QuantLinearFp8
 from lightx2v.models.networks.magi2.references import (
     FFMPEG,
     MAX_REFERENCE_SECONDS,
@@ -147,26 +147,13 @@ def _map_qwen_key(raw_key: str) -> str | None:
     return name
 
 
-class _QwenSglLinear(SglQuantLinearFp8):
-    """Keep Qwen's 2-D visual and 3-D language projections in their original shapes."""
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        tokens = x.reshape(1, -1, self.in_features).contiguous()
-        return super().forward(tokens).reshape(*x.shape[:-1], self.out_features)
-
-
 def _install_fp8_linears(model: Qwen3_5Model, weight_map: dict[str, str], scheme: str) -> set[str]:
-    from lightx2v.models.input_encoders.hf.q_linear import sgl_kernel
-
-    if scheme == "fp8-sgl" and sgl_kernel is None:
-        raise ImportError("MAGI-2 text_encoder_quant_scheme=fp8-sgl requires sgl_kernel")
-
     scales = {_map_qwen_key(key) for key in weight_map if key.endswith(".weight_scale")}
     quantized = set()
     for name, module in list(model.named_modules()):
         if not isinstance(module, torch.nn.Linear) or f"{name}.weight_scale" not in scales:
             continue
-        cls = F16AccumQuantLinearFp8 if scheme == "fp8-f16-accum" else _QwenSglLinear
+        cls = F16AccumQuantLinearFp8 if scheme == "fp8-f16-accum" else QuantLinearFp8
         linear = cls(module.in_features, module.out_features, bias=module.bias is not None)
         if scheme == "fp8-f16-accum":
             linear.enable_fp8_f16_accum(ACTIVATION_QMAX)
@@ -199,7 +186,7 @@ class Magi2JointQwen35Encoder:
 
         if transformers.__version__ != TRANSFORMERS_VERSION:
             logger.warning(f"[magi2] official MAGI-2 text encoder expects transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}; features may differ across versions")
-        if quant_scheme not in (None, "fp8-sgl", "fp8-f16-accum"):
+        if quant_scheme not in (None, "fp8-triton", "fp8-f16-accum"):
             raise ValueError(f"Unsupported MAGI-2 text_encoder_quant_scheme: {quant_scheme}")
         self.quant_scheme = quant_scheme
         self.checkpoint_dir = checkpoint_dir

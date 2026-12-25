@@ -11,7 +11,7 @@
     "self_attn_1_type": "flash_attn3",
     "cross_attn_1_type": "flash_attn3",
     "cross_attn_2_type": "flash_attn3",
-    "rms_norm_type": "sgl-kernel",
+    "rms_norm_type": "rmsnorm-triton",
     "layer_norm_type": "Triton",
     "rope_type": "flashinfer_rope",
     "modulate_type": "triton",

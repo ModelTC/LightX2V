@@ -21,6 +21,7 @@ from loguru import logger
 
 from lightx2v.models.input_encoders.hf.infinitetalk.audio_encoder import InfiniteTalkAudioEncoder
 from lightx2v.models.networks.wan.infinitetalk_model import WanInfiniteTalkModel
+from lightx2v.models.runners.config import check_path_exists
 from lightx2v.models.runners.wan.input_info import WanAudioState
 from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.infinitetalk.scheduler import InfiniteTalkScheduler
@@ -118,6 +119,9 @@ class InfiniteTalkRunner(WanRunner):
     _WARMUP_STEP_COUNT = 2
 
     def __init__(self, config):
+        if not config.get("adapter_model_path"):
+            raise ValueError("InfiniteTalk requires adapter_model_path in config.")
+        check_path_exists(config["adapter_model_path"])
         super().__init__(config)
         assert self.config["task"] == "s2v", "InfiniteTalk runner expects task=s2v"
         self.audio_sample_rate = int(self.config.get("audio_sample_rate", 16000))

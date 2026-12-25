@@ -13,6 +13,7 @@ from loguru import logger
 from safetensors import SafetensorError, safe_open
 
 from lightx2v.common.offload.cpu_weight_store import open_cpu_shard
+from lightx2v.models.networks.minimax_h3 import EDIT_MODELS
 from lightx2v.models.networks.minimax_h3.adaln_cache_guide import get_adaln_cache_guide
 from lightx2v.models.networks.minimax_h3.adaln_profiles import cache_plan
 from lightx2v.models.networks.minimax_h3.lora import cached_modulation_shapes, read_lora_pairs
@@ -118,7 +119,7 @@ def resolve_adaln_cache(config) -> tuple[Path, dict]:
         spec = _video_cache_spec(config, plan)
     name = plan.cache_name
     # Editing uses the same modulation as H3 for matching weights, LoRAs and timesteps.
-    cache_model = "minimax_h3" if config["model_cls"] in ("minimax_h3_animate", "minimax_h3_replace") else config["model_cls"]
+    cache_model = "minimax_h3" if config["model_cls"] in EDIT_MODELS else config["model_cls"]
     if cache_model in ("minimax_h3", "minimax_h3_causal", "solarrenderer"):
         spec["checkpoint"] = [_file_identity(path) for path in checkpoint_files(config["dit_original_ckpt"])]
         if cache_model == "solarrenderer":

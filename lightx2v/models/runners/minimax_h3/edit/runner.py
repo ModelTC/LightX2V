@@ -1,4 +1,4 @@
-"""Motion transfer and character replacement with a shared Ref2AV timeline."""
+"""Reference-guided edits on a shared Ref2AV timeline."""
 
 from contextlib import closing
 from pathlib import Path
@@ -8,6 +8,7 @@ import torch
 from loguru import logger
 
 from lightx2v.models.networks.minimax_h3.packing import FPS
+from lightx2v.models.runners.minimax_h3.edit.prompt import validate_reference_roles
 from lightx2v.models.runners.minimax_h3.edit.reference import iter_reference_requests, prepare_reference_edit
 from lightx2v.models.runners.minimax_h3.minimax_h3_runner import MiniMaxH3Runner
 from lightx2v.models.schedulers.minimax_h3.edit.scheduler import H3ReferenceEditScheduler
@@ -17,8 +18,22 @@ from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.utils import is_main_process
 
 
+def restore_unedited_frames(video, frames, offset, edit_range):
+    """Copy the normalized driver outside the global edit interval before encoding."""
+    start, end = edit_range
+    source = torch.from_numpy(frames).permute(3, 0, 1, 2)
+    for region in (slice(0, max(0, start - offset)), slice(max(0, end - offset), None)):
+        target = video[0, :, region]
+        if target.numel():
+            target.copy_(source[:, region])
+            if target.dtype != torch.uint8:
+                target.div_(255)
+
+
 @RUNNER_REGISTER("minimax_h3_animate")
 @RUNNER_REGISTER("minimax_h3_replace")
+@RUNNER_REGISTER("minimax_h3_subject_replace")
+@RUNNER_REGISTER("minimax_h3_remake")
 class MiniMaxH3ReferenceEditRunner(MiniMaxH3Runner):
     supported_lora_modes = ("merge",)
 
@@ -26,6 +41,12 @@ class MiniMaxH3ReferenceEditRunner(MiniMaxH3Runner):
         request = super().prepare_request(request_data)
         if len(request.video_path or ()) != 1 or not request.image_path:
             raise ValueError("Provide one driving video and at least one reference image")
+        if self.config["model_cls"] in ("minimax_h3_subject_replace", "minimax_h3_remake"):
+            validate_reference_roles(request)
+        if getattr(request, "edit_range", None) and request.guide_scale != 1:
+            raise ValueError("edit_range requires guide_scale=1 for exact source restoration")
+        if not 0 < getattr(request, "guide_scale", 1.0) <= 1:
+            raise ValueError("guide_scale must be greater than zero and at most one")
         return request
 
     def init_scheduler(self):
@@ -44,21 +65,34 @@ class MiniMaxH3ReferenceEditRunner(MiniMaxH3Runner):
 
     def _reference_windows(self, request, source):
         windows = source["windows"]
+        edit_range = getattr(request, "edit_range", None)
         history = None
         try:
-            requests = iter_reference_requests(request, rate=self.audio_vae.sampling_rate, **source)
+            requests = iter_reference_requests(request, rate=self.audio_vae.sampling_rate, model_cls=self.config["model_cls"], **source)
             for index, (window, current) in enumerate(zip(windows, requests)):
                 logger.info(f"{self.config['model_cls']} window {index + 1}/{len(windows)}: start={window.start}, frames={window.length}, trim={window.trim}, keep={window.keep}, size={current.size}")
+                if edit_range and (window.output_start >= edit_range[1] or window.output_end <= edit_range[0]):
+                    history = None
+                    if is_main_process():
+                        frames = current.video_path[0].frames[window.trim : window.trim + window.keep]
+                        yield torch.from_numpy(frames).permute(3, 0, 1, 2).unsqueeze(0)
+                        del frames
+                    continue
                 self.input_info = current
                 self.inputs = super()._run_input_encoder_local_h3()
                 if history is not None:
                     self.condition_video_latents.append(history)
                 video, _ = self.run_denoising_window()
-                history = self.scheduler.video_tail() if index + 1 < len(windows) else None
+                # Never condition a continuation on frames that will be restored from the source.
+                next_window = windows[index + 1] if index + 1 < len(windows) else None
+                use_tail = next_window and (not edit_range or (edit_range[0] <= next_window.start and next_window.output_start < edit_range[1]))
+                history = self.scheduler.video_tail() if use_tail else None
                 self.scheduler.clear()
                 self.clear_conditioning_state()
                 self.inputs = {}
                 if video is not None:
+                    if edit_range:
+                        restore_unedited_frames(video, current.video_path[0].frames, window.start, edit_range)
                     yield video[:, :, window.trim : window.trim + window.keep]
                     del video
         finally:
@@ -75,6 +109,8 @@ class MiniMaxH3ReferenceEditRunner(MiniMaxH3Runner):
                 count = sum(window.keep for window in windows)
                 offset = 0
                 for chunk in chunks:
+                    if chunk.dtype == torch.uint8:
+                        chunk = chunk.float().div_(255)
                     if result is None:
                         result = torch.empty(1, count, 3, *chunk.shape[-2:], dtype=chunk.dtype, device="cpu")
                     result[:, offset : offset + chunk.shape[2]].copy_(chunk.transpose(1, 2))

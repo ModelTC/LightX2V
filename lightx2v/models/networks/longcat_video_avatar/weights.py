@@ -75,7 +75,7 @@ class AvatarFP8PhaseLinear(WeightModule):
         self.merged_weights = {}
         for strengths, index in phase_indices.items():
             phase = f"phase_{index}.{prefix}"
-            projection = linear(phase, "fp8-sgl", bias=bias)
+            projection = linear(phase, "fp8-triton", bias=bias)
             self.add_module(f"phase_{index}", projection)
             self.merged_weights[strengths] = projection
 

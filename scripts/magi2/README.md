@@ -94,10 +94,14 @@ Change both `model_path` and `--config_json` when switching presets. BF16 uses t
 
 ### MAGI-2 FP8 on eight H100 GPUs
 
-With a converted model directory, run the command below. It uses SP8, EP8, block offload and 16 sampling steps. Override `VIDEO_SECONDS`, `INFER_STEPS`, `PROMPT` or `SAVE_PATH` for one request.
+From the repository root, install the NVIDIA Triton kernels and run inference with a converted model directory. This preset uses SP8, EP8, block offload and 16 sampling steps.
 
 ```bash
-MODEL_PATH=/data/models/magi2-fp8 bash scripts/magi2/run_magi2_t2av_8gpu_fp8.sh
+python -m pip install -e lightx2v_kernel/nvidia/triton
+DTYPE=BF16 torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
+  --model_cls magi2 --task t2av --model_path /data/models/magi2-fp8 \
+  --config_json configs/magi2/magi2_8gpu_sp8_ep8_fp8_offload.json \
+  --prompt "Waves wash over a rocky beach at dawn." --save_result_path ./magi2-fp8.mp4
 ```
 
 To convert a full-precision checkpoint, choose a separate empty output directory and run both commands from the repository root. The first command also supports single-process Python. Use `--resume` only for interrupted conversions from the same source.
@@ -109,8 +113,8 @@ torchrun --standalone --nproc_per_node=8 tools/convert/quant_magi2.py --model_pa
 python tools/convert/quant_magi2_vae.py --model_path "$src" --output_path "$dst"
 ```
 
-- The [FP8 config](../../configs/magi2/magi2_8gpu_sp8_ep8_fp8_offload.json) uses `fp8-sgl` and requires compatible `sgl_kernel` and Triton with Gluon support. Keep `DTYPE=BF16`. The loader reads quantization metadata from the DiT and Qwen indexes.
-- Quantized DiT, Qwen and εar-VAE linears use E4M3 weights per output channel and dynamic per-token activation scales. Routed experts use SGL input quantization with MAGI-2 Gluon/Triton FP8 grouped matrix multiplication. Routers, mHC and normalization retain higher precision.
+- The [FP8 config](../../configs/magi2/magi2_8gpu_sp8_ep8_fp8_offload.json) uses `fp8-triton` and requires Triton with Gluon support. Keep `DTYPE=BF16`. The loader maps `fp8-sgl` in legacy configs and DiT and Qwen checkpoint indexes to `fp8-triton`.
+- Quantized DiT, Qwen and εar-VAE linears use E4M3 weights per output channel and dynamic per-token activation scales. Routed experts use Triton input quantization with MAGI-2 Gluon/Triton FP8 grouped matrix multiplication. Routers, mHC and normalization retain higher precision.
 - Most VAE convolution weights use FP8 storage. On H100 they are dequantized once at load time. Turbo and Wan use BF16 convolution by default. εar uses FP32 convolution. Use these checkpoints with the LightX2V loader for the single-stage MAGI-2 model.
 
 ### CLI Inference

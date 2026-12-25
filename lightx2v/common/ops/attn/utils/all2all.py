@@ -19,19 +19,19 @@ def _fp8_all_to_all(input_t, group=None):
     roughly halving bf16/fp16 communication volume. Returns the dequantized
     tensor in ``input_t``'s original dtype.
     """
-    from lightx2v.utils.quant_utils import dequant_fp8_vllm, quant_fp8_vllm
+    from lightx2v.utils.quant_utils import dequant_fp8, quant_fp8
 
     orig_dtype = input_t.dtype
     shape = input_t.shape
     hidden = shape[-1]
-    q, scale = quant_fp8_vllm(input_t.reshape(-1, hidden).contiguous())
+    q, scale = quant_fp8(input_t.reshape(-1, hidden).contiguous())
     q = q.reshape(shape)
     scale = scale.reshape(*shape[:-1], 1).contiguous()
     out_q = torch.empty_like(q)
     out_scale = torch.empty_like(scale)
     dist.all_to_all_single(out_q, q, group=group)
     dist.all_to_all_single(out_scale, scale, group=group)
-    return dequant_fp8_vllm(out_q, out_scale, orig_dtype)
+    return dequant_fp8(out_q, out_scale, orig_dtype)
 
 
 def _fp4_all_to_all(input_t, group=None):

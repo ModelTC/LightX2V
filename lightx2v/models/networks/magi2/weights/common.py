@@ -138,7 +138,7 @@ class Magi2ModalityLinearWeights(WeightModule):
         self.out_features = out_features
         self.num_modality = num_modality
         self.force_fp32 = force_fp32
-        self.fp8_sgl = not force_fp32 and config.get("dit_quant_scheme") == "fp8-sgl"
+        self.fp8_triton = not force_fp32 and config.get("dit_quant_scheme") == "fp8-triton"
         if num_modality == 1:
             self.add_module(
                 "linear",
@@ -223,7 +223,7 @@ class Magi2ModalityLinearWeights(WeightModule):
         if self.linear is not None:
             return self._apply_mm(self.linear, x)
         assert self.linears is not None and modality_ids is not None
-        if self.fp8_sgl and not any(mm.has_lora_branch for mm in self.linears):
+        if self.fp8_triton and not any(mm.has_lora_branch for mm in self.linears):
             return magi2_modality_fp8_linear_op(x, self.actual_weights, self.fp8_scales, modality_ids)
         if all(is_plain_floating_mm(mm) for mm in self.linears):
             return magi2_modality_linear_op(x, [mm._get_actual_weight() for mm in self.linears], modality_ids)
@@ -348,4 +348,4 @@ class Magi2MoEMLPWeights(WeightModule):
                 create_cuda_buffer=create_cuda_buffer,
             ),
         )
-        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") in ("fp8-sgl", "fp8-f16-accum")))
+        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") in ("fp8-triton", "fp8-f16-accum")))

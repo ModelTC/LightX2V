@@ -94,10 +94,14 @@ torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
 
 ### MAGI-2 FP8（8 × H100）
 
-已有 FP8 目录时，直接运行以下命令。配置沿用 SP8、EP8、按块卸载和 16 步采样。`VIDEO_SECONDS`、`INFER_STEPS`、`PROMPT` 和 `SAVE_PATH` 仅覆盖本次请求。
+在仓库根目录安装 NVIDIA Triton 算子，然后用已有的 FP8 权重运行推理。配置沿用 SP8、EP8、按块卸载和 16 步采样。
 
 ```bash
-MODEL_PATH=/data/models/magi2-fp8 bash scripts/magi2/run_magi2_t2av_8gpu_fp8.sh
+python -m pip install -e lightx2v_kernel/nvidia/triton
+DTYPE=BF16 torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
+  --model_cls magi2 --task t2av --model_path /data/models/magi2-fp8 \
+  --config_json configs/magi2/magi2_8gpu_sp8_ep8_fp8_offload.json \
+  --prompt "Waves wash over a rocky beach at dawn." --save_result_path ./magi2-fp8.mp4
 ```
 
 从原版权重转换时，使用独立的空输出目录，在仓库根目录运行下面两条命令。第一条命令可改用单进程 Python。仅在同一批转换中断后使用 `--resume` 跳过已完成的分片。
@@ -109,8 +113,8 @@ torchrun --standalone --nproc_per_node=8 tools/convert/quant_magi2.py --model_pa
 python tools/convert/quant_magi2_vae.py --model_path "$src" --output_path "$dst"
 ```
 
-- [FP8 配置](../../configs/magi2/magi2_8gpu_sp8_ep8_fp8_offload.json) 使用 `fp8-sgl`，需要兼容的 `sgl_kernel` 和支持 Gluon 的 Triton。保留 `DTYPE=BF16`。加载器会读取 DiT 和 Qwen 索引中的量化标记。
-- DiT、Qwen 和 εar-VAE 的量化线性层使用每输出通道 E4M3 权重和逐 token 动态量化。路由专家使用 SGL 量化输入和 MAGI-2 的 Gluon/Triton FP8 分组矩阵乘。路由器、mHC 和归一化保留高精度。
+- [FP8 配置](../../configs/magi2/magi2_8gpu_sp8_ep8_fp8_offload.json) 使用 `fp8-triton`，需要支持 Gluon 的 Triton。保留 `DTYPE=BF16`。旧配置及 DiT 和 Qwen 权重索引中的 `fp8-sgl` 会自动映射到 `fp8-triton`。
+- DiT、Qwen 和 εar-VAE 的量化线性层使用每输出通道 E4M3 权重和逐 token 动态量化。路由专家使用 Triton 量化输入和 MAGI-2 的 Gluon/Triton FP8 分组矩阵乘。路由器、mHC 和归一化保留高精度。
 - 三个 VAE 的主要卷积权重以 FP8 保存。H100 上加载时一次性反量化，Turbo 和 Wan 默认使用 BF16 卷积，εar 使用 FP32 卷积。该格式供 LightX2V 的正式版 MAGI-2 加载器使用。
 
 ### 命令行推理

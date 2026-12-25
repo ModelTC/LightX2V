@@ -28,15 +28,12 @@ class WanAudioModel(WanModel):
         if config.get("adapter_model_path") is None:
             if config.get("adapter_quantized", False):
                 scheme = config.get("adapter_quant_scheme")
-                if scheme in ["fp8", "fp8-q8f", "fp8-vllm", "fp8-sgl", "fp8-torchao", "fp8-triton", "fp8-musa"]:
+                if scheme in ["fp8-triton", "fp8-q8f", "fp8-torchao", "fp8-musa"]:
                     adapter_model_name = "audio_adapter_model_fp8.safetensors"
                 elif scheme in [
-                    "int8",
-                    "int8-q8f",
-                    "int8-vllm",
-                    "int8-torchao",
-                    "int8-sgl",
                     "int8-triton",
+                    "int8-q8f",
+                    "int8-torchao",
                     "int8-tmo",
                     "int8-npu",
                     "int8-metax",

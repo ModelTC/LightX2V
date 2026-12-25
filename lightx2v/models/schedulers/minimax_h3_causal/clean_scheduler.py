@@ -64,7 +64,11 @@ class MiniMaxH3CleanScheduler(BaseScheduler):
             segment_starts=tuple(segment_starts),
             policy=self.policy,
         )
-        self.cache = MiniMaxH3CleanKVCache(num_blocks=self.config["num_layers"], plan=self.plan, block_offload=self.config.get("cpu_offload", False))
+        self.cache = MiniMaxH3CleanKVCache(
+            num_blocks=self.config["num_layers"],
+            plan=self.plan,
+            compact=self.config.get("compact_kv_cache", False),
+        )
 
     def prepare_condition(self, entry_key):
         self.prepared_rope = None

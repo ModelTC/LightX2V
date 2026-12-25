@@ -16,7 +16,7 @@
 
 1. 准备完整的 Wan2.1-I2V-14B-480P 模型目录，以及配置要求的量化 DiT、T5、CLIP 和 Tiny VAE 权重。
 2. 编辑上述 480P JSON，将 `dit_quantized_ckpt`、`t5_quantized_ckpt`、`clip_quantized_ckpt`、`tae_path` 替换为实际路径。`lazy_load=true` 需要按 block 保存的 DiT 权重目录，转换方法见[模型转换说明](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/readme_zh.md)中的 `--save_by_block`。
-3. 安装配置使用的 `sage_attn2` 和 `fp8-vllm` 等后端；若不支持当前 GPU，按[注意力](../method_tutorials/attention.md)和[量化指南](../method_tutorials/quantization.md)选择匹配的后端与权重。
+3. 按[注意力指南](../method_tutorials/attention.md)安装 SageAttention 2。示例的 DiT、T5 和 CLIP 均使用 `fp8-triton`。在仓库根目录执行 `pip install -e lightx2v_kernel/nvidia/triton`。A100 请将三处量化模式都设为 `int8-triton`，并使用相应的 [INT8 权重](../method_tutorials/quantization.md)。
 
 在仓库根目录运行，将模型路径和 GPU 编号替换为实际值：
 

@@ -39,6 +39,11 @@ def configure_expert_parallelism(config: dict, seq_p_size: int, moe_num_heads: i
     parallel.setdefault("overlap_ep", True)
 
 
+def _normalize_quant_scheme(scheme: str | None) -> str | None:
+    # Legacy full-range E4M3 checkpoints use the same per-channel scales.
+    return "fp8-triton" if scheme == "fp8-sgl" else scheme
+
+
 def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
@@ -122,12 +127,15 @@ def load_config(deployment_config: dict) -> dict:
 
     # A quantized directory must not silently load as BF16 without its scales.
     for component, path_key in (("dit", "base_ckpt"), ("text_encoder", "text_encoder_ckpt")):
+        scheme_key = f"{component}_quant_scheme"
+        if scheme_key in config:
+            config[scheme_key] = _normalize_quant_scheme(config[scheme_key])
         index = os.path.join(config[path_key], "model.safetensors.index.json")
         if not os.path.isfile(index):
             continue
         with open(index, encoding="utf-8") as f:
             metadata = json.load(f).get("metadata", {})
-        scheme = metadata.get("quant_scheme")
+        scheme = _normalize_quant_scheme(metadata.get("quant_scheme"))
         if scheme == "fp8-f16-accum":
             from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason
             from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, WEIGHT_QMAX
@@ -137,13 +145,13 @@ def load_config(deployment_config: dict) -> dict:
             if reason := fp8_f16_accum_mm_unavailable_reason():
                 raise RuntimeError(reason)
             config[f"{component}_fp8_activation_qmax"] = ACTIVATION_QMAX
-        elif scheme not in (None, "fp8-sgl"):
+        elif scheme not in (None, "fp8-triton"):
             raise ValueError(f"Unsupported MAGI-2 {component} quantization scheme {scheme!r}")
-        configured = config.get(f"{component}_quant_scheme")
+        configured = config.get(scheme_key)
         if configured not in (None, "Default", scheme) or config.get(f"{component}_quantized", bool(scheme)) != bool(scheme):
             raise ValueError(f"{component} quantization settings do not match {index} (scheme={scheme!r})")
         if scheme:
-            config[f"{component}_quant_scheme"] = scheme
+            config[scheme_key] = scheme
             config[f"{component}_quantized"] = True
 
     arch = resolve_magi2_arch_config(config["base_ckpt"], config)

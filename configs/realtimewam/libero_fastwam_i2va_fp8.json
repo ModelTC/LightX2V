@@ -21,6 +21,6 @@
   "warmup": true,
   "kv_fusion": false,
   "dit_quantized": true,
-  "dit_quant_scheme": "fp8-sgl",
+  "dit_quant_scheme": "fp8-triton",
   "dit_quantized_ckpt": "/path/to/RealtimeWAM/realtimewam_libero_fast_fp8.pt"
 }
