@@ -65,14 +65,16 @@ class AiterAttnWeight(AttnWeightTemplate):
         **kwargs,
     ):
         if q.ndim == 4:
-            if cu_seqlens_q is None and cu_seqlens_kv is None:
+            # AITER v0.1.21 generates the dense CK kernels for gfx9 only. On RDNA4 the dense call fails with
+            # "invalid argument for fmha_fwd", so a uniform batch goes through the varlen kernels there.
+            if cu_seqlens_q is None and cu_seqlens_kv is None and not is_rdna4(q.device):
                 return self.flash_attn_func(q, k, v).reshape(q.shape[0] * q.shape[1], -1)
 
-            # If only one side is packed, the other has uniform sequence lengths.
+            # A side without cu_seqlens has uniform sequence lengths.
             if cu_seqlens_q is None:
                 max_seqlen_q = q.shape[1]
                 cu_seqlens_q = torch.arange(0, (q.shape[0] + 1) * max_seqlen_q, max_seqlen_q, dtype=torch.int32, device=q.device)
-            elif cu_seqlens_kv is None:
+            if cu_seqlens_kv is None:
                 max_seqlen_kv = k.shape[1]
                 cu_seqlens_kv = torch.arange(0, (k.shape[0] + 1) * max_seqlen_kv, max_seqlen_kv, dtype=torch.int32, device=k.device)
             q, k, v = q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1)
