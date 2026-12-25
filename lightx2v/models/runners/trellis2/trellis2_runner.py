@@ -52,7 +52,7 @@ class Trellis2Runner(BaseRunner):
         params = self.pipeline_config[f"{stage}_sampler"]["params"] | (sampler_params or {})
         if plan is not None and supports_shared_flow(model, noise, **cond):
             cond = {key: value.to(model.weights.dtype) for key, value in cond.items()}
-            model = SharedFlow(model, noise, plan)
+            model = SharedFlow(model, plan)
         return self.samplers[stage].sample(model, noise, **cond, **params, **kwargs)
 
     def _normalization(self, stage):

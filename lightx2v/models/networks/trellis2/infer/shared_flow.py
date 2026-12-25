@@ -14,26 +14,21 @@ def supports_shared_flow(model, noise, cond, neg_cond):
         return False
     if noise.shape[0] != 1 or w.dtype != torch.bfloat16:
         return False
-    if not all(isinstance(c, torch.Tensor) and c.ndim == 3 and c.shape[0] == 1 for c in (cond, neg_cond)):
+    if any(c.ndim != 3 or c.shape[0] != 1 for c in (cond, neg_cond)):
         return False
-    return all(
-        a.attention.backend == "torch_sdpa" and a.num_heads == 12 and a.qk_rms_norm and a.use_rope == (a._type == "self") and a.q_rms_norm.gamma.tensor.shape == (12, 128)
-        for b in w.blocks
-        for a in (b.self_attn, b.cross_attn)
-    )
+    # FlowWeights builds every block from the same checkpoint configuration.
+    block = w.blocks[0]
+    return all(attn.attention.backend == "torch_sdpa" and attn.qk_rms_norm and attn.num_heads == 12 and attn.q_rms_norm.gamma.tensor.shape == (12, 128) for attn in (block.self_attn, block.cross_attn))
 
 
 class SharedFlow(Trellis2TransformerInfer):
-    def __init__(self, model, noise, plan):
+    def __init__(self, model, plan):
         self.cache = {}
         self.flat = plan.flat_attention
         self.heads = plan.heads
         self.weights = model.weights
-        self.coords = noise.coords if self.weights.sparse else None
+        self.coords = None
         self.phase = self.weights.rope_phases
-        if self.weights.sparse and self.flat:
-            # One immutable sequence of coordinates for all steps of this sampler.
-            self.phase = RotaryPositionEmbedder.forward(self.weights.blocks[0].self_attn.rope, self.coords[:, 1:])
 
     def __call__(self, x, t, cond, **kwargs):
         if self.weights.sparse:
@@ -49,11 +44,12 @@ class SharedFlow(Trellis2TransformerInfer):
         q = w.to_q.apply(query).reshape(*query.shape[:-1], w.num_heads, -1)
         prepared = self.heads(q.view(-1, 12, 128), w.q_rms_norm.gamma.tensor) if self.heads is not None else None
         q = self.infer_qk_norm(w.q_rms_norm, q) if prepared is None else prepared.view_as(q)
-        key = (id(w), id(ctx))
+        # Tensor identity separates the positive and negative conditions within this sampler.
+        key = (w, ctx)
         if key not in self.cache:
             k, v = w.to_kv.apply(ctx).reshape(*ctx.shape[:2], 2, w.num_heads, -1).unbind(-3)
-            self.cache[key] = (ctx, self.infer_qk_norm(w.k_rms_norm, k).contiguous(), v.contiguous())
-        _, k, v = self.cache[key]
+            self.cache[key] = (self.infer_qk_norm(w.k_rms_norm, k).contiguous(), v.contiguous())
+        k, v = self.cache[key]
         if sparse and not self.flat:
             y = w.attention(x.replace(q), k, v)
             return y.replace(w.to_out.apply(y.feats.flatten(-2)))
