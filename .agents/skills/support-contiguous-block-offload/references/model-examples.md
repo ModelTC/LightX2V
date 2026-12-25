@@ -33,7 +33,7 @@ DiT 连续布局不表示 T5、CLIP、VAE 都使用相同布局。当前 GPU 和
 
 ## MiniMax H3
 
-[TransformerWeights](../../../../lightx2v/models/networks/minimax_h3/weights/transformer_weights.py) 已为 `transformer_blocks.{i}.` 注册连续 group。入口位于 [inference/offload_layout](../../../../scripts/minimax_h3/inference/offload_layout/)，CUDA/NPU 各有 baseline 与 contiguous 配置，配置目录为 [configs/minimax_h3/layout](../../../../configs/minimax_h3/layout/)。
+[TransformerWeights](../../../../lightx2v/models/networks/minimax_h3/weights/transformer_weights.py) 已为 `transformer_blocks.{i}.` 注册连续 group。
 
 [MiniMaxH3Model](../../../../lightx2v/models/networks/minimax_h3/model.py) 的 CPU offload 要求 `use_adaln_cache=true`；连续布局额外拒绝 `use_fused_qkv`、`dit_release_block_offload_buffers` 和 `dit_quantized`。当前 weights 显式拒绝 `lazy_load`。不要将共享 H3 的阶段释放策略或其他模型的 lazy 路径直接用于这里；DiT 连续布局也不自动改变文本编码器与 VAE 的存储。
 

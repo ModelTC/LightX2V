@@ -128,21 +128,8 @@ Whole-module audio VAE offload remains a separate private path. Video VAE sharin
 
 `load_model()`, `init_run()`, `_offload_transformer()`, and `run_main()` in `lightx2v/models/runners/minimax_h3/minimax_h3_runner.py` determine component-loading order and phase transitions. Every rank must enter shared component initialization in the same order. Do not create shared text/VAE modules only on rank 0.
 
-The entry point is [scripts/minimax_h3/inference/shared_offload](../../../../scripts/minimax_h3/inference/shared_offload/), with `run_minimax_h3_block_shared_offload.sh` and `configs/minimax_h3/shared_offload/minimax_h3_block_shared_offload.json`. For base tasks, use `--model-variant fl2av` and select `t2av/i2av/l2av/fl2av` with `--task`. For reference generation, use `--model-variant ref2av --task ref2av` and supply the corresponding inputs. Defaults are `t2av`, `--model-variant fl2av`, host sharing, and eight GPUs with SP8. Select NUMA by setting `shared_cpu_weight_scope` to `numa` in JSON. When changing GPU count, update the GPU list, process count, and JSON layout together.
+For shared offload, use a local configuration. Match the GPU list and process count to the parallel layout. Set `--model-variant fl2av` for base tasks or `--model-variant ref2av --task ref2av` for reference generation. Generate the [AdaLN cache](../../../../scripts/minimax_h3/README.md#adaln-cache) with the same variant, weights and schedule.
 
-Match the AdaLN cache to `--model-variant` and actual transformer weights, not only the task name. Variant `fl2av` uses `transformer/` and an fl2av cache; the dedicated `ref2av` variant uses `transformer_ref/` and a ref2av cache. Steps, flow shifts, and cache directory must also match. The cache tool has been restored to upstream's direct-file launch style:
-
-```bash
-python "${lightx2v_path}/tools/cache_minimax_h3_adaln/cache_minimax_h3_adaln.py" \
-  --model_path "${model_path}" \
-  --config_json "${lightx2v_path}/configs/minimax_h3/shared_offload/minimax_h3_block_shared_offload.json" \
-  --model-variant fl2av
-```
-
-Set project/model paths and source `scripts/base/base.sh` before using this fragment. If using the cache tool's own shell script, edit its paths, GPU, configuration, and variant directly. It currently does not read `MINIMAX_H3_MODEL_PATH`, `MINIMAX_H3_CONFIG`, or `MINIMAX_H3_CACHE_TASK` overrides. Follow the tool's source rather than instructions for the old wrapper.
-
-The CLI selects the task; configuration filenames alone do not establish the effective task. The ordinary `scripts/minimax_h3/run_minimax_h3_i2av.sh` also does not replace the shared launcher in the offload directory. Check the configuration each script actually references.
-
-The H3 example uses separate component flags: `text_encoder_shared_cpu_weights`, `video_vae_shared_cpu_weights`, their block-offload settings, `text_encoder_release_block_offload_buffers`, and `dit_release_block_offload_buffers`. Add flags to new models only for component paths that are actually implemented.
+H3 supports separate component flags: `text_encoder_shared_cpu_weights`, `video_vae_shared_cpu_weights`, their block-offload settings, `text_encoder_release_block_offload_buffers`, and `dit_release_block_offload_buffers`. Add flags to new models only for component paths that are actually implemented.
 
 Historical commits or external validation records are background only. Current offload READMEs are usage guides, not experimental reports. Base conclusions on runs with the current code, assets, hardware, and configuration. Do not reuse old memory measurements or output hashes as results for the current task.

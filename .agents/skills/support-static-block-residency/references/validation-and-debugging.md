@@ -22,7 +22,6 @@
 - [Wan](../../../../scripts/wan/inference/offload_residency/README_CN.md)
 - [Qwen Image](../../../../scripts/qwen_image/inference/offload_residency/README_CN.md)
 - [Qwen-Image-2.1-Turbo](../../../../scripts/qwen_image_21/inference/offload_residency/README_CN.md)
-- [MiniMax-H3](../../../../scripts/minimax_h3/inference/offload_residency/README_CN.md)
 
 各目录提供 `estimate.sh`、`run_baseline.sh`、`run.sh` 及对应 NPU 入口。需要验证完整调用链时，先生成常驻配置，再运行 baseline 和常驻推理，核对配置读取、输出及日志。
 

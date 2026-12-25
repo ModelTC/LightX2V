@@ -71,12 +71,23 @@ bash scripts/wan/inference/run_wan_i2v_sol_attn.sh
 
 ### 在 MiniMax-H3 上使用 Sol-Attn
 
-MiniMax-H3 的示例沿用 15 秒、768p、block CPU offload 配置：
+将 `configs/minimax_h3/minimax_h3.json` 复制到本地，更新下列字段。将 `scripts/minimax_h3/run_minimax_h3_t2av.sh` 和缓存脚本的 `--config_json` 都指向这个文件。
 
-运行前，将 `scripts/minimax_h3/run_minimax_h3_t2av.sh` 中的 `lightx2v_path` 和 `model_path` 改为本地目录，并将其 `--config_json` 参数改为 `"${lightx2v_path}/configs/minimax_h3/minimax_h3_sol_block_offload.json"`。
-
-```bash
-bash scripts/minimax_h3/run_minimax_h3_t2av.sh
+```json
+{
+  "attn_type": "sol_attn",
+  "refiner_attn_type": "torch_sdpa",
+  "sol_attn_setting": {
+    "tau": 1.5,
+    "thresh_type": "diag",
+    "kv_splits": "auto",
+    "reorder": "none",
+    "dense_steps": 6,
+    "dense_layers": [0],
+    "dense_backend": "sage_attn2",
+    "strict": true
+  }
+}
 ```
 
-对应配置为 `configs/minimax_h3/minimax_h3_sol_block_offload.json`。Sol-Attn 仅用于 50 层主 Transformer，短文本 refiner 使用 dense Torch SDPA；前 6 个去噪步骤和第 0 层通过 `dense_backend=sage_attn2` 使用 SageAttention2。H3 的 attention 序列按 `[text | audio | video]` 混合打包，不是单一的三维视频网格，因此该配置使用 `reorder=none`，不能直接启用 Wan 的 Morton3D 重排。
+Sol-Attn 用于主干 Transformer，文本 refiner 使用 Torch SDPA。前六步和第 0 层使用 SageAttention2。H3 将文本、音频和视频拼在同一序列中，因此 `reorder` 保持为 `none`。

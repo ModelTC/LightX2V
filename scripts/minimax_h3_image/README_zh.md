@@ -22,7 +22,7 @@ source "$lightx2v_path/scripts/base/base.sh"
 
 `model_path` 指向完整的模型根目录，包含 Transformer、Qwen3-VL、VAE、Tokenizer／Processor，以及 `pdd_config.json`、`pdd_fused_heads.safetensors`。
 
-使用推理脚本、服务启动脚本或缓存生成脚本前，先修改脚本内的 `lightx2v_path`、`model_path` 和 `CUDA_VISIBLE_DEVICES`。
+使用推理脚本或缓存生成脚本前，先修改脚本内的 `lightx2v_path`、`model_path` 和 `CUDA_VISIBLE_DEVICES`。
 
 ## AdaLN 缓存
 
@@ -60,85 +60,33 @@ bash tools/cache_minimax_h3_adaln/run_cache_minimax_h3_image_adaln.sh
 
 ## CLI 离线推理
 
-### 使用示例脚本
+| 配置 | 设备 | DiT | CPU 卸载 | 最小生成面积 | 启动脚本 |
+| --- | --- | --- | --- | --- | --- |
+| [默认单卡](../../configs/minimax_h3_image/minimax_h3_image.json) | 1 × H100 | 单卡 | 整模型 | 2048 × 2048 | [`run_minimax_h3_image_t2i.sh`](run_minimax_h3_image_t2i.sh) |
+| [默认多卡](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | 4 × H100 | SP4 | 关闭 | 2048 × 2048 | [`run_minimax_h3_image_t2i_sp4.sh`](run_minimax_h3_image_t2i_sp4.sh) |
+| [线上 I2I](../../configs/minimax_h3_image/online/minimax_h3_image_i2i_5090.json) | 4 × 5090 | TP4 | DiT 分块 | 1024 × 1024 | [`run_minimax_h3_image_i2i_5090.sh`](online/run_minimax_h3_image_i2i_5090.sh) |
 
-| 任务 | 单卡 | 四卡 SP4 | 四卡 TP2 × SP2 |
-| --- | --- | --- | --- |
-| 文生图 | [run_minimax_h3_image_t2i.sh](run_minimax_h3_image_t2i.sh) | [run_minimax_h3_image_t2i_sp4.sh](run_minimax_h3_image_t2i_sp4.sh) | [run_minimax_h3_image_t2i_tp_sp.sh](run_minimax_h3_image_t2i_tp_sp.sh) |
-| 参考图生成／编辑 | [run_minimax_h3_image_i2i.sh](run_minimax_h3_image_i2i.sh) | [run_minimax_h3_image_i2i_sp4.sh](run_minimax_h3_image_i2i_sp4.sh) | [run_minimax_h3_image_i2i_tp_sp.sh](run_minimax_h3_image_i2i_tp_sp.sh) |
+在仓库根目录运行表中对应的脚本，如 `bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh`。PNG 输出到 `save_results/`，线上 I2I 默认读取 `$model_path/examples/reference1.png`。
 
-按任务选择一个脚本运行：
+两份 H100 配置都支持 T2I 和 I2I，预热和编译默认开启。两份四卡配置都使用 Qwen3-VL TP4 和 VAE 分块并行，启动时设 `--nproc_per_node=4`。
 
-```bash
-# 单卡文生图
-bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh
-
-# 单卡参考图生成／编辑
-bash scripts/minimax_h3_image/run_minimax_h3_image_i2i.sh
-
-# 四卡 SP4 文生图
-bash scripts/minimax_h3_image/run_minimax_h3_image_t2i_sp4.sh
-
-# 四卡 SP4 参考图生成／编辑
-bash scripts/minimax_h3_image/run_minimax_h3_image_i2i_sp4.sh
-
-# 四卡 TP2 × SP2 文生图
-bash scripts/minimax_h3_image/run_minimax_h3_image_t2i_tp_sp.sh
-
-# 四卡 TP2 × SP2 参考图生成／编辑
-bash scripts/minimax_h3_image/run_minimax_h3_image_i2i_tp_sp.sh
-```
-
-六个脚本当前均输出 `4096 × 4096` PNG，保存到仓库的 `save_results/` 目录；文件名与任务及并行方式对应。I2I 默认参考图为 `$model_path/examples/reference1.png`。
+使用线上 I2I 配置时，先替换 `text_encoder_path` 和 `adaln_cache_dir` 中的 `/path/to/`，在缓存脚本及线上 I2I 脚本中将 `--config_json` 指向同一份本地配置。线上配置关闭预热，开启 VAE 解码 CUDA Graph。
 
 保存 JPEG 或 WebP 时可以同时指定文件名和编码质量，例如 `--save_result_path result.webp --quality 80`。T2I 和 I2I 都接受 0 到 100 的整数。请求和部署都省略质量时，OpenCV 对 JPEG 使用质量 95，对 WebP 使用无损编码。显式指定 WebP 质量时使用有损编码，0 按 1 处理。选择 Pillow 保存文件时，省略质量会使用 Pillow 自身的默认值。PNG 忽略这个参数。Python 和 HTTP 请求使用同名字段 `quality`，部署 JSON 可通过 `request_defaults.quality` 设置默认值。
 
-### 并行配置
-
-以下为 [configs/minimax_h3_image](../../configs/minimax_h3_image) 中 CUDA 配置的默认行为，T2I、I2I 和服务均可使用：
-
-| 配置 | GPU 数量 | DiT | Qwen3-VL | VAE |
-| --- | --- | --- | --- | --- |
-| [minimax_h3_image.json](../../configs/minimax_h3_image/minimax_h3_image.json) | 1 | 单卡 | 单卡 | 单卡 |
-| [minimax_h3_image_sp.json](../../configs/minimax_h3_image/minimax_h3_image_sp.json) | 2 | SP2（Ulysses） | rank 0 | rank 0 |
-| [minimax_h3_image_sp4.json](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | 4 | SP4（Ulysses） | TP4 | 编码、解码均按空间 tile 并行 |
-| [minimax_h3_image_tp_sp.json](../../configs/minimax_h3_image/minimax_h3_image_tp_sp.json) | 4 | TP2 × SP2（Ulysses） | TP4 | 编码、解码均按空间 tile 并行 |
-
-两个四卡配置均默认打开 `text_encoder_tensor_parallel`、`vae_encode_parallel` 和 `vae_decode_parallel`。SP4 的 DiT 仅使用序列并行；两个四卡配置均关闭 CPU offload，开启 DiT 和 VAE 编译。VAE Encoder 将单张或多张参考图的 tile 分配给各 rank，计算后通过 all-gather 让各 rank 获得完整编码结果；Decoder 的 tile 由各 rank 并行计算，最终由 rank 0 汇总、拼接和输出图片。T2I 没有参考图，不执行 VAE 编码。
-
-切换配置时，同时调整 `CUDA_VISIBLE_DEVICES` 和 `--nproc_per_node`，使进程数等于 DiT 的 TP × SP 规模。Qwen3-VL 的 TP 使用整个推理进程组，因此两个四卡配置均为 TP4。
-
 ## 服务与 POST 请求
 
-### 启动服务
+单卡和四卡服务都支持 `t2i` 和 `i2i`。准备好 AdaLN 缓存，在所选脚本中设置 `lightx2v_path`、`model_path` 和 `CUDA_VISIBLE_DEVICES`。在仓库根目录选一条命令启动服务。
 
-先准备 AdaLN 缓存，再修改所选启动脚本中的 `lightx2v_path`、`model_path` 和 `CUDA_VISIBLE_DEVICES`。单卡及两种四卡服务均支持 T2I 和 I2I，默认端口为 8000。
+| 设备 | 配置 | 启动命令 |
+| --- | --- | --- |
+| 1 × H100 | [`minimax_h3_image.json`](../../configs/minimax_h3_image/minimax_h3_image.json) | `bash scripts/minimax_h3_image/server/start_server.sh` |
+| 4 × H100 · SP4 | [`minimax_h3_image_sp4.json`](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | `bash scripts/minimax_h3_image/server/start_server_sp4.sh` |
 
-单卡启动（[start_server.sh](server/start_server.sh)）：
-
-```bash
-bash scripts/minimax_h3_image/server/start_server.sh
-```
-
-四卡 SP4 启动（[start_server_sp4.sh](server/start_server_sp4.sh)）：
-
-```bash
-bash scripts/minimax_h3_image/server/start_server_sp4.sh
-```
-
-四卡 TP2 × SP2 启动（[start_server_tp_sp.sh](server/start_server_tp_sp.sh)）：
-
-```bash
-bash scripts/minimax_h3_image/server/start_server_tp_sp.sh
-```
-
-### POST 客户端
-
-等待模型加载、编译和预热完成后，在另一终端运行对应任务的客户端。按服务地址修改 [post_t2i.py](server/post_t2i.py) 或 [post_i2i.py](server/post_i2i.py) 中的 `url`。I2I 还需将 `image_path` 改为客户端本地参考图路径，客户端会将图片编码为 Base64 发送。
+模型加载完成后，在另一终端运行请求脚本。单卡和四卡共用同一个脚本。
 
 ```bash
 python scripts/minimax_h3_image/server/post_t2i.py
-python scripts/minimax_h3_image/server/post_i2i.py
 ```
 
-客户端提交请求后返回任务 ID，默认输出为 `2048 × 2048` PNG。生成完成后，图片保存在服务端的 `$lightx2v_path/save_results/server_cache/outputs/` 下。可在客户端中修改 `prompt`、`size`、`seed` 和 `save_result_path`。
+用返回的任务 ID 查询 `GET /v1/tasks/{task_id}/status`，完成后从 `GET /v1/tasks/{task_id}/result` 下载结果。

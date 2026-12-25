@@ -96,7 +96,6 @@ Use task-neutral script and shared-configuration filenames, preserving the model
 |---|---|---|
 | Wan | `scripts/wan/inference/shared_offload/` | `configs/offload/block/wan_block_shared.json` |
 | Qwen Image | `scripts/qwen_image/inference/shared_offload/` | `configs/qwen_image/shared_offload/qwen_image_2512_block_shared.json` |
-| MiniMax H3 | `scripts/minimax_h3/inference/shared_offload/` | `configs/minimax_h3/shared_offload/minimax_h3_block_shared_offload.json` |
 | Hunyuan Image 3 | `scripts/hunyuan_image3/offload/` | `configs/hunyuan_image3/offload/hunyuan_image3_block_shared.json` |
 
 See each directory's READMEs and [model examples](references/model-adapters_en.md) for script names and supported tasks. Defaults are H3 `t2av`, Qwen/Hunyuan `t2i`, and Wan `i2v`. Do not move existing files just to standardize the layout.

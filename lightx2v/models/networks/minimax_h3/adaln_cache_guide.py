@@ -25,7 +25,7 @@ MODEL_GUIDES = {
 
 def get_adaln_cache_guide(model_cls: str) -> str:
     if model_cls in EDIT_MODELS:
-        return f"Run python -m tools.convert.prepare_minimax_h3_edit --model_path <model_root> --config_json configs/minimax_h3/{model_cls}.json"
+        return "Run python -m tools.convert.prepare_minimax_h3_edit --model_path <model_root> --config_json /path/to/edit.json"
     guide = MODEL_GUIDES.get(model_cls)
     if guide is None:
         return f"Refer to the .sh files under {TOOL_DIR}/ for AdaLN cache generation."

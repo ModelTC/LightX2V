@@ -22,7 +22,6 @@ Use the existing launchers for the target model:
 - [Wan](../../../../scripts/wan/inference/offload_residency/README.md)
 - [Qwen Image](../../../../scripts/qwen_image/inference/offload_residency/README.md)
 - [Qwen-Image-2.1-Turbo](../../../../scripts/qwen_image_21/inference/offload_residency/README.md)
-- [MiniMax-H3](../../../../scripts/minimax_h3/inference/offload_residency/README.md)
 
 Each directory provides `estimate.sh`, `run_baseline.sh`, `run.sh`, and NPU counterparts. When full call-chain validation is needed, generate the residency config first, then run baseline and resident inference and check config loading, outputs, and logs.
 

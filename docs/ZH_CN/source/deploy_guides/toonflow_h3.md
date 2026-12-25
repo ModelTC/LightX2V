@@ -81,7 +81,7 @@ CUDA_VISIBLE_DEVICES="1" LIGHTX2V_CACHE_DIR="$PWD/save_results/toonflow/video" \
     --host 127.0.0.1 --port 18541 --metric_port 18543
 ```
 
-需要多卡推理时，仓库提供 H3 Image 和 H3 Video 的 `torchrun` 启动脚本，默认均为四卡 SP4。视频也可选 `minimax_h3_tp.json` 做双卡 TP2。使用脚本时，填入实际的仓库路径、模型路径和 GPU 编号，将 `--nproc_per_node` 设为该服务的卡数。在 H3 Video 启动脚本中，将 `--model-variant` 设为 `ref2av`。两个服务沿用上面各自的监听地址、API 端口和指标端口。[H3 Image 多卡启动脚本](../../../../scripts/minimax_h3_image/server/start_server_sp4.sh) · [H3 Video 多卡启动脚本](../../../../scripts/minimax_h3/server/start_server_parallel.sh)
+需要多卡推理时，仓库提供 H3 Image 和 H3 Video 的 `torchrun` 启动脚本，默认均为四卡 SP4。使用脚本时，填入实际的仓库路径、模型路径和 GPU 编号，将 `--nproc_per_node` 设为该服务的卡数。在 H3 Video 启动脚本中，将 `--model-variant` 设为 `ref2av`。两个服务沿用上面各自的监听地址、API 端口和指标端口。[H3 Image 多卡启动脚本](../../../../scripts/minimax_h3_image/server/start_server_sp4.sh) · [H3 Video 多卡启动脚本](../../../../scripts/minimax_h3/server/start_server_parallel.sh)
 
 ### 服务地址转发（可选）
 

@@ -128,21 +128,8 @@ DiT GPU buffer 可以在文本编码或 VAE 阶段释放，并在 denoise 前由
 
 `lightx2v/models/runners/minimax_h3/minimax_h3_runner.py` 的 `load_model()`、`init_run()`、`_offload_transformer()`、`run_main()` 决定组件加载顺序和阶段切换。所有 rank 必须按相同顺序进入各组件共享初始化，不能仅 rank 0 创建 text／VAE 共享模块。
 
-启动入口在 [scripts/minimax_h3/inference/shared_offload](../../../../scripts/minimax_h3/inference/shared_offload/)，共享启动入口为 `run_minimax_h3_block_shared_offload.sh`，对应 `configs/minimax_h3/shared_offload/minimax_h3_block_shared_offload.json`。基础任务使用 `--model-variant fl2av`，通过 `--task` 选择 `t2av/i2av/l2av/fl2av`；参考任务使用 `--model-variant ref2av --task ref2av`，并提供对应输入。默认 `t2av`、`--model-variant fl2av`、host + 8 卡 SP8。在 JSON 中将 `shared_cpu_weight_scope` 改为 `numa` 切换 NUMA；调整卡数时，显卡列表、进程数与 JSON 并行布局一起修改。
+共享卸载使用自备配置，GPU 列表和进程数需与并行配置一致。基础任务设置 `--model-variant fl2av`，参考生成设置 `--model-variant ref2av --task ref2av`。用相同的权重分支、权重和调度参数生成 [AdaLN 缓存](../../../../scripts/minimax_h3/README_zh.md#adaln-缓存)。
 
-AdaLN cache 按 `--model-variant` 和实际 transformer 权重匹配，不能只按 task 名选择。`fl2av` variant 使用 `transformer/` 与 fl2av cache，专用 `ref2av` variant 使用 `transformer_ref/` 与 ref2av cache；步数、flow shifts 和 cache 目录也须一致。缓存工具已还原为上游的直接文件启动方式：
-
-```bash
-python "${lightx2v_path}/tools/cache_minimax_h3_adaln/cache_minimax_h3_adaln.py" \
-  --model_path "${model_path}" \
-  --config_json "${lightx2v_path}/configs/minimax_h3/shared_offload/minimax_h3_block_shared_offload.json" \
-  --model-variant fl2av
-```
-
-该片段需先设置项目／模型路径并加载 `scripts/base/base.sh`。若使用缓存工具自带 shell 脚本，直接编辑其中的路径、GPU、配置和 variant；当前脚本不读取 `MINIMAX_H3_MODEL_PATH`、`MINIMAX_H3_CONFIG` 或 `MINIMAX_H3_CACHE_TASK` 环境覆盖。以工具源码为准，不沿用旧包装器说明。
-
-task 由 CLI 决定，不能只看配置文件名判定实际任务。普通 `scripts/minimax_h3/run_minimax_h3_i2av.sh` 也不能代替 offload 子目录的共享入口，应核对其实际引用配置。
-
-H3 示例涉及独立组件开关：`text_encoder_shared_cpu_weights`、`video_vae_shared_cpu_weights`、对应 block offload 开关，以及 `text_encoder_release_block_offload_buffers`、`dit_release_block_offload_buffers`。新模型只加入实际闭合的组件开关。
+H3 支持独立组件开关：`text_encoder_shared_cpu_weights`、`video_vae_shared_cpu_weights`、对应 block offload 开关，以及 `text_encoder_release_block_offload_buffers`、`dit_release_block_offload_buffers`。新模型只加入实际闭合的组件开关。
 
 历史提交或外部验证记录只能作为背景，当前 offload 目录中的 README 是使用说明，不是实验报告。正式结论应由当前代码、资产、硬件和配置的运行支撑；不要复制过去的内存数值或输出 hash 作为本次结果。

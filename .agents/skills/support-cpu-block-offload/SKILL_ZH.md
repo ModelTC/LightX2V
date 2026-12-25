@@ -96,7 +96,6 @@ rg -n 'prefetch|swap_blocks|wait_ready|record_free|close_shared_cpu_weights' \
 |---|---|---|
 | Wan | `scripts/wan/inference/shared_offload/` | `configs/offload/block/wan_block_shared.json` |
 | Qwen Image | `scripts/qwen_image/inference/shared_offload/` | `configs/qwen_image/shared_offload/qwen_image_2512_block_shared.json` |
-| MiniMax H3 | `scripts/minimax_h3/inference/shared_offload/` | `configs/minimax_h3/shared_offload/minimax_h3_block_shared_offload.json` |
 | Hunyuan Image 3 | `scripts/hunyuan_image3/offload/` | `configs/hunyuan_image3/offload/hunyuan_image3_block_shared.json` |
 
 各目录的 `README.md` / `README_CN.md` 和 [模型案例](references/model-adapters.md) 给出脚本名与任务范围；默认任务为 H3 `t2av`、Qwen/Hunyuan `t2i`、Wan `i2v`。

@@ -71,12 +71,23 @@ The first call compiles the shape-specific kernel; exclude it from performance t
 
 ### Sol-Attn on MiniMax-H3
 
-The MiniMax-H3 example retains the 15-second, 768p, block CPU-offload setup:
+Copy `configs/minimax_h3/minimax_h3.json` to a local file and update these fields. Set `--config_json` in `scripts/minimax_h3/run_minimax_h3_t2av.sh` and the cache generator to the same file.
 
-Set `lightx2v_path` and `model_path` in `scripts/minimax_h3/run_minimax_h3_t2av.sh` to your local directories, and change its `--config_json` argument to `"${lightx2v_path}/configs/minimax_h3/minimax_h3_sol_block_offload.json"` before running.
-
-```bash
-bash scripts/minimax_h3/run_minimax_h3_t2av.sh
+```json
+{
+  "attn_type": "sol_attn",
+  "refiner_attn_type": "torch_sdpa",
+  "sol_attn_setting": {
+    "tau": 1.5,
+    "thresh_type": "diag",
+    "kv_splits": "auto",
+    "reorder": "none",
+    "dense_steps": 6,
+    "dense_layers": [0],
+    "dense_backend": "sage_attn2",
+    "strict": true
+  }
+}
 ```
 
-Its config is `configs/minimax_h3/minimax_h3_sol_block_offload.json`. Sol-Attn is used only by the 50-layer main transformer; the short text refiner uses dense Torch SDPA. The first six denoising steps and transformer layer 0 use SageAttention2 through `dense_backend=sage_attn2`. H3 attention uses a mixed `[text | audio | video]` packed sequence rather than one 3D video grid, so this config uses `reorder=none`; Wan's Morton3D reorder must not be enabled directly.
+Sol-Attn runs on the main transformer. The text refiner uses Torch SDPA. The first six steps and layer 0 use SageAttention2. Keep `reorder` set to `none` because H3 packs text, audio and video in one sequence.
