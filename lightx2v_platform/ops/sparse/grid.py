@@ -1,7 +1,6 @@
 """A padded voxel grid for fixed-resolution, batch-one submanifold convolutions."""
 
 import itertools
-from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -9,7 +8,6 @@ import torch
 OFFSETS = tuple(itertools.product(range(3), repeat=3))
 
 
-@lru_cache
 def kernel_path(platform, name):
     return Path(__file__).resolve().parents[3] / "lightx2v_kernel" / platform / "trellis2" / name
 

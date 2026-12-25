@@ -25,10 +25,12 @@ class Trellis2Decoder(GridDecoder):
     def __init__(self):
         super().__init__()
         self.fn = _heads() if "C500" in torch.cuda.get_device_name() else None
-        if self.fn is None:
-            self.heads = None
 
-    def heads(self, x, gq, gk=None, phase=None):
+    @property
+    def heads(self):
+        return self._prepare_heads if self.fn is not None else None
+
+    def _prepare_heads(self, x, gq, gk=None, phase=None):
         packed = phase is not None
         n = x.shape[0]
         if not (
