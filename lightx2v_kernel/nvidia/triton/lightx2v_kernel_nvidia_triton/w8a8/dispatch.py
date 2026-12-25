@@ -124,9 +124,18 @@ def launch_mm(a, b, sa, sb, bias, out, config, *, standalone=False):
         w = TensorDescriptor.from_tensor(b.T, [bn, bk])
     else:
         x, w = a, b
-    # Tensor maps already require 16-byte alignment of A and B. The scales
-    # can be views, so keep their alignment in the specialization key.
-    bind = use_tma and _CAN_BIND and bias is None
+    # Short FP8 sequences on Hopper use raw pointers. Reuse their launchers
+    # only with the same 16-byte alignment as the descriptor path.
+    bind = _CAN_BIND and bias is None and (
+        use_tma
+        or (
+            a.dtype == torch.float8_e4m3fn
+            and m <= 512
+            and a.stride(1) == b.stride(0) == 1
+            and a.data_ptr() % 16 == b.data_ptr() % 16 == 0
+            and hardware.get_device_info(a.device)[0] == 90
+        )
+    )
     if bind:
         key = (a.device, out.dtype, config, args, sa.data_ptr() % 16, sb.data_ptr() % 16)
         plan = _mm_plans.get(key)
@@ -135,7 +144,7 @@ def launch_mm(a, b, sa, sb, bias, out, config, *, standalone=False):
             return plan
     kernel = w8a8[(count,)](x, w, sa, sb, bias, out, *args, num_warps=warps, num_stages=stages)
     if bind:
-        plan = BoundMM(kernel[(count, 1, 1)], args, TensorDescriptor, ([bm, bk],), ([bn, bk],), True)
+        plan = BoundMM(kernel[(count, 1, 1)], args, TensorDescriptor if use_tma else None, ([bm, bk],), ([bn, bk],), True)
         _put(_mm_plans, key, plan)
         return plan
 
@@ -175,6 +184,16 @@ def default_mm(a, b, bias=None):
         # Walk M first for wide projections and N first for long reductions.
         group = 0 if n >= m else 1
         return (128, 128, 128, 4, 2, group, _SM120_FP8)
+    if sm == 90 and a.dtype == torch.float8_e4m3fn and _CAN_BIND and bias is None and n % 128 == k % 128 == 0:
+        # For short projections, binding the raw-pointer kernel avoids building
+        # tensor maps per call. A single row tile needs more CTAs across N.
+        if 32 < m < 128:
+            return (64, 32 if m <= 64 else 64, 128, 4, 4, 1, _MASKED)
+        if 128 <= m <= 512 and m * n < sms * 128 * 256:
+            if n * k <= 32 * 1024**2:
+                return (64, 128, 128, 4, 4, 8, _MASKED)
+            if _DESCRIPTORS:
+                return (64, 128, 128, 4, 3, 8, _TMA)
     if sm == 90 and min(m, n, k) >= 128 and _DESCRIPTORS:
         if m * n >= sms * 128 * 256:
             # The warp-specialized producer copies whole K tiles and its
@@ -183,7 +202,9 @@ def default_mm(a, b, bias=None):
                 # Small K favors longer runs over M for weight reuse. With
                 # a long reduction keep the working set of a group smaller.
                 if k < 4096:
-                    group = 128
+                    # A very tall FP8 output with a short reduction benefits
+                    # from distributing each wave across multiple N tiles.
+                    group = 32 if a.dtype == torch.float8_e4m3fn and m >= 2 * n and n >= 2 * k else 128
                 elif k >= 2 * n:
                     group = 8
                 else:

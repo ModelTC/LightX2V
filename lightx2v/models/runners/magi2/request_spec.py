@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Request argument specifications for official MAGI-2 (`magi2`) and MAGI-2-preview (`magi2-preview`)."""
 
+from lightx2v.models.networks.magi2.output_spec import MAGI2_FPS, MAGI2_FRAME_RATES, MAGI2_SIZES
 from lightx2v.models.runners.request_args import COMMON, PROMPT, VIDEO, VIDEO_OUTPUT, without
 from lightx2v.utils.request_spec import Argument, MultiTaskSpec
-
-# Keep aspect ratios pure-Python here so `--help` never imports torch or network kernels.
-_MAGI2_ASPECT_RATIOS = ("16:9", "9:16", "4:3", "3:4", "1:1", "21:9")
 
 # ---------------------------------------------------------------------------
 # MAGI-2-preview (`model_cls="magi2-preview"`)
@@ -33,12 +31,14 @@ PREVIEW_REQUEST = COMMON | PROMPT | VIDEO_OUTPUT | MAGI2_PREVIEW_COMMON
 MAGI2_OFFICIAL_COMMON = {
     "prompt": PROMPT["prompt"],
     "prompt_file": Argument(input_info_default="", server=False, help="Optional path to a UTF-8 file containing the prompt."),
-    "seconds": Argument(type=float, gt=0.0, input_info_default=10.0, help="Generated clip duration in seconds (at 25 fps)."),
+    "seconds": Argument(type=float, gt=0.0, input_info_default=10.0, help="Generated clip duration in seconds."),
+    "resolution": Argument(choices=list(MAGI2_SIZES), input_info_default="720p", help="Output resolution preset (default 720p)."),
+    "fps": Argument(type=float, choices=list(MAGI2_FRAME_RATES), input_info_default=MAGI2_FPS, help="Generated video frame rate (default 25 fps)."),
     "aspect_ratio": Argument(
         type=str,
-        choices=list(_MAGI2_ASPECT_RATIOS),
+        choices=list(MAGI2_SIZES["720p"]),
         input_info_default="16:9",
-        help="Output 720p aspect ratio preset (overridden if size [H, W] is specified).",
+        help="Output aspect ratio preset (overridden if size [H, W] is specified).",
     ),
     "infer_steps": Argument(type=int, gt=0, strict=True, input_info_default=16, help="Euler denoising steps."),
     "video_shift": Argument(type=float, gt=0.0, input_info_default=7.0, help="Flow-matching shift for video schedule."),

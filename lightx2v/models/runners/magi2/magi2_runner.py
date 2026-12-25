@@ -25,6 +25,7 @@ from lightx2v.models.networks.magi2.magi2_packing import (
     Magi2References,
     latent_lengths,
     resolve_wh,
+    tail_frames,
 )
 from lightx2v.models.networks.magi2.model import Magi2Model
 from lightx2v.models.networks.magi2.references import (
@@ -188,6 +189,13 @@ class Magi2Runner(Magi2BaseRunner):
 
         return self.broadcast_rank0_object(_encode_rank0, label="media condition encoding")
 
+    def create_input_info(self, request_data):
+        info = super().create_input_info(request_data)
+        # Like an explicit aspect ratio, a new resolution supersedes the deployment's default size.
+        if "resolution" in request_data and "size" not in request_data:
+            info.size = []
+        return info
+
     def _run_generation(self, input_info, *, override_steps: int | None = None):
         assert self.model is not None and self.text_encoder is not None and self.scheduler is not None
 
@@ -195,11 +203,12 @@ class Magi2Runner(Magi2BaseRunner):
         if not prompt.strip():
             raise ValueError("MAGI-2 requires a non-empty prompt")
 
-        width, height = resolve_wh(aspect_ratio=input_info.aspect_ratio, size=input_info.size)
+        width, height = resolve_wh(resolution=input_info.resolution, aspect_ratio=input_info.aspect_ratio, size=input_info.size)
+        fps = input_info.fps
         seconds = float(input_info.seconds)
         arch = self.model.arch_config
         stride_t, stride_h, stride_w = arch.vae_stride
-        video_t_len, audio_len = latent_lengths(seconds, stride=stride_t)
+        video_t_len, audio_len = latent_lengths(seconds, stride=stride_t, fps=fps)
         if not input_info.generate_audio:
             audio_len = 0
 
@@ -253,13 +262,15 @@ class Magi2Runner(Magi2BaseRunner):
             device=self.device,
             sp_size=sp_size,
             sp_rank=sp_rank,
-            fps=MAGI2_FPS,
+            fps=fps,
             stride=stride_t,
             time_channel_dim=arch.time_channel_dim,
             audio_latent_fps=float(self.config.get("audio_latent_fps", MAGI2_AUDIO_LATENT_FPS)),
             time_pos_fps=float(self.config.get("time_pos_fps", MAGI2_TIME_POS_FPS)),
         )
-        logger.info(f"[magi2] {width}x{height}, {video_t_len} video / {audio_len} audio / {text_embeds.shape[0]} text ({seq.valid} valid, {seq.total} padded tokens), steps={steps}, seed={seed}")
+        logger.info(
+            f"[magi2] {width}x{height} at {fps:g} fps, {video_t_len} video / {audio_len} audio / {text_embeds.shape[0]} text ({seq.valid} valid, {seq.total} padded tokens), steps={steps}, seed={seed}"
+        )
 
         first_frame_latent = None if cond["first_frame"] is None else cond["first_frame"].to(self.device)
         self.scheduler.init_request(
@@ -328,15 +339,18 @@ class Magi2Runner(Magi2BaseRunner):
                     frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=bool(self.config.get("vae_decode_parallel", True)))
 
                 if frames_thwc is not None:
-                    # Official MAGI-2 appends one copy of the last decoded frame (249 -> 250 frames for 10s @ 25fps).
-                    frames_thwc = torch.cat([frames_thwc, frames_thwc[-1:].clone()], dim=0)
+                    if tail_frames(fps):
+                        frames_thwc = torch.cat([frames_thwc, frames_thwc[-1:]], dim=0)
+                    elif input_info.return_result_tensor and video_decoder == "turbo":
+                        # The decoder reuses its pinned output buffer on the next request.
+                        frames_thwc = frames_thwc.clone()
 
             audio_waveform = None
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
                 if self.is_main_process and self.scheduler.audio_latents is not None and self.scheduler.audio_latents.numel() > 0:
                     audio_waveform = self._get_audio_vae().decode(self.scheduler.audio_latents)
 
-        return frames_thwc, audio_waveform, MAGI2_FPS
+        return frames_thwc, audio_waveform, fps
 
     def _resolve_warmup_shapes(self) -> list[tuple[float, str, tuple[int, ...]]]:
         short_sec, short_ar, _ = self._WARMUP_SHAPES[0]
@@ -345,7 +359,9 @@ class Magi2Runner(Magi2BaseRunner):
         cfg_ar = str(get_input_value(self.config, "aspect_ratio", default_ar))
         cfg_size = tuple(int(v) for v in get_input_value(self.config, "size", []))
         round1_ar = default_ar if (cfg_ar == short_ar and not cfg_size) else short_ar
-        # Round 2 runs >= full_sec so every parallel TurboVAE rank executes at least one window during warmup.
+        # Cover the same number of video frames on all eight parallel TurboVAE ranks at either rate.
+        if self.config.get("vae_decode_parallel", True) and get_input_value(self.config, "video_decoder", "turbo") == "turbo":
+            full_sec *= MAGI2_FPS / get_input_value(self.config, "fps", MAGI2_FPS)
         return [
             (short_sec, round1_ar, ()),
             (max(cfg_sec, full_sec), cfg_ar, cfg_size),
@@ -364,10 +380,11 @@ class Magi2Runner(Magi2BaseRunner):
             "video_decoder": str(get_input_value(self.config, "video_decoder", "turbo")),
             "return_result_tensor": True,
         }
+        info = self.create_input_info(req_data)
         if task == "i2av":
-            width, height = resolve_wh(aspect_ratio=aspect_ratio, size=list(size))
-            req_data["image_path"] = Image.new("RGB", (width, height), color=0)
-        return self.create_input_info(req_data)
+            width, height = resolve_wh(resolution=info.resolution, aspect_ratio=aspect_ratio, size=size)
+            info.image_path = Image.new("RGB", (width, height), color=0)
+        return info
 
     def run_warmup(self) -> None:
         configured_task = self.config.get("task")

@@ -255,6 +255,8 @@ class Magi2BaseRunner(BaseRunner):
         self._maybe_freeze_gc()
 
     def end_run(self) -> None:
+        # Also release request-scoped communication state if denoising was cancelled.
+        clear_magi2_runtime_caches()
         if self.scheduler is not None:
             self.scheduler.clear()
         self.input_info = None

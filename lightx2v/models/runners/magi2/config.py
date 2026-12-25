@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 
+from lightx2v.models.networks.magi2.output_spec import MAGI2_AUDIO_LATENT_FPS, MAGI2_AUDIO_SAMPLE_RATE, MAGI2_FPS
 from lightx2v.utils.set_config import merge_config
 
 
@@ -56,6 +57,7 @@ def load_config(deployment_config: dict) -> dict:
     config = {
         "model_cls": "magi2",
         "attn_type": "flash_attn3",
+        "sage2_load_balance": True,
         "use_turbo_vae": True,
         "vae_decode_parallel": True,
         "text_encoder_cpu_offload": True,
@@ -69,12 +71,14 @@ def load_config(deployment_config: dict) -> dict:
         "use_compile": True,
         "warmup": True,
         "enable_cfg": False,
-        "audio_latent_fps": 43.066,
+        "audio_latent_fps": MAGI2_AUDIO_LATENT_FPS,
         "time_pos_fps": 5.0,
-        "audio_sampling_rate": 44100,
+        "audio_sampling_rate": MAGI2_AUDIO_SAMPLE_RATE,
         "request_defaults": {
             "seed": 42,
             "seconds": 10.0,
+            "resolution": "720p",
+            "fps": MAGI2_FPS,
             "aspect_ratio": "16:9",
             "size": [],
             "infer_steps": 16,
@@ -94,11 +98,14 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn3", "sage_attn2", "flashinfer_nvfp4")
+    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "flashinfer_nvfp4")
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
-    if config["attn_type"] in ("sage_attn2", "flashinfer_nvfp4"):
+    if not isinstance(config["sage2_load_balance"], bool):
+        raise ValueError("MAGI-2 sage2_load_balance must be a boolean")
+
+    if config["attn_type"] in ("sage_attn2", "sage_attn2_triton", "flashinfer_nvfp4"):
         config.setdefault("token_chunk_size", 32768)
         config.setdefault("share_moe_input_quant", True)
 

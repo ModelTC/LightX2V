@@ -15,6 +15,8 @@ from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v_platform.ops.mm import w8a8
 
+from . import sage2_dispatch
+
 try:
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
@@ -139,6 +141,7 @@ def split_modality_ids(ids: torch.Tensor, chunk: int) -> tuple[torch.Tensor, ...
 
 def clear_magi2_runtime_caches() -> None:
     """Release cached staging buffers, fused weight copies, and tensor metadata caches."""
+    sage2_dispatch.clear_sessions()
     _STAGING_BUFFER_CACHE.clear()
     _QKV_G_FUSED_CACHE.clear()
     _W_PHI_PAD_CACHE.clear()
@@ -2421,7 +2424,9 @@ def _fused_qknorm_rope_sp_prep(
     q_out = qkv.new_empty((seq_full, local_q, head_dim))
     k_out = qkv.new_empty((seq_full, local_kv, head_dim))
     v_out = qkv.new_empty((seq_full, local_kv, head_dim))
-    _unpack_qkv_kernel[(total_local_heads, triton.cdiv(seq_full, 16))](
+    # CUDA limits grid.y to 65535. A padded 1M-token sequence needs larger tiles.
+    tokens_per_block = 32 if seq_full > 65535 * 16 else 16
+    _unpack_qkv_kernel[(total_local_heads, triton.cdiv(seq_full, tokens_per_block))](
         recv_buf.view(seq_full, total_local_heads, head_dim),
         q_out,
         k_out,
@@ -2430,7 +2435,7 @@ def _fused_qknorm_rope_sp_prep(
         local_q=local_q,
         local_kv=local_kv,
         D=head_dim,
-        BT=16,
+        BT=tokens_per_block,
         num_warps=4,
     )
     return q_out, k_out, v_out
@@ -2538,7 +2543,7 @@ def get_magi2_sage_attn2():
     from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 
     if sageattn is None:
-        raise ImportError("MAGI-2 attn_type='sage_attn2' requires sageattention with return_lse support.")
+        raise ImportError("MAGI-2 Sage2 backends require sageattention with return_lse support.")
     return ATTN_WEIGHT_REGISTER["sage_attn2"]()
 
 
@@ -2549,11 +2554,21 @@ def _run_sage_with_sinks(
     sinks_local: torch.Tensor | None,
     used_tokens: int,
     softmax_scale: float,
+    sp_group: dist.ProcessGroup | None = None,
+    *,
+    use_triton: bool = False,
+    load_balance: bool = True,
 ) -> torch.Tensor:
     total, heads, dim = q.shape
     used = used_tokens if 0 < used_tokens <= total else total
     if used == 0:
         return torch.empty_like(q)
+
+    if use_triton:
+        kernel, balancer = sage2_dispatch.get_backend(q, k, v, sinks_local, used, sp_group, load_balance)
+        if kernel is not None:
+            _ensure_triton_allocator(q.device)
+            return kernel(q, k, v, sinks_local, used, softmax_scale, balancer)
 
     # Use one KV head per batch item so Sage's LSE correction for centered K
     # broadcasts across the corresponding query heads, including with SP < 8.
@@ -2659,6 +2674,7 @@ def magi2_sink_attn_qkv_op(
     seq_p_quant_scheme: str | None = None,
     sp_head_chunk: int = 0,
     scale_candidates: int = 127,
+    sage2_load_balance: bool = True,
 ) -> torch.Tensor:
     sp_group = _get_process_group(sp_group_key)
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
@@ -2670,8 +2686,8 @@ def magi2_sink_attn_qkv_op(
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
     if attn_type == "flash_attn3":
         out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
-    elif attn_type == "sage_attn2":
-        out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+    elif attn_type in ("sage_attn2", "sage_attn2_triton"):
+        out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
     elif attn_type == "flashinfer_nvfp4":
         from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
 
@@ -2703,6 +2719,7 @@ def _magi2_sink_attn_qkv_fake(
     seq_p_quant_scheme: str | None = None,
     sp_head_chunk: int = 0,
     scale_candidates: int = 127,
+    sage2_load_balance: bool = True,
 ) -> torch.Tensor:
     return qkv.new_empty((qkv.shape[0], num_q * head_dim))
 

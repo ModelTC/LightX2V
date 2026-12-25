@@ -8,21 +8,9 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .output_spec import MAGI2_AUDIO_DOWNSAMPLE, MAGI2_AUDIO_LATENT_FPS, MAGI2_AUDIO_SAMPLE_RATE, MAGI2_FPS, MAGI2_FRAME_RATES, MAGI2_SIZES
 from .packing import MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT, MAGI2_MODALITY_VIDEO
 
-# Generated (width, height) per aspect ratio (matches official MAGI-2 SIZES).
-MAGI2_SIZES: dict[str, tuple[int, int]] = {
-    "16:9": (1280, 720),
-    "9:16": (720, 1280),
-    "4:3": (1120, 832),
-    "3:4": (832, 1120),
-    "1:1": (960, 960),
-    "21:9": (1472, 640),
-}
-MAGI2_FPS: float = 25.0
-MAGI2_AUDIO_SAMPLE_RATE: int = 44100
-MAGI2_AUDIO_DOWNSAMPLE: int = 1024
-MAGI2_AUDIO_LATENT_FPS: float = 43.066
 MAGI2_TIME_POS_FPS: float = 5.0
 MAGI2_REFERENCE_VIDEO_FPS: float = 12.5
 MAGI2_TIME_CHANNEL_DIM: int = 64
@@ -32,27 +20,37 @@ def _snap_frames(frames: float) -> float:
     return round(frames) if math.isclose(frames, round(frames), rel_tol=0.0, abs_tol=1e-6) else frames
 
 
-def latent_lengths(seconds: float, stride: int = 4) -> tuple[int, int]:
-    """Return `(video_latents_t, audio_latents_len)` for a clip of length `seconds` at 25 fps."""
+def tail_frames(fps: float) -> int:
+    """The 25 fps preset repeats the last decoded frame once. At 12.5 fps the decoder already covers the clip."""
+    if fps not in MAGI2_FRAME_RATES:
+        raise ValueError(f"Unsupported MAGI-2 fps {fps!r}, expected one of {MAGI2_FRAME_RATES}")
+    return int(fps == 25.0)
+
+
+def latent_lengths(seconds: float, stride: int = 4, *, fps: float = MAGI2_FPS) -> tuple[int, int]:
+    """Choose the shortest decodable clip covering the request and enough audio for all saved frames."""
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError(f"Duration must be positive and finite, got {seconds}")
-    video = max(1, math.ceil((_snap_frames(seconds * MAGI2_FPS) - 2) / stride) + 1)
-    clip = (1 + stride * (video - 1)) / MAGI2_FPS + 1.0 / MAGI2_FPS
+    tail = tail_frames(fps)
+    video = max(1, math.ceil((_snap_frames(seconds * fps) - 1 - tail) / stride) + 1)
+    clip = (1 + stride * (video - 1) + tail) / fps
     audio = max(1, math.ceil(clip * MAGI2_AUDIO_SAMPLE_RATE / MAGI2_AUDIO_DOWNSAMPLE))
     return video, audio
 
 
-def resolve_wh(*, aspect_ratio: str | None = None, size: list[int] | tuple[int, int] | None = None) -> tuple[int, int]:
-    """Resolve `(width, height)` from LightX2V `size=[H, W]` or official `aspect_ratio`."""
-    if size and len(size) == 2 and size[0] > 0 and size[1] > 0:
-        h, w = int(size[0]), int(size[1])
-        if h % 16 != 0 or w % 16 != 0:
-            raise ValueError(f"MAGI-2 height and width must be multiples of 16, got {h}x{w}")
+def resolve_wh(*, resolution: str = "720p", aspect_ratio: str = "16:9", size: list[int] | tuple[int, int] | None = None) -> tuple[int, int]:
+    """Resolve (width, height) from the preset or an explicit LightX2V size in [height, width] order."""
+    if resolution not in MAGI2_SIZES:
+        raise ValueError(f"Unsupported resolution {resolution!r}, choose from {list(MAGI2_SIZES)}")
+    presets = MAGI2_SIZES[resolution]
+    if aspect_ratio not in presets:
+        raise ValueError(f"Unsupported aspect_ratio {aspect_ratio!r}, choose from {list(presets)}")
+    if size:
+        if len(size) != 2 or any(type(v) is not int or v <= 0 or v % 16 for v in size):
+            raise ValueError(f"MAGI-2 size must be [height, width] in positive multiples of 16, got {size}")
+        h, w = size
         return w, h
-    ar = aspect_ratio or "16:9"
-    if ar not in MAGI2_SIZES:
-        raise ValueError(f"Unsupported aspect_ratio {ar!r}; choose from {list(MAGI2_SIZES)}")
-    return MAGI2_SIZES[ar]
+    return presets[aspect_ratio]
 
 
 @dataclass

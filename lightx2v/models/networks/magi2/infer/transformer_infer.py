@@ -312,7 +312,12 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         self.scale_candidates = 127 if divisors is None else sum(1 << int(2 * (d - 4)) for d in divisors)
         self.seq_p_quant_scheme = (config.get("parallel") or {}).get("seq_p_quant_scheme")
         self.attn_type = config.get("attn_type", "flash_attn3")
-        if self.attn_type == "sage_attn2":
+        # Keep slot warmup and graph replay on the same implementation. Triton
+        # backend negotiation and wave calibration require host synchronization.
+        if self.attn_type == "sage_attn2_triton" and (config.get("magi2_slot_graph") or config.get("compile_options", {}).get("triton.cudagraphs")):
+            self.attn_type = "sage_attn2"
+        self.sage2_load_balance = config.get("sage2_load_balance", True)
+        if self.attn_type in ("sage_attn2", "sage_attn2_triton"):
             get_magi2_sage_attn2()
         self.mhc_sinkhorn_iters = arch.mhc_sinkhorn_iters
         self.mhc_eps = 1e-12
@@ -367,6 +372,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             self.seq_p_quant_scheme,
             self.sp_head_chunk,
             self.scale_candidates,
+            self.sage2_load_balance,
         )
         return attn_w.linear_proj.apply(out, modality_ids)
 

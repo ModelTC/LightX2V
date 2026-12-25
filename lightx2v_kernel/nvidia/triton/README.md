@@ -7,7 +7,7 @@ python -m pip install -e lightx2v_kernel/nvidia/triton
 python -m pytest lightx2v_kernel/nvidia/triton/tests
 ```
 
-The package provides inference-only quantization, scaled matrix multiplication, RMSNorm and packed GGUF decoding. Triton JIT compilation happens on first use. No LightX2V C++ extension is required. Use the optional [CUDA package](../cuda/README.md) for specialized accumulation modes.
+The package provides inference-only quantization, scaled matrix multiplication, RMSNorm, packed GGUF decoding and SM90 SageAttention 2. Triton JIT compilation happens on first use. No LightX2V C++ extension is required. Use the optional [CUDA package](../cuda/README.md) for specialized accumulation modes.
 
 | Hardware | Ordinary FP8 | INT8 |
 | --- | --- | --- |
@@ -51,6 +51,12 @@ y = int8_linear(x, wq.T, sw)
 Use `fp8_linear` and `fp8_quantize` for FP8. A linear receives X[..., K], logical B[K, N], FP32 weight scale per output channel and optional bias[N]. Prefer a transposed view of contiguous quantized W[N, K]. Activation scales have shape [M, 1] where M flattens the leading dimensions. Both scaled MM functions accept a prequantized pair, two scale vectors, output dtype and optional bias. The epilogue rescales the dot product before adding bias and converting to the requested output dtype.
 
 On eligible Hopper devices, a producer warp loads successive tiles while consumer warps perform WGMMA and coalesced stores. The tile order and pipeline depth depend on reduction length and output geometry. For repeated dense applications, bounded per-process caches reuse compiled Triton launchers, reconstructing descriptors with the current tensor addresses and stream. Installing new tuning settings invalidates the prepared plans. No input tensors or CUDA graphs are cached.
+
+For short, aligned, bias-free FP8 projections on Hopper with Triton 3.6, raw-pointer launch plans avoid constructing tensor maps on every call. Small row counts use narrow output tiles to expose more parallelism across columns. Larger projections use TMA or warp specialization, with shorter row groups for tall outputs and short reductions. Shifted views that fail the input alignment check retain the ordinary masked launch.
+
+## SM90 SageAttention 2
+
+`lightx2v_kernel_nvidia_triton.sage_attn2` provides long BF16 GQA with sink logits, INT8 QK, FP8 PV and a split-K tail. Only the SM90 path imports the experimental Triton 3.6 Gluon kernels. The model checks local support with `is_supported`, agrees on a backend across the sequence parallel group and optionally supplies a request-scoped `WaveBalance` to `sage_attn2_triton`. See [MAGI-2 configuration and fallback](../../../scripts/magi2/sage2_long.md).
 
 ## SM120 FP8
 

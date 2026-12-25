@@ -162,3 +162,43 @@ def test_repeated_short_tma_without_warp_specialization(fp8):
             q, sa = quant(x)
             expected = mm(q, w.T, sa, sw, x.dtype)
             torch.testing.assert_close(linear(x, w.T, sw), expected, rtol=0, atol=0)
+
+
+@cuda
+@pytest.mark.parametrize("m", [17, 33, 111])
+def test_hopper_short_fp8_rebinding(m):
+    if torch.cuda.get_device_capability() != (9, 0) or not dispatch._CAN_BIND:
+        pytest.skip("Hopper direct launch path required")
+    n, k = 512, 384
+    dispatch.install(torch.device("cuda", torch.cuda.current_device()), {})
+    for step, stream in enumerate((torch.cuda.current_stream(), torch.cuda.Stream())):
+        with torch.cuda.stream(stream):
+            x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+            w, sw = lx.fp8_quantize(torch.randn((n, k), device=x.device, dtype=x.dtype))
+            a, sa = lx.fp8_quantize(x)
+            out = lx.fp8_linear(x, w.T, sw)
+            assert dispatch._linear_plans
+            if step:
+                # The same shape with shifted storage must not reuse an aligned specialization.
+                unaligned = w.new_empty(w.numel() + 1)[1:].view_as(w)
+                unaligned.copy_(w)
+                fresh = lx.fp8_scaled_mm(a, unaligned.T, sa, sw, out.dtype)
+                assert (fresh.float() - out.float()).norm() / out.float().norm() < 0.01
+            ref = (a.float() @ w.float().T) * sa * sw.T
+            assert (out.float() - ref).norm() / ref.norm() < 0.01
+
+
+def test_hopper_short_fp8_dispatch(monkeypatch):
+    monkeypatch.setattr(hardware, "get_device_info", lambda device: (90, 132))
+    monkeypatch.setattr(dispatch, "_CAN_BIND", True)
+    monkeypatch.setattr(dispatch, "_DESCRIPTORS", True)
+    a = torch.empty((431, 6144), dtype=torch.float8_e4m3fn)
+    b = torch.empty((8192, 6144), dtype=a.dtype).T
+    assert dispatch.default_mm(a[:33], b)[1] == 32
+    assert dispatch.default_mm(a[:127], b)[1] == 64
+    assert dispatch.default_mm(a, b[:, :4096])[-1] == dispatch._MASKED
+    assert dispatch.default_mm(a, b)[-1] == dispatch._TMA
+    assert dispatch.default_mm(a, b[:, :4096], torch.empty(4096))[-1] == dispatch._TMA
+    assert dispatch.default_mm(a.view(torch.int8), b[:, :4096].view(torch.int8))[-1] == dispatch._TMA
+    monkeypatch.setattr(dispatch, "_CAN_BIND", False)
+    assert dispatch.default_mm(a, b[:, :4096])[-1] == dispatch._TMA

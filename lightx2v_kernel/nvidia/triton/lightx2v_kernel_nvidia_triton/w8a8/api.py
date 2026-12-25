@@ -211,7 +211,23 @@ def _linear(x, b, sb, bias, out_dtype, integer):
     return mm(q.reshape(-1, q.shape[-1]), b, s, sb, dt, bias).view(*x.shape[:-1], b.shape[1])
 
 
+@torch.library.custom_op("lxv_triton::short_fp8_linear", mutates_args=(), device_types="cuda")
+def _short_fp8_linear(x: torch.Tensor, b: torch.Tensor, sb: torch.Tensor) -> torch.Tensor:
+    return _linear(x, b, sb, None, x.dtype, False)
+
+
+@_short_fp8_linear.register_fake
+def _short_fp8_linear_fake(x, b, sb):
+    return x.new_empty((x.shape[0], b.shape[1]))
+
+
 def fp8_linear(x, b, scale_b, bias=None, out_dtype=None):
+    # A single graph boundary lets short projections reuse both launchers.
+    # Dynamo folds the device properties at trace time.
+    if _CAN_BIND and torch.compiler.is_compiling() and x.is_cuda and x.ndim == 2 and bias is None and out_dtype in (None, x.dtype):
+        props = torch.cuda.get_device_properties(x.device)
+        if (props.major, props.minor) == (9, 0) and x.shape[0] <= 512:
+            return _short_fp8_linear(x, b, scale_b)
     if x.ndim > 2 and x.is_cuda and x.is_contiguous() and x.shape[-1] and not torch.compiler.is_compiling():
         if hardware.get_device_info(x.device)[0] == 120:
             y = _linear(x.view(-1, x.shape[-1]), b, scale_b, bias, out_dtype, False)
