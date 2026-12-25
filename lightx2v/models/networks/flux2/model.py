@@ -1,5 +1,6 @@
 import torch
 import torch.distributed as dist
+from loguru import logger
 from torch.nn import functional as F
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
@@ -286,8 +287,6 @@ class Flux2KleinTransformerModel(_Flux2TransformerModelBase):
                     pos_len = self.scheduler.image_rotary_emb[0].shape[0]
                     neg_len = self.scheduler.negative_image_rotary_emb[0].shape[0]
                     if pos_len != neg_len:
-                        from lightx2v.utils.utils import logger
-
                         if dist.get_rank() == 0:
                             logger.warning(f"CFG parallel disabled for I2I task due to sequence length mismatch (positive: {pos_len}, negative: {neg_len}). Falling back to sequential CFG.")
                         use_cfg_parallel = False

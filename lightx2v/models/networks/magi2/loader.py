@@ -20,7 +20,6 @@ from torch import nn
 
 from lightx2v.common.offload.module_adapter import assign_module_tensor
 from lightx2v.models.networks.magi2.arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
-from lightx2v.models.networks.magi2.layers import Magi2ModalityRMSNorm
 
 _INDEX_NAME = "model.safetensors.index.json"
 _SINGLE_NAME = "model.safetensors"
@@ -256,6 +255,8 @@ def _named_tensors(model: nn.Module):
 
 
 def _rms_norm_param_names(model: nn.Module) -> set[str]:
+    from lightx2v.models.networks.magi2.layers import Magi2ModalityRMSNorm
+
     return {f"{module_name}.weight" for module_name, module in model.named_modules() if isinstance(module, Magi2ModalityRMSNorm)}
 
 

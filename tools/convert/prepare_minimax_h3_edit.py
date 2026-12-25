@@ -16,9 +16,7 @@ from safetensors import safe_open
 
 from lightx2v.common.offload.checkpoint_metadata import read_checkpoint_json, read_safetensors_header
 from lightx2v.models.networks.minimax_h3 import EDIT_MODELS
-from lightx2v.models.networks.minimax_h3.adaln_cache import _validate_cache, resolve_adaln_cache
 from lightx2v.utils.set_config import build_startup_config
-from tools.cache_minimax_h3_adaln.builder import build_persistent_adaln_cache
 
 _PROJECTION_NAMES = {
     "proj_in": "video_patch_proj",
@@ -180,6 +178,10 @@ def main():
         parser.error("Choose a MiniMax-H3 Ref2AV or video editing preset")
     if not config.get("hybrid_checkpoint") or not config.get("dit_original_ckpt"):
         parser.error("Specify hybrid_checkpoint and dit_original_ckpt in the preset")
+
+    from lightx2v.models.networks.minimax_h3.adaln_cache import _validate_cache, resolve_adaln_cache
+    from tools.cache_minimax_h3_adaln.builder import build_persistent_adaln_cache
+
     model_path = args.model_path.expanduser().resolve()
     destination = model_path / config["dit_original_ckpt"]
     destination.parent.mkdir(parents=True, exist_ok=True)

@@ -1,6 +1,7 @@
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from loguru import logger
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.longcat_image.infer.offload.transformer_infer import LongCatImageOffloadTransformerInfer
@@ -10,7 +11,6 @@ from lightx2v.models.networks.longcat_image.infer.transformer_infer import LongC
 from lightx2v.models.networks.longcat_image.weights.post_weights import LongCatImagePostWeights
 from lightx2v.models.networks.longcat_image.weights.pre_weights import LongCatImagePreWeights
 from lightx2v.models.networks.longcat_image.weights.transformer_weights import LongCatImageTransformerWeights
-from lightx2v.utils.envs import *
 
 
 class LongCatImageTransformerModel(BaseTransformerModel):
@@ -129,8 +129,6 @@ class LongCatImageTransformerModel(BaseTransformerModel):
                     pos_len = self.scheduler.image_rotary_emb[0].shape[0]
                     neg_len = self.scheduler.negative_image_rotary_emb[0].shape[0]
                     if pos_len != neg_len:
-                        from lightx2v.utils.utils import logger
-
                         if dist.get_rank() == 0:
                             logger.warning(f"CFG parallel disabled for I2I task due to sequence length mismatch (positive: {pos_len}, negative: {neg_len}). Falling back to sequential CFG.")
                         use_cfg_parallel = False

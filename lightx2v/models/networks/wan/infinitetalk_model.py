@@ -36,9 +36,7 @@ class WanInfiniteTalkModel(WanModel):
         self.transformer_infer_class = WanInfiniteTalkTransformerInfer
 
     def _load_adapter_ckpt(self, adapter_model_path=None, *, to_cpu=False):
-        adapter_model_path = adapter_model_path or self.config.get("adapter_model_path", None)
-        if adapter_model_path is None:
-            raise ValueError("InfiniteTalk requires adapter_model_path to point to the single/multi adapter checkpoint.")
+        adapter_model_path = adapter_model_path or self.config["adapter_model_path"]
         logger.info(f"Loading InfiniteTalk adapter weights from {adapter_model_path}")
 
         sensitive_layer = set(self.sensitive_layer)
