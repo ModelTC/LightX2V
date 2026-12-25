@@ -7,7 +7,11 @@ import torch
 
 from lightx2v_platform.ops.utils import image as torch_image
 
-from .vggt import apply_rope_2d, prepare_rope_2d, resize, resize_with_position, vggt_attention  # noqa: F401
+from .vggt import RotaryEmbedding2D, resize, resize_with_position
+
+__all__ = ["RotaryEmbedding2D", "interpolate", "position_embedding", "resize_with_position", "scale_residual"]
+
+scale_residual = torch_image.scale_residual
 
 _position_embedding_cache = {}
 

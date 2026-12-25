@@ -1,60 +1,36 @@
 """Ascend-only VGGT inference. The caller owns the grid for exactly one request."""
+
 import ctypes
-from functools import lru_cache
 import os
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
-import torch_npu
 
-from lightx2v_platform.ops.utils.image import make_sincos_pos_embed
-
-
-def apply_rope_2d(tokens, tables):
-    # Same axis order and arithmetic as the MLU / MetaX shared-table fallback.
-    cos, sin = tables
-    a, b = tokens.unflatten(-1, (2, 2, -1)).unbind(-2)
-    return tokens * cos + torch.stack((-b, a), dim=-2).flatten(-3) * sin
+from lightx2v_platform.ops.utils import image as common
 
 
-def shared_tables(positions, frequencies, batch, heads):
-    frame = tuple(F.embedding(positions, t).flatten(-2).unsqueeze(1) for t in frequencies)
-    return frame, tuple(t.view(batch, 1, -1, t.size(-1)) for t in frame)
+class RotaryEmbedding2D(common.RotaryEmbedding2D):
+    def __init__(self, positions, frequencies):
+        super().__init__(positions, frequencies)
+        self.tables = None
+        if positions.device.type == "npu" and not torch.is_grad_enabled() and 0 < positions.numel() // 2 <= 6870 and self.cos.size(-1) == 64 and self.cos.dtype == torch.float32:
+            # Each of the 16 heads uses two independent 32-channel rotations.
+            self.tables = tuple(t.reshape(1, -1, 2, 32).repeat(1, 1, 16, 1) for t in (self.cos, self.sin))
 
+    def prepare_qkv(self, q, k, v, q_norm, k_norm):
+        if self.tables is None or q.shape[1] != 16:
+            return super().prepare_qkv(q, k, v, q_norm, k_norm)
 
-class _Grid:
-    def __init__(self, frame):
-        # 16 heads, two independent rotations per head. Flattening frames preserves token order.
-        self.tables = tuple(t.reshape(1, -1, 2, 32).repeat(1, 1, 16, 1) for t in frame)
+        import torch_npu
 
-    def prepare_qkv(self, weights, q, k, v):
         def rotate(x, norm):
-            x = x.transpose(1, 2)
-            if norm is not None:
-                x = norm.apply(x.float())
+            x = norm(x.transpose(1, 2).float())
             flat = x.float().reshape(1, -1, 32, 32)
             y = torch_npu.npu_rotary_mul(flat, *self.tables, rotary_mode="half")
             return y.view_as(x).to(v.dtype).contiguous()
 
-        return rotate(q, weights.q_norm), rotate(k, weights.k_norm), v.transpose(1, 2).contiguous()
-
-
-def prepare_rope_2d(positions, frequencies, batch, heads):
-    frame, global_grid = shared_tables(positions, frequencies, batch, heads)
-    if (heads == 16 and positions.device.type == "npu" and not torch.is_grad_enabled()
-            and 0 < positions.numel() // 2 <= 6870
-            and all(t.size(-1) == 64 and t.dtype == torch.float32 for t in frame)):
-        grid = _Grid(frame)
-        return grid, grid
-    return frame, global_grid
-
-
-def vggt_attention(q, k, v):
-    # Only the two validated sequence layouts of five-view DINO and the aggregator.
-    if (torch.is_grad_enabled() or q.device.type != "npu" or q.shape not in ((5, 1374, 16, 64), (1, 6870, 16, 64))
-            or not (q.shape == k.shape == v.shape and q.dtype == k.dtype == v.dtype == torch.bfloat16)):
-        return None
-    return torch_npu.npu_fusion_attention(q, k, v, 16, input_layout="BSND", scale=0.125, keep_prob=1.0)[0]
+        return rotate(q, q_norm), rotate(k, k_norm), v.transpose(1, 2).contiguous()
 
 
 # Maps input width to output width, output rows per tile and source rows per tile.
@@ -121,9 +97,9 @@ def _plan(w, device, fused, stream):
     waves = None
     if fused:
         # Square grid: X and Y channels share one table. Pad for 32-byte loads and the final two rows.
-        edge = (1.0 / (2 ** 0.5)) * (out - 1) / out
+        edge = (1.0 / (2**0.5)) * (out - 1) / out
         z = torch.linspace(-edge, edge, out, dtype=torch.float32)
-        wave = (make_sincos_pos_embed(64, z) * 0.1).T.contiguous()
+        wave = (common.make_sincos_pos_embed(64, z) * 0.1).T.contiguous()
         waves = F.pad(wave, (0, 2)).to(device)
         cols = torch.arange(out, dtype=torch.int32).repeat(rows)
         lines = torch.arange(rows, dtype=torch.int32).repeat_interleave(out)
@@ -139,23 +115,21 @@ def _launch(x, w, out, fused, path):
     y = x.new_empty((*x.shape[:2], out, out))
     # Drain torch_npu's queued work before enqueuing directly on this same stream.
     stream.synchronize()
-    kernel(x.data_ptr(), y.data_ptr(), xp.data_ptr(), yp.data_ptr(), waves.data_ptr() if fused else None,
-           x.shape[0] * x.shape[1], w, 48, stream.npu_stream)
+    kernel(x.data_ptr(), y.data_ptr(), xp.data_ptr(), yp.data_ptr(), waves.data_ptr() if fused else None, x.shape[0] * x.shape[1], w, 48, stream.npu_stream)
     return y
 
 
 def resize(x, size, fused=False):
-    if (x.ndim != 4 or x.device.type != "npu" or torch.is_grad_enabled() or x.dtype != torch.float32
-            or not x.is_contiguous() or not 0 < x.shape[0] * x.shape[1] <= 1280):
+    if x.ndim != 4 or x.device.type != "npu" or torch.is_grad_enabled() or x.dtype != torch.float32 or not x.is_contiguous() or not 0 < x.shape[0] * x.shape[1] <= 1280:
         return None
     h, w = x.shape[-2:]
-    if (w not in _SPEC or h != w or tuple(size) != (_SPEC[w][0],) * 2
-            or (fused and (w != 296 or x.shape[1] != 128))):
+    if w not in _SPEC or h != w or tuple(size) != (_SPEC[w][0],) * 2 or (fused and (w != 296 or x.shape[1] != 128)):
         return None
     out = _SPEC[w][0]
+    import torch_npu
+
     path = os.getenv("LIGHTX2V_VGGT_ASCEND_KERNEL")
-    if (path and torch.npu.current_device() == x.device.index and torch.npu.get_device_name(x.device) == "Ascend910B2C"
-            and torch_npu.get_npu_format(x) in (0, 2) and x.data_ptr() % 32 == 0):
+    if path and torch.npu.current_device() == x.device.index and torch.npu.get_device_name(x.device) == "Ascend910B2C" and torch_npu.get_npu_format(x) in (0, 2) and x.data_ptr() % 32 == 0:
         return _launch(x, w, out, fused, path)
     return None if fused else _grouped(x, w, out)
 

@@ -19,6 +19,32 @@ def get_image_ops():
     return import_module(getattr(platform, "image_ops", __name__))
 
 
+class RotaryEmbedding2D:
+    """Share FP32 coefficients across frame and global attention within a request."""
+
+    def __init__(self, positions, frequencies):
+        self.cos, self.sin = (F.embedding(positions, table).flatten(-2) for table in frequencies)
+
+    def prepare_qkv(self, q, k, v, q_norm, k_norm):
+        return self._rotate_qk(q_norm(q.float()), k_norm(k.float()), v)
+
+    def _rotate_qk(self, q, k, v):
+        batch, _, tokens, dim = q.shape
+        cos = self.cos.view(batch, 1, tokens, dim)
+        sin = self.sin.view(batch, 1, tokens, dim)
+
+        def rotate(x):
+            first, second = x.unflatten(-1, (2, 2, -1)).unbind(-2)
+            rotated = torch.stack((-second, first), dim=-2).flatten(-3)
+            return (x * cos + rotated * sin).to(v.dtype).transpose(1, 2).contiguous()
+
+        return rotate(q), rotate(k), v.transpose(1, 2).contiguous()
+
+
+def scale_residual(x, branch, gamma):
+    return x + branch * gamma
+
+
 def _output_size(x, size, scale_factor):
     if size is None:
         return (int(x.shape[-2] * scale_factor), int(x.shape[-1] * scale_factor))

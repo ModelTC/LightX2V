@@ -30,6 +30,7 @@ class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
         super().__init__()
         self.position_getter = PositionGetter()
         self.image_ops = get_image_ops()
+        self.resize_with_position = getattr(self.image_ops, "resize_with_position", None)
 
     def _infer_blocks(self, weights, x):
         for block in weights:
@@ -62,25 +63,18 @@ class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
         registers = _expand_tokens(weights.register_token.tensor, batch, views)
         tokens = torch.cat((camera, registers, patches), dim=1)
         (count, dim) = tokens.shape[1:]
-        positions = self.position_getter(batch * views, height // weights.patch_size, width // weights.patch_size, images.device) + 1
+        rows, cols = height // weights.patch_size, width // weights.patch_size
+        positions = self.position_getter(batch * views, rows, cols, images.device) + 1
         special = positions.new_zeros((batch * views, weights.patch_start_idx, 2))
-        frame_positions = torch.cat((special, positions), dim=1)
-        if hasattr(self.image_ops, "prepare_rope_2d"):
-            # Patch indices start at one. The grid dimensions give the exact
-            # frequency bound without reading a device scalar for every Q and K.
-            length = max(height // weights.patch_size, width // weights.patch_size) + 1
-            axis_dim = weights.frame_blocks[0].attn.head_dim // 2
-            frequencies = self._rope_compute_frequency_components(weights.rope, axis_dim, length, images.device, torch.float32)
-            frame_positions, global_positions = self.image_ops.prepare_rope_2d(
-                frame_positions, frequencies, batch, weights.frame_blocks[0].attn.num_heads
-            )
-        else:
-            global_positions = frame_positions.view(batch, views * count, 2)
+        # Index zero is reserved for special tokens. Both attention layouts use the same token order.
+        axis_dim = weights.frame_blocks[0].attn.head_dim // 2
+        frequencies = self._rope_compute_frequency_components(weights.rope, axis_dim, max(rows, cols) + 1, images.device, torch.float32)
+        rope = self.image_ops.RotaryEmbedding2D(torch.cat((special, positions), dim=1), frequencies)
         output = []
         for index, (frame, global_block) in enumerate(zip(weights.frame_blocks, weights.global_blocks)):
-            tokens = self.infer_block(frame, tokens.reshape(batch * views, count, dim), pos=frame_positions)
+            tokens = self.infer_block(frame, tokens.reshape(batch * views, count, dim), rope=rope)
             frame_features = tokens.view(batch, views, count, dim)
-            tokens = self.infer_block(global_block, tokens.reshape(batch, views * count, dim), pos=global_positions)
+            tokens = self.infer_block(global_block, tokens.reshape(batch, views * count, dim), rope=rope)
             output.append(torch.cat((frame_features, tokens.view(batch, views, count, dim)), dim=-1) if index in weights.cached_layers else None)
         return (output, weights.patch_start_idx)
 
@@ -114,16 +108,9 @@ class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
         x = x.flatten(2).transpose(1, 2)
         return x
 
-    def infer_block(self, weights, x, pos=None):
-        x = self._scaled_add(x, self.infer_attention(weights.attn, weights.norm1.apply(x), pos=pos), weights.ls1)
-        return self._scaled_add(x, self.infer_mlp(weights.mlp, weights.norm2.apply(x)), weights.ls2)
-
-    def _scaled_add(self, x, branch, scale):
-        if scale is not None and not scale.inplace and hasattr(self.image_ops, "scale_residual"):
-            result = self.image_ops.scale_residual(x, branch, scale.gamma.tensor)
-            if result is not None:
-                return result
-        return x + self.infer_layer_scale(scale, branch)
+    def infer_block(self, weights, x, rope=None):
+        x = self.image_ops.scale_residual(x, self.infer_attention(weights.attn, weights.norm1.apply(x), rope), weights.ls1.gamma.tensor)
+        return self.image_ops.scale_residual(x, self.infer_mlp(weights.mlp, weights.norm2.apply(x)), weights.ls2.gamma.tensor)
 
     def infer_linear(self, weights, x):
         if weights.supports_nd_input:
@@ -132,24 +119,15 @@ class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
         x = x.reshape(-1, shape[-1]).to(weights.weight.dtype).contiguous()
         return weights.apply(x).reshape(*shape[:-1], weights.weight.shape[1])
 
-    def infer_attention(self, weights, x, pos=None):
-        (batch, tokens, channels) = x.shape
-        qkv = self.infer_linear(weights.qkv, x).reshape(batch, tokens, 3, weights.num_heads, weights.head_dim).permute(2, 0, 3, 1, 4)
-        (q, k, v) = qkv.unbind(0)
-        if weights.rope is not None and hasattr(pos, "prepare_qkv"):
-            q, k, v = pos.prepare_qkv(weights, q, k, v)
+    def infer_attention(self, weights, x, rope=None):
+        batch, tokens, channels = x.shape
+        qkv = self.infer_linear(weights.qkv, x).reshape(batch, tokens, 3, weights.num_heads, weights.head_dim)
+        if rope is None:
+            q, k, v = (t.contiguous() for t in qkv.unbind(2))
         else:
-            if weights.q_norm is not None:
-                # Upstream autocast runs Q/K LayerNorm and RoPE in FP32.
-                (q, k) = (weights.q_norm.apply(q.float()), weights.k_norm.apply(k.float()))
-            if weights.rope is not None:
-                (q, k) = (self.infer_rope(weights.rope, q, pos), self.infer_rope(weights.rope, k, pos))
-            q, k, v = (value.to(v.dtype).transpose(1, 2).contiguous() for value in (q, k, v))
-        attention = getattr(self.image_ops, "vggt_attention", None)
-        out = attention(q, k, v) if attention is not None else None
-        if out is None:
-            out = weights.attention.apply(q, k, v)
-        out = out.reshape(batch, tokens, channels)
+            q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+            q, k, v = rope.prepare_qkv(q, k, v, weights.q_norm.apply, weights.k_norm.apply)
+        out = weights.attention.apply(q, k, v).reshape(batch, tokens, channels)
         return self.infer_linear(weights.proj, out)
 
     def infer_mlp(self, weights, x: Tensor) -> Tensor:
@@ -157,11 +135,6 @@ class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
         x = weights.act(x)
         x = self.infer_linear(weights.fc2, x)
         return x
-
-    def infer_layer_scale(self, weights, x: Tensor) -> Tensor:
-        if weights is None:
-            return x
-        return x.mul_(weights.gamma.tensor) if weights.inplace else x * weights.gamma.tensor
 
     def _rope_compute_frequency_components(self, weights, dim: int, seq_len: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
         """Computes frequency components for rotary embeddings."""
@@ -177,32 +150,6 @@ class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
             sin_components = angles.sin().to(dtype)
             weights.frequency_cache[cache_key] = (cos_components, sin_components)
         return weights.frequency_cache[cache_key]
-
-    def _rope_rotate_features(self, weights, x: torch.Tensor) -> torch.Tensor:
-        """Performs feature rotation by splitting and recombining feature dimensions."""
-        feature_dim = x.shape[-1]
-        (x1, x2) = (x[..., : feature_dim // 2], x[..., feature_dim // 2 :])
-        return torch.cat((-x2, x1), dim=-1)
-
-    def _rope_apply_1d_rope(self, weights, tokens: torch.Tensor, positions: torch.Tensor, cos_comp: torch.Tensor, sin_comp: torch.Tensor) -> torch.Tensor:
-        """Applies 1D rotary position embeddings along one dimension."""
-        cos = F.embedding(positions, cos_comp)[:, None, :, :]
-        sin = F.embedding(positions, sin_comp)[:, None, :, :]
-        return tokens * cos + self._rope_rotate_features(weights, tokens) * sin
-
-    def infer_rope(self, weights, tokens: torch.Tensor, positions: torch.Tensor | Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        """Applies 2D rotary position embeddings to input tokens."""
-        if isinstance(positions, tuple):
-            return self.image_ops.apply_rope_2d(tokens, positions)
-        assert tokens.size(-1) % 2 == 0, "Feature dimension must be even"
-        assert positions.ndim == 3 and positions.shape[-1] == 2, "Positions must have shape (batch_size, n_tokens, 2)"
-        feature_dim = tokens.size(-1) // 2
-        max_position = int(positions.max()) + 1
-        (cos_comp, sin_comp) = self._rope_compute_frequency_components(weights, feature_dim, max_position, tokens.device, tokens.dtype)
-        (vertical_features, horizontal_features) = tokens.chunk(2, dim=-1)
-        vertical_features = self._rope_apply_1d_rope(weights, vertical_features, positions[..., 0], cos_comp, sin_comp)
-        horizontal_features = self._rope_apply_1d_rope(weights, horizontal_features, positions[..., 1], cos_comp, sin_comp)
-        return torch.cat((vertical_features, horizontal_features), dim=-1)
 
     def infer_camera(self, weights, aggregated_tokens_list: list, num_iterations: int = 4) -> list:
         """Forward pass to predict camera parameters."""
@@ -275,8 +222,7 @@ class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
         (B, S, _, H, W) = images.shape
         (patch_h, patch_w) = (H // weights.patch_size, W // weights.patch_size)
         out = []
-        dpt_idx = 0
-        for layer_idx in weights.intermediate_layer_idx:
+        for dpt_idx, layer_idx in enumerate(weights.intermediate_layer_idx):
             x = aggregated_tokens_list[layer_idx][:, :, patch_start_idx:]
             if frames_start_idx is not None and frames_end_idx is not None:
                 x = x[:, frames_start_idx:frames_end_idx]
@@ -285,26 +231,16 @@ class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
             x = x.permute(0, 2, 1).reshape((x.shape[0], x.shape[-1], patch_h, patch_w))
             x = weights.projects[dpt_idx].apply(x)
             if weights.pos_embed:
-                x = self._dpt_apply_pos_embed(weights, x, W, H)
+                x = self._dpt_apply_pos_embed(x, W / H)
             resize = weights.resize_layers[dpt_idx]
             if dpt_idx < 2:
                 x = F.conv_transpose2d(x, resize.weight.tensor, resize.bias.tensor, stride=resize.stride)
             elif resize is not None:
                 x = resize.apply(x)
             out.append(x)
-            dpt_idx += 1
         out = self._dpt_scratch_forward(weights, out)
         size = (int(patch_h * weights.patch_size / weights.down_ratio), int(patch_w * weights.patch_size / weights.down_ratio))
-        fused = None
-        if weights.pos_embed and hasattr(self.image_ops, "resize_with_position"):
-            fused = self.image_ops.resize_with_position(out, size, W / H)
-        if fused is None:
-            out = self.image_ops.interpolate(out, size, mode="bilinear", align_corners=True)
-            if weights.pos_embed:
-                out = self._dpt_apply_pos_embed(weights, out, W, H)
-        else:
-            out = fused
-            del fused
+        out = self._dpt_resize(out, size, W / H if weights.pos_embed else None)
         if weights.feature_only:
             return out.view(B, S, *out.shape[1:])
         out = weights.scratch.output_conv2[0].apply(out)
@@ -315,10 +251,16 @@ class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
         conf = conf.view(B, S, *conf.shape[1:])
         return (preds, conf)
 
-    def _dpt_apply_pos_embed(self, weights, x: torch.Tensor, W: int, H: int, ratio: float = 0.1) -> torch.Tensor:
-        """Add the scaled spatial embedding selected by the platform backend."""
-        embedding = self.image_ops.position_embedding(x.shape[-1], x.shape[-2], x.shape[1], W / H, x.dtype, x.device, ratio)
-        return x + embedding[None].expand(x.shape[0], -1, -1, -1)
+    def _dpt_resize(self, x, size, aspect):
+        if aspect is not None and self.resize_with_position is not None:
+            fused = self.resize_with_position(x, size, aspect)
+            if fused is not None:
+                return fused
+        x = self.image_ops.interpolate(x, size, mode="bilinear", align_corners=True)
+        return self._dpt_apply_pos_embed(x, aspect) if aspect is not None else x
+
+    def _dpt_apply_pos_embed(self, x, aspect):
+        return x + self.image_ops.position_embedding(x.shape[-1], x.shape[-2], x.shape[1], aspect, x.dtype, x.device)
 
     def _dpt_scratch_forward(self, weights, features: List[torch.Tensor]) -> torch.Tensor:
         """Forward pass through the fusion blocks."""

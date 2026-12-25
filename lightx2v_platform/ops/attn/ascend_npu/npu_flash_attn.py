@@ -106,3 +106,24 @@ class NpuFlashAttnEagerWeight(NpuFlashAttnWeight):
     @torch.compiler.disable
     def apply(self, *args, **kwargs):
         return super().apply(*args, **kwargs)
+
+
+@PLATFORM_ATTN_WEIGHT_REGISTER("vggt")
+class VGGTAttentionWeight(AttnWeightTemplate):
+    def __init__(self):
+        from lightx2v.common.ops.attn.torch_sdpa import TorchSDPAWeight
+
+        self.config = {}
+        self.fallback = TorchSDPAWeight()
+
+    def apply(self, q, k, v):
+        # Five views of 37 x 37 patches plus five special tokens, per frame or concatenated.
+        if (
+            not torch.is_grad_enabled()
+            and q.device.type == "npu"
+            and q.shape in ((5, 1374, 16, 64), (1, 6870, 16, 64))
+            and q.shape == k.shape == v.shape
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        ):
+            return torch_npu.npu_fusion_attention(q, k, v, 16, input_layout="BSND", scale=0.125, keep_prob=1.0)[0]
+        return self.fallback.apply(q, k, v)

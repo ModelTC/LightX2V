@@ -38,9 +38,8 @@ def _tensor(name, shape):
 
 
 class LayerScaleWeights(WeightModule):
-    def __init__(self, prefix, dim, inplace=False):
+    def __init__(self, prefix, dim):
         super().__init__()
-        self.inplace = inplace
         self.register_parameter("gamma", _tensor(f"{prefix}.gamma", (dim,)))
 
 
@@ -53,9 +52,8 @@ class PatchEmbedWeights(WeightModule):
 
 
 class RotaryPositionEmbedding2DWeights:
-    def __init__(self, frequency=100.0, scaling_factor=1.0):
+    def __init__(self, frequency=100.0):
         self.base_frequency = frequency
-        self.scaling_factor = scaling_factor
         self.frequency_cache = {}
 
 
@@ -70,7 +68,7 @@ class MlpWeights(WeightModule):
 
 
 class AttentionWeights(WeightModule):
-    def __init__(self, prefix, dim, num_heads=8, qkv_bias=True, proj_bias=True, qk_norm=False, rope=None):
+    def __init__(self, prefix, dim, num_heads=8, qkv_bias=True, proj_bias=True, qk_norm=False):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -78,19 +76,19 @@ class AttentionWeights(WeightModule):
         self.register_parameter("q_norm", _norm(self.head_dim, f"{prefix}.q_norm") if qk_norm else None)
         self.register_parameter("k_norm", _norm(self.head_dim, f"{prefix}.k_norm") if qk_norm else None)
         self.add_module("proj", _linear(f"{prefix}.proj", dim, dim, proj_bias))
-        self.rope = rope
-        self.add_module("attention", ATTN_WEIGHT_REGISTER["torch_sdpa"]())
+        attention = ATTN_WEIGHT_REGISTER.get("vggt", ATTN_WEIGHT_REGISTER["torch_sdpa"])
+        self.add_module("attention", attention())
 
 
 class BlockWeights(WeightModule):
-    def __init__(self, prefix, dim, num_heads, init_values=None, norm_eps=1e-5, qk_norm=False, rope=None):
+    def __init__(self, prefix, dim, num_heads, norm_eps=1e-5, qk_norm=False):
         super().__init__()
         self.register_parameter("norm1", _norm(dim, f"{prefix}.norm1", norm_eps))
-        self.add_module("attn", AttentionWeights(f"{prefix}.attn", dim, num_heads=num_heads, qk_norm=qk_norm, rope=rope))
-        self.add_module("ls1", LayerScaleWeights(f"{prefix}.ls1", dim) if init_values else None)
+        self.add_module("attn", AttentionWeights(f"{prefix}.attn", dim, num_heads=num_heads, qk_norm=qk_norm))
+        self.add_module("ls1", LayerScaleWeights(f"{prefix}.ls1", dim))
         self.register_parameter("norm2", _norm(dim, f"{prefix}.norm2", norm_eps))
         self.add_module("mlp", MlpWeights(f"{prefix}.mlp", dim, hidden_features=dim * 4))
-        self.add_module("ls2", LayerScaleWeights(f"{prefix}.ls2", dim) if init_values else None)
+        self.add_module("ls2", LayerScaleWeights(f"{prefix}.ls2", dim))
 
 
 class DinoVisionTransformerWeights(WeightModule):
@@ -102,7 +100,7 @@ class DinoVisionTransformerWeights(WeightModule):
         self.add_module("patch_embed", PatchEmbedWeights(f"{prefix}.patch_embed", img_size=img_size, patch_size=patch_size))
         for name, shape in (("cls_token", (1, 1, 1024)), ("pos_embed", (1, self.patch_embed.num_patches + 1, 1024)), ("register_tokens", (1, 4, 1024))):
             self.register_parameter(name, _tensor(f"{prefix}.{name}", shape))
-        self.add_module("blocks", WeightModuleList([BlockWeights(f"{prefix}.blocks.{i}", 1024, num_heads=16, norm_eps=1e-6, init_values=1.0) for i in range(24)]))
+        self.add_module("blocks", WeightModuleList([BlockWeights(f"{prefix}.blocks.{i}", 1024, num_heads=16, norm_eps=1e-6) for i in range(24)]))
         self.register_parameter("norm", _norm(1024, f"{prefix}.norm", eps=1e-6))
 
 
@@ -115,7 +113,7 @@ class AggregatorWeights(WeightModule):
         self.add_module("patch_embed", DinoVisionTransformerWeights(f"{prefix}.patch_embed", img_size=img_size, patch_size=patch_size))
         self.rope = RotaryPositionEmbedding2DWeights(frequency=100)
         for name in ("frame_blocks", "global_blocks"):
-            self.add_module(name, WeightModuleList([BlockWeights(f"{prefix}.{name}.{i}", embed_dim, num_heads=16, init_values=0.01, qk_norm=True, rope=self.rope) for i in range(24)]))
+            self.add_module(name, WeightModuleList([BlockWeights(f"{prefix}.{name}.{i}", embed_dim, num_heads=16, qk_norm=True) for i in range(24)]))
         for name, shape in (("camera_token", (1, 2, 1, embed_dim)), ("register_token", (1, 2, 4, embed_dim))):
             self.register_parameter(name, _tensor(f"{prefix}.{name}", shape))
         self.patch_start_idx = 5
@@ -132,7 +130,7 @@ class CameraHeadWeights(WeightModule):
         self.quat_act = "linear"
         self.fl_act = "relu"
         self.trunk_depth = trunk_depth
-        self.add_module("trunk", WeightModuleList([BlockWeights(f"{prefix}.trunk.{i}", dim_in, num_heads=num_heads, init_values=0.01) for i in range(trunk_depth)]))
+        self.add_module("trunk", WeightModuleList([BlockWeights(f"{prefix}.trunk.{i}", dim_in, num_heads=num_heads) for i in range(trunk_depth)]))
         self.register_parameter("token_norm", _norm(dim_in, f"{prefix}.token_norm"))
         self.register_parameter("trunk_norm", _norm(dim_in, f"{prefix}.trunk_norm"))
         self.register_parameter("empty_pose_tokens", _tensor(f"{prefix}.empty_pose_tokens", (1, 1, self.target_dim)))

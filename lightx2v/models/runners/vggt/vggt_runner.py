@@ -18,6 +18,7 @@ from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4D
 from lightx2v.utils.reconstruction import predictions_to_glb, segment_sky, unproject_depth_map_to_point_map
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.utils.image import get_image_ops
 
 
 def _process_image(path, target_size, mode):
@@ -140,7 +141,7 @@ class VGGTRunner(BaseRunner):
             predictions = self.model.infer(images, query_points=query_points)
         extrinsic, intrinsic = pose_encoding_to_extri_intri(predictions["pose_enc"], image_size_hw=images.shape[-2:])
         predictions.update(extrinsic=extrinsic, intrinsic=intrinsic)
-        unproject = getattr(self.model.transformer_infer.image_ops, "unproject", None)
+        unproject = getattr(get_image_ops(), "unproject", None)
         device_depth = predictions["depth"] if unproject else None
         for name, value in predictions.items():
             if isinstance(value, torch.Tensor):
