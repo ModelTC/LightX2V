@@ -1,9 +1,7 @@
 """Model registration with import paths relative to this package."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from importlib import import_module
-
-from lightx2v.utils.request_spec import Argument
 
 
 @dataclass(frozen=True)
@@ -11,23 +9,17 @@ class ModelEntry:
     runner: str
     config: str = "config.load_config"
     config_required: bool = True
-    startup_arguments: dict[str, Argument] = field(default_factory=dict)
+    startup: str | None = None
+
+    @property
+    def startup_arguments(self):
+        if self.startup is None:
+            return {}
+        return import_module(f".{self.startup}", __package__).STARTUP_ARGUMENTS
 
 
 RUNNER_MODULES = {
-    "trellis2": ModelEntry(
-        "trellis2.trellis2_runner",
-        config="trellis2.config.load_config",
-        config_required=False,
-        startup_arguments={
-            name: Argument(help=help)
-            for name, help in {
-                "base_model_path": "Local TRELLIS-image-large weights; defaults to MODEL_PATH/base.",
-                "dino_model_path": "Local DINOv3 weights; defaults to MODEL_PATH/dinov3.",
-                "rembg_model_path": "Local BiRefNet weights; defaults to MODEL_PATH/rembg.",
-            }.items()
-        },
-    ),
+    "trellis2": ModelEntry("trellis2.trellis2_runner", config="trellis2.config.load_config", config_required=False, startup="trellis2.request_spec"),
     "yingmusic": ModelEntry("yingmusic.yingmusic_runner", "yingmusic.config.load_config"),
     "yue2": ModelEntry("yue2.yue2_runner", "yue2.config.load_config"),
     "seedvc": ModelEntry("seedvc.seedvc_runner", "seedvc.config.load_config"),
@@ -42,6 +34,7 @@ RUNNER_MODULES = {
     "hunyuan3d": ModelEntry("hunyuan3d.hunyuan3d_shape_runner", config="config.load_vae_only_config"),
     "hunyuan_image3": ModelEntry("hunyuan_image3.hunyuan_image3_runner", config="hunyuan_image3.config.load_config"),
     "hunyuan_video_1.5": ModelEntry("hunyuan_video.hunyuan_video_15_runner", config="hunyuan_video.config.load_config"),
+    "ideogram": ModelEntry("ideogram.ideogram_runner"),
     "infinitetalk": ModelEntry("wan.wan_infinitetalk_runner", config="wan.config.load_config"),
     "lingbot_va": ModelEntry("wan.wan_lingbot_va_runner", config="wan.lingbot_va_config.load_config"),
     "lingbot_video": ModelEntry("lingbot_video.lingbot_video_runner", config="lingbot_video.config.load_config"),
@@ -52,9 +45,15 @@ RUNNER_MODULES = {
     "longcat_video_avatar": ModelEntry("longcat_video_avatar.longcat_video_avatar_runner", config="longcat_video_avatar.config.load_config"),
     "ltx2": ModelEntry("ltx2.ltx2_runner", config="ltx2.config.load_config"),
     "ltx2_5": ModelEntry("ltx2.ltx25_runner", config="ltx2.config.load_config"),
+    "magi2": ModelEntry("magi2.magi2_runner", config="magi2.config.load_config"),
     "minimax_h3": ModelEntry("minimax_h3.minimax_h3_runner", config="minimax_h3.config.load_config"),
+    "minimax_h3_animate": ModelEntry("minimax_h3.edit.runner", config="minimax_h3.config.load_config"),
+    "minimax_h3_replace": ModelEntry("minimax_h3.edit.runner", config="minimax_h3.config.load_config"),
+    "minimax_h3_subject_replace": ModelEntry("minimax_h3.edit.runner", config="minimax_h3.config.load_config"),
+    "minimax_h3_remake": ModelEntry("minimax_h3.edit.runner", config="minimax_h3.config.load_config"),
     "minimax_h3_image": ModelEntry("minimax_h3_image.minimax_h3_image_runner", config="minimax_h3_image.config.load_config"),
     "minimax_h3_causal": ModelEntry("minimax_h3_causal.minimax_h3_causal_runner", config="minimax_h3.config.load_config"),
+    "moss_image": ModelEntry("moss_image.moss_image_runner", config="moss_image.config.load_config"),
     "motus": ModelEntry("motus.motus_runner", config="motus.config.load_config"),
     "neopp": ModelEntry("neopp.neopp_runner"),
     "qwen_image": ModelEntry("qwen_image.qwen_image_runner"),
@@ -67,6 +66,7 @@ RUNNER_MODULES = {
     "seko_talk_ar": ModelEntry("wan.wan_audio_runner", config="wan.config.load_config"),
     "taomate_h3": ModelEntry("taomate_h3.runner", config="minimax_h3.config.load_config"),
     "streamrender_h3": ModelEntry("streamrender_h3.runner", config="h3.config.load_config"),
+    "solarrenderer": ModelEntry("solarrenderer.runner", config="solarrenderer.config.load_config"),
     "swiftvr": ModelEntry("swiftvr.swiftvr_runner"),
     "tbdub": ModelEntry("wan.wan_tbdub_runner", config="wan.tbdub_config.load_config"),
     "wan2.1": ModelEntry("wan.wan_runner", config="wan.config.load_config"),

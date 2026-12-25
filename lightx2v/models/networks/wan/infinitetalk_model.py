@@ -1,3 +1,5 @@
+from copy import copy
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -12,6 +14,8 @@ from lightx2v.models.networks.wan.weights.infinitetalk.transformer_weights impor
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
+
+torch_device_module = getattr(torch, AI_DEVICE)
 
 
 class WanInfiniteTalkModel(WanModel):
@@ -31,10 +35,8 @@ class WanInfiniteTalkModel(WanModel):
         self.post_infer_class = WanPostInfer
         self.transformer_infer_class = WanInfiniteTalkTransformerInfer
 
-    def _load_adapter_ckpt(self):
-        adapter_model_path = self.config.get("adapter_model_path", None)
-        if adapter_model_path is None:
-            raise ValueError("InfiniteTalk requires adapter_model_path to point to the single/multi adapter checkpoint.")
+    def _load_adapter_ckpt(self, adapter_model_path=None, *, to_cpu=False):
+        adapter_model_path = adapter_model_path or self.config["adapter_model_path"]
         logger.info(f"Loading InfiniteTalk adapter weights from {adapter_model_path}")
 
         sensitive_layer = set(self.sensitive_layer)
@@ -43,9 +45,9 @@ class WanInfiniteTalkModel(WanModel):
 
         if self.config.get("adapter_quantized", False):
             assert self.config["adapter_quant_scheme"] == self.config["dit_quant_scheme"]
-            adapter_offload = self.config.get("cpu_offload", False)
+            adapter_offload = to_cpu or self.config.get("cpu_offload", False)
             load_from_rank0 = self.config.get("load_from_rank0", False)
-            adapter_weights_dict = load_weights(self.config["adapter_model_path"], cpu_offload=adapter_offload, load_from_rank0=load_from_rank0)
+            adapter_weights_dict = load_weights(adapter_model_path, cpu_offload=adapter_offload, load_from_rank0=load_from_rank0)
             target_device = torch.device("cpu") if adapter_offload else torch.device(AI_DEVICE)
             target_dtype = GET_DTYPE()
             for key, tensor in adapter_weights_dict.items():
@@ -56,6 +58,44 @@ class WanInfiniteTalkModel(WanModel):
             return adapter_weights_dict
         else:
             return self._load_safetensor_to_dict(adapter_model_path, unified_dtype, sensitive_layer)
+
+    def _adapter_layers(self):
+        for name, layer in self.pre_weight._modules.items():
+            if name.startswith("audio_proj"):
+                yield layer
+        for block in self.transformer_weights.blocks:
+            audio = block.compute_phases[2]
+            yield from (audio.norm_x, audio.q_linear, audio.kv_linear, audio.proj)
+
+    def cache_multi_adapter(self, path):
+        if not self.config.get("adapter_quantized", False) or self.lazy_load or self.config.get("cpu_offload_numa", False):
+            raise ValueError("Adapter switching requires private, eagerly loaded quantized weights")
+        weights = self._load_adapter_ckpt(path, to_cpu=True)
+        keys = set(weights)
+        active, multi = {}, {}
+        for layer in self._adapter_layers():
+            layer.state_dict(active)
+            # Reuse the operator's transpose, scale and pinned-memory layout.
+            cached = copy(layer)
+            cached.load(weights)
+            cached.state_dict(multi)
+        if active.keys() != keys or multi.keys() != keys:
+            raise ValueError("InfiniteTalk adapter keys do not match")
+        for key, tensor in active.items():
+            if multi[key] is None or tensor.shape != multi[key].shape or tensor.dtype != multi[key].dtype:
+                raise ValueError(f"Incompatible InfiniteTalk adapter tensor: {key}")
+        self._adapter_targets = active
+        single = {k: v.to("cpu", copy=True).pin_memory() for k, v in active.items()}
+        self._adapters = {"single": single, "multi": multi}
+
+    @torch.no_grad()
+    def switch_adapter(self, mode):
+        weights = self._adapters[mode]
+        for key, target in self._adapter_targets.items():
+            target.copy_(weights[key], non_blocking=True)
+        torch_device_module.synchronize()
+        if self.cpu_offload and self.offload_granularity == "block":
+            self.transformer_infer.offload_manager.need_init_first_buffer = True
 
     @torch.no_grad()
     def _infer_infinitetalk_branch(self, inputs, infer_condition=True, use_audio=True):

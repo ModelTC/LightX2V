@@ -7,17 +7,23 @@ import torch
 import torchaudio as ta
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
+from lightx2v.models.runners.config import align_num_frames
 from lightx2v.shot_runner.shot_base import ClipConfig, ShotPipeline, load_clip_configs
-from lightx2v.shot_runner.utils import RS2V_SlidingWindowReader, save_audio, save_to_video
+from lightx2v.shot_runner.utils import RS2V_SlidingWindowReader, merge_and_save_clips
 from lightx2v.utils.audio_io import load_audio_file
 from lightx2v.utils.cli import build_cli_inputs
-from lightx2v.utils.input_info import calculate_num_frames_from_duration
-from lightx2v.utils.parallel import init_parallel
+from lightx2v.utils.envs import seed_all
+from lightx2v.utils.parallel import init_parallel, sync_rank_errors
 from lightx2v.utils.profiler import *
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, seed_all, vae_to_comfyui_image, vae_to_comfyui_image_inplace
 from lightx2v.utils.va_controller import VAController
+from lightx2v.utils.video_io import normalize_vae_frames_
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
+
+
+def calculate_num_frames_from_duration(duration_seconds: float, fps: int) -> int:
+    """Round up to the next clip boundary for the four-frame VAE stride."""
+    return align_num_frames(int(fps * duration_seconds) + 3, 4)
 
 
 def get_reference_state_sequence(frames_per_clip=17, target_fps=16):
@@ -133,22 +139,6 @@ class ShotRS2VPipeline(ShotPipeline):  # type:ignore
             audio_seg = audio_clip.sum(dim=0)
         return video_seg, audio_seg
 
-    @staticmethod
-    def _merge_and_save(gen_video_list, cut_audio_list, target_fps, save_result_path):
-        gen_lvideo = torch.cat(gen_video_list, dim=2).float()
-        gen_lvideo = torch.clamp(gen_lvideo, -1, 1)
-        merge_audio = torch.cat(cut_audio_list, dim=0).numpy().astype(np.float32)
-
-        if is_main_process() and save_result_path:
-            out_path = os.path.join("./", "video_merge.mp4")
-            audio_file = os.path.join("./", "audio_merge.wav")
-            save_to_video(gen_lvideo, out_path, target_fps)
-            save_audio(merge_audio, audio_file, out_path, output_path=save_result_path)
-            os.remove(out_path)
-            os.remove(audio_file)
-
-        return gen_lvideo, merge_audio
-
     @torch.no_grad()
     def generate(self, args):
         rs2v = self.clip_generators["rs2v_clip"]
@@ -157,10 +147,10 @@ class ShotRS2VPipeline(ShotPipeline):  # type:ignore
         audio_sr = rs2v.config.get("audio_sr", 16000)
         audio_per_frame = audio_sr // target_fps
         vae_stride = rs2v.config["vae_stride"][0]
-        stream_save_video = rs2v.config.get("stream_save_video", False)
 
         request_data = self.prepare_request_data(args, rs2v)
         clip_input_info = rs2v.prepare_request(request_data)
+        stream_save_video = rs2v.config.get("stream_save_video", False) and not clip_input_info.return_result_tensor
         seed_all(clip_input_info.seed)
 
         if request_data.get("num_frames") is None and clip_input_info.video_duration is not None:
@@ -187,9 +177,9 @@ class ShotRS2VPipeline(ShotPipeline):  # type:ignore
 
         rs2v._run_input_encoder_local_rs2v_static()
 
-        self.va_controller = None
         if stream_save_video:
-            self.va_controller = VAController(rs2v)
+            with sync_rank_errors("RS2V recorder setup"):
+                self.va_controller = VAController(rs2v)
             logger.info(f"init va_recorder: {self.va_controller.recorder} and va_reader: {self.va_controller.reader}")
 
         gen_video_list = []
@@ -219,31 +209,37 @@ class ShotRS2VPipeline(ShotPipeline):  # type:ignore
             video_seg, audio_seg = self._trim_segment(gen_clip_video, audio_clip, segment_actual_frames, audio_per_frame)
             clip_input_info.overlap_latent = gen_latents[:, -1:]
 
-            if clip_input_info.return_result_tensor or not stream_save_video:
+            if not stream_save_video:
                 gen_video_list.append(video_seg.clone().cpu())
                 cut_audio_list.append(audio_seg.cpu())
-            elif self.va_controller.recorder is not None:
-                video_seg = torch.clamp(video_seg, -1, 1).to(torch.float).cpu()
-                video_seg = vae_to_comfyui_image_inplace(video_seg)
-                self.va_controller.pub_livestream(video_seg, audio_seg, None)
+                continue
 
-        if not clip_input_info.return_result_tensor and stream_save_video:
+            with sync_rank_errors("RS2V recording"):
+                if self.va_controller.recorder is not None:
+                    video_seg = torch.clamp(video_seg, -1, 1).to(torch.float).cpu()
+                    video_seg = normalize_vae_frames_(video_seg)
+                    self.va_controller.pub_livestream(video_seg, audio_seg, None)
+                if idx + 1 == total_clips:
+                    controller, self.va_controller = self.va_controller, None
+                    controller.clear()
+
+        if stream_save_video:
             return None, None, None
 
-        gen_lvideo, merge_audio = self._merge_and_save(gen_video_list, cut_audio_list, target_fps, clip_input_info.save_result_path)
+        gen_lvideo, merge_audio = merge_and_save_clips(gen_video_list, cut_audio_list, target_fps, audio_sr, clip_input_info.save_result_path)
         return gen_lvideo, merge_audio, audio_sr
 
     def run_pipeline(self, input_info):
+        self.va_controller = None
         try:
             gen_lvideo, merge_audio, audio_sr = self.generate(input_info)
         finally:
             if self.va_controller is not None:
-                self.va_controller.clear()
-                self.va_controller = None
+                controller, self.va_controller = self.va_controller, None
+                controller.clear(success=False)
         if self.clip_generators["rs2v_clip"].input_info.return_result_tensor:
-            video = vae_to_comfyui_image(gen_lvideo)
-            audio_tensor = torch.from_numpy(merge_audio).float()
-            audio_waveform = audio_tensor.unsqueeze(0).unsqueeze(0)
+            video = normalize_vae_frames_(gen_lvideo)
+            audio_waveform = merge_audio.unsqueeze(0).unsqueeze(0)
             return {"video": video, "audio": {"waveform": audio_waveform, "sample_rate": audio_sr}}
         return {"video": None, "audio": None}
 

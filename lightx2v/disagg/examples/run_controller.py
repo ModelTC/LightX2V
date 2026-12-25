@@ -12,12 +12,12 @@ from typing import Any
 
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.disagg.conn import MONITOR_POLLING_PORT, REQUEST_POLLING_PORT, ReqManager
 from lightx2v.disagg.monitor import Monitor, Reporter
 from lightx2v.disagg.workload import build_payload, current_stage, load_stage_specs, start_workload_clock
 from lightx2v.models.runners.registry import get_model_spec
-from lightx2v.utils.request_defaults import get_input_value, get_request_default_arguments
-from lightx2v.utils.request_spec import is_list_type
+from lightx2v.models.runners.request_args import get_request_default_arguments, is_list_type
 
 
 def _parse_gpus(raw: str) -> list[int]:

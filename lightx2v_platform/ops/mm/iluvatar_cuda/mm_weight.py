@@ -1,6 +1,6 @@
 import torch
 
-from lightx2v.utils.quant_utils import IntegerQuantizer
+from lightx2v.utils.quant_utils import quantize_weight_per_channel
 from lightx2v_platform.ops.mm.template import MMWeightQuantTemplate
 from lightx2v_platform.registry_factory import PLATFORM_MM_WEIGHT_REGISTER
 
@@ -69,12 +69,7 @@ class MMWeightWint8channelAint8channeldynamicIluvatar(MMWeightQuantTemplate):
                 return
         w = weight_dict[self.weight_name]
         if w.dtype in (torch.float16, torch.bfloat16, torch.float32):
-            w_float = w.to(torch.float32)
-            w_quantizer = IntegerQuantizer(8, True, "per_channel")
-            qw, scale, _ = w_quantizer.real_quant_tensor(w_float)
-            dev = w.device
-            weight_dict[self.weight_name] = qw.to(torch.int8).to(dev)
-            weight_dict[self.weight_scale_name] = scale.to(torch.float32).to(dev)
+            weight_dict[self.weight_name], weight_dict[self.weight_scale_name] = quantize_weight_per_channel(w, torch.int8)
 
     def load(self, weight_dict):
         self._ensure_int8_weight_and_scale(weight_dict)

@@ -5,8 +5,9 @@ import json
 import os
 import warnings
 from collections import deque
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
+from math import gcd
 from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -18,7 +19,9 @@ import torchvision.transforms.functional as TF
 from PIL import Image, ImageCms, ImageOps
 from einops import rearrange
 from loguru import logger
+from torchvision.transforms import InterpolationMode
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.seko_audio.audio_adapter import AudioAdapter, CausalAudioSlidingProcessor
 from lightx2v.models.input_encoders.hf.seko_audio.audio_encoder import SekoAudioEncoderModel
 from lightx2v.models.networks.wan.audio_model import WanAudioARModel, WanAudioModel
@@ -31,97 +34,39 @@ from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.audio_io import load_audio_file
 from lightx2v.utils.envs import *
+from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import fixed_shape_resize, isotropic_crop_resize, load_weights, wan_vae_to_comfy
+from lightx2v.utils.utils import load_weights
 from lightx2v.utils.va_controller import VAController
+from lightx2v.utils.video_io import normalize_vae_frames_
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 warnings.filterwarnings("ignore", category=UserWarning, module="torchaudio")
 warnings.filterwarnings("ignore", category=UserWarning, module="torchvision.io")
 
 
-def resize_image(img, resize_mode="adaptive", bucket_shape=None, fixed_area=None, size=None):
-    assert resize_mode in ["adaptive", "keep_ratio_fixed_area", "fixed_min_area", "fixed_max_area", "fixed_shape", "fixed_min_side"]
+_RESOLUTION_BUCKETS = {
+    0.667: [(480, 832), (544, 960), (720, 1280)],
+    1.500: [(832, 480), (960, 544), (1280, 720)],
+    1.000: [(480, 480), (576, 576), (704, 704), (960, 960)],
+}
 
-    if resize_mode == "fixed_shape":
-        assert size is not None
-        logger.info(f"[wan_audio] fixed_shape_resize fixed_height: {size[0]}, fixed_width: {size[1]}")
-        return fixed_shape_resize(img, size[0], size[1])
 
-    if bucket_shape is not None:
-        """
-        "bucket_shape": {
-            "0.667": [[480, 832], [544, 960], [720, 1280]],
-            "1.500": [[832, 480], [960, 544], [1280, 720]],
-            "1.000": [[480, 480], [576, 576], [704, 704], [960, 960]]
-        }
-        """
-        bucket_config = {}
-        for ratio, resolutions in bucket_shape.items():
-            bucket_config[float(ratio)] = np.array(resolutions, dtype=np.int64)
-    else:
-        bucket_config = {
-            0.667: np.array([[480, 832], [544, 960], [720, 1280]], dtype=np.int64),
-            1.500: np.array([[832, 480], [960, 544], [1280, 720]], dtype=np.int64),
-            1.000: np.array([[480, 480], [576, 576], [704, 704], [960, 960]], dtype=np.int64),
-        }
-
-    ori_height = img.shape[-2]
-    ori_weight = img.shape[-1]
-    ori_ratio = ori_height / ori_weight
-
-    if resize_mode in ("adaptive", "fixed_min_area", "fixed_max_area"):
-        aspect_ratios = np.array(list(bucket_config.keys()))
-        closet_aspect_idx = np.argmin(np.abs(aspect_ratios - ori_ratio))
-        closet_ratio = aspect_ratios[closet_aspect_idx]
-
-    if resize_mode == "adaptive":
-        if ori_ratio < 1.0:
-            target_h, target_w = 480, 832
-        elif ori_ratio == 1.0:
-            target_h, target_w = 480, 480
+def _crop_resize(image, height, width):
+    """SekoTalk skips center cropping when the aspect ratios nearly match."""
+    h, w = image.shape[-2:]
+    ratio = height / width
+    if abs(h / w - ratio) >= 0.01:
+        if h / w > ratio:
+            crop_h = max(1, int(w * ratio))
+            top = (h - crop_h) // 2
+            image = image[..., top : top + crop_h, :]
         else:
-            target_h, target_w = 832, 480
-        for resolution in bucket_config[closet_ratio]:
-            if ori_height * ori_weight >= resolution[0] * resolution[1]:
-                target_h, target_w = resolution
-    elif resize_mode == "keep_ratio_fixed_area":
-        if fixed_area == "480p":
-            area_in_pixels = 480 * 832
-        elif fixed_area == "720p":
-            area_in_pixels = 720 * 1280
-        elif fixed_area == "1080p":
-            area_in_pixels = 1080 * 1920
-        else:
-            area_in_pixels = 480 * 832
-        target_h = round(np.sqrt(area_in_pixels * ori_ratio))
-        target_w = round(np.sqrt(area_in_pixels / ori_ratio))
-    elif resize_mode == "fixed_min_area":
-        target_h, target_w = bucket_config[closet_ratio][0]
-    elif resize_mode == "fixed_min_side":
-        if fixed_area == "1080p":
-            min_side = 1080
-        elif fixed_area == "720p":
-            min_side = 720
-        elif fixed_area == "480p":
-            min_side = 480
-        else:
-            logger.warning(f"[wan_audio] fixed_area is not '480p', '720p' or '1080p', using default 720p: {fixed_area}")
-            min_side = 720
-        if ori_ratio < 1.0:
-            target_h = min_side
-            target_w = round(target_h / ori_ratio)
-        else:
-            target_w = min_side
-            target_h = round(target_w * ori_ratio)
-    elif resize_mode == "fixed_max_area":
-        target_h, target_w = bucket_config[closet_ratio][-1]
-
-    cropped_img = isotropic_crop_resize(img, (target_h, target_w))
-    logger.info(f"[wan_audio] resize_image: {img.shape} -> {cropped_img.shape}, resize_mode: {resize_mode}, target_h: {target_h}, target_w: {target_w}")
-    return cropped_img, target_h, target_w
+            crop_w = max(1, int(h / ratio))
+            left = (w - crop_w) // 2
+            image = image[..., left : left + crop_w]
+    return TF.resize(image, [height, width], InterpolationMode.BICUBIC, antialias=True)
 
 
 @dataclass
@@ -411,7 +356,7 @@ class WanAudioRunner(WanRunner):  # type:ignore
                 self.model.pre_weight.to_cpu()
                 self.model.transformer_weights.non_block_weights_to_cpu()
 
-    def read_audio_input(self, audio_path):
+    def read_audio_input(self, audio_path, spatial_size=None):
         """Read audio input - handles both single and multi-person scenarios"""
         audio_sr = self.config.get("audio_sr", 16000)
         target_fps = self.config.get("fps", 16)
@@ -452,7 +397,7 @@ class WanAudioRunner(WanRunner):  # type:ignore
 
         # Mask latent for multi-person s2v
         if mask_files is not None:
-            mask_latents = [self.process_single_mask(mask_file) for mask_file in mask_files]
+            mask_latents = [self.process_single_mask(mask_file, spatial_size) for mask_file in mask_files]
             mask_latents = torch.cat(mask_latents, dim=0)
         else:
             mask_latents = None
@@ -476,31 +421,76 @@ class WanAudioRunner(WanRunner):  # type:ignore
 
         return audio_files, mask_files
 
-    def _get_image_resize_kwargs(self):
-        return {
-            "resize_mode": self.input_info.resize_mode,
-            "bucket_shape": self.config.get("bucket_shape", None),
-            "fixed_area": self.input_info.fixed_area,
-            "size": self.input_info.size or get_input_value(self.config, "size", None),
-        }
+    def _resize_image(self, image):
+        mode = self.input_info.resize_mode
+        h, w = image.shape[-2:]
+        ratio = h / w
+        if mode == "fixed_shape":
+            height, width = self.get_target_size()
+            target_ratio = height / width
+            # Fixed shape uses torchvision's center rounding and bilinear resize.
+            crop = [int(w * target_ratio), w] if ratio > target_ratio else [h, int(h / target_ratio)]
+            return TF.resize(TF.center_crop(image, crop), [height, width], antialias=True)
 
-    def _resolve_patched_spatial_size(self, h, w):
+        if mode == "keep_ratio_fixed_area":
+            area = {"720p": 720 * 1280, "1080p": 1080 * 1920}.get(self.input_info.fixed_area, 480 * 832)
+            height, width = round(np.sqrt(area * ratio)), round(np.sqrt(area / ratio))
+        elif mode == "fixed_min_side":
+            side = {"480p": 480, "720p": 720, "1080p": 1080}.get(self.input_info.fixed_area)
+            if side is None:
+                logger.warning("[wan_audio] Unknown fixed_area {}, using 720p", self.input_info.fixed_area)
+                side = 720
+            height, width = (side, round(side / ratio)) if h < w else (round(side * ratio), side)
+        elif mode in ("adaptive", "fixed_min_area", "fixed_max_area"):
+            buckets = self.config.get("bucket_shape") or _RESOLUTION_BUCKETS
+            closest = min(buckets, key=lambda aspect: abs(float(aspect) - ratio))
+            resolutions = buckets[closest]
+            if mode == "fixed_min_area":
+                height, width = resolutions[0]
+            elif mode == "fixed_max_area":
+                height, width = resolutions[-1]
+            else:
+                height = 832 if h > w else 480
+                width = 832 if w > h else 480
+                for bh, bw in resolutions:
+                    if h * w >= bh * bw:
+                        height, width = bh, bw
+        else:
+            raise ValueError(f"Unknown SekoTalk resize mode: {mode}")
+        return _crop_resize(image, height, width)
+
+    def _resolve_patched_spatial_size(self, h, w, *, align_vae_grid=False):
         patched_h = h // self.config["vae_stride"][1] // self.config["patch_size"][1]
         patched_w = w // self.config["vae_stride"][2] // self.config["patch_size"][2]
         latent_h = patched_h * self.config["patch_size"][1]
         latent_w = patched_w * self.config["patch_size"][2]
+        if align_vae_grid and self.get_vae_parallel() and dist.is_initialized() and dist.get_world_size() > 1:
+            latent_h, latent_w, grid_h, grid_w = self._adjust_latent_for_grid_splitting(latent_h, latent_w, dist.get_world_size())
+            # Keep each axis divisible by both the VAE grid and the model patch size.
+            patch_h, patch_w = self.config["patch_size"][1:]
+            align_h = grid_h * patch_h // gcd(grid_h, patch_h)
+            align_w = grid_w * patch_w // gcd(grid_w, patch_w)
+            latent_h += -latent_h % align_h
+            latent_w += -latent_w % align_w
+            patched_h = latent_h // patch_h
+            patched_w = latent_w // patch_w
         size = [latent_h * self.config["vae_stride"][1], latent_w * self.config["vae_stride"][2]]
         return size, patched_h, patched_w
 
-    def process_single_mask(self, mask_file):
+    def process_single_mask(self, mask_file, spatial_size=None):
         mask_img = load_image(mask_file)
         mask_img = TF.to_tensor(mask_img).sub_(0.5).div_(0.5).unsqueeze(0).to(AI_DEVICE)
 
         if mask_img.shape[1] == 3:  # If it is an RGB three-channel image
             mask_img = mask_img[:, :1]  # Only take the first channel
 
-        mask_img, h, w = resize_image(mask_img, **self._get_image_resize_kwargs())
-        size, patched_h, patched_w = self._resolve_patched_spatial_size(h, w)
+        mask_img = self._resize_image(mask_img)
+        if spatial_size is None:
+            size, patched_h, patched_w = self._resolve_patched_spatial_size(*mask_img.shape[-2:])
+        else:
+            size = spatial_size
+            patched_h = size[0] // self.config["vae_stride"][1] // self.config["patch_size"][1]
+            patched_w = size[1] // self.config["vae_stride"][2] // self.config["patch_size"][2]
         mask_img = F.interpolate(mask_img, size=(size[0], size[1]), mode="bicubic")
         mask_latent = F.interpolate(mask_img, size=(patched_h, patched_w), mode="bicubic")
         mask_latent = (mask_latent > 0).to(torch.int8)
@@ -513,9 +503,8 @@ class WanAudioRunner(WanRunner):  # type:ignore
             ref_img = load_image(img_path)
         ref_img = TF.to_tensor(ref_img).sub_(0.5).div_(0.5).unsqueeze(0).to(AI_DEVICE)
 
-        ref_img, h, w = resize_image(ref_img, **self._get_image_resize_kwargs())
-        logger.info(f"[wan_audio] resize_image target_h: {h}, target_w: {w}")
-        size, patched_h, patched_w = self._resolve_patched_spatial_size(h, w)
+        ref_img = self._resize_image(ref_img)
+        size, patched_h, patched_w = self._resolve_patched_spatial_size(*ref_img.shape[-2:], align_vae_grid=True)
         latent_h = patched_h * self.config["patch_size"][1]
         latent_w = patched_w * self.config["patch_size"][2]
 
@@ -570,7 +559,7 @@ class WanAudioRunner(WanRunner):  # type:ignore
         clip_encoder_out = self.run_image_encoder(img) if self.config.get("use_image_encoder", True) else None
         vae_encode_out = self.run_vae_encoder(img)
 
-        audio_segments, expected_frames, person_mask_latens, audio_num = self.read_audio_input(self.input_info.audio_path)
+        audio_segments, expected_frames, person_mask_latens, audio_num = self.read_audio_input(self.input_info.audio_path, spatial_size=size)
         # Masks have now used the same requested crop size as the image.
         # Write back the actual image size after VAE/patch alignment.
         self.input_info.size = size
@@ -618,6 +607,12 @@ class WanAudioRunner(WanRunner):  # type:ignore
         inputs = self.inputs_static.copy()
 
         person_mask_latens = self.input_info.person_mask_latens
+        if person_mask_latens is not None:
+            latent_h, latent_w = self.input_info.latent_shape[-2:]
+            patch_h, patch_w = self.config["patch_size"][1:]
+            mask_size = (latent_h // patch_h, latent_w // patch_w)
+            if person_mask_latens.shape[-2:] != mask_size:
+                person_mask_latens = F.interpolate(person_mask_latens.float(), size=mask_size, mode="nearest").to(person_mask_latens.dtype)
         self.input_info.with_mask = person_mask_latens is not None
         inputs["person_mask_latens"] = person_mask_latens
 
@@ -681,6 +676,12 @@ class WanAudioRunner(WanRunner):  # type:ignore
     def get_video_segment_num(self):
         self.video_segment_num = len(self.inputs["audio_segments"])
 
+    def _init_result_tensors(self, num_frames):
+        height, width = self.va_controller.record_h, self.va_controller.record_w
+        self.gen_video_final = torch.zeros((num_frames, height, width, 3), dtype=torch.float32, device="cpu")
+        _, audio_end = self._audio_processor.get_audio_range(0, num_frames)
+        self.cut_audio_final = torch.zeros(audio_end, dtype=torch.float32, device="cpu")
+
     def init_run(self):
         super().init_run()
         self.scheduler.set_audio_adapter(self.audio_adapter)
@@ -688,13 +689,9 @@ class WanAudioRunner(WanRunner):  # type:ignore
             self.prev_video = self.ref_img.unsqueeze(2)
         else:
             self.prev_video = None
-        if self.input_info.return_result_tensor:
-            self.gen_video_final = torch.zeros((self.inputs["expected_frames"], self.input_info.size[0], self.input_info.size[1], 3), dtype=torch.float32, device="cpu")
-            _, audio_end = self._audio_processor.get_audio_range(0, self.inputs["expected_frames"])
-            self.cut_audio_final = torch.zeros(audio_end, dtype=torch.float32, device="cpu")
-        else:
-            self.gen_video_final = None
-            self.cut_audio_final = None
+        self.cut_audio_final = None
+        if self.input_info.return_result_tensor and self.va_controller.reader is None:
+            self._init_result_tensors(self.inputs["expected_frames"])
 
     @ProfilingContext4DebugL1(
         "Init run segment",
@@ -732,17 +729,25 @@ class WanAudioRunner(WanRunner):  # type:ignore
         metrics_labels=["WanAudioRunner"],
     )
     def end_run_segment(self, segment_idx, valid_duration=1e9):
-        self.gen_video = self.publish_video_segment(segment_idx, self.gen_video, self.segment, valid_duration)
+        # The final fixed-audio segment is checked together with recorder shutdown.
+        check_segment = self.va_controller.reader is None and self.va_controller.output_video_path and segment_idx + 1 < self.video_segment_num
+        with sync_rank_errors("Audio/video segment") if check_segment else nullcontext():
+            self.gen_video = self.publish_video_segment(segment_idx, self.gen_video, self.segment, valid_duration)
         self.prev_video = self.gen_video
 
     def publish_video_segment(self, segment_idx, video, segment, valid_duration):
         video = torch.clamp(video, -1, 1).to(torch.float)
         useful_length = segment.end_frame - segment.start_frame
-        video_seg = video[:, :, :useful_length].cpu()
+        controller = self.va_controller
+        recorder = controller.recorder
+        gen_video = video[:, :, :useful_length]
+        # The live buffer reuses raw frames after a voice switch. Display normalization is in-place.
+        keep_reference = controller.reader is not None and recorder is not None and recorder.realtime and not controller.is_seko_talk_ar
+        video_seg = gen_video.to("cpu", copy=keep_reference)
         audio_start, audio_end = self._audio_processor.get_audio_range(segment.start_frame, segment.end_frame)
         audio_seg = segment.audio_array[:, : audio_end - audio_start]
         audio_seg = audio_seg.sum(dim=0)  # Multiple audio tracks, mixed into one track
-        video_seg = wan_vae_to_comfy(video_seg)
+        video_seg = normalize_vae_frames_(video_seg)
 
         if "video_super_resolution" in self.config and self.vsr_model is not None:
             # logger.info(f"Applying video super resolution with scale {self.config['video_super_resolution']['scale']}")
@@ -752,13 +757,11 @@ class WanAudioRunner(WanRunner):  # type:ignore
                 scale=self.config["video_super_resolution"]["scale"],
             )
 
-        if self.va_controller.recorder is not None:
-            gen_video = video[:, :, :useful_length]
-            # only save segment idx for seko_talk_ar
-            if self.config.get("model_cls") == "seko_talk_ar":
+        if recorder is not None:
+            if controller.is_seko_talk_ar:
                 gen_video = torch.full((1, 1, useful_length), int(segment_idx), dtype=torch.int64, device=AI_DEVICE)
-            self.va_controller.pub_livestream(video_seg, audio_seg, gen_video, valid_duration=valid_duration)
-        elif self.input_info.return_result_tensor:
+            controller.pub_livestream(video_seg, audio_seg, gen_video, valid_duration=valid_duration)
+        if self.gen_video_final is not None:
             self.gen_video_final[segment.start_frame : segment.end_frame].copy_(video_seg)
             self.cut_audio_final[audio_start:audio_end].copy_(audio_seg)
 
@@ -783,7 +786,7 @@ class WanAudioRunner(WanRunner):  # type:ignore
             origin_seg = torch.clamp(origin_seg, -1, 1).to(torch.float)
             valid_T = min(valid_length - frame_idx, origin_seg.shape[2])
 
-            video_seg = wan_vae_to_comfy(origin_seg[:, :, :valid_T].cpu())
+            video_seg = normalize_vae_frames_(origin_seg[:, :, :valid_T].cpu())
             audio_start, audio_end = self._audio_processor.get_audio_range(self.segment.start_frame + frame_idx, self.segment.start_frame + frame_idx + valid_T)
             audio_seg = self.segment.audio_array[:, audio_start - segment_audio_start : audio_end - segment_audio_start].sum(dim=0)
 
@@ -800,22 +803,26 @@ class WanAudioRunner(WanRunner):  # type:ignore
         self.prev_video = torch.cat(frame_segments, dim=2)
         torch.cuda.empty_cache()
 
+    def _init_va_controller(self):
+        with sync_rank_errors("Audio/video startup"):
+            self.va_controller = VAController(self)
+            logger.info(f"init va_recorder: {self.va_controller.recorder} and va_reader: {self.va_controller.reader}")
+            if self.va_controller.reader is not None:
+                self.va_controller.start()
+
     def run_main(self):
         try:
             self.va_controller = None
-            self.va_controller = VAController(self)
-            logger.info(f"init va_recorder: {self.va_controller.recorder} and va_reader: {self.va_controller.reader}")
+            self._init_va_controller()
 
             # fixed audio segments inputs
             if self.va_controller.reader is None:
-                result = super().run_main()
-                # Stop VARecorder so ffmpeg finishes writing the file
-                if self.va_controller is not None:
-                    self.va_controller.clear()
-                    self.va_controller = None
-                return result
+                with sync_rank_errors("Audio/video recording") if self.va_controller.output_video_path else nullcontext():
+                    result = super().run_main()
+                    controller, self.va_controller = self.va_controller, None
+                    controller.clear()
+                    return result
 
-            self.va_controller.start()
             self.init_run()
             # steam audio input, video segment num is unlimited
             self.video_segment_num = 1000000
@@ -870,11 +877,11 @@ class WanAudioRunner(WanRunner):  # type:ignore
                         else:
                             raise
         finally:
+            if self.va_controller is not None:
+                controller, self.va_controller = self.va_controller, None
+                controller.clear(success=False)
             if hasattr(self.model, "inputs"):
                 self.end_run()
-            if self.va_controller is not None:
-                self.va_controller.clear()
-                self.va_controller = None
 
     @ProfilingContext4DebugL1("Process after vae decoder")
     def process_images_after_vae_decoder(self):
@@ -1198,7 +1205,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
         if ref_img.ndim == 2:
             ref_img = ref_img.unsqueeze(-1).expand(-1, -1, 3)
         ref_img = rearrange(ref_img[..., :3], "H W C -> 1 C H W").contiguous().to(AI_DEVICE)
-        ref_img = isotropic_crop_resize(ref_img, (target_h, target_w))
+        ref_img = _crop_resize(ref_img, target_h, target_w)
         ref_img = (ref_img - 127.5) / 127.5
 
         latent_h = target_h // self.config["vae_stride"][1]
@@ -1407,6 +1414,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
 
     def init_run(self):
         self.gen_video_final = None
+        self.cut_audio_final = None
         # A new AR request never consumes the preceding published video.
         # Retaining it here can keep an entire FP32 GPU clip alive.
         self.gen_video = None
@@ -1415,13 +1423,6 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
             self.model = self.load_transformer()
             self.model.set_scheduler(self.scheduler)
         self.scheduler.set_audio_adapter(self.audio_adapter)
-        self.va_controller = VAController(self)
-        if self.input_info.return_result_tensor:
-            self.gen_video_final = torch.zeros((self.inputs["expected_frames"], self.input_info.size[0], self.input_info.size[1], 3), dtype=torch.float32, device="cpu")
-            _, audio_end = self._audio_processor.get_audio_range(0, self.inputs["expected_frames"])
-            self.cut_audio_final = torch.zeros(audio_end, dtype=torch.float32, device="cpu")
-        else:
-            self.cut_audio_final = None
 
     def get_video_segment_num(self):
         self.video_segment_num = self.model.scheduler.num_chunks
@@ -1523,9 +1524,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
         self.inputs["generated_frames"] = output_frames
         self.segment.end_frame = min(self.segment.end_frame, self.segment.start_frame + output_frames)
         if self.input_info.return_result_tensor:
-            self.gen_video_final = self.gen_video_final[:output_frames]
-            _, audio_end = self._audio_processor.get_audio_range(0, output_frames)
-            self.cut_audio_final = self.cut_audio_final[:audio_end]
+            self._init_result_tensors(output_frames)
 
     @staticmethod
     def _assemble_fixed_audio_video(chunks):
@@ -1546,6 +1545,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
 
     @ProfilingContext4DebugL2("Run DiT")
     def run_main_with_fixed_audio(self):
+        success = False
         try:
             logger.info("start ar audio generation")
             self.check_stop()
@@ -1605,6 +1605,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
             if self.streaming_video_only:
                 self.check_stop()
                 self.end_run()
+                success = True
                 return {"video": None, "audio": None}
             if len(segment_videos) != self.video_segment_num or any(chunk is None for chunk in segment_videos):
                 raise RuntimeError("Fixed audio decoding did not produce every output chunk")
@@ -1614,11 +1615,12 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
             self.end_run_segment(0)
             result = self.process_images_after_vae_decoder()
             self.end_run()
+            success = True
             return result
         finally:
             if getattr(self, "va_controller", None) is not None:
-                self.va_controller.clear()
-                self.va_controller = None
+                controller, self.va_controller = self.va_controller, None
+                controller.clear(success=success)
 
     # origin_audio: (4 * latent_per_chunk / fps * sr), eg. (4 * 3 / 16 * 16000)
     # latent_audio: (latent_per_chunk, audio_window * sr) eg. (3, 1.0 * 16000)
@@ -1698,13 +1700,13 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
             self.vae_decode_states = {}
             self.va_controller = None
             self.init_run()
-            logger.info(f"init va_recorder: {self.va_controller.recorder} and va_reader: {self.va_controller.reader}")
+            self._init_va_controller()
 
             # fixed audio segments inputs
             if self.va_controller.reader is None:
-                return self.run_main_with_fixed_audio()
+                with sync_rank_errors("Audio/video recording") if self.va_controller.output_video_path else nullcontext():
+                    return self.run_main_with_fixed_audio()
 
-            self.va_controller.start()
             if lazy_vae:
                 self.vae_decoder = self.load_vae_decoder()
             self._pending_vae_segments = deque()
@@ -1782,6 +1784,9 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
                 if decoder is not None:
                     decoder.finish()
             finally:
+                if self.va_controller is not None:
+                    controller, self.va_controller = self.va_controller, None
+                    controller.clear(success=False)
                 if decoder is not None:
                     self.vae_decoder.reset_decode_state()
                     if lazy_vae:
@@ -1789,6 +1794,3 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
                 self.vae_decode_states = {}
                 if hasattr(self.model, "inputs"):
                     self.end_run()
-                if self.va_controller is not None:
-                    self.va_controller.clear()
-                    self.va_controller = None

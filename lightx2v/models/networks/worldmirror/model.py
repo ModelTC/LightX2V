@@ -430,7 +430,7 @@ class WorldMirrorWeightModel:
         wanted_cpu = set()  # keys that stay on CPU under cpu_offload
         scale_attrs = ("weight_name", "bias_name", "input_scale_name", "weight_scale_name")
         block_swap_prefixes = ("frame_blocks.", "global_blocks.", "cam_refine_blocks.")
-        for leaf_name, leaf in self.transformer_weights._walk_leaves():
+        for leaf_name, leaf in self.transformer_weights.named_weight_leaves():
             is_block_swap = leaf_name.startswith(block_swap_prefixes)
             for attr in scale_attrs:
                 name = getattr(leaf, attr, None)
@@ -540,7 +540,7 @@ class WorldMirrorWeightModel:
         # Build a map from weight-name → leaf so we can walk the
         # safetensors keys once rather than per-leaf.
         ext_leaves = []
-        for leaf_name, leaf in tw._walk_leaves():
+        for leaf_name, leaf in tw.named_weight_leaves():
             if leaf_name.startswith(block_swap_prefixes):
                 continue
             ext_leaves.append(leaf)
@@ -792,7 +792,7 @@ class WorldMirrorWeightModel:
 
     def _release_pin_buffers(self):
         """Free per-leaf pinned CPU buffers (used by lazy_load path)."""
-        for _, leaf in self.transformer_weights._walk_leaves():
+        for _, leaf in self.transformer_weights.named_weight_leaves():
             for attr in ("pin_weight", "pin_bias"):
                 if hasattr(leaf, attr):
                     setattr(leaf, attr, None)

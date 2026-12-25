@@ -50,6 +50,23 @@ server/
 └── metrics/                 # Prometheus metrics
 ```
 
+## NVIDIA quantized inference
+
+Install the standalone Triton package from the repository root with
+`python -m pip install ./lightx2v_kernel/nvidia/triton`. For a supported DiT,
+enable `dit_quantized`, point `dit_quantized_ckpt` at the matching per-channel
+checkpoint and set `dit_quant_scheme` to `fp8-triton` or `int8-triton`. Both use per-token
+activation quantization and apply the scales in the matrix multiplication
+epilogue. These paths have no build-time dependency on the optional CUDA
+extension. The first request can trigger Triton JIT compilation.
+
+MiniMax-H3 uses these scheme names directly. Its `rms_type` option accepts
+`rmsnorm-triton`. For models using `rms_norm_type` or `t5_rms_norm_type`, use `rmsnorm-triton`
+to select the same RMSNorm implementation on NVIDIA. FP8 requires native
+FP8 Tensor Cores (SM89 or newer). On A100, use an INT8 checkpoint and
+`int8-triton`. When upgrading a Wan deployment with shared CPU weights, restart
+all workers together to use the new FP32 weight scale layout.
+
 ## NUMA-local CPU offload weights
 
 On Linux CUDA hosts with known GPU NUMA topology, enable rank-local pinned
@@ -69,7 +86,7 @@ environment settings are required. Each rank owns one arena using the existing
 SysV/NUMA/CUDA-registration backend. Ordinary checkpoint and adapter loading and
 per-GPU H2D transfers are preserved. Compatibility follows the operator's CPU
 storage contract, including ordinary floating weights and common per-channel
-FP8/INT8 backends such as Q8F, vLLM, SGL and Triton. Operators must declare their
+FP8/INT8 backends such as Q8F and Triton. Operators must declare their
 CPU storage through `base_attrs` or `tensor_name` and any final dtype conversion
 through `cpu_storage_dtype`. The loader checks that final operator tensors still
 reference the registered arena and rejects undeclared CPU state. NVFP4, GGUF,

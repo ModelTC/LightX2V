@@ -19,9 +19,10 @@ from lightx2v.models.video_encoders.hf.wan.vae_2_2 import count_conv3d, patchify
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import save_to_video
+from lightx2v.utils.video_io import save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -491,24 +492,24 @@ class LingbotVARunner(WanStreamingVAERunnerMixin, Wan22DenseRunner):
         finally:
             decoder.finish()
         self.pred_action = torch.cat(self.pred_action_lst, dim=1)
-        result = self.process_images_after_vae_decoder()
-        self.end_run()
-        return result
+        try:
+            return self.process_images_after_vae_decoder()
+        finally:
+            self.end_run()
 
     def process_images_after_vae_decoder(self):
         self.gen_video_final = self.gen_video
         video_path = self.input_info.save_result_path
         if not video_path:
             raise ValueError("LingBot-VA requires save_result_path from input_info.")
-        video_path = str(video_path)
-        action_path = str(Path(video_path).with_suffix(".actions.npy"))
-        save_to_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10), method=self.config.get("save_video_method", "imageio"))
-        os.makedirs(os.path.dirname(action_path) or ".", exist_ok=True)
-        np.save(action_path, self.pred_action.flatten(1).numpy())
-        self.record_output("video", video_path)
-        self.record_output("action", action_path)
-        logger.info("Saved LingBot-VA video to {}", video_path)
-        logger.info("Saved LingBot-VA actions to {}", action_path)
+        if is_main_process():
+            action_path = Path(video_path).with_suffix(".actions.npy")
+            save_to_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10))
+            np.save(action_path, self.pred_action.flatten(1).numpy())
+            self.record_output("video", video_path)
+            self.record_output("action", action_path)
+            logger.info("Saved LingBot-VA video to {}", video_path)
+            logger.info("Saved LingBot-VA actions to {}", action_path)
         if self.input_info.return_result_tensor:
             return {"video": self.gen_video_final, "actions": self.pred_action}
         return {"video": None}

@@ -44,9 +44,13 @@ pre-commit run --all-files
 
 We thank the following community developers for their contributions to LightX2V:
 
-[zhtshr](https://github.com/zhtshr) · [triple-Mu](https://github.com/triple-Mu) · [vivienfanghuagood](https://github.com/vivienfanghuagood) · [yeahdongcn](https://github.com/yeahdongcn) · [kikidouloveme79](https://github.com/kikidouloveme79) · [ziyanxzy](https://github.com/ziyanxzy) · [Tyr0727](https://github.com/Tyr0727) · [hufangjian2017](https://github.com/hufangjian2017) · [Fatemanx](https://github.com/Fatemanx) · [qiuxin2012](https://github.com/qiuxin2012) · [ZhengXinwei-F](https://github.com/ZhengXinwei-F)
+[zhtshr](https://github.com/zhtshr) · [triple-Mu](https://github.com/triple-Mu) · [vivienfanghuagood](https://github.com/vivienfanghuagood) · [yeahdongcn](https://github.com/yeahdongcn) · [kikidouloveme79](https://github.com/kikidouloveme79) · [ziyanxzy](https://github.com/ziyanxzy) · [Tyr0727](https://github.com/Tyr0727) · [hufangjian2017](https://github.com/hufangjian2017) · [Fatemanx](https://github.com/Fatemanx) · [qiuxin2012](https://github.com/qiuxin2012) · [ZhengXinwei-F](https://github.com/ZhengXinwei-F) · [Lubenwei-nb123](https://github.com/Lubenwei-nb123)
 
 ## :fire: Latest News
+
+- **December 18, 2026:** 🚀 LightX2V now supports text-to-image inference with [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) and [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT). [Try it out](scripts/moss_image/README.md)!
+
+- **December 10, 2026:** 🚀 LightX2V now supports [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0). The model animates a reference image with speech generated in a reference voice or with an existing audio track. [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) and [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) weights are available. See the [SenseNova-Realita guide](scripts/minimax_h3_causal/README.md).
 
 - **November 11, 2026:** 🚀 We now support [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) for text-to-image generation and reference-image generation/editing with one or multiple reference images. We support TP/SP parallelism and CPU offload. See the [usage guide](scripts/minimax_h3_image/README.md) for CLI and serving examples.
 
@@ -62,10 +66,10 @@ We thank the following community developers for their contributions to LightX2V:
 
 - **August 27, 2026:** 🚀 We released the [MiniMax-H3 Turbo 8-step 768p distilled LoRA](https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/main/minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors) for generating 768p video with synchronized audio in 8 inference steps using MiniMax-H3. See the [MiniMax-H3 guide](scripts/minimax_h3/README.md).
 
-- **August 11, 2026:** 🚀 We released the [MiniMax-H3 Turbo 4-step 768p distilled LoRA](https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/main/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors) and added support for generating 768p video with synchronized audio in 4 inference steps without CFG. See the [MiniMax-H3 guide](scripts/minimax_h3/README.md).
-
 <details>
 <summary>Earlier updates</summary>
+
+- **August 11, 2026:** 🚀 We released the [MiniMax-H3 Turbo 4-step 768p distilled LoRA](https://huggingface.co/lightx2v/Minimax-h3-Turbo/blob/main/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors) and added support for generating 768p video with synchronized audio in 4 inference steps without CFG. See the [MiniMax-H3 guide](scripts/minimax_h3/README.md).
 
 - **August 7, 2026:** 🚀 We added support for synchronized video and audio generation with [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) and released a [Prompt Rewriter LoRA](https://huggingface.co/lightx2v/MiniMax-H3-Prompt-Rewriter-LoRA) that expands short prompts into structured descriptions of visuals, soundscapes, and music. See the [MiniMax-H3 guide](scripts/minimax_h3/README.md).
 
@@ -133,6 +137,8 @@ We recommend the [Docker environment](https://lightx2v-en.readthedocs.io/en/late
 ```bash
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
+# NVIDIA Triton kernels for FP8/INT8 and RMSNorm
+pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 <details>
@@ -144,12 +150,15 @@ Run these commands in a prepared Python environment. The service example uses sc
 
 ```bash
 pip install -v git+https://github.com/ModelTC/LightX2V.git
+# NVIDIA Triton kernels for FP8/INT8 and RMSNorm
+pip install "git+https://github.com/ModelTC/LightX2V.git#subdirectory=lightx2v_kernel/nvidia/triton"
 ```
 
 #### Installation from Source (Repository Root)
 
 ```bash
 uv pip install -v . # or: pip install -v .
+uv pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 See the [environment setup guide](https://lightx2v-en.readthedocs.io/en/latest/getting_started/quickstart.html#step-4-install-attention-operators) for attention and quantization kernel installation.
@@ -211,7 +220,9 @@ LightX2V supports image, video, and world models and provides quantized weights,
 
 | Models / Variants and Weights | Guides / Scripts |
 | --- | --- |
-| [MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) (causal RefA2V requires a separate checkpoint) | [Guide](scripts/minimax_h3/README.md) · [Causal](scripts/minimax_h3_causal) |
+| [MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) | [Guide](scripts/minimax_h3/README.md) |
+| [Pika Flex 1.0](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/loras) + [Character Swap v1.5](https://huggingface.co/akatz-ai/MiniMax-H3-Character-Swap-LoRA) | [MiniMax-H3 motion transfer and character replacement](scripts/minimax_h3/README.md#video-editing) |
+| [SenseNova-Realita-V1.0](https://huggingface.co/sensenova/SenseNova-Realita-V1.0) (RefA2AV and RefA2V) | [Inference and weights](scripts/minimax_h3_causal/README.md) |
 | TaoMate-H3 (autoregressive T2AV) | [Run script](scripts/taomate_h3/run_t2av_3step.sh) |
 | StreamRender-H3 (autoregressive RefV2V) | [Run script](scripts/streamrender_h3/run_refv2v_2step.sh) |
 | [LTX-2](https://huggingface.co/Lightricks/LTX-2) / [LTX-2.3](https://huggingface.co/Lightricks/LTX-2.3) / [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) (distilled) | [Guide](scripts/ltx2/README.md) |
@@ -230,11 +241,13 @@ LightX2V supports image, video, and world models and provides quantized weights,
 
 <details>
 <summary><strong>🎨 Image Generation &amp; Editing</strong><br><br>
-<a href="scripts/minimax_h3_image/README.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README.md">Z-Image</a> · <a href="scripts/longcat/README.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
+<a href="scripts/ideogram46/README.md">Ideogram 4.6 dev</a> · <a href="scripts/moss_image/README.md">MOSS-Image</a> · <a href="scripts/minimax_h3_image/README.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README.md">Z-Image</a> · <a href="scripts/longcat/README.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
 </summary>
 
 | Models / Variants and Weights | Guides / Scripts |
 | --- | --- |
+| [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) (text-to-image and single or multiple reference image editing) | [Guide](scripts/ideogram46/README.md) |
+| [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) / [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) (text-to-image) | [Guide](scripts/moss_image/README.md) |
 | [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) (text-to-image and reference-image generation/editing) | [Guide](scripts/minimax_h3_image/README.md) |
 | [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) / [Qwen-Image-2512](https://huggingface.co/Qwen/Qwen-Image-2512) | [Guide](scripts/qwen_image/README.md) |
 | [Qwen-Image-Edit](https://huggingface.co/Qwen/Qwen-Image-Edit) / [2509](https://huggingface.co/Qwen/Qwen-Image-Edit-2509) / [2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) | [Guide](scripts/qwen_image/README.md) |
@@ -335,7 +348,7 @@ Available optimizations depend on the model, hardware, and selected configuratio
 | Resource-Constrained and Low-Latency Deployment | [Low-Resource Deployment](https://lightx2v-en.readthedocs.io/en/latest/deploy_guides/for_low_resource.html) · [Low-Latency Deployment](https://lightx2v-en.readthedocs.io/en/latest/deploy_guides/for_low_latency.html) |
 | Model Quantization & LoRA Deployment | [Quantization](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/quantization.html) · [LoRA Deployment](https://lightx2v-en.readthedocs.io/en/latest/deploy_guides/lora_deploy.html) |
 | Inference Performance Optimization | [Weight Offloading](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/offload.html) · [Feature Caching](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/cache.html) · [Attention Kernels](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/attention.html) · [Parallel Inference](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/parallel.html) · [Variable-Resolution Inference](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/changing_resolution.html) · [Step Distillation](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/step_distill.html) |
-| Wan2.1 NVFP4 4-Step Inference | [I2V Example](scripts/wan/inference/distill/wan_i2v_nvfp4.py) · [T2V Example](scripts/wan/inference/distill/wan_t2v_nvfp4.py) · [Quantization Kernel Installation](lightx2v_kernel/nvidia/README.md) |
+| Wan2.1 NVFP4 4-Step Inference | [I2V Example](scripts/wan/inference/distill/wan_i2v_nvfp4.py) · [T2V Example](scripts/wan/inference/distill/wan_t2v_nvfp4.py) · [Quantization Kernel Installation](lightx2v_kernel/nvidia/cuda/README.md) |
 | Code Examples & Development References | [Python API](docs/EN/source/getting_started/python_api.md) · [scripts](scripts) |
 
 ## 🤝 Acknowledgments

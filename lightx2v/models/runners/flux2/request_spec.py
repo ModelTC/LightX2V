@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import COMMON, IMAGE
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import COMMON, IMAGE, Argument, MultiTaskSpec
 
 INPAINT = {
     "inpaint_blur_sigma": Argument(type=float, help="Flux2 inpainting mask blur sigma."),

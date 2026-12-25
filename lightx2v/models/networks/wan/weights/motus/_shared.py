@@ -4,7 +4,6 @@ import re
 import torch
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
-from lightx2v.models.networks.motus.primitives import sinusoidal_embedding_1d
 from lightx2v.utils.registry_factory import LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, RMS_WEIGHT_REGISTER, TENSOR_REGISTER
 
 
@@ -55,21 +54,14 @@ def build_mm_weight(
 
 
 def _resolve_mm_input_spec(weight_module, x):
-    weight = getattr(weight_module, "weight", None)
-    if torch.is_tensor(weight):
-        target_device = weight.device
-        if weight.is_floating_point():
-            return target_device, weight.dtype
-        return target_device, getattr(weight_module, "infer_dtype", x.dtype)
-
-    pin_weight = getattr(weight_module, "pin_weight", None)
-    if torch.is_tensor(pin_weight):
-        target_device = pin_weight.device
-        if pin_weight.is_floating_point():
-            return target_device, pin_weight.dtype
-        return target_device, getattr(weight_module, "infer_dtype", x.dtype)
-
-    return x.device, getattr(weight_module, "infer_dtype", x.dtype)
+    infer_dtype = getattr(weight_module, "infer_dtype", x.dtype)
+    for name in ("weight", "pin_weight"):
+        weight = getattr(weight_module, name, None)
+        if torch.is_tensor(weight):
+            # Quantized linears need floating point activations, including for FP8 weights.
+            dtype = weight.dtype if weight.is_floating_point() and weight.element_size() > 1 else infer_dtype
+            return weight.device, dtype
+    return x.device, infer_dtype
 
 
 def apply_mm(weight_module, x):
@@ -97,6 +89,8 @@ def projector_layer_prefixes(projector_type, base_prefix):
 
 
 def apply_time_embedding(timestep, seq_len, freq_dim, hidden_dim, embedding_0, embedding_2, projection_1):
+    from lightx2v.models.networks.motus.primitives import sinusoidal_embedding_1d
+
     if timestep.dim() == 1:
         timestep = timestep.unsqueeze(1).expand(timestep.size(0), seq_len)
     batch = timestep.size(0)

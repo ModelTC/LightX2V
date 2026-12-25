@@ -10,6 +10,7 @@
   "text_encoder_tensor_parallel": true,
   "vae_encoder_cpu_offload": true,
   "vae_stitch_preallocate": true,
+  "vae_encode_parallel": true,
   "vae_decode_parallel": true,
   "vae_decode_overlap": true,
   "vae_rgb_pinned_memory": true,
@@ -25,7 +26,6 @@
   "audio_flow_shift": 3.0,
   "scheduler_type": "renoise",
   "reuse_input_audio": true,
-  "dit_original_ckpt": "/data/zhangbilang/models/MiniMaxAI/minimax_h3_causal/SekoTalk-H3-v0.1.0.pt",
   "ar_config": {
     "latest_chunk_num": 2,
     "audio_latest_chunk_num": 9,

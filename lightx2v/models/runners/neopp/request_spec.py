@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import COMMON, without
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import COMMON, Argument, MultiTaskSpec, without
 
 
 class NeoppSpec(MultiTaskSpec):

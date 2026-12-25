@@ -9,6 +9,7 @@ import torch
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.wan.t5.model import T5EncoderModel
 from lightx2v.models.networks.wan.fastwam_model import FastWAMNativeModel
 from lightx2v.models.runners.base_runner import BaseRunner
@@ -16,7 +17,6 @@ from lightx2v.models.runners.wan.input_info import WanPolicyState
 from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
 
 AGENTVIEW_IMAGE_NAME = "agentview_image.png"
 WRIST_IMAGE_NAME = "wrist_image.png"
@@ -222,7 +222,9 @@ class FastWAMPolicy:
             checkpoint_path=t5_path,
             tokenizer_path=str(tokenizer_path),
             cpu_offload=self.t5_cpu_offload,
-            rms_norm_type=self.config.get("t5_rms_norm_type", "sgl-kernel"),
+            resident_blocks=self.config.get("text_encoder_resident_blocks", 0),
+            release_resident_after_infer=self.config.get("text_encoder_release_block_offload_buffers", False),
+            rms_norm_type=self.config.get("t5_rms_norm_type", "rmsnorm-triton"),
         )
 
     def _load_vae(self):
@@ -375,6 +377,8 @@ class FastWAMPolicy:
         return context[0].to(device=self.device, dtype=GET_DTYPE()), mask[0].to(device=self.device)
 
     def close(self):
+        if self.config.get("text_encoder_resident_blocks", 0) and getattr(self, "text_encoder", None) is not None:
+            self.text_encoder.release_resident_blocks()
         self.pending_actions.clear()
 
 

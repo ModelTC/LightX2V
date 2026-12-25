@@ -1,5 +1,11 @@
-from lightx2v.models.runners.request_args import COMMON
-from lightx2v.utils.request_spec import Argument, RequestSpec
+from lightx2v.models.runners.request_args import COMMON, Argument, RequestSpec
+
+STARTUP_ARGUMENTS = {
+    "base_model_path": Argument(help="Local TRELLIS-image-large weights, default MODEL_PATH/base."),
+    "dino_model_path": Argument(help="Local DINOv3 weights, default MODEL_PATH/dinov3."),
+    "rembg_model_path": Argument(help="Local BiRefNet weights, default MODEL_PATH/rembg."),
+    "trellis2_optimize": Argument(type=bool, help="Enable 512-mode sampler and decoder optimizations on supported platforms (default: enabled)."),
+}
 
 SPECS = {
     "trellis2": RequestSpec(

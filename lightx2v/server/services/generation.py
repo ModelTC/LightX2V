@@ -6,7 +6,7 @@ from typing import Any, Dict, Optional
 from PIL import Image
 from loguru import logger
 
-from lightx2v.utils.request_spec import is_list_type
+from lightx2v.models.runners.request_args import is_list_type
 
 from ..media.audio import resolve_audio_path
 from ..media.image import resolve_image_path
@@ -150,7 +150,9 @@ class GenerationService:
                 produced = ", ".join(sorted({output.type for output in outputs}))
                 raise RuntimeError(f"This interface requires {required}; the task produced {produced}. Use /v1/tasks/ for other output types.")
             for output in outputs:
-                if output.path is None and output.content is None:
+                if output.content is not None:
+                    continue
+                if output.path is None or not Path(output.path).is_file():
                     raise RuntimeError(f"The runner did not provide downloadable content for {output.name}.")
             result["save_result_path"] = matching[0].path
             return result

@@ -58,8 +58,9 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         head_parallel=False,
         aux_first=False,
         attention_kwargs=None,
-        head_parallel_group_size=1,
+        head_parallel_group_size=None,
         valid_seq_len=None,
+        qkv_transform=None,
     ):
         """Run Ulysses attention over QKV and optional auxiliary token regions.
 
@@ -72,14 +73,24 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         ``None`` selects QKV-only attention; passing only ``aux_q=None`` selects
         the q-only cross-attention form. Set ``aux_first=True`` when auxiliary
         tokens precede the A2A tokens in the attention sequence.
-        For padded self-attention without auxiliary tokens, ``valid_seq_len``
-        is the number of real rows before the global sequence's trailing
-        padding. Padding is excluded from attention and restored for A2A.
+        For padded self-attention, ``valid_seq_len`` counts real rows in the
+        gathered main sequence, excluding any auxiliary prefix. Auxiliary
+        tokens require ``aux_first=True`` so padding stays at the end.
+        Padding is excluded from attention and restored for A2A.
         This interface supports one logical Q sequence and one logical KV
         sequence only. Packed-varlen batches are not supported.
         ``tensor_fusion`` packs Q/K/V into one Ulysses communication payload.
-        ``head_parallel_group_size`` controls how many local attention heads are
-        processed in each pipelined stage when ``head_parallel`` is enabled.
+        ``head_parallel_group_size`` sets the local heads per pipeline stage.
+        With ``None``, the collective pipeline uses one head per stage and
+        ``cuda_ipc`` chooses the group size automatically. All ranks must
+        issue IPC calls serially in the same order with matching layouts.
+        Each rank can switch CUDA streams between calls.
+        IPC requires CUDA tensors with matching head counts, no auxiliary
+        tokens and no communication quantization. An unavailable IPC path
+        raises an error.
+        ``qkv_transform(q, k, v, ipc)`` optionally fuses model operations
+        into IPC packing and returns the staging buffer. Consume the borrowed
+        IPC output on the calling stream before the next use of the workspace.
         The return value is ``(output, aux_output)``.
         """
         q = flatten_seq_p_tensor(q, "q")
@@ -95,23 +106,24 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         rank = dist.get_rank(seq_p_group)
         self._validate_inputs(q, k, v, aux_q, aux_k, aux_v, world_size)
         if valid_seq_len is not None:
-            if aux_k is not None:
-                raise ValueError("valid_seq_len requires Ulysses self-attention without auxiliary tokens.")
             if not 0 < valid_seq_len <= q.shape[0] * world_size:
                 raise ValueError("valid_seq_len must be within the gathered sequence length.")
+            if aux_k is not None:
+                if aux_q is None or not aux_first:
+                    raise ValueError("valid_seq_len requires self-attention with auxiliary tokens first.")
+                valid_seq_len = aux_q.shape[0] + valid_seq_len
 
-        qkv_fusion = tensor_fusion
-        prepost_name, a2a_name, qkv_fusion = self._resolve_options(
-            prepost_backend,
-            a2a_backend,
-            q,
-            k,
-            quant_scheme,
-            qkv_fusion,
-            head_parallel,
-        )
-        prepost = create_ulysses_prepost_backend(prepost_name)
-        a2a = create_ulysses_a2a_backend(a2a_name)
+        if a2a_backend is None:
+            a2a_backend = self.default_a2a_backend
+        if a2a_backend == "cuda_ipc":
+            output = self._apply_ipc(q, k, v, attention_module, attention_kwargs, valid_seq_len, seq_p_group, head_parallel_group_size, aux_k, quant_scheme, qkv_transform)
+            return output, None
+
+        if prepost_backend is None:
+            prepost_backend = "torch"
+        self._validate_options(prepost_backend, a2a_backend, q, k, quant_scheme, tensor_fusion, head_parallel)
+        prepost = create_ulysses_prepost_backend(prepost_backend)
+        a2a = create_ulysses_a2a_backend(a2a_backend)
 
         common_args = dict(
             prepost=prepost,
@@ -125,7 +137,7 @@ class UlyssesAttnWeight(AttnWeightTemplate):
             attention_module=attention_module,
             seq_p_group=seq_p_group,
             quant_scheme=quant_scheme,
-            qkv_fusion=qkv_fusion,
+            qkv_fusion=tensor_fusion,
             aux_first=aux_first,
             world_size=world_size,
             rank=rank,
@@ -135,6 +147,15 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         if head_parallel:
             return self._apply_head_pipeline(head_group_size=head_parallel_group_size, **common_args)
         return self._apply_bulk(**common_args)
+
+    # Workspace lookup, peer writes and stream barriers must run together outside Dynamo.
+    @torch.compiler.disable
+    def _apply_ipc(self, q, k, v, attention_module, attention_kwargs, valid_seq_len, seq_p_group, group_size, aux_k, quant_scheme, qkv_transform):
+        from .ulysses_ipc import UlyssesIPC
+
+        self.ipc = UlyssesIPC.shared(seq_p_group, q, k, group_size, aux_k, quant_scheme)
+        attend = partial(self._run_attention, attention_module, attention_kwargs=attention_kwargs, valid_seq_len=valid_seq_len)
+        return self.ipc.apply(q, k, v, attend, qkv_transform, getattr(attention_module, "supports_strided_qkv", False))
 
     @staticmethod
     def _apply_bulk(
@@ -174,6 +195,7 @@ class UlyssesAttnWeight(AttnWeightTemplate):
             rank,
             world_size,
             aux_first,
+            allow_strided=getattr(attention_module, "supports_strided_qkv", False),
         )
         attn = UlyssesAttnWeight._run_attention(attention_module, attn_q, attn_k, attn_v, attention_kwargs, valid_seq_len)
         output, local_aux_attn = split_main_aux_output(attn, global_len, aux_len, aux_first)
@@ -210,7 +232,9 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         shard_heads = q_heads // world_size
         global_len = local_len * world_size
         aux_len = 0 if aux_q is None else aux_q.shape[0]
-        if not isinstance(head_group_size, int) or isinstance(head_group_size, bool):
+        if head_group_size is None:
+            head_group_size = 1
+        elif not isinstance(head_group_size, int) or isinstance(head_group_size, bool):
             raise TypeError(f"head_parallel_group_size must be an integer, got {type(head_group_size).__name__}.")
         if not 1 <= head_group_size <= shard_heads:
             raise ValueError(f"head_parallel_group_size must be in [1, {shard_heads}], got {head_group_size}.")
@@ -284,6 +308,7 @@ class UlyssesAttnWeight(AttnWeightTemplate):
                 world_size,
                 aux_first,
                 head_index=record.head_index,
+                allow_strided=getattr(attention_module, "supports_strided_qkv", False),
             )
             group_attn = UlyssesAttnWeight._run_attention(attention_module, attn_q, attn_k, attn_v, attention_kwargs, valid_seq_len)
             expected_width = group_size * hidden_dims
@@ -344,13 +369,13 @@ class UlyssesAttnWeight(AttnWeightTemplate):
 
     @staticmethod
     def _run_attention(attention_module, q, k, v, attention_kwargs, valid_seq_len):
-        transport_length = q.shape[0]
-        if valid_seq_len is not None:
+        padding = q.shape[0] - valid_seq_len if valid_seq_len is not None else 0
+        if padding:
             q, k, v = q[:valid_seq_len], k[:valid_seq_len], v[:valid_seq_len]
         kwargs = UlyssesAttnWeight._dense_attention_kwargs(attention_kwargs, q, k)
         output = attention_module.apply(q=q, k=k, v=v, **kwargs).reshape(q.shape[0], -1)
-        if valid_seq_len is not None:
-            output = F.pad(output, (0, 0, 0, transport_length - valid_seq_len))
+        if padding:
+            output = F.pad(output, (0, 0, 0, padding))
         return output
 
     @staticmethod
@@ -370,11 +395,10 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         dist.all_gather(gathered, local_aux, group=group)
         return torch.cat(gathered, dim=1)
 
-    def _resolve_options(self, prepost_backend, a2a_backend, q, k, quant_scheme, qkv_fusion, head_parallel):
-        prepost_name = "torch" if prepost_backend is None else prepost_backend
-        a2a_name = self.default_a2a_backend if a2a_backend is None else a2a_backend
+    @staticmethod
+    def _validate_options(prepost_backend, a2a_backend, q, k, quant_scheme, qkv_fusion, head_parallel):
         is_gqa = q.shape[1] != k.shape[1]
-        if prepost_name == "triton":
+        if prepost_backend == "triton":
             if q.device.type != "cuda":
                 raise ValueError("prepost_backend='triton' requires CUDA tensors.")
             if is_gqa:
@@ -388,10 +412,8 @@ class UlyssesAttnWeight(AttnWeightTemplate):
             raise ValueError("head_parallel does not support GQA.")
         if qkv_fusion and is_gqa:
             raise ValueError("tensor_fusion does not support GQA.")
-        if head_parallel and a2a_name == "round_robin":
+        if head_parallel and a2a_backend == "round_robin":
             raise ValueError("a2a_backend='round_robin' is incompatible with head_parallel=True.")
-
-        return prepost_name, a2a_name, qkv_fusion
 
     @staticmethod
     def _validate_inputs(q, k, v, aux_q, aux_k, aux_v, world_size):

@@ -15,6 +15,7 @@ import json
 import os
 import struct
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
@@ -23,10 +24,14 @@ from safetensors import safe_open
 
 from lightx2v.common.offload.shared_weight_coordinator import coordinate_rank_local_error
 from lightx2v.common.offload.shared_weight_map import validate_shared_operator_views
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE, GET_LORA_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.ggml_tensor import load_gguf_sd_ckpt
-from lightx2v.utils.utils import *
+from lightx2v.utils.parallel import sync_rank_errors
+from lightx2v.utils.quantized_checkpoint import keep_fp32_weight_scale, load_nvfp4_calibration, quantized_checkpoint_dtype
+from lightx2v.utils.utils import broadcast_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
+
+torch_device_module = getattr(torch, AI_DEVICE)
 
 SAFETENSORS_DTYPE_MAP = {
     "F64": torch.float64,
@@ -60,6 +65,10 @@ class BaseTransformerModel(ABC):
     pre_weight_class = None
     transformer_weight_class = None
     post_weight_class = None
+    # Set when the reader itself transfers only the current TP shard.
+    _loads_tp_shards = False
+    # Models that split checkpoints on rank 0 implement this per-tensor hook.
+    _split_weight_for_tp = None
 
     def __init__(self, model_path, config, device, model_type=None, lora_path=None, lora_strength=1.0):
         """Initialize the base transformer model.
@@ -137,18 +146,14 @@ class BaseTransformerModel(ABC):
             "fp8-musa",
             "fp8-triton",
             "int8-triton",
-            "fp8-vllm",
-            "int8-vllm",
             "int8-metal",
-            "int8-vllm-hygon-dcu",
+            "int8-hygon-dcu",
             "fp8-q8f",
             "int8-q8f",
             "int8-convrot",
             "fp8-b128-deepgemm",
             "fp8-f16-accum",
             "fp8-f32-accum",
-            "fp8-sgl",
-            "int8-sgl",
             "int8-torchao",
             "fp8-torchao",
             "nvfp4",
@@ -216,8 +221,7 @@ class BaseTransformerModel(ABC):
         When dummy_model is enabled, this reads only the file headers to determine tensor names/shapes,
         then allocates random tensors on self.device (derived from AI_DEVICE / cpu_offload).
         """
-        dummy_device = str(self.device)
-        logger.info(f"[DummyModel] Generating random weights on device={dummy_device}")
+        logger.info(f"[DummyModel] Generating random weights on device={self.device}")
 
         if self.config.get("dit_original_ckpt", None):
             safetensors_path = self.config["dit_original_ckpt"]
@@ -226,19 +230,11 @@ class BaseTransformerModel(ABC):
         else:
             safetensors_path = self.model_path
 
-        if os.path.isdir(safetensors_path):
-            safetensors_files = glob.glob(os.path.join(safetensors_path, "*.safetensors"))
-        else:
-            safetensors_files = [safetensors_path]
-
         remove_keys = self.remove_keys if hasattr(self, "remove_keys") else []
         preserve_keys = self.preserved_keys if hasattr(self, "preserved_keys") else None
 
         weight_dict = {}
-        for file_path in safetensors_files:
-            if self.config.get("adapter_model_path", None) is not None:
-                if self.config["adapter_model_path"] == file_path:
-                    continue
+        for file_path in self._checkpoint_files(safetensors_path):
             logger.info(f"[DummyModel] Reading metadata from {file_path}")
             tensors_meta = self._read_safetensors_metadata(file_path)
             for key, meta in tensors_meta.items():
@@ -255,7 +251,7 @@ class BaseTransformerModel(ABC):
                 original_dtype = SAFETENSORS_DTYPE_MAP.get(st_dtype_str)
                 if original_dtype is not None and not original_dtype.is_floating_point:
                     dtype = original_dtype
-                weight_dict[key] = torch.randn(shape, dtype=dtype, device=dummy_device) if dtype.is_floating_point else torch.zeros(shape, dtype=dtype, device=dummy_device)
+                weight_dict[key] = torch.randn(shape, dtype=dtype, device=self.device) if dtype.is_floating_point else torch.zeros(shape, dtype=dtype, device=self.device)
 
         return weight_dict
 
@@ -297,43 +293,35 @@ class BaseTransformerModel(ABC):
                 weight_dict = self._load_shared_cpu_weights(unified_dtype, sensitive_layer)
                 shared_owner = weight_dict.owner
                 self._shared_cpu_weight_owner = shared_owner
-            elif self.config.get("dummy_model", False):
-                weight_dict = self._load_dummy_ckpt(unified_dtype, sensitive_layer)
-                if hasattr(self, "_load_adapter_ckpt"):
-                    weight_dict.update(self._load_adapter_ckpt())
             else:
-                is_weight_loader = self._should_load_weights()
-                if is_weight_loader:
-                    if not self.dit_quantized:
-                        # Load original weights
-                        weight_dict = self._load_ckpt(unified_dtype, sensitive_layer)
-                    else:
-                        # Load quantized weights
-                        weight_dict = self._load_quant_ckpt(unified_dtype, sensitive_layer)
-
-                if (self.config.get("device_mesh") is not None and self.config.get("load_from_rank0", False)) or (hasattr(self, "use_tp") and self.use_tp):
-                    if self._checkpoint_metadata is not None:
-                        checkpoint_metadata = [self._checkpoint_metadata if is_weight_loader else None]
-                        dist.broadcast_object_list(checkpoint_metadata, src=0)
-                        self._checkpoint_metadata = checkpoint_metadata[0]
-                    weight_dict = self._load_weights_from_rank0(weight_dict, is_weight_loader)
-
+                if self.config.get("dummy_model", False):
+                    weight_dict = self._load_dummy_ckpt(unified_dtype, sensitive_layer)
+                else:
+                    weight_dict = self._load_checkpoint_weights(unified_dtype, sensitive_layer, load_from_rank0=self._uses_rank0_loading())
                 if hasattr(self, "_load_adapter_ckpt"):
                     weight_dict.update(self._load_adapter_ckpt())
+        elif self._checkpoint_metadata is not None:
+            self._record_checkpoint_metadata(weight_dict)
 
-            self.original_weight_dict = weight_dict
-        else:
-            self.original_weight_dict = weight_dict
-            if self._checkpoint_metadata is not None:
-                self._record_checkpoint_metadata(weight_dict)
+        self.original_weight_dict = weight_dict
 
         self.pre_weight = self.pre_weight_class(self.config)
         if self.lazy_load:
-            self.transformer_weights = self.transformer_weight_class(self.config, self.lazy_load_path, self.lora_path)
+            self.transformer_weights = self.transformer_weight_class(self.config, self._checkpoint_path(quantized=self.dit_quantized), self.lora_path)
         else:
             self.transformer_weights = self.transformer_weight_class(self.config)
         if self.post_weight_class is not None:
             self.post_weight = self.post_weight_class(self.config)
+
+        if self.config.get("nvfp4_dynamic_activation_scale", False):
+            from lightx2v.common.ops.mm.mm_weight import MMWeightWnvfp4Anvfp4dynamic, unwrap_tp_weight
+
+            for weights in (self.pre_weight, self.transformer_weights, getattr(self, "post_weight", None)):
+                if weights is not None:
+                    for _, leaf in weights.named_weight_leaves():
+                        linear = unwrap_tp_weight(leaf)
+                        if isinstance(linear, MMWeightWnvfp4Anvfp4dynamic):
+                            linear.dynamic_activation_scale = True
 
         if not self._should_init_empty_model():
             self._apply_weights()
@@ -391,21 +379,27 @@ class BaseTransformerModel(ABC):
             return True
         return False
 
-    def _should_load_weights(self):
-        """Determine if current rank should load weights from disk.
+    def _uses_rank0_loading(self):
+        """All ranks must agree before entering checkpoint collectives."""
+        if self.use_tp:
+            return not self._loads_tp_shards
+        return self.config.get("device_mesh") is not None and self.config.get("load_from_rank0", False)
 
-        Returns:
-            bool: True if current rank should load weights
-        """
-        if self.config.get("device_mesh") is None:
-            # Single GPU mode
-            return True
-        elif dist.is_initialized():
-            if self.use_tp or self.config.get("load_from_rank0", False):
-                # TP or explicit rank0-only loading: only rank 0 reads from disk
-                return dist.get_rank() == 0
-            return True
-        return False
+    def _load_checkpoint_weights(self, unified_dtype, sensitive_layer, *, load_from_rank0):
+        load = self._load_quant_ckpt if self.dit_quantized else self._load_ckpt
+        if not load_from_rank0:
+            # Rank-local loading may be serialized across processes.
+            return load(unified_dtype, sensitive_layer)
+
+        is_weight_loader = dist.get_rank() == 0
+        with sync_rank_errors("Checkpoint loading"):
+            weight_dict = load(unified_dtype, sensitive_layer) if is_weight_loader else None
+
+        if self._checkpoint_metadata is not None:
+            checkpoint_metadata = [self._checkpoint_metadata if is_weight_loader else None]
+            dist.broadcast_object_list(checkpoint_metadata, src=0)
+            self._checkpoint_metadata = checkpoint_metadata[0]
+        return self._load_weights_from_rank0(weight_dict, is_weight_loader)
 
     def _apply_weights(self, weight_dict=None):
         """Apply weights to weight containers.
@@ -595,225 +589,157 @@ class BaseTransformerModel(ABC):
                 if not any(remove_key in key for remove_key in remove_keys) and (preserve_keys is None or any(preserve_key in key for preserve_key in preserve_keys))
             }
 
-    def _load_ckpt(self, unified_dtype, sensitive_layer):
-        """Load checkpoint weights.
+    def _checkpoint_path(self, *, quantized):
+        if quantized:
+            return self.config.get("dit_quantized_ckpt") or self.model_path
+        return self.config.get("dit_original_ckpt") or self.config.get("transformer_model_path") or self.model_path
 
-        Args:
-            unified_dtype: Whether to use unified dtype
-            sensitive_layer: Dictionary of sensitive layer patterns
-
-        Returns:
-            dict: Dictionary of weights
-        """
-        _tp_dev = self.use_tp
-        if _tp_dev:
-            _saved_device, self.device = self.device, torch.device("cpu")
-
-        safetensors_path = self.config.get("dit_original_ckpt") or self.config.get("transformer_model_path") or self.model_path
-
-        if os.path.isdir(safetensors_path):
-            if self.lazy_load:
-                self.lazy_load_path = safetensors_path
-                non_block_file = os.path.join(safetensors_path, "non_block.safetensors")
-                if os.path.exists(non_block_file):
-                    safetensors_files = [non_block_file]
-                else:
-                    raise ValueError(f"Non-block file not found in {safetensors_path}. Please check the model path.")
-            else:
-                safetensors_files = glob.glob(os.path.join(safetensors_path, "*.safetensors"))
+    def _checkpoint_files(self, path):
+        if not os.path.isdir(path):
+            files = [path]
+        elif self.lazy_load and not self.config.get("dummy_model", False):
+            non_block_file = os.path.join(path, "non_block.safetensors")
+            if not os.path.exists(non_block_file):
+                raise ValueError(f"Non-block file not found in {path}. Please check the model path.")
+            files = [non_block_file]
         else:
-            if self.lazy_load:
-                self.lazy_load_path = safetensors_path
-            safetensors_files = [safetensors_path]
+            files = glob.glob(os.path.join(path, "*.safetensors"))
 
+        adapter_path = self.config.get("adapter_model_path")
+        if adapter_path:
+            adapter_path = os.path.realpath(adapter_path)
+            files = [file_path for file_path in files if os.path.realpath(file_path) != adapter_path]
+        return files
+
+    @contextmanager
+    def _tp_checkpoint_device(self):
+        """Keep the full TP checkpoint on CPU until its shards are distributed."""
+        if not self.use_tp or self._loads_tp_shards:
+            yield
+            return
+        original_device = self.device
+        self.device = torch.device("cpu")
+        try:
+            yield
+        finally:
+            self.device = original_device
+
+    def _load_ckpt(self, unified_dtype, sensitive_layer):
         weight_dict = {}
-        for file_path in safetensors_files:
-            if self.config.get("adapter_model_path", None) is not None:
-                if self.config["adapter_model_path"] == file_path:
-                    continue
-            logger.info(f"Loading weights from {file_path}")
-            file_weights = self._load_safetensor_to_dict(file_path, unified_dtype, sensitive_layer)
-            weight_dict.update(file_weights)
-
-        if _tp_dev:
-            self.device = _saved_device
+        with self._tp_checkpoint_device():
+            for file_path in self._checkpoint_files(self._checkpoint_path(quantized=False)):
+                logger.info(f"Loading weights from {file_path}")
+                file_weights = self._load_safetensor_to_dict(file_path, unified_dtype, sensitive_layer)
+                weight_dict.update(file_weights)
         return weight_dict
 
     def _keep_fp32_weight_scale(self, key):
-        return key.endswith("weight_scale") and self.config.get("dit_quant_scheme") in ("int8-metal", "int8-triton", "int8-rocm", "fp8-musa")
+        return keep_fp32_weight_scale(key, self.config.get("dit_quant_scheme"))
 
     def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
-        """Load quantized checkpoint weights.
-
-        Args:
-            unified_dtype: Whether to use unified dtype
-            sensitive_layer: Dictionary of sensitive layer patterns
-
-        Returns:
-            dict: Dictionary of weights
-        """
-        _tp_dev = self.use_tp
-        if _tp_dev:
-            _saved_device, self.device = self.device, torch.device("cpu")
-
-        remove_keys = self.remove_keys if hasattr(self, "remove_keys") else []
-
-        if self.config.get("dit_quantized_ckpt", None):
-            safetensors_path = self.config["dit_quantized_ckpt"]
-        else:
-            safetensors_path = self.model_path
-
-        # Handle GGUF format
-        if "gguf" in self.config.get("dit_quant_scheme", ""):
-            if os.path.isdir(safetensors_path):
-                gguf_type = self.config.get("dit_quant_scheme").replace("gguf-", "")
-                gguf_files = [path for path in glob.glob(os.path.join(safetensors_path, "*.gguf")) if gguf_type in os.path.basename(path)]
-                if not gguf_files:
-                    raise FileNotFoundError(f"No GGUF file matching {gguf_type} in {safetensors_path}. Set dit_quantized_ckpt to the checkpoint file.")
-                if len(gguf_files) > 1:
-                    raise ValueError(f"Multiple GGUF files matching {gguf_type} in {safetensors_path}. Set dit_quantized_ckpt to the checkpoint file.")
-                gguf_path = gguf_files[0]
-            else:
-                gguf_path = safetensors_path
-            weight_dict = self._load_gguf_ckpt(gguf_path)
-            if _tp_dev:
-                self.device = _saved_device
-            return weight_dict
-
-        if os.path.isdir(safetensors_path):
-            if self.lazy_load:
-                self.lazy_load_path = safetensors_path
-                non_block_file = os.path.join(safetensors_path, "non_block.safetensors")
-                if os.path.exists(non_block_file):
-                    safetensors_files = [non_block_file]
+        safetensors_path = self._checkpoint_path(quantized=True)
+        with self._tp_checkpoint_device():
+            if "gguf" in self.config.get("dit_quant_scheme", ""):
+                if os.path.isdir(safetensors_path):
+                    gguf_type = self.config.get("dit_quant_scheme").replace("gguf-", "")
+                    gguf_files = [path for path in glob.glob(os.path.join(safetensors_path, "*.gguf")) if gguf_type in os.path.basename(path)]
+                    if not gguf_files:
+                        raise FileNotFoundError(f"No GGUF file matching {gguf_type} in {safetensors_path}. Set dit_quantized_ckpt to the checkpoint file.")
+                    if len(gguf_files) > 1:
+                        raise ValueError(f"Multiple GGUF files matching {gguf_type} in {safetensors_path}. Set dit_quantized_ckpt to the checkpoint file.")
+                    gguf_path = gguf_files[0]
                 else:
-                    raise ValueError(f"Non-block file not found in {safetensors_path}. Please check the model path.")
-            else:
-                safetensors_files = glob.glob(os.path.join(safetensors_path, "*.safetensors"))
-        else:
-            if self.lazy_load:
-                self.lazy_load_path = safetensors_path
-            safetensors_files = [safetensors_path]
-            safetensors_path = os.path.dirname(safetensors_path)
+                    gguf_path = safetensors_path
+                return load_gguf_sd_ckpt(gguf_path, to_device=self.device)
 
-        weight_dict = {}
-        for safetensor_path in safetensors_files:
-            adapter_model_path = self.config.get("adapter_model_path")
-            if adapter_model_path and os.path.realpath(safetensor_path) == os.path.realpath(adapter_model_path):
-                continue
-            with safe_open(safetensor_path, framework="pt") as f:
-                self._record_checkpoint_metadata(f)
-                logger.info(f"Loading weights from {safetensor_path}")
-                for k in f.keys():
-                    if any(remove_key in k for remove_key in remove_keys):
-                        continue
-                    if self._keep_fp32_weight_scale(k):
-                        weight_dict[k] = f.get_tensor(k).to(device=self.device, dtype=torch.float32)
-                    elif f.get_tensor(k).dtype in [torch.float16, torch.bfloat16, torch.float]:
-                        if unified_dtype or all(s not in k for s in sensitive_layer):
-                            weight_dict[k] = f.get_tensor(k).to(GET_DTYPE()).to(self.device)
-                        else:
-                            weight_dict[k] = f.get_tensor(k).to(GET_SENSITIVE_DTYPE()).to(self.device)
-                    else:
-                        weight_dict[k] = f.get_tensor(k).to(self.device)
+            remove_keys = self.remove_keys
+            infer_dtype = GET_DTYPE()
+            sensitive_dtype = infer_dtype if unified_dtype else GET_SENSITIVE_DTYPE()
+            weight_dict = {}
+            for safetensor_path in self._checkpoint_files(safetensors_path):
+                with safe_open(safetensor_path, framework="pt") as f:
+                    self._record_checkpoint_metadata(f)
+                    logger.info(f"Loading weights from {safetensor_path}")
+                    for k in f.keys():
+                        if any(remove_key in k for remove_key in remove_keys):
+                            continue
+                        tensor = f.get_tensor(k)
+                        dtype = quantized_checkpoint_dtype(k, tensor.dtype, infer_dtype, sensitive_dtype, sensitive_layer, keep_fp32_scale=self._keep_fp32_weight_scale(k))
+                        weight_dict[k] = tensor.to(dtype).to(self.device)
 
-        # Load calibration data for nvfp4
-        if self.config.get("dit_quant_scheme", "Default") == "nvfp4":
-            calib_path = os.path.join(safetensors_path, "calib.pt")
-            if os.path.exists(calib_path):
-                logger.info(f"[CALIB] Loaded calibration data from: {calib_path}")
-                calib_data = torch.load(calib_path, map_location="cpu")
-                for k, v in calib_data["absmax"].items():
-                    weight_dict[k.replace(".weight", ".input_absmax")] = v.to(self.device)
+            # Load calibration data for nvfp4
+            if self.config.get("dit_quant_scheme") == "nvfp4" and not self.config.get("nvfp4_dynamic_activation_scale", False):
+                checkpoint_dir = safetensors_path if os.path.isdir(safetensors_path) else os.path.dirname(safetensors_path)
+                calib_path = os.path.join(checkpoint_dir, "calib.pt")
+                if os.path.exists(calib_path):
+                    logger.info(f"[CALIB] Loaded calibration data from: {calib_path}")
+                    weight_dict.update({k: v.to(self.device) for k, v in load_nvfp4_calibration(calib_path).items()})
 
-        if _tp_dev:
-            self.device = _saved_device
         return weight_dict
 
-    def _load_gguf_ckpt(self, gguf_path):
-        """Load GGUF checkpoint.
+    def _split_weights_for_broadcast(self, weight_dict):
+        processed = {}
+        metadata = []
+        for key, tensor in weight_dict.items():
+            shards = self._split_weight_for_tp(key, tensor)
+            if shards is None:
+                processed[key] = tensor
+                metadata.append((key, tensor.shape, tensor.dtype, False))
+            else:
+                processed[key] = shards
+                metadata.append((key, shards[0].shape, tensor.dtype, True))
+        return processed, metadata
 
-        Args:
-            gguf_path: Path to GGUF file or directory
-
-        Returns:
-            dict: Dictionary of weights
-        """
-        state_dict = load_gguf_sd_ckpt(gguf_path, to_device=self.device)
-        return state_dict
+    def _prepare_tp_broadcast(self, weight_dict, is_weight_loader):
+        """Send split failures in the same broadcast as the shard metadata."""
+        metadata = [None]
+        try:
+            if is_weight_loader:
+                weight_dict, metadata[0] = self._split_weights_for_broadcast(weight_dict)
+        except BaseException as error:
+            metadata[0] = f"{type(error).__name__}: {error}"
+            raise
+        finally:
+            dist.broadcast_object_list(metadata, src=0)
+        if isinstance(metadata[0], str):
+            raise RuntimeError(f"Checkpoint splitting failed on rank 0: {metadata[0]}")
+        return weight_dict, metadata[0]
 
     def _load_weights_from_rank0(self, weight_dict, is_weight_loader):
-        """Load and distribute weights from rank 0 to all ranks.
+        if not self.use_tp or self._split_weight_for_tp is None:
+            weights = broadcast_weights(weight_dict, self.cpu_offload)
+            if not self.cpu_offload:
+                torch_device_module.synchronize()
+            return weights
 
-        This is a basic implementation. Subclasses may override for more
-        sophisticated distribution (e.g., tensor parallel).
+        if self.cpu_offload:
+            raise NotImplementedError(f"{type(self).__name__} tensor parallel weight loading does not support CPU offload.")
 
-        Args:
-            weight_dict: Weight dictionary from rank 0
-            is_weight_loader: Whether current rank is the weight loader
+        weight_dict, metadata = self._prepare_tp_broadcast(weight_dict, is_weight_loader)
+        with sync_rank_errors("TP weight allocation"):
+            distributed = {key: torch.empty(shape, dtype=dtype, device=self.device) for key, shape, dtype, _ in metadata}
 
-        Returns:
-            dict: Distributed weight dictionary
-        """
-        logger.info("Loading distributed weights")
-        global_src_rank = 0
-        target_device = "cpu" if self.cpu_offload else AI_DEVICE
-
-        if is_weight_loader:
-            meta_dict = {}
-            for key, tensor in weight_dict.items():
-                meta_dict[key] = {"shape": tensor.shape, "dtype": tensor.dtype}
-
-            obj_list = [meta_dict]
-            dist.broadcast_object_list(obj_list, src=global_src_rank)
-            synced_meta_dict = obj_list[0]
-        else:
-            obj_list = [None]
-            dist.broadcast_object_list(obj_list, src=global_src_rank)
-            synced_meta_dict = obj_list[0]
-
-        distributed_weight_dict = {}
-        for key, meta in synced_meta_dict.items():
-            distributed_weight_dict[key] = torch.empty(meta["shape"], dtype=meta["dtype"], device=target_device)
-
-        if target_device == "cuda":
-            dist.barrier(device_ids=[torch.cuda.current_device()])
-        elif target_device != "cpu":
-            dist.barrier()
-
-        for key in sorted(synced_meta_dict.keys()):
-            if is_weight_loader:
-                distributed_weight_dict[key].copy_(weight_dict[key], non_blocking=True)
-
-            if target_device == "cpu":
+        world_size = dist.get_world_size()
+        for key, _, _, sharded in metadata:
+            target = distributed[key]
+            if not sharded:
                 if is_weight_loader:
-                    gpu_tensor = distributed_weight_dict[key].to(AI_DEVICE)
-                    dist.broadcast(gpu_tensor, src=global_src_rank)
-                    distributed_weight_dict[key].copy_(gpu_tensor.cpu(), non_blocking=True)
-                    del gpu_tensor
-                    torch_device_module.empty_cache()
-                else:
-                    gpu_tensor = torch.empty_like(distributed_weight_dict[key], device=AI_DEVICE)
-                    dist.broadcast(gpu_tensor, src=global_src_rank)
-                    distributed_weight_dict[key].copy_(gpu_tensor.cpu(), non_blocking=True)
-                    del gpu_tensor
-                    torch_device_module.empty_cache()
-
-                if distributed_weight_dict[key].is_pinned():
-                    distributed_weight_dict[key].copy_(distributed_weight_dict[key], non_blocking=True)
+                    target.copy_(weight_dict[key], non_blocking=True)
+                dist.broadcast(target, src=0)
+            elif is_weight_loader:
+                # init_parallel places TP last, so TP ranks repeat across CFG and SP groups.
+                # Reuse rank 0's buffer for blocking sends before storing its own shard.
+                shards = weight_dict[key]
+                for peer in range(1, world_size):
+                    target.copy_(shards[peer % self.tp_size], non_blocking=True)
+                    dist.send(target, dst=peer)
+                target.copy_(shards[self.tp_rank], non_blocking=True)
             else:
-                dist.broadcast(distributed_weight_dict[key], src=global_src_rank)
+                dist.recv(target, src=0)
 
-        if target_device != "cpu":
-            torch_device_module.synchronize()
-        else:
-            for tensor in distributed_weight_dict.values():
-                if tensor.is_pinned():
-                    tensor.copy_(tensor, non_blocking=False)
-
-        logger.info(f"Weights distributed across {dist.get_world_size()} devices on {target_device}")
-
-        return distributed_weight_dict
+        torch_device_module.synchronize()
+        logger.info(f"Weights distributed across {world_size} devices on {AI_DEVICE}")
+        return distributed
 
     @torch.no_grad()
     def _infer_cond_uncond(self, inputs, infer_condition=True):

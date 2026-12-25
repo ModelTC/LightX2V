@@ -8,13 +8,16 @@ LightX2V supports quantized inference for DIT, VAE, T5, and CLIP models, reducin
 
 ## 🔧 Quantization Modes
 
+Run `pip install -e lightx2v_kernel/nvidia/triton` from the repository root. This package provides activation quantization, matrix multiplication, and fused dequantization for standard FP8 and INT8 on NVIDIA GPUs. Triton compiles on first use. No manual LightX2V CUDA extension build is required.
+
+For standard W8A8, use the `kernel-implementation` naming convention. Select `fp8-triton` or `int8-triton` to match the weights. To migrate RMSNorm, set the relevant `rms_type`, `rms_norm_type`, or `t5_rms_norm_type` to `rmsnorm-triton`. A100 rejects FP8 during initialization. Select `int8-triton` with matching weights on A100. The table lists hardware targets. Measure performance on each device.
+
 | Quantization Mode | Weight Quantization | Activation Quantization | Compute Kernel | Supported Hardware |
 |--------------|----------|----------|----------|----------|
-| `fp8-vllm` | FP8 channel symmetric | FP8 channel dynamic symmetric | [VLLM](https://github.com/vllm-project/vllm) | H100/H200/H800, RTX 40 series, etc. |
-| `int8-vllm` | INT8 channel symmetric | INT8 channel dynamic symmetric | [VLLM](https://github.com/vllm-project/vllm) | A100/A800, RTX 30/40 series, etc.  |
-| `fp8-sgl` | FP8 channel symmetric | FP8 channel dynamic symmetric | [SGL](https://github.com/sgl-project/sglang/tree/main/sgl-kernel) | H100/H200/H800, RTX 40 series, etc. |
-| `fp8-f16-accum` | FP8 channel symmetric | FP8 row-wise dynamic symmetric | CUTLASS FP16 accumulation | RTX 5090 (SM120) |
-| `int8-sgl` | INT8 channel symmetric | INT8 channel dynamic symmetric | [SGL](https://github.com/sgl-project/sglang/tree/main/sgl-kernel) | A100/A800, RTX 30/40 series, etc.  |
+| `fp8-triton` | FP8 E4M3 per output channel | Dynamic per-token FP8 | Triton with FP32 accumulation | H100, RTX 5090, L40S, RTX 4090 |
+| `int8-triton` | INT8 per output channel | Dynamic per-token INT8 | Triton with INT32 accumulation | H100, RTX 5090, L40S, RTX 4090, A100 |
+| `fp8-f16-accum` | FP8 per output channel | Dynamic per-token FP8 | CUTLASS with FP16 accumulation | H100 (SM90), RTX 5090 (SM120) |
+| `fp8-f32-accum` | FP8 per output channel | Dynamic per-token FP8 | CUTLASS with FP32 accumulation | H100 (SM90) |
 | `fp8-q8f` | FP8 channel symmetric | FP8 channel dynamic symmetric | [Q8-Kernels](https://github.com/KONAKONA666/q8_kernels) | RTX 40 series, L40S, etc. |
 | `int8-q8f` | INT8 channel symmetric | INT8 channel dynamic symmetric | [Q8-Kernels](https://github.com/KONAKONA666/q8_kernels) | RTX 40 series, L40S, etc. |
 | `int8-torchao` | INT8 channel symmetric | INT8 channel dynamic symmetric | [TorchAO](https://github.com/pytorch/ao) | A100/A800, RTX 30/40 series, etc. |
@@ -68,27 +71,24 @@ For detailed quantization tool usage, refer to: [Model Conversion Documentation]
 
 #### Supported Quantization Modes
 
-DIT quantization modes (`dit_quant_scheme`) support: `fp8-vllm`, `int8-vllm`, `fp8-sgl`, `fp8-f16-accum`, `int8-sgl`, `fp8-q8f`, `int8-q8f`, `int8-torchao`, `int4-g128-marlin`, `fp8-b128-deepgemm`
+Use `fp8-triton` or `int8-triton` for standard `dit_quant_scheme` configurations. Depending on the model and checkpoint, other options include `fp8-f16-accum`, `fp8-f32-accum`, `fp8-q8f`, `int8-q8f`, `int8-torchao`, `int4-g128-marlin`, and `fp8-b128-deepgemm`.
 
 #### Configuration Example
 
 ```json
 {
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "dit_quantized_ckpt": "/path/to/dit_quantized_model"
 }
 ```
 
 > 💡 **Tip**: When there's only one DIT model in the script's `model_path`, `dit_quantized_ckpt` doesn't need to be specified separately.
 
-#### MiniMax-H3 FP8 with FP16 Accumulation
+#### MiniMax-H3 dedicated FP8 accumulation modes
 
-On RTX 5090, MiniMax-H3 can use FP8 inputs with FP16 accumulation through `fp8-f16-accum`. Convert
-the weights with the `h3-fp8-f16-accum` profile; regular `fp8-sgl` checkpoints are not compatible.
-DiT and Video VAE decoder are converted separately. The profile selects the qmax-14 projections,
-keeps standard FP8 quantization for the remaining layers, and records the policy in safetensors
-metadata.
+H100 and RTX 5090 can use `fp8-f16-accum`. H100 also supports `fp8-f32-accum`. Both modes require the NVIDIA Triton package and an architecture-matched `lightx2v-kernel-nvidia-cuda` build. See the [CUDA extension instructions](https://github.com/ModelTC/LightX2V/tree/main/lightx2v_kernel/nvidia/cuda).
+Convert the DiT and Video VAE decoder separately with the `h3-fp8-f16-accum` profile. It uses weight qmax 14 for selected projections, retains standard FP8 for the remaining layers, and records the policy in safetensors metadata. Standard FP8 checkpoints are incompatible with these dedicated modes.
 
 ```bash
 python tools/convert/converter.py \
@@ -136,17 +136,7 @@ levels. In the validated MiniMax-H3 workload, DiT produced non-finite FFN-out va
 error with qmax 14. The current H3 policy therefore fixes activation qmax to 7 for DiT and 14 for
 Video VAE, avoiding mismatches between runtime configuration and checkpoint conversion.
 
-The kernel is enabled only for DiT Q/K/V, attention output, and FFN projections, and for Video VAE
-packed QKV, attention output, and FFN projections. It falls back to `fp8-sgl` when the extension is
-unavailable or the device is not SM120. DiT tensor parallel also currently uses the `fp8-sgl` fallback.
-Initialization logs report the effective scope or fallback reason. All other pipeline settings are
-independent of this quantization mode.
-
-The kernel automatically tunes its CUTLASS tile and swizzle for each exact GEMM shape. The first use
-of an unseen shape benchmarks the built-in candidates in C++ and keeps the winner in a process-local
-C++ cache; later calls in the same process perform only a cache lookup. Enabling `warmup` moves the
-tuning cost out of the first request when warmup covers the production shapes. A restarted process
-tunes its shapes again and does not write to the user's cache directory.
+Dedicated accumulation applies to DiT Q/K/V, attention output, and FFN projections and to the Video VAE decoder’s packed QKV, attention output, and FFN projections. Standard AdaLN projections and the decoder’s `proj_out` use Triton FP8. Initialization fails if the requested mode is unavailable on the device or in the installed extension.
 
 ### MiniMax-H3 Video VAE Encoder Conv3D
 
@@ -172,7 +162,7 @@ and scales must already be FP8 and FP32, with FP16 biases. In this source checkp
 original FP32 dtype. The converter validates but does not modify the Decoder. It quantizes 27 of the 33 Encoder Conv3D
 weights; the remaining six sensitive weights and all Encoder biases stay FP32. It does not convert a BF16 Decoder.
 Use the same Encoder FP8 mode for conversion and runtime execution. Decoder tensors and metadata are preserved,
-so `video_vae_quant_scheme` must match the source Decoder (`fp8-sgl` or `fp8-f16-accum`). The example below starts
+so `video_vae_quant_scheme` must match the source Decoder (`fp8-triton` or `fp8-f16-accum`). The example below starts
 from an FP8-F16 Decoder checkpoint meeting the dtype requirements above and adds Encoder qmax-21 quantization;
 it does not change the Decoder's qmax-14 policy:
 
@@ -209,22 +199,20 @@ overrides continue to use `size=[height, width]`, `num_frames`, and `save_result
 warmup, and `vae_encoder_conv_mode` remain startup settings. The conversion command above is an offline
 weight-conversion tool, so its output arguments describe a checkpoint rather than an inference result.
 
-FP8 Conv3D currently supports SM120 only and requires a `lightx2v_kernel_nvidia` (or compatible legacy `lightx2v_kernel`) wheel built from a revision containing the
-FP8 Conv3D operator. A new Conv3D shape is tuned automatically on first use and its winner is reused by later calls in
-the same process; no separate offline tuning step is required.
+FP8 Conv3D requires SM120 and a `lightx2v-kernel-nvidia-cuda` build containing the operator. It tunes a new Conv3D shape on first use and reuses the result within the process.
 
 ### T5 Model Quantization
 
 #### Supported Quantization Modes
 
-T5 quantization modes (`t5_quant_scheme`) support: `int8-vllm`, `fp8-sgl`, `int8-q8f`, `fp8-q8f`, `int8-torchao`
+T5 quantization modes (`t5_quant_scheme`) support: `int8-triton`, `fp8-triton`, `int8-q8f`, `fp8-q8f`, `int8-torchao`
 
 #### Configuration Example
 
 ```json
 {
     "t5_quantized": true,
-    "t5_quant_scheme": "fp8-sgl",
+    "t5_quant_scheme": "fp8-triton",
     "t5_quantized_ckpt": "/path/to/t5_quantized_model"
 }
 ```
@@ -235,14 +223,14 @@ T5 quantization modes (`t5_quant_scheme`) support: `int8-vllm`, `fp8-sgl`, `int8
 
 #### Supported Quantization Modes
 
-CLIP quantization modes (`clip_quant_scheme`) support: `int8-vllm`, `fp8-sgl`, `int8-q8f`, `fp8-q8f`, `int8-torchao`
+CLIP quantization modes (`clip_quant_scheme`) support: `int8-triton`, `fp8-triton`, `int8-q8f`, `fp8-q8f`, `int8-torchao`
 
 #### Configuration Example
 
 ```json
 {
     "clip_quantized": true,
-    "clip_quant_scheme": "fp8-sgl",
+    "clip_quant_scheme": "fp8-triton",
     "clip_quantized_ckpt": "/path/to/clip_quantized_model"
 }
 ```

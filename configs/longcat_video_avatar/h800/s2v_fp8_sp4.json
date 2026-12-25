@@ -6,7 +6,7 @@
   "mix_alpha": 1.0,
   "premerge_lora": true,
   "dit_quantized": true,
-  "dit_quant_scheme": "fp8-sgl",
+  "dit_quant_scheme": "fp8-triton",
   "dit_quantized_ckpt": "/data/zhangbilang/models/meituan-longcat/LongCat-Video-Avatar-1.6/longcat_video_avatar_1.6_fp8.safetensors",
   "text_encoder_tensor_parallel": true,
   "cache_condition_kv": true,

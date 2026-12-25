@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import COMMON, VIDEO, VIDEO_OUTPUT
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import COMMON, VIDEO, VIDEO_OUTPUT, Argument, MultiTaskSpec
 
 IMAGE_CONDITION = {
     "image_frame_indices": Argument(input_info_default=[], type=list[int], help="Pixel frame indices, one per image. Omit to space images evenly across the output frames."),

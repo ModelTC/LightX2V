@@ -19,7 +19,8 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList  # noqa E402
-from lightx2v.common.offload.manager import WeightAsyncStreamManager  # noqa E402
+from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager, record_stream  # noqa E402
+from lightx2v.common.offload.resident import ResidentBlocks, uniform_resident_indices  # noqa E402
 from lightx2v.common.ops import *  # noqa E402
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason  # noqa E402
 from lightx2v.models.input_encoders.hf.q_linear import (  # noqa E402
@@ -27,13 +28,10 @@ from lightx2v.models.input_encoders.hf.q_linear import (  # noqa E402
     MusaQuantLinearFp8,  # noqa E402
     Q8FQuantLinearFp8,  # noqa E402
     Q8FQuantLinearInt8,  # noqa E402
-    SglQuantLinearFp8,  # noqa E402
+    QuantLinearFp8,  # noqa E402
     TorchaoQuantLinearInt8,  # noqa E402
     TorchaoQuantLinearFp8,  # noqa E402
-    VllmQuantLinearInt8,  # noqa E402,
-    VllmQuantLinearFp8,  # noqa E402
-    TritonQuantLinearInt8,  # noqa E402,
-    TritonQuantLinearFp8,  # noqa E402
+    QuantLinearInt8,  # noqa E402,
 )
 from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, T5_QUANTIZATION_PROFILE, validate_checkpoint  # noqa E402
 from lightx2v_platform.ops.mm.cambricon_mlu.q_linear import MluQuantLinearInt8  # noqa E402
@@ -58,33 +56,38 @@ __all__ = [
 ]
 
 
+class T5BlockOffloadManager(EventSlotWeightAsyncStreamManager):
+    def copy_block_to_buffer(self, target_buffer, block_idx, blocks, adapter_block_idx=None):
+        if not hasattr(self, "cpu_buffers"):
+            return super().copy_block_to_buffer(target_buffer, block_idx, blocks, adapter_block_idx)
+
+        slot = self.cuda_buffers.index(target_buffer)
+        # The disk reader writes pinned host memory. It must wait on the host
+        # until the previous DMA from this slot has finished.
+        if self._slot_free_recorded[slot]:
+            self._ready_events[slot].synchronize()
+        source = self.cpu_buffers[slot]
+        source.load_state_dict_from_disk(block_idx)
+        target_buffer.load_state_dict(source.state_dict(), block_idx)
+
+
 class T5OffloadBlocksWeights(WeightModule):
-    def __init__(self, block_nums, mm_type, lazy_load=False, lazy_load_path=None, rms_norm_type="sgl-kernel"):
+    def __init__(self, block_nums, mm_type, num_slots, lazy_load=False, lazy_load_path=None, rms_norm_type="rmsnorm-triton", resident_indices=()):
         super().__init__()
         self.block_nums = block_nums
-        self.offload_block_buffers = WeightModuleList(
-            [T5OffloadSelfAttention(i, mm_type, create_cuda_buffer=True, create_cpu_buffer=False, lazy_load=lazy_load, lazy_load_path=lazy_load_path, rms_norm_type=rms_norm_type) for i in range(1)]
-        )
+        # Reusable slots all have the same layout. Load their shapes from block 0.
+        slot_kwargs = dict(lazy_load=lazy_load, lazy_load_path=lazy_load_path, rms_norm_type=rms_norm_type)
+        self.offload_block_buffers = WeightModuleList([T5OffloadSelfAttention(0, mm_type, create_cuda_buffer=True, **slot_kwargs) for _ in range(num_slots)])
         if lazy_load:
-            self.offload_block_cpu_buffers = WeightModuleList(
-                [
-                    T5OffloadSelfAttention(i, mm_type, create_cuda_buffer=False, create_cpu_buffer=True, lazy_load=lazy_load, lazy_load_path=lazy_load_path, rms_norm_type=rms_norm_type)
-                    for i in range(1)
-                ]
-            )
+            self.offload_block_cpu_buffers = WeightModuleList([T5OffloadSelfAttention(0, mm_type, create_cpu_buffer=True, **slot_kwargs) for _ in range(num_slots)])
             self.add_module("offload_block_cpu_buffers", self.offload_block_cpu_buffers)
-        self.blocks = WeightModuleList(
-            [
-                T5OffloadSelfAttention(i, mm_type, create_cpu_buffer=False, create_cuda_buffer=False, lazy_load=lazy_load, lazy_load_path=lazy_load_path, rms_norm_type=rms_norm_type)
-                for i in range(block_nums)
-            ]
-        )
+        self.blocks = WeightModuleList([T5OffloadSelfAttention(i, mm_type, create_cpu_buffer=lazy_load and i in resident_indices, **slot_kwargs) for i in range(block_nums)])
         self.add_module("offload_block_buffers", self.offload_block_buffers)
         self.add_module("blocks", self.blocks)
 
 
 class T5OffloadSelfAttention(WeightModule):
-    def __init__(self, block_index, mm_type, block_prefix="blocks", create_cuda_buffer=False, create_cpu_buffer=False, lazy_load=False, lazy_load_path=None, rms_norm_type="sgl-kernel"):
+    def __init__(self, block_index, mm_type, block_prefix="blocks", create_cuda_buffer=False, create_cpu_buffer=False, lazy_load=False, lazy_load_path=None, rms_norm_type="rmsnorm-triton"):
         super().__init__()
         self.block_index = block_index
         if mm_type is None:
@@ -225,19 +228,14 @@ def t5_linear_layers(quantized, quant_scheme, dtype, tp_group):
         from lightx2v_platform.ops.mm.intel_xpu.q_linear import IntelXpuQuantLinearFp8 as linear_cls
     else:
         quant_layers = {
-            "int8": VllmQuantLinearInt8,
-            "int8-vllm": VllmQuantLinearInt8,
-            "fp8": SglQuantLinearFp8,
-            "fp8-sgl": SglQuantLinearFp8,
+            "int8-triton": QuantLinearInt8,
+            "fp8-triton": QuantLinearFp8,
             "fp8-f16-accum": F16AccumQuantLinearFp8,
             "fp8-musa": MusaQuantLinearFp8,
-            "fp8-vllm": VllmQuantLinearFp8,
             "int8-torchao": TorchaoQuantLinearInt8,
             "fp8-torchao": TorchaoQuantLinearFp8,
             "int8-q8f": Q8FQuantLinearInt8,
             "fp8-q8f": Q8FQuantLinearFp8,
-            "int8-triton": TritonQuantLinearInt8,
-            "fp8-triton": TritonQuantLinearFp8,
             "int8-tmo": MluQuantLinearInt8,
             "int8-iluvatar": IluvatarQuantLinearInt8,
         }
@@ -470,8 +468,10 @@ class T5Encoder(nn.Module):
         quant_scheme=None,
         lazy_load=False,
         lazy_load_path=None,
-        rms_norm_type="sgl-kernel",
+        rms_norm_type="rmsnorm-triton",
         tp_group=None,
+        resident_blocks=0,
+        release_resident_after_infer=False,
     ):
         super(T5Encoder, self).__init__()
         self.tp_group = tp_group
@@ -487,6 +487,11 @@ class T5Encoder(nn.Module):
             num_heads //= size
             self.vocab_start = tp_group.rank() * vocab
         self.cpu_offload = cpu_offload
+        self.release_resident_after_infer = release_resident_after_infer
+        self.resident_indices = uniform_resident_indices(num_layers, resident_blocks)
+        if self.resident_indices and not cpu_offload:
+            raise ValueError("text_encoder_resident_blocks requires T5 CPU block offloading")
+        self.resident_blocks = ResidentBlocks(resident_blocks) if self.resident_indices else None
         self.dim = dim
         self.dim_attn = dim_attn
         self.dim_ffn = dim_ffn
@@ -508,14 +513,16 @@ class T5Encoder(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
         if cpu_offload:
-            self.offload_manager = WeightAsyncStreamManager(offload_granularity="block")
-            mm_type = {"fp8": "fp8-sgl", "int8": "int8-vllm"}.get(quant_scheme, quant_scheme)
-            self.blocks_weights = T5OffloadBlocksWeights(num_layers, mm_type, lazy_load, lazy_load_path, rms_norm_type=rms_norm_type)
+            self.offload_manager = T5BlockOffloadManager(offload_granularity="block")
+            self.blocks_weights = T5OffloadBlocksWeights(
+                num_layers, quant_scheme, self.offload_manager.slot_count, lazy_load, lazy_load_path, rms_norm_type=rms_norm_type, resident_indices=self.resident_indices
+            )
             self.offload_manager.init_cuda_buffer(self.blocks_weights.offload_block_buffers, None)
             if lazy_load:
                 self.offload_manager.init_cpu_buffer(self.blocks_weights.offload_block_cpu_buffers)
             # Offloaded T5 activations use the encoder dtype until the final output cast.
             slots = self.offload_manager.cuda_buffers + (self.offload_manager.cpu_buffers if lazy_load else [])
+            slots += [self.blocks_weights.blocks[index] for index in self.resident_indices]
             for slot in slots:
                 for _, weight in slot.named_weight_leaves():
                     if hasattr(weight, "infer_dtype"):
@@ -561,7 +568,8 @@ class T5Encoder(nn.Module):
                 weights = dummy_block.state_dict(prefix=f"blocks.{index}.")
                 del dummy_block
                 if index == 0:
-                    self.offload_manager.cuda_buffers[0].load(weights)
+                    for slot in self.offload_manager.cuda_buffers:
+                        slot.load(weights)
                 block.load(weights)
 
     def forward_without_offload(self, ids, mask=None):
@@ -643,20 +651,20 @@ class T5Encoder(nn.Module):
         e = self.pos_embedding(x.size(1), x.size(1)) if self.shared_pos else None
         self.norm = self.norm.to(AI_DEVICE)
 
-        for block_idx in range(len(self.blocks)):
-            self.block_idx = block_idx
-            if hasattr(self.offload_manager, "cpu_buffers"):
-                self.offload_manager.cpu_buffers[0].load_state_dict_from_disk(block_idx)
-                self.offload_manager.cuda_buffers[0].load_state_dict(
-                    self.offload_manager.cpu_buffers[0].state_dict(),
-                    block_idx,
-                )
-            else:
-                self.offload_manager.cuda_buffers[0].load_state_dict(
-                    self.blocks[block_idx].state_dict(),
-                    block_idx,
-                )
-            x = self.forward_block_with_offload(self.offload_manager.cuda_buffers[0], x, mask, pos_bias=e)
+        def run_block(index, block, hidden):
+            return self.forward_block_with_offload(block, hidden, mask, pos_bias=e)
+
+        manager = self.offload_manager
+        record_stream((x, mask, e), manager.compute_stream)
+        if self.resident_blocks is not None and not self.resident_blocks.active:
+            manager.compute_stream.wait_stream(manager.device_module.current_stream())
+            with manager.device_module.stream(manager.compute_stream):
+                if hasattr(manager, "cpu_buffers"):
+                    for index in self.resident_indices:
+                        self.blocks[index].load_state_dict_from_disk(index)
+                self.resident_blocks.prepare(self.blocks)
+        x = manager.run_blocks(self.blocks, self.resident_indices, x, run_block)
+        x.record_stream(manager.device_module.current_stream())
 
         x = self.norm(x)
         x = self.dropout(x)
@@ -664,7 +672,13 @@ class T5Encoder(nn.Module):
 
     def forward(self, ids, mask=None):
         if self.cpu_offload:
-            return self.forward_with_offload(ids, mask)
+            try:
+                return self.forward_with_offload(ids, mask)
+            finally:
+                if (sources := getattr(self, "_cpu_weight_sources", None)) is not None:
+                    sources.restore()
+                if self.release_resident_after_infer and self.resident_blocks is not None:
+                    self.resident_blocks.release()
         else:
             return self.forward_without_offload(ids, mask)
 
@@ -859,8 +873,11 @@ class T5EncoderModel:
         lazy_load=False,
         load_from_rank0=False,
         dummy_model=False,
-        rms_norm_type="sgl-kernel",
+        rms_norm_type="rmsnorm-triton",
         tp_group=None,
+        cpu_weight_store=None,
+        resident_blocks=0,
+        release_resident_after_infer=False,
     ):
         self.text_len = text_len
         self.dtype = dtype
@@ -883,8 +900,10 @@ class T5EncoderModel:
                 encoder_only=True,
                 return_tokenizer=False,
                 dtype=dtype,
-                device=device,
+                device="meta" if cpu_weight_store else device,
                 cpu_offload=cpu_offload,
+                resident_blocks=resident_blocks,
+                release_resident_after_infer=release_resident_after_infer,
                 quantized=t5_quantized,
                 quant_scheme=quant_scheme,
                 lazy_load=lazy_load,
@@ -897,11 +916,14 @@ class T5EncoderModel:
         )
 
         if not dummy_model:
-            weights_dict = load_weights(
-                self.checkpoint_path,
-                cpu_offload=cpu_offload,
-                load_from_rank0=load_from_rank0,
-            )
+            if cpu_weight_store:
+                from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+                from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
+
+                checkpoint = attach_checkpoint(cpu_weight_store, self.checkpoint_path, None if t5_quantized else dtype, register_cuda=cpu_offload)
+                weights_dict = checkpoint.tensors
+            else:
+                weights_dict = load_weights(self.checkpoint_path, cpu_offload=cpu_offload, load_from_rank0=load_from_rank0)
             if "shared.weight" in weights_dict:
                 weights_dict = remap_hf_umt5_weights(weights_dict, model.num_layers)
             if tp_group is not None:
@@ -917,14 +939,20 @@ class T5EncoderModel:
                 if lazy_load:
                     model.blocks_weights.load({})
                 else:
-                    if not t5_quantized:
+                    if cpu_weight_store:
+                        block_weights_dict = PinnedWeightViewMap(shared=block_weights_dict, owner=checkpoint)
+                    elif not t5_quantized:
                         for key in block_weights_dict:
                             block_weights_dict[key] = block_weights_dict[key].to(dtype)
                     model.blocks_weights.load(block_weights_dict)
                 del block_weights_dict
                 gc.collect()
 
-            model.load_state_dict(weights_dict)
+            model.load_state_dict(weights_dict, assign=bool(cpu_weight_store))
+            if cpu_weight_store and cpu_offload:
+                from lightx2v.common.offload.module_adapter import ModuleCPUWeights
+
+                model._cpu_weight_sources = ModuleCPUWeights(model)
             del weights_dict
             gc.collect()
         else:
@@ -939,6 +967,10 @@ class T5EncoderModel:
             self.model.to(self.device)
         # init tokenizer
         self.tokenizer = HuggingfaceTokenizer(name=tokenizer_path, seq_len=text_len, clean="whitespace")
+
+    def release_resident_blocks(self):
+        if self.model.resident_blocks is not None:
+            self.model.resident_blocks.release()
 
     def infer(self, texts):
         ids, mask = self.tokenizer(texts, return_mask=True, add_special_tokens=True)

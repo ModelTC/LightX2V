@@ -86,7 +86,7 @@ Sampler overrides use JSON, for example `--shape_slat_sampler_params '{"steps":1
 
 ## Optional acceleration for 512 inference
 
-Ascend, MLU and MetaX enable request-local acceleration for `pipeline_type="512"` by default. Compatible BF16 SDPA samplers cache image keys and values separately for each condition. The shape and texture decoders reuse sparse neighborhoods when coordinates match. Set `"trellis2_optimize": false` at the top level of the deployment JSON to disable these paths.
+Ascend, MLU and MetaX enable request-local acceleration for `pipeline_type="512"` by default. Compatible BF16 SDPA samplers cache image keys and values separately for each condition. The shape and texture decoders reuse sparse neighborhoods when coordinates match. Pass `--no-trellis2_optimize` when launching CLI inference or the HTTP server to disable both optimizations.
 
 Ascend needs no additional build. MLU590 and MetaX C500 can optionally use native kernels. Run only the command for your device from the repository root. Without the corresponding shared library these operations use PyTorch. MLU mesh hole filling still requires the extension listed above.
 

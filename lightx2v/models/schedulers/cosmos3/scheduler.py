@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.schedulers.scheduler import BaseScheduler
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
-from lightx2v.utils.request_defaults import get_input_value
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

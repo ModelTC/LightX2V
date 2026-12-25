@@ -9,9 +9,9 @@ from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
+from lightx2v.common.request import Output
 from lightx2v.models.runners.registry import get_model_spec
-from lightx2v.utils.outputs import Output
-from lightx2v.utils.request_spec import create_request_model, is_list_type
+from lightx2v.models.runners.request_args import create_request_model, is_list_type
 
 from ..schema import TaskRequest, Usage, hide_request_defaults
 from ..services.file_service import FileService

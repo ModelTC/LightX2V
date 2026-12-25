@@ -10,7 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from starlette.datastructures import UploadFile
 
-from lightx2v.utils.request_spec import is_list_type
+from lightx2v.models.runners.request_args import is_list_type
 
 
 def _contains_json_value(annotation):

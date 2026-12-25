@@ -8,11 +8,12 @@ from lightx2v.models.video_encoders.hf.ltx2.audio_vae.attention import Attention
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.causal_conv_2d import make_conv2d
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.causality_axis import CausalityAxis
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.downsample import build_downsampling_path
-from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio, AudioProcessor, PerChannelStatistics
+from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import AudioProcessor, PerChannelStatistics
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.resnet import ResnetBlock
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.upsample import build_upsampling_path
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.vocoder import Vocoder
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.normalization import NormType, build_normalization_layer
+from lightx2v.utils.audio_io import Audio
 
 LATENT_DOWNSAMPLE_FACTOR = 4
 
