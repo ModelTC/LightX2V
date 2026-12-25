@@ -4,7 +4,7 @@ import torch
 from gguf import GGML_QUANT_SIZES
 from torch import nn
 
-from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, dequantize
+from lightx2v.common.checkpoint.ggml_tensor import GGUF_BLOCK_TYPES, dequantize
 from lightx2v_platform.base import global_var
 
 

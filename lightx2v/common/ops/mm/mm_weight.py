@@ -5,6 +5,8 @@ import torch.distributed as dist
 from loguru import logger
 from safetensors import safe_open
 
+from lightx2v.common.checkpoint.ggml_tensor import GGMLTensor
+from lightx2v.common.checkpoint.ggml_tensor import dequantize_tensor as gguf_dequantize_tensor
 from lightx2v.common.ops.compute_stats import gemm_flops
 from lightx2v.common.ops.mm.fp8_f16_accum import (
     fp8_accum_gemm,
@@ -14,8 +16,6 @@ from lightx2v.common.ops.mm.fp8_f16_accum import (
 from lightx2v.common.ops.utils import *
 from lightx2v.common.workload_stats import CoreOpStatistics
 from lightx2v.utils.envs import *
-from lightx2v.utils.ggml_tensor import GGMLTensor
-from lightx2v.utils.ggml_tensor import dequantize_tensor as gguf_dequantize_tensor
 from lightx2v.utils.global_paras import CALIB
 from lightx2v.utils.quant_utils import quantize_weight_per_channel
 from lightx2v.utils.registry_factory import MM_WEIGHT_REGISTER

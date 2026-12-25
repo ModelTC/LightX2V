@@ -6,9 +6,6 @@ import torch.distributed as dist
 from loguru import logger
 
 from lightx2v.utils.parallel import sync_rank_errors
-from lightx2v_platform.base.global_var import AI_DEVICE
-
-torch_device_module = getattr(torch, AI_DEVICE)
 
 
 def _read_weights(checkpoint_path, remove_key, include_keys):
@@ -44,7 +41,8 @@ def _read_weights(checkpoint_path, remove_key, include_keys):
 
 def broadcast_weights(weights, cpu_offload):
     """Replicate rank 0 weights on each rank's local device or in CPU memory."""
-    from lightx2v.utils.ggml_tensor import GGMLTensor
+    from lightx2v.common.checkpoint.ggml_tensor import GGMLTensor
+    from lightx2v_platform.base.global_var import AI_DEVICE
 
     source = dist.get_rank() == 0
     metadata = [None]
@@ -78,7 +76,7 @@ def broadcast_weights(weights, cpu_offload):
         result[key] = GGMLTensor(tensor, *ggml) if ggml else tensor
 
     if cpu_offload:
-        torch_device_module.empty_cache()
+        getattr(torch, AI_DEVICE).empty_cache()
     logger.info(f"Weights distributed across {dist.get_world_size()} devices on {'cpu' if cpu_offload else AI_DEVICE}")
     return result
 

@@ -31,13 +31,13 @@ from qwen_image_21_fp8_f16_accum import QwenImage21FP8F16AccumQuantization  # no
 from t5_fp8_f16_accum import T5FP8F16AccumQuantization  # noqa: E402
 from wan_fp8_f16_accum import WanFP8F16AccumQuantization  # noqa: E402
 
+from lightx2v.common.checkpoint.lora import LoRALoader  # noqa: E402
 from lightx2v.common.checkpoint.quantized import (  # noqa: E402
     H3_QUANTIZATION_PROFILE,
     QWEN_IMAGE_21_QUANTIZATION_PROFILE,
     T5_QUANTIZATION_PROFILE,
     WAN_QUANTIZATION_PROFILE,
 )
-from lightx2v.utils.lora_loader import LoRALoader  # noqa: E402
 from lightx2v.utils.registry_factory import CONVERT_WEIGHT_REGISTER  # noqa: E402
 from tools.convert.h3_video_vae_encoder import (  # noqa: E402
     FP8_ENCODER_CONV_MODES,
