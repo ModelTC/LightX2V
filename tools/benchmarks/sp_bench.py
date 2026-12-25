@@ -990,7 +990,7 @@ def _sparse_sp_work(fn, case, candidate):
 
     import torch.distributed as dist
 
-    from lightx2v.utils.workload_stats import WorkloadStats
+    from lightx2v.common.workload_stats import WorkloadStats
 
     local_heads = case["shape"]["heads"] // case["shape"]["sp_size"]
     group_size = candidate["head_parallel_group_size"] if candidate["head_parallel"] else local_heads

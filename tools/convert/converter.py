@@ -18,12 +18,12 @@ from safetensors import safe_open
 from safetensors import torch as st
 from tqdm import tqdm
 
-sys.path.append(str(Path(__file__).parent.parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 quant_path = str(Path(__file__).parent / "quant")
 if quant_path not in sys.path:
     sys.path.insert(0, quant_path)
 
-from h3_fp8_f16_accum import create_h3_fp8_f16_accum_quantization  # noqa: E402
+from h3_fp8_f16_accum import H3FP8F16AccumQuantization  # noqa: E402
 from lingbot_fast_fp8_f16_accum import TARGET_KEYS as LINGBOT_FAST_TARGET_KEYS  # noqa: E402
 from lingbot_fast_fp8_f16_accum import LingbotFastFP8F16AccumQuantization  # noqa: E402
 from quant import *  # noqa: E402
@@ -31,7 +31,7 @@ from qwen_image_21_fp8_f16_accum import QwenImage21FP8F16AccumQuantization  # no
 from t5_fp8_f16_accum import T5FP8F16AccumQuantization  # noqa: E402
 from wan_fp8_f16_accum import WanFP8F16AccumQuantization  # noqa: E402
 
-from lightx2v.utils.fp8_f16_accum_checkpoint import (  # noqa: E402
+from lightx2v.common.checkpoint.quantized import (  # noqa: E402
     H3_QUANTIZATION_PROFILE,
     QWEN_IMAGE_21_QUANTIZATION_PROFILE,
     T5_QUANTIZATION_PROFILE,
@@ -990,7 +990,7 @@ def main():
                 args.quantization_policy = T5FP8F16AccumQuantization(args.model_type)
                 args.preserve_non_quant_dtype = True
             else:
-                args.quantization_policy = create_h3_fp8_f16_accum_quantization(args.quantization_profile, args.model_type)
+                args.quantization_policy = H3FP8F16AccumQuantization(args.model_type)
         except ValueError as profile_error:
             parser.error(str(profile_error))
 

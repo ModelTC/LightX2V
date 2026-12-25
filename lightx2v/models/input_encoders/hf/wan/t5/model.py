@@ -33,7 +33,7 @@ from lightx2v.models.input_encoders.hf.q_linear import (  # noqa E402
     TorchaoQuantLinearFp8,  # noqa E402
     QuantLinearInt8,  # noqa E402,
 )
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, T5_QUANTIZATION_PROFILE, validate_checkpoint  # noqa E402
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, T5_QUANTIZATION_PROFILE, validate_fp8_checkpoint  # noqa E402
 from lightx2v_platform.ops.mm.cambricon_mlu.q_linear import MluQuantLinearInt8  # noqa E402
 from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearInt8  # noqa E402
 
@@ -890,7 +890,7 @@ class T5EncoderModel:
         if dummy_model and cpu_offload and (t5_quantized or lazy_load):
             raise ValueError("T5 dummy_model with CPU offload requires t5_quantized=false and t5_lazy_load=false")
         if t5_quantized and quant_scheme == "fp8-f16-accum" and not dummy_model:
-            validate_checkpoint(self.checkpoint_path, profile=T5_QUANTIZATION_PROFILE)
+            validate_fp8_checkpoint(self.checkpoint_path, profile=T5_QUANTIZATION_PROFILE)
 
         # sync cpu offload
         self.cpu_offload = cpu_offload

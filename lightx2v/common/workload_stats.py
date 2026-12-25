@@ -4,11 +4,11 @@ Before activation, only _active is checked: no reductions, copies, or exports. O
 the thread, per-class sample caps, and files; it neither inventories model layers nor recovers compiled calls.
 """
 
-from __future__ import annotations
-
 import json
 import threading
 from contextlib import nullcontext
+from functools import wraps
+from inspect import signature
 from pathlib import Path
 from uuid import uuid4
 
@@ -26,6 +26,38 @@ _session_lock = threading.Lock()
 def enabled(family):
     """Use one family selector on the explicit session, without separate core/sparse collection channels."""
     return _active is not None and family in _active.families
+
+
+def _observed(method):
+    parameters = signature(method)
+
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        session = _active
+        if session is None or self.compute_family not in session.families:
+            return method(self, *args, **kwargs)
+        return _capture_core_op(session, self, method, parameters, args, kwargs)
+
+    return call
+
+
+class CoreOpStatistics:
+    """Instrument concrete entrypoints once. Each operator base supplies its own compute formula."""
+
+    compute_family = None
+    compute_methods = ("apply",)
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # Inherited entrypoints are already wrapped, including Ring attention's apply_with_lse.
+        for name in cls.compute_methods:
+            method = cls.__dict__.get(name)
+            if method is not None and not getattr(method, "__isabstractmethod__", False):
+                setattr(cls, name, _observed(method))
+
+    def compute_stats(self, arguments, output):
+        """Return a reason for unsupported contracts; sessions must not infer FLOPs from class names."""
+        return {"unsupported_reason": "this core op has no compute contract"}
 
 
 def _dtype(tensor):
@@ -150,9 +182,11 @@ class WorkloadStats:
             lines += ["", "没有采到算子层样本；查看 session.json 的选择项、可见调用与缺口。"]
         (self.output / "core_ops.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def write(self, operator, facts):
+    def _check_owner(self):
         if threading.get_ident() != self._owner:
             raise RuntimeError("workload statistics require calls on the session's owning thread")
+
+    def _write_sparse(self, operator, facts):
         self.counts[operator] = self.counts.get(operator, 0) + 1
         row = {"schema_version": 1, "operator": operator, "call": self.counts[operator], "provenance": self.provenance, **facts}
         self._stream.write(json.dumps(row) + "\n")
@@ -170,10 +204,8 @@ class WorkloadStats:
         key = f"{operator}: {reason}"
         self.gaps[key] = self.gaps.get(key, 0) + 1
 
-    def observe_hook(self, operator, schema_name):
-        """Count observed calls; stop reading tensors or saving facts once the sample cap is reached."""
-        if threading.get_ident() != self._owner:
-            raise RuntimeError("workload statistics require calls on the session's owning thread")
+    def _sample_sparse(self, operator):
+        schema_name = f"lightx2v::{operator}"
         self.observed[schema_name] = self.observed.get(schema_name, 0) + 1
         if self.counts.get(operator, 0) >= self.max_calls:
             self.note_gap(schema_name, "sample limit reached; full shape inventory not observed")
@@ -195,26 +227,14 @@ def capture_compute(function, *args, **kwargs):
         return function(*args, **kwargs)
 
 
-def record_uncovered(family, operator, reason):
-    """Record a coverage gap for executed calls bypassing common bases, without guessing FLOPs or adding a channel."""
-    if not enabled(family):
-        return
-    session = _active
-    if threading.get_ident() != session._owner:
-        raise RuntimeError("statistics require calls on the session's owning thread")
-    if not any(frame["op"].compute_family == family for frame in session._core_stack):
-        session.note_gap(operator, reason)
-
-
-def capture_core_op(op, apply, parameters, args, kwargs):
+def _capture_core_op(session, op, apply, parameters, args, kwargs):
     """Execute one real apply; the base supplies formulas and the session supplies caps, files, and parentage."""
     import torch
 
-    session = _active
-    if threading.get_ident() != session._owner:
-        raise RuntimeError("core op statistics require calls on the session's owning thread")
+    session._check_owner()
     if torch.compiler.is_compiling():
         raise RuntimeError("core op statistics require a separate eager diagnostic; disable them during compile")
+    # A subclass may delegate to super().apply on the same operator. Count only its outer entry.
     if session._core_stack and session._core_stack[-1]["op"] is op:
         return apply(op, *args, **kwargs)
     arguments = parameters.bind(op, *args, **kwargs)
@@ -302,10 +322,9 @@ def capture_core_op(op, apply, parameters, args, kwargs):
 def record_moe_routing(counts):
     """Optionally reuse production expert counts instead of copying/recounting all token expert IDs."""
     session = _active
-    if not enabled("moe") or not session.moe_distribution:
+    if session is None or not session.moe_distribution or "moe" not in session.families:
         return
-    if threading.get_ident() != session._owner:
-        raise RuntimeError("MoE routing statistics require the session's owning thread")
+    session._check_owner()
     if not session._core_stack or not session._core_stack[-1]["sample"]:
         return
     frame = session._core_stack[-1]
@@ -315,28 +334,21 @@ def record_moe_routing(counts):
     frame["moe_routing"] = {"source": "production_expert_counts", "expert_counts": values, "active_experts": sum(count > 0 for count in values), "routes": sum(values)}
 
 
-def record_sparse_attn(
-    q, k, v, sparse_map=None, block_q=1, block_k=1, keep_ratio=None, arch=None, *, operator="dynamic_sparse_sage2", layout="BHSD", q_block_sizes=None, k_block_sizes=None, ranges=None, range_repeat=1
-):
+def record_sparse_attn(q, k, v, sparse_map=None, block_q=1, block_k=1, keep_ratio=None, arch=None, *, operator, layout="BHSD", q_block_sizes=None, k_block_sizes=None, ranges=None, range_repeat=1):
     """Use final masks or non-overlapping ranges; a zero-argument mask factory runs only when sampled."""
     session = _active
     if not enabled("attention"):
         return
     import torch
 
-    if threading.get_ident() != session._owner:
-        raise RuntimeError("sparse statistics require calls on the session's owning thread")
+    session._check_owner()
     # Do not read inner regions after the parent cap; standalone consumers may still collect their own samples.
     if session._core_stack and not session._core_stack[-1]["sample"]:
         return
-    core = bool(session._core_stack)
-    leaf = True
-    if leaf and not session.observe_hook(operator, "lightx2v::" + operator):
-        leaf = False
-    if not leaf and not core:
+    # A sampled parent still needs its actual routes after the independent leaf cap.
+    sample_leaf = session._sample_sparse(operator)
+    if not sample_leaf and not session._core_stack:
         return
-    from lightx2v.common.ops.attn.template import AttnWeightTemplate
-
     if torch.compiler.is_compiling():
         raise RuntimeError("sparse statistics require a separate eager diagnostic")
     # FakeTensor can report is_cuda; reject it before touching the CUDA runtime.
@@ -345,14 +357,17 @@ def record_sparse_attn(
         return
     if q.is_cuda and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("workload statistics cannot run during CUDA graph capture")
+
+    from lightx2v.common.ops.attn.compute_stats import from_mask, from_ranges
+
     if ranges is None:
         if callable(sparse_map):
             sparse_map = sparse_map()  # Build the final mask lazily from the actual LUT; do not allocate when disabled/capped.
-        facts = AttnWeightTemplate.compute_sparse_stats(q, k, v, sparse_map, block_q, block_k, layout=layout, q_block_sizes=q_block_sizes, k_block_sizes=k_block_sizes)
+        facts = from_mask(q, k, v, sparse_map, block_q, block_k, layout=layout, q_block_sizes=q_block_sizes, k_block_sizes=k_block_sizes)
     else:
         if sparse_map is not None:
             raise ValueError("choose the final mask or final ranges, not both")
-        facts = AttnWeightTemplate.compute_sparse_range_stats(q, k, v, *ranges, layout=layout, range_repeat=range_repeat)
+        facts = from_ranges(q, k, v, *ranges, layout=layout, range_repeat=range_repeat)
     facts.update(observed_backend=_DYNAMIC_SLA_BACKEND_NAMES.get(operator, operator), production_operator=operator, precision={"input_dtype": _dtype(q)})
     if session.on_sparse_inputs:
         session.on_sparse_inputs(
@@ -375,7 +390,7 @@ def record_sparse_attn(
         facts["sparse"] = {"keep_ratio": keep_ratio}
     if arch is not None:
         facts["routing"]["arch"] = arch
-    if core:
+    if session._core_stack:
         session._core_stack[-1]["routes"].append(facts)
-    if leaf:
-        session.write(operator, facts)
+    if sample_leaf:
+        session._write_sparse(operator, facts)

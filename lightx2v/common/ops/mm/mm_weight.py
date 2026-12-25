@@ -12,7 +12,7 @@ from lightx2v.common.ops.mm.fp8_f16_accum import (
     validate_fp8_f16_accum_qmax,
 )
 from lightx2v.common.ops.utils import *
-from lightx2v.utils.core_op_stats import CoreOpStatistics
+from lightx2v.common.workload_stats import CoreOpStatistics
 from lightx2v.utils.envs import *
 from lightx2v.utils.ggml_tensor import GGMLTensor
 from lightx2v.utils.ggml_tensor import dequantize_tensor as gguf_dequantize_tensor

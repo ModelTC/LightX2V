@@ -45,6 +45,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from loguru import logger
 
+from lightx2v.common.checkpoint.quantized import H3_QUANTIZATION_PROFILE, WEIGHT_QMAX, validate_fp8_checkpoint
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_accum_gemm, fp8_f16_accum_mm_unavailable_reason
 from lightx2v.models.video_encoders.hf.minimax_h3.fp8_encoder_conv_policy import (
     FP8_ENCODER_CONV_MODES,
@@ -59,12 +60,12 @@ from lightx2v.models.video_encoders.hf.minimax_h3.weights import (
     inspect_fp8_encoder_conv_checkpoint,
     load_safetensors_subset,
 )
-from lightx2v.utils.fp8_f16_accum_checkpoint import H3_QUANTIZATION_PROFILE, H3_VIDEO_VAE_ACTIVATION_QMAX, WEIGHT_QMAX, validate_checkpoint
 from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.nvidia_cuda import cuda_fp8_conv3d
 
+H3_VIDEO_VAE_ACTIVATION_QMAX = 14.0
 MINIMAX_H3_PIXEL_MEAN = (0.485, 0.456, 0.406)
 MINIMAX_H3_PIXEL_STD = (0.229, 0.224, 0.225)
 _SUPPORTED_ENCODER_CONV_MODES = {
@@ -886,7 +887,7 @@ class MiniMaxH3VideoVAE(nn.Module):
                 raise ValueError(f"FP8 Encoder Conv3D weights require encoder_conv_mode to be one of {sorted(FP8_ENCODER_CONV_MODES)}")
             encoder_conv_policy = None
         if quant_scheme in ("fp8-f16-accum", "fp8-f32-accum"):
-            validate_checkpoint(weight_path, profile=H3_QUANTIZATION_PROFILE)
+            validate_fp8_checkpoint(weight_path, profile=H3_QUANTIZATION_PROFILE)
             if quant_scheme == "fp8-f32-accum":
                 fp8_accum_gemm(torch.float32)
             else:
