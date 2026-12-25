@@ -18,166 +18,22 @@ Download Diffusers-format weights from the official Hugging Face repository [Min
 
 Set `--model-variant` at startup: `fl2av` supports the first four tasks in the table; `ref2av` supports reference generation. Select the request's `task`; switching base tasks requires no reload. Both variants can share an inference JSON, but LoRA and quantized weights must match the variant.
 
-## Video editing
+## Inference configs
 
-Choose the scene you want to keep, then use the matching `--model_cls` and JSON. All four modes take one driving video and one or more reference images for the `ref2av` task.
+| Config | Devices | Steps and parallelism | Tasks | Launcher |
+| --- | --- | --- | --- | --- |
+| [Default single GPU](../../configs/minimax_h3/minimax_h3.json) | 1 × H100 | 29 steps, BF16, model offload | All five tasks above | [`run_minimax_h3_t2av.sh`](run_minimax_h3_t2av.sh) |
+| [Default multi-GPU](../../configs/minimax_h3/minimax_h3_sp.json) | 4 × H100 | 29 steps, BF16, SP4 | All five tasks above | [`run_minimax_h3_t2av_parallel.sh`](run_minimax_h3_t2av_parallel.sh) |
+| [Online I2AV](../../configs/minimax_h3/online/minimax_h3_i2av_4090d.json) | 8 × 4090D | 8 steps, SP8, LoRA `consumer` | `i2av` with `--model-variant fl2av` | [`run_minimax_h3_i2av_4090d.sh`](online/run_minimax_h3_i2av_4090d.sh) |
+| [Online Ref2AV](../../configs/minimax_h3/online/minimax_h3_ref2av_4090d.json) | 8 × 4090D | 8 steps, TP2 × SP4, LoRA `merge` | `ref2av` with `--model-variant ref2av` | [`run_minimax_h3_ref2av_4090d.sh`](online/run_minimax_h3_ref2av_4090d.sh) |
 
-| Model and config | Result | Example script |
-| --- | --- | --- |
-| [`minimax_h3_animate`](../../configs/minimax_h3/minimax_h3_animate.json) | **Motion transfer** keeps the people and setting from the image and follows the actions, timing and interactions in the video. | [Animate](run_minimax_h3_animate.sh) |
-| [`minimax_h3_replace`](../../configs/minimax_h3/minimax_h3_replace.json) | **Character replacement** replaces selected people with the pictured characters and keeps the video's setting, camera moves and performance. | [Replace](run_minimax_h3_replace.sh) |
-| [`minimax_h3_subject_replace`](../../configs/minimax_h3/minimax_h3_subject_replace.json) | **Subject replacement** Change specific products, outfits, accessories, characters or backgrounds while keeping the shot. | [Subject replacement](run_minimax_h3_subject_replace.sh) |
-| [`minimax_h3_remake`](../../configs/minimax_h3/minimax_h3_remake.json) | **Creative remake** Reshoot the concept with new assets and follow the original camera, transitions and pace. | [Creative remake](run_minimax_h3_remake.sh) |
+Both H100 defaults use `rmsnorm-triton`. Run `pip install -e lightx2v_kernel/nvidia/triton` from the repository root. The single-H100 config uses SageAttention2. The four-H100 config uses FlashAttention 3 and CUDA IPC, which requires peer access across the four GPUs on one host. Both default to 124 frames at 544 × 960.
 
-### Prepare the shared weights
-
-The four presets default to the FL2VA + Ref2VA hybrid with Pika Flex 1.0 at strength 1.0 and Character Swap v1.5 at 0.5, sampled in six LCM steps. Keep the native H3 `transformer_ref` shards and index. Run these commands once from the repository root to merge the LoRAs and build the shared AdaLN cache.
-
-```bash
-export H3_MODEL_PATH=/path/to/MiniMax-H3
-export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
-
-hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
-  --local-dir "$H3_MODEL_PATH/editing"
-hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
-  --local-dir "$H3_MODEL_PATH"
-hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
-  --local-dir "$H3_MODEL_PATH/loras"
-
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" \
-  --config_json configs/minimax_h3/minimax_h3_animate.json
-```
-
-### Run an edit
-
-This example keeps the scene from the image. To keep the video's scene and replace its characters, set `model=minimax_h3_replace`.
-
-```bash
-model=minimax_h3_animate
-python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2av \
-  --model_path "$H3_MODEL_PATH" --config_json "configs/minimax_h3/$model.json" \
-  --video_path driving.mp4 --image_path character.png --save_result_path "$model.mp4"
-```
-
-You can also use the example scripts with the same input arguments. Set `H3_MODEL_PATH` as above.
-
-```bash
-bash scripts/minimax_h3/run_minimax_h3_animate.sh --video_path driving.mp4 --image_path character.png --save_result_path animate.mp4
-bash scripts/minimax_h3/run_minimax_h3_replace.sh --video_path driving.mp4 --image_path character.png --save_result_path replace.mp4
-```
-
-By default, all four modes edit the full video at 24 fps with seed 42 and keep its soundtrack. H3 fits the driving video's aspect ratio to a 768p canvas with dimensions divisible by 32. Set the height and width with `--size 768 1344` or limit the edit to the first ten seconds with `--num_frames 240`.
-
-While more than 141 frames remain, H3 processes 124 frames and advances by 119. The next window reuses the last five generated frames as two video latents. The runner trims the overlap and any final padding.
-
-For multiple characters, pass `--image_path first.png second.png` and assign `<Picture 1>` and `<Picture 2>` to their roles in `--prompt`. One prompt applies to all windows by default. To describe actions separately, provide one complete prompt per window in playback order, e.g. `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"` for 240 frames. See the [prompt writing guide](../../.agents/skills/h3-video-edit/SKILL.md).
-
-### Map pictures to subjects
-
-Use one `--reference_roles` value per picture. Repeat the exact role for multiple views of one subject. H3 assigns `<Subject N>` in order of first occurrence. The first two pictures below share one handbag, so the sunglasses are `<Subject 2>`. Name the wearer of each outfit and the owner of each accessory explicitly.
-
-```bash
-bash scripts/minimax_h3/run_minimax_h3_subject_replace.sh \
-  --video_path street.mp4 --image_path front.png side.png shades.png \
-  --reference_roles 'the green handbag' 'the green handbag' 'the cream sunglasses' \
-  --prompt 'Keep the woman and street. She lifts <Subject 1> and adjusts <Subject 2>.' \
-  --save_result_path street-edit.mp4
-
-bash scripts/minimax_h3/run_minimax_h3_remake.sh \
-  --video_path beverage.mp4 --image_path can.png fruit.png studio.png \
-  --reference_roles 'a pink soda can' 'fresh lychees' 'a pink studio' \
-  --prompt 'In <Subject 3>, orbit <Subject 1> with <Subject 2>. Push into a drop, then pull out to the can landing on a glossy plinth.' \
-  --save_result_path campaign.mp4
-```
-
-- **Subject replacement** uses a full-size guide by default. For a full-clip edit, set `--guide_scale` in (0, 1] to reduce the spatial detail of the source. With `--edit_range 48 120` use the full-size guide. The runner edits frames 48 through 119 and copies the resized driver outside that interval. It skips denoising for windows entirely outside the interval.
-- **Creative remake** passes every guide frame at approximately half the target width and height, aligned to 32 pixels. This reduces source detail while preserving the timeline. Output resolution stays unchanged. Try `--guide_scale 0.25` if the original object keeps reappearing (default 0.5, range (0, 1]). Describe the new staging, camera moves and transitions in the prompt.
-- Both modes accept up to nine pictures. Short instructions expand into the [H3 six-section format](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) with stable picture assignments across windows. For precise shot control use one string per window in `--window_prompts`. To provide complete H3 prompts, begin each with `subject_definitions:` and omit `--reference_roles`.
-
-### Run a full prompt per window
-
-Use the [H3 editing skill](../../.agents/skills/h3-video-edit/SKILL.md) to map the pictures and describe the opening frame. Save the two prompts from the [two-person example](../../.agents/skills/h3-video-edit/references/prompt-patterns.md) as `01.txt` and `02.txt`. The portrait clip has 150 frames at 24 fps. Its first window covers frames 0–123 and the second starts at 119. Pass each prompt as a separate argument.
-
-```bash
-bash scripts/minimax_h3/run_minimax_h3_subject_replace.sh \
-  --video_path driving.mp4 --image_path left.png right.png red.png blue.png rooftop.png \
-  --window_prompts "$(cat 01.txt)" "$(cat 02.txt)" \
-  --size 1344 768 --seed 42 --save_result_path swap.mp4
-```
-
-This command uses the hybrid preset and a full-size guide. For an existing native Ref merge and matching AdaLN cache, copy the preset locally to `ref-edit.json`. Set `hybrid_checkpoint` to `transformer_ref`, `dit_original_ckpt` to the merged file and `adaln_cache_dir` to the corresponding cache directory. Keep the actual merge recipe in `premerged_loras`.
-
-The two-person example below used native Ref with Pika Flex 1.0, Character Swap 0.5 and six LCM steps. With `--guide_scale 0.625`, alignment to 32 pixels gives an 832 × 480 guide and a 1344 × 768 output. For product edits with rapid cuts, start with the full-size guide and check each change of packaging.
-
-```bash
-model=minimax_h3_subject_replace
-python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2av \
-  --model_path "$H3_MODEL_PATH" --config_json ref-edit.json \
-  --video_path driving.mp4 --image_path left.png right.png red.png blue.png rooftop.png \
-  --window_prompts "$(cat 01.txt)" "$(cat 02.txt)" \
-  --size 1344 768 --seed 42 --guide_scale 0.625 --save_result_path ref-swap.mp4
-```
-
-### Singularity V3 BF16
-
-Keep the original MiniMax-H3 model directory including the `transformer_ref` shards and index. The converter reads their layout, maps the [full V3 BF16 weights](https://huggingface.co/DataifyResearch/Minimax-h3_Singularity_V3) into the native format and builds the AdaLN cache from V3. Allow about 62 GiB for the download and another 62 GiB per converted checkpoint. An absolute `dit_original_ckpt` can point to another disk.
-
-For **plain Ref2AV**, download V3 and use the unmerged [29-step preset](../../configs/minimax_h3/minimax_h3_singularity_v3.json).
-
-```bash
-hf download DataifyResearch/Minimax-h3_Singularity_V3 Minimax-h3_Singularity_ref2va_v3_bf16.safetensors \
-  --local-dir "$H3_MODEL_PATH/editing"
-config=configs/minimax_h3/minimax_h3_singularity_v3.json
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$config"
-python -m lightx2v.infer --model_cls minimax_h3 --model-variant ref2av --task ref2av \
-  --model_path "$H3_MODEL_PATH" --config_json "$config" \
-  --image_path product.png --prompt 'A slow orbit around the product in <Picture 1>.' \
-  --save_result_path product.mp4
-```
-
-For **six-step edits**, download V3 and the two LoRAs above. Start from any of the four edit presets. This example preserves Pika 1.0 and Swap 0.5. All four modes can share the same converted file for a given recipe. Use distinct output names for different recipes.
-
-```bash
-export model=minimax_h3_subject_replace
-python - <<'PYTHON'
-import json, os
-from pathlib import Path
-folder = Path("configs/minimax_h3")
-config = json.loads((folder / (os.environ["model"] + ".json")).read_text())
-config["hybrid_checkpoint"] = "editing/Minimax-h3_Singularity_ref2va_v3_bf16.safetensors"
-config["dit_original_ckpt"] = "editing/singularity_v3_pika6_swap05_bf16.safetensors"
-Path("edit-v3.json").write_text(json.dumps(config, indent=2))
-PYTHON
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json edit-v3.json
-python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2av \
-  --model_path "$H3_MODEL_PATH" --config_json edit-v3.json \
-  --video_path ad.mp4 --image_path product.png --reference_roles 'the bottle on the table' \
-  --save_result_path edit-v3.mp4
-```
-
-### HTTP service
-
-Start the server in the same shell where you prepared the weights. This example serves character replacement.
-
-```bash
-model=minimax_h3_replace
-python -m lightx2v.server --model_cls "$model" --model-variant ref2av --task ref2av \
-  --model_path "$H3_MODEL_PATH" --config_json "configs/minimax_h3/$model.json" \
-  --host 127.0.0.1 --port 8000
-```
-
-From a second shell, submit paths the server can read. Use arrays for `image_path`, `video_path` and optional `window_prompts`.
-
-```bash
-curl -sS http://127.0.0.1:8000/v1/tasks/video/ -H 'Content-Type: application/json' \
-  -d '{"video_path":["/data/driving.mp4"],"image_path":["/data/character.png"],"save_result_path":"replace.mp4"}'
-```
-
-Poll `GET /v1/tasks/{task_id}/status` and download the MP4 from `GET /v1/tasks/{task_id}/result`.
+Both online 4090D configs retain `fp8-sgl` and `sgl-kernel` and require a deployment runtime that supports them. Online configs default to 362 frames at 768 × 1344. Replace `/path/to/` in a local copy with the text encoder, video VAE, LoRA and cache paths. The two variants use different LoRAs and need separate caches. Use the same `--config_json` for cache generation and inference.
 
 ## AdaLN cache
 
-The preparation command above builds the cache for all four editing modes. For standard `minimax_h3` inference or serving, follow the steps below if you need a new cache.
+Prepare a matching cache before the first inference or server launch. Skip this step if you already have one.
 
 1. **Check the cache settings.** Keep these fields in your inference JSON (already included in the example configs):
 
@@ -209,36 +65,13 @@ The preparation command above builds the cache for all four editing modes. For s
 
 ## Offline inference
 
-The five task scripts share `configs/minimax_h3/minimax_h3.json`: one GPU, BF16 weights, and 124 frames at `[height, width] = [544, 960]`.
+Run the selected launcher from the repository root. The single-GPU T2AV example uses the default H100 config.
 
 ```bash
 bash scripts/minimax_h3/run_minimax_h3_t2av.sh
-bash scripts/minimax_h3/run_minimax_h3_i2av.sh
-bash scripts/minimax_h3/run_minimax_h3_l2av.sh
-bash scripts/minimax_h3/run_minimax_h3_fl2av.sh
-bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 ```
 
-The single-GPU BF16 config uses SageAttention2 and Triton kernels. The 29-step BF16 parallel configs below use FlashAttention 3 for DiT and VAE decoding. SP4 keeps the VAE on the GPUs. TP2 and TP2 × SP2 offload the VAE to the CPU. CUDA IPC requires peer access between all GPUs in each sequence-parallel group on the same host.
-
-Select a config through `--config_json`; the table lists representative configs under `configs/minimax_h3/`. For one GPU, use the matching task script; for SP, TP, or mixed parallelism, use `run_minimax_h3_t2av_parallel.sh` as a reference and adjust the variant, task, and inputs for other tasks.
-
-| Configuration under `configs/minimax_h3/` | Mode |
-| --- | --- |
-| `minimax_h3.json` | Single-GPU BF16 |
-| `minimax_h3_compile.json` | Compile with startup warmup |
-| `minimax_h3_block_offload.json` | Single-GPU BF16 block offload |
-| `minimax_h3_sp.json` | SP4 with CUDA IPC |
-| `minimax_h3_tp.json` | TP2 |
-| `minimax_h3_tp_sp.json` | TP2 × SP2 with CUDA IPC |
-| `fp8/minimax_h3.json` | Single-GPU DiT FP8 |
-| `distill/4steps/minimax_h3_bf16_4step.json` | Single-GPU BF16, 4-step LoRA |
-| `distill/4steps/minimax_h3_fp8_4step.json` | SP4, FP8 + 4-step LoRA |
-| `distill/4steps/minimax_h3_ref2av_4step.json` | SP8, reference-task 4-step LoRA |
-
-The multi-GPU script defaults to SP4. When switching configs, adjust `CUDA_VISIBLE_DEVICES` and `--nproc_per_node` to match the configured parallel size.
-
-Use `minimax_h3_compile.json` for compilation, enabling `use_compile` and `warmup` and setting `rope_type: "torch_real_rope"`. Service launchers can use it too.
+For four GPUs, run `bash scripts/minimax_h3/run_minimax_h3_t2av_parallel.sh`.
 
 Add `video_codec_options` to the inference JSON to configure MP4 encoding, for example:
 
@@ -253,17 +86,96 @@ Add `video_codec_options` to the inference JSON to configure MP4 encoding, for e
 
 ## Python API
 
-The [four-step DMD T2AV example](inference/distill/minimax_h3_t2av_dmd.py) uses
-`configs/minimax_h3/distill/4steps/minimax_h3_bf16_4step.json`. After installation, set
-`MODEL_PATH` and `OUTPUT_PATH` in the script and the local LoRA path in that JSON,
-then run from the repository root:
-
-```bash
-python scripts/minimax_h3/inference/distill/minimax_h3_t2av_dmd.py
-```
-
 See the [Python API guide](../../docs/EN/source/getting_started/python_api.md)
 for generator setup and configuration precedence.
+
+## Video editing
+
+All four modes use `ref2av` with a driving video and one or more reference images. Create a local JSON file for the mode you need.
+
+| Model | Result |
+| --- | --- |
+| `minimax_h3_animate` | **Motion transfer** keeps the people and setting from the image and follows the actions, timing and interactions in the video. |
+| `minimax_h3_replace` | **Character replacement** replaces selected people with the pictured characters and keeps the video's setting, camera moves and performance. |
+| `minimax_h3_subject_replace` | **Subject replacement** Change specific products, outfits, accessories, characters or backgrounds while keeping the shot. |
+| `minimax_h3_remake` | **Creative remake** Reshoot the concept with new assets and follow the original camera, transitions and pace. |
+
+### Create the edit configuration
+
+Save the example below as `configs/minimax_h3/<model_cls>.json`. For motion transfer the filename is `minimax_h3_animate.json`. For another mode, change the filename, `model_cls`, `request_defaults.prompt` and the shell variable `model` together. Keep `model_variant` set to `ref2av`.
+
+```json
+{
+  "model_cls": "minimax_h3_animate",
+  "lora_mode": "merge",
+  "model_variant": "ref2av",
+  "infer_steps": 6,
+  "fps": 24,
+  "enable_cfg": false,
+  "cpu_offload": false,
+  "use_adaln_cache": true,
+  "adaln_cache_dir": "adaln",
+  "text_encoder_cpu_offload": true,
+  "text_encoder_offload_granularity": "block",
+  "reference_image_resize_mode": "match",
+  "attn_type": "flash_attn3",
+  "rms_type": "torch_native",
+  "rope_type": "torch_real_rope",
+  "feature_caching": "NoCaching",
+  "video_flow_shift": 12.0,
+  "audio_flow_shift": 3.0,
+  "scheduler_type": "lcm",
+  "distilled_sigma_values": [1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0],
+  "request_defaults": {
+    "seed": 42,
+    "prompt": "Animate the subject and scene in <Picture 1> using the actions and timing in <Video 1>. Preserve the reference subject and background."
+  },
+  "text_encoder_load_on_init": false,
+  "text_encoder_release_block_offload_buffers": false,
+  "hybrid_checkpoint": "editing/minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+  "dit_original_ckpt": "editing/character_swap_pika6_bf16.safetensors",
+  "premerged_loras": [
+    {"path": "loras/pika_h3_flex_ref2va_v1_bf16.safetensors", "strength": 1.0},
+    {"path": "loras/h3_character_swap_v1.5.safetensors", "strength": 0.5}
+  ]
+}
+```
+
+### Prepare the weights and AdaLN cache
+
+Keep the original `transformer_ref` shards and index under `H3_MODEL_PATH`. The example uses a hybrid checkpoint with Pika Flex and Character Swap LoRAs. Run the following commands from the repository root. The converter merges the adapters and builds the AdaLN cache. All four modes can share these files when the weights, LoRA strengths and schedule match.
+
+```bash
+export H3_MODEL_PATH=/path/to/MiniMax-H3
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+
+hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
+  --local-dir "$H3_MODEL_PATH/editing"
+hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH"
+hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+
+model=minimax_h3_animate
+config="configs/minimax_h3/$model.json"
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$config"
+```
+
+### Run an edit
+
+```bash
+python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "$config" \
+  --video_path driving.mp4 --image_path character.png --save_result_path "$model.mp4"
+```
+
+By default, all four modes edit the full video at 24 fps with seed 42 and keep its soundtrack. H3 fits the driving video's aspect ratio to a 768p canvas with dimensions divisible by 32. Set the height and width with `--size 768 1344` or limit the edit to the first ten seconds with `--num_frames 240`.
+
+While more than 141 frames remain, H3 processes 124 frames and advances by 119. The next window reuses the last five generated frames as two video latents. The runner trims the overlap and any final padding.
+
+For multiple characters, pass `--image_path first.png second.png` and assign `<Picture 1>` and `<Picture 2>` to their roles in `--prompt`. One prompt applies to all windows by default. To describe actions separately, provide one complete prompt per window in playback order, e.g. `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"` for 240 frames. See the [prompt writing guide](../../.agents/skills/h3-video-edit/SKILL.md).
+
+For subject replacement and creative remakes, pass one `--reference_roles` entry per image in input order. Repeat a role for different views of the same subject. With complete prompts starting with `subject_definitions:`, omit `--reference_roles`. Use `--guide_scale` to control how much detail the driving video provides. For a partial subject replacement such as `--edit_range 48 120`, use a full-size guide to edit frames 48 through 119.
 
 ## Low-cost candidate generation
 
@@ -271,7 +183,7 @@ For low-resolution drafts, candidate selection, and higher-resolution regenerati
 
 ## LoRA
 
-Set `lora_mode` in the inference JSON (`merge` by default). All `distill/` configs select `consumer`:
+Set `lora_mode` in the inference JSON (`merge` by default). Online I2AV uses `consumer`.
 
 ```json
 {
@@ -311,7 +223,7 @@ LoRA result. Base precision and quantized GEMMs are unchanged. FP32 merge still
 has final weight rounding and is not equivalent to separate/consumer.
 The old JSON `lora_merge_force_fp32` is removed; no JSON `lora_dtype` is needed.
 
-Base-task 4-step v1.0 LoRA example: add or update these fields in `minimax_h3.json`, replacing `path` with your local LoRA file:
+Base-task 4-step v1.0 LoRA example: add or update these fields in a local copy of `minimax_h3.json`, replacing `path` with your local LoRA file:
 
 ```json
 {
@@ -334,14 +246,8 @@ Native (non-ComfyUI) H3 Turbo LoRAs use per-layer alpha tensors first, file
 metadata alpha second, and `lora_configs[].alpha` only if neither is embedded.
 The loader logs each alpha's source, value and layer count. Rank comes from the
 factor shapes; AdaLN and `norm_out.linear` need no special configuration.
-All BF16, FP8 and INT8 ConvRot configs under `configs/minimax_h3/distill/8steps/`
-use `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors`: eight Euler steps,
-shifts 12/3 and strength=1. Replace the LoRA path with your local file. Alpha is
-read per layer from the checkpoint, without a global JSON override.
-These configs set `lora_mode: "consumer"`; `separate` is also supported. Quantized bases do not support merge.
-The adapter remains BF16; FP8/INT8 refers only to the base weights. Before the
-first run, export the matching AdaLN cache as below, using the same config and
-`lora_mode` config and `LORA_DTYPE` environment for export and inference.
+
+Online I2AV uses `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors` with eight Euler steps, shifts 12/3, strength 1 and per-layer alpha from the checkpoint. Ref2AV uses a different fusion LoRA in `merge` mode.
 The earliest FL2V v0.1 has no embedded alpha and requires an explicit configuration.
 The repository's FP8 full transformer checkpoint is not a LoRA.
 
@@ -371,7 +277,7 @@ Generate the cache with the **same inference JSON (including `lora_mode`) and `L
 ```bash
 PYTHONPATH=. python tools/cache_minimax_h3_adaln/cache_minimax_h3_adaln.py \
   --model_path /path/to/MiniMax-H3 --model-variant fl2av \
-  --config_json configs/minimax_h3/distill/8steps/minimax_h3_bf16_8step.json
+  --config_json /path/to/your_inference_config.json
 ```
 
 Use `--model-variant ref2av` for the reference transformer. Cache identity includes
@@ -386,13 +292,19 @@ adapter. LoRAs without modulation updates can share the base cache.
 
 The [official implementation](https://github.com/Pika-Labs/Pika-H3-Flex) releases separate
 FL2VA and Ref2VA adapters: rank/alpha=128/128, strength=1, six-step LCM with shifts 12/3.
-The files have no embedded alpha, so these configs explicitly set `alpha: 128`.
-No checkpoint conversion is needed.
+Copy `minimax_h3.json` to `save_results/pika_fl2av.json` and `save_results/pika_ref2av.json`. Apply the LCM settings above and the LoRA settings below. For Ref2AV, use `ref2va/adapter.safetensors` and add `"reference_image_resize_mode": "match"`.
 
-- [FL2AV config](../../configs/minimax_h3/distill/6steps/minimax_h3_pika_fl2av_6step.json): `transformer/`, for T2AV/I2AV/L2AV/FL2AV.
-- [Ref2AV config](../../configs/minimax_h3/distill/6steps/minimax_h3_pika_ref2av_6step.json): `transformer_ref/`; use the matching adapter.
-
-Download the adapters and update `lora_configs[0].path` in each config. Use the MiniMax-H3 base:
+```json
+{
+  "lora_mode": "consumer",
+  "lora_configs": [
+    {"path": "/path/to/pika-h3-flex/fl2va/adapter.safetensors", "alpha": 128, "strength": 1.0}
+  ],
+  "offload_granularity": "block",
+  "text_encoder_offload_granularity": "block",
+  "request_defaults": {"num_frames": 124, "size": [768, 1344]}
+}
+```
 
 ```bash
 hf download Pika-Labs/Pika-H3-Flex fl2va/adapter.safetensors ref2va/adapter.safetensors --local-dir /path/to/pika-h3-flex
@@ -402,7 +314,7 @@ export LORA_DTYPE=BF16
 export SENSITIVE_LAYER_DTYPE=FP32
 export PYTHONPATH=.
 model_path=/path/to/MiniMax-H3
-config_path=configs/minimax_h3/distill/6steps/minimax_h3_pika_fl2av_6step.json
+config_path=save_results/pika_fl2av.json
 
 python tools/cache_minimax_h3_adaln/cache_minimax_h3_adaln.py \
   --model_path "$model_path" --model-variant fl2av --config_json "$config_path"
@@ -417,7 +329,7 @@ Change `--task` and add `--image_path` for I2AV, `--last_frame_path` for L2AV,
 or both for FL2AV. For Ref2AV, use its own config and cache:
 
 ```bash
-config_path=configs/minimax_h3/distill/6steps/minimax_h3_pika_ref2av_6step.json
+config_path=save_results/pika_ref2av.json
 python tools/cache_minimax_h3_adaln/cache_minimax_h3_adaln.py \
   --model_path "$model_path" --model-variant ref2av --config_json "$config_path"
 python -m lightx2v.infer \
@@ -438,42 +350,20 @@ short edge of 2048. Attention/kernel differences may also change numerical resul
 
 ## Server and POST
 
-The base service starts with `--model-variant fl2av` and no startup `--task`. Select a launcher by GPU count, then submit requests from another terminal after the model loads.
+Both launchers use `--model-variant fl2av` and serve `t2av`, `i2av`, `l2av` and `fl2av`. After preparing the AdaLN cache, set `lightx2v_path`, `model_path` and `CUDA_VISIBLE_DEVICES` in the selected launcher. Run one of the commands below from the repository root.
 
-Single GPU:
+| GPUs | Configuration | Start the server |
+| --- | --- | --- |
+| 1 × H100 | [`minimax_h3.json`](../../configs/minimax_h3/minimax_h3.json) | `bash scripts/minimax_h3/server/start_server.sh` |
+| 4 × H100 · SP4 | [`minimax_h3_sp.json`](../../configs/minimax_h3/minimax_h3_sp.json) | `bash scripts/minimax_h3/server/start_server_parallel.sh` |
 
-```bash
-bash scripts/minimax_h3/server/start_server.sh
-```
-
-Four-GPU SP4 uses `minimax_h3_sp.json`:
-
-```bash
-bash scripts/minimax_h3/server/start_server_parallel.sh
-```
-
-Both services use the following POST clients:
+After the model loads, run the same request client in a second terminal for either launcher.
 
 ```bash
 python scripts/minimax_h3/server/post_t2av.py
-python scripts/minimax_h3/server/post_i2av.py
-python scripts/minimax_h3/server/post_l2av.py
-python scripts/minimax_h3/server/post_fl2av.py
 ```
 
-Each base request must specify `task`; see the task table for inputs. The image examples encode client-local files as Base64; server-accessible absolute paths also work.
-
-The reference service uses `--model-variant ref2av`:
-
-```bash
-bash scripts/minimax_h3/server/start_server_ref2av.sh
-```
-
-Set the reference image path in the client, then send a request from another terminal:
-
-```bash
-python scripts/minimax_h3/server/post_ref2av.py
-```
+Check `GET /v1/tasks/{task_id}/status` with the returned task ID and download the result from `GET /v1/tasks/{task_id}/result`.
 
 ## Request and startup settings
 

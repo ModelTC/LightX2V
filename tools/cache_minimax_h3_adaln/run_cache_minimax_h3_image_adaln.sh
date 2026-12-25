@@ -13,8 +13,8 @@
 # move an old cache aside before rebuilding.
 
 # Set paths before running.
-lightx2v_path=/data/nvme1/yongyang/dan/x2v_infer/h3-image/LightX2V
-model_path=/data/nvme1/models/MiniMaxAI/MiniMax-H3-Image
+lightx2v_path=/path/to/LightX2V
+model_path=/path/to/MiniMax-H3-Image
 
 # Select one platform. NVIDIA is enabled by default.
 

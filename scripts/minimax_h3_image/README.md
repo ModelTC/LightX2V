@@ -60,85 +60,33 @@ The generation tool raises `FileExistsError` if the target directory already exi
 
 ## Offline CLI inference
 
-### Example scripts
+| Config | Devices | DiT | CPU offload | Minimum generation area | Launcher |
+| --- | --- | --- | --- | --- | --- |
+| [Default single GPU](../../configs/minimax_h3_image/minimax_h3_image.json) | 1 × H100 | Single GPU | Model | 2048 × 2048 | [`run_minimax_h3_image_t2i.sh`](run_minimax_h3_image_t2i.sh) |
+| [Default multi-GPU](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | 4 × H100 | SP4 | Disabled | 2048 × 2048 | [`run_minimax_h3_image_t2i_sp4.sh`](run_minimax_h3_image_t2i_sp4.sh) |
+| [Online I2I](../../configs/minimax_h3_image/online/minimax_h3_image_i2i_5090.json) | 4 × 5090 | TP4 | DiT blocks | 1024 × 1024 | [`run_minimax_h3_image_i2i_5090.sh`](online/run_minimax_h3_image_i2i_5090.sh) |
 
-| Task | Single GPU | Four GPUs, SP4 | Four GPUs, TP2 × SP2 |
-| --- | --- | --- | --- |
-| Text-to-image | [run_minimax_h3_image_t2i.sh](run_minimax_h3_image_t2i.sh) | [run_minimax_h3_image_t2i_sp4.sh](run_minimax_h3_image_t2i_sp4.sh) | [run_minimax_h3_image_t2i_tp_sp.sh](run_minimax_h3_image_t2i_tp_sp.sh) |
-| Reference-image generation/editing | [run_minimax_h3_image_i2i.sh](run_minimax_h3_image_i2i.sh) | [run_minimax_h3_image_i2i_sp4.sh](run_minimax_h3_image_i2i_sp4.sh) | [run_minimax_h3_image_i2i_tp_sp.sh](run_minimax_h3_image_i2i_tp_sp.sh) |
+Run the selected script from the repository root, e.g. `bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh`. Both T2I scripts request 4096 × 4096 output. Online I2I uses `$model_path/examples/reference1.png` and requests 1024 × 1024. The scripts save PNGs under `save_results/`.
 
-Choose a script for your task:
+Both H100 configs support T2I and I2I with compilation and warmup enabled. Both four-GPU configs use Qwen3-VL TP4 and parallel VAE tiles. Launch with `--nproc_per_node=4`.
 
-```bash
-# Single-GPU text-to-image
-bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh
-
-# Single-GPU reference-image generation/editing
-bash scripts/minimax_h3_image/run_minimax_h3_image_i2i.sh
-
-# Four-GPU SP4 text-to-image
-bash scripts/minimax_h3_image/run_minimax_h3_image_t2i_sp4.sh
-
-# Four-GPU SP4 reference-image generation/editing
-bash scripts/minimax_h3_image/run_minimax_h3_image_i2i_sp4.sh
-
-# Four-GPU TP2 × SP2 text-to-image
-bash scripts/minimax_h3_image/run_minimax_h3_image_t2i_tp_sp.sh
-
-# Four-GPU TP2 × SP2 reference-image generation/editing
-bash scripts/minimax_h3_image/run_minimax_h3_image_i2i_tp_sp.sh
-```
-
-All six scripts currently generate `4096 × 4096` PNG files in the repository's `save_results/` directory, with filenames corresponding to the task and parallel mode. The default I2I reference image is `$model_path/examples/reference1.png`.
+For online I2I, replace `/path/to/` in `text_encoder_path` and `adaln_cache_dir`. Point `--config_json` in the cache script and the online I2I script to this local copy. This config disables warmup and enables CUDA graphs for VAE decoding.
 
 For JPEG or WebP, set the filename and quality together, for example `--save_result_path result.webp --quality 80`. T2I and I2I accept integer quality values from 0 to 100. When quality is omitted from both the request and the deployment defaults, OpenCV uses quality 95 for JPEG and lossless encoding for WebP. An explicit WebP quality selects lossy encoding, with 0 treated as 1. For file output with Pillow, omitting quality uses Pillow’s defaults. PNG ignores this setting. Python and HTTP requests use the same `quality` field. Set `request_defaults.quality` in the deployment JSON to change the default.
 
-### Parallel configurations
-
-The CUDA configs in [configs/minimax_h3_image](../../configs/minimax_h3_image) have the following defaults and can be used for T2I, I2I, and serving:
-
-| Config | GPUs | DiT | Qwen3-VL | VAE |
-| --- | --- | --- | --- | --- |
-| [minimax_h3_image.json](../../configs/minimax_h3_image/minimax_h3_image.json) | 1 | Single GPU | Single GPU | Single GPU |
-| [minimax_h3_image_sp.json](../../configs/minimax_h3_image/minimax_h3_image_sp.json) | 2 | SP2 (Ulysses) | Rank 0 | Rank 0 |
-| [minimax_h3_image_sp4.json](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | 4 | SP4 (Ulysses) | TP4 | Spatial tile parallelism for both encoding and decoding |
-| [minimax_h3_image_tp_sp.json](../../configs/minimax_h3_image/minimax_h3_image_tp_sp.json) | 4 | TP2 × SP2 (Ulysses) | TP4 | Spatial tile parallelism for both encoding and decoding |
-
-Both four-GPU configs enable `text_encoder_tensor_parallel`, `vae_encode_parallel`, and `vae_decode_parallel` by default. SP4 uses sequence parallelism without DiT tensor parallelism; both four-GPU configs disable CPU offload and enable DiT and VAE compilation. The VAE encoder distributes tiles from one or multiple reference images across ranks, then uses all-gather so every rank receives the complete encoding results. The decoder computes tiles across ranks, and rank 0 collects, stitches, and outputs the final image. T2I has no reference images and skips VAE encoding.
-
-When changing configurations, also adjust `CUDA_VISIBLE_DEVICES` and `--nproc_per_node` so the process count matches the DiT TP × SP size. Qwen3-VL TP uses the entire inference process group, giving TP4 in both four-GPU configs.
-
 ## Serving and POST requests
 
-### Start the server
+Both launchers serve `t2i` and `i2i`. After preparing the AdaLN cache, set `lightx2v_path`, `model_path` and `CUDA_VISIBLE_DEVICES` in the selected launcher. Run one of the commands below from the repository root.
 
-Prepare the AdaLN cache, then update `lightx2v_path`, `model_path`, and `CUDA_VISIBLE_DEVICES` in the selected startup script. All three scripts support T2I and I2I on port 8000.
+| GPUs | Configuration | Start the server |
+| --- | --- | --- |
+| 1 × H100 | [`minimax_h3_image.json`](../../configs/minimax_h3_image/minimax_h3_image.json) | `bash scripts/minimax_h3_image/server/start_server.sh` |
+| 4 × H100 · SP4 | [`minimax_h3_image_sp4.json`](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | `bash scripts/minimax_h3_image/server/start_server_sp4.sh` |
 
-Single GPU ([start_server.sh](server/start_server.sh)):
-
-```bash
-bash scripts/minimax_h3_image/server/start_server.sh
-```
-
-Four GPUs, SP4 ([start_server_sp4.sh](server/start_server_sp4.sh)):
-
-```bash
-bash scripts/minimax_h3_image/server/start_server_sp4.sh
-```
-
-Four GPUs, TP2 × SP2 ([start_server_tp_sp.sh](server/start_server_tp_sp.sh)):
-
-```bash
-bash scripts/minimax_h3_image/server/start_server_tp_sp.sh
-```
-
-### POST clients
-
-Wait for model loading, compilation, and warmup to finish, then run the client for your task in another terminal. Update the `url` in [post_t2i.py](server/post_t2i.py) or [post_i2i.py](server/post_i2i.py) for your server. For I2I, also set `image_path` to a client-local reference image; the client sends it as Base64.
+After the model loads, run the T2I client in a second terminal. Both launchers accept the same 4096 × 4096 example request.
 
 ```bash
 python scripts/minimax_h3_image/server/post_t2i.py
-python scripts/minimax_h3_image/server/post_i2i.py
 ```
 
-The clients return a task ID and request `2048 × 2048` PNG output by default. Completed images are saved on the server under `$lightx2v_path/save_results/server_cache/outputs/`. Edit `prompt`, `size`, `seed`, and `save_result_path` in the clients as needed.
+Check `GET /v1/tasks/{task_id}/status` with the returned task ID and download the result from `GET /v1/tasks/{task_id}/result`.

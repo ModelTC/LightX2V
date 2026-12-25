@@ -33,7 +33,7 @@ The weight directory should contain the original model's `transformer/`, `text_e
 
 ## MiniMax H3
 
-[TransformerWeights](../../../../lightx2v/models/networks/minimax_h3/weights/transformer_weights.py) registers `transformer_blocks.{i}.` as a contiguous group. [inference/offload_layout](../../../../scripts/minimax_h3/inference/offload_layout/) contains CUDA and NPU baseline/contiguous launchers, using [configs/minimax_h3/layout](../../../../configs/minimax_h3/layout/).
+[TransformerWeights](../../../../lightx2v/models/networks/minimax_h3/weights/transformer_weights.py) registers `transformer_blocks.{i}.` as a contiguous group.
 
 [MiniMaxH3Model](../../../../lightx2v/models/networks/minimax_h3/model.py) requires `use_adaln_cache=true` for CPU offload. Contiguous layout additionally rejects `use_fused_qkv`, `dit_release_block_offload_buffers`, and `dit_quantized`. Its weights explicitly reject `lazy_load`. Do not copy the shared H3 buffer-release policy or another model's lazy path here. DiT contiguous storage does not automatically change text-encoder or VAE storage.
 
