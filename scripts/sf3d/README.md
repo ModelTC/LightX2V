@@ -26,6 +26,15 @@ git clone https://github.com/Stability-AI/stable-fast-3d.git /tmp/sf3d-geometry-
 git -C /tmp/sf3d-geometry-build checkout ff21fc491b4dc5314bf6734c7c0dabd86b5f5bb2
 ```
 
+Inference imports camera and geometry helpers from two upstream modules. Extract them from the pinned checkout even if the extensions are already installed. Repeat the last line in each new inference shell.
+
+```bash
+src_dir="$HOME/.local/share/lightx2v/sf3d-ff21fc49"
+mkdir -p "$src_dir"
+git -C /tmp/sf3d-geometry-build archive ff21fc491b4dc5314bf6734c7c0dabd86b5f5bb2 sf3d/utils.py sf3d/models/utils.py | tar -x -C "$src_dir"
+export PYTHONPATH="$HOME/.local/share/lightx2v/sf3d-ff21fc49${PYTHONPATH:+:$PYTHONPATH}"
+```
+
 On NVIDIA A100, use a CUDA toolkit and a C++ compiler.
 
 ```bash

@@ -10,10 +10,11 @@ import trimesh
 from PIL import Image
 from einops import rearrange
 from jaxtyping import Float
+from sf3d.models.utils import normalize
 from torch import Tensor
 
 from .camera import infer_camera
-from .geometry import convert_data, dilate_fill, float32_to_uint8_np, normalize, scale_tensor
+from .geometry import convert_data, dilate_fill, float32_to_uint8_np, scale_tensor
 from .image import resize_condition
 from .image_estimator import infer_image_estimator
 from .isosurface import infer_isosurface

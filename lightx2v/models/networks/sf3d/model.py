@@ -1,13 +1,14 @@
 from contextlib import nullcontext
 
 import torch
+from sf3d.utils import default_cond_c2w
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v_platform.base.global_var import PLATFORM
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 from .infer.backbone import infer_transformer
-from .infer.image import create_intrinsic_from_fov_deg, default_cond_c2w
+from .infer.image import create_intrinsic_from_fov_deg
 from .infer.system import generate_mesh, prepare_image
 from .weights.loader import load_sf3d
 

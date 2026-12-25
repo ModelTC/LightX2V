@@ -3,11 +3,10 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from jaxtyping import Float, Integer
+from sf3d.models.utils import dot
 from torch import Tensor
 
 from lightx2v_platform.ops.sf3d import BAKER_DEVICE, UV_DEVICE, Unwrapper
-
-from .geometry import dot
 
 
 class Mesh:

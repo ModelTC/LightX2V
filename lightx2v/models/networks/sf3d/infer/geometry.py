@@ -6,24 +6,7 @@ from torch import Tensor
 
 from lightx2v_platform.ops.sf3d import UV_PADDING, fold_3x3
 
-EPS_DTYPE = {
-    torch.float16: 1e-4,
-    torch.bfloat16: 1e-4,
-    torch.float32: 1e-7,
-    torch.float64: 1e-8,
-}
-
 ValidScale = tuple[float, float] | Num[Tensor, "2 D"]
-
-
-def dot(x, y, dim=-1):
-    return torch.sum(x * y, dim, keepdim=True)
-
-
-def normalize(x, dim=-1, eps=None):
-    if eps is None:
-        eps = EPS_DTYPE[x.dtype]
-    return F.normalize(x, dim=dim, p=2, eps=eps)
 
 
 def scale_tensor(dat: Num[Tensor, "... D"], inp_scale: ValidScale, tgt_scale: ValidScale):

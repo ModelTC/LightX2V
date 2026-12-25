@@ -26,6 +26,15 @@ git clone https://github.com/Stability-AI/stable-fast-3d.git /tmp/sf3d-geometry-
 git -C /tmp/sf3d-geometry-build checkout ff21fc491b4dc5314bf6734c7c0dabd86b5f5bb2
 ```
 
+推理还会导入官方的相机和几何函数。即使已经安装扩展，也需要从上述版本提取两个 Python 模块。每次启动新的推理终端时，在该终端重新执行最后一行。
+
+```bash
+src_dir="$HOME/.local/share/lightx2v/sf3d-ff21fc49"
+mkdir -p "$src_dir"
+git -C /tmp/sf3d-geometry-build archive ff21fc491b4dc5314bf6734c7c0dabd86b5f5bb2 sf3d/utils.py sf3d/models/utils.py | tar -x -C "$src_dir"
+export PYTHONPATH="$HOME/.local/share/lightx2v/sf3d-ff21fc49${PYTHONPATH:+:$PYTHONPATH}"
+```
+
 NVIDIA A100 使用 CUDA 工具链和 C++ 编译器。
 
 ```bash

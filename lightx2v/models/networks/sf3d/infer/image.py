@@ -3,6 +3,7 @@ import rembg
 import torch
 import torchvision.transforms.functional as torchvision_F
 from PIL import Image
+from sf3d.utils import get_1d_bounds
 
 
 def create_intrinsic_from_fov_deg(fov_deg: float, cond_height: int, cond_width: int):
@@ -20,27 +21,10 @@ def create_intrinsic_from_fov_deg(fov_deg: float, cond_height: int, cond_width: 
     return intrinsic, intrinsic_normed_cond
 
 
-def default_cond_c2w(distance: float):
-    c2w_cond = torch.as_tensor(
-        [
-            [0, 0, 1, distance],
-            [1, 0, 0, 0],
-            [0, 1, 0, 0],
-            [0, 0, 0, 1],
-        ]
-    ).float()
-    return c2w_cond
-
-
 def remove_background(image, rembg_session):
     if image.getextrema()[3][0] < 255:
         return image
     return rembg.remove(image, session=rembg_session)
-
-
-def get_1d_bounds(arr):
-    nz = np.flatnonzero(arr)
-    return nz[0], nz[-1]
 
 
 def get_bbox_from_mask(mask, thr=0.5):

@@ -5,9 +5,8 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 from jaxtyping import Float
+from sf3d.models.utils import normalize
 from torch import Tensor
-
-from .geometry import normalize
 
 
 def infer_upsample(weights, triplanes: Float[Tensor, "B 3 Ci Hp Wp"]) -> Float[Tensor, "B 3 Co Hp2 Wp2"]:
