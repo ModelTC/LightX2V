@@ -11,7 +11,7 @@ WEIGHT_GAIN = torch.finfo(torch.float8_e4m3fn).max
 
 
 @triton.jit
-def _pack(x, M: tl.constexpr, K: tl.constexpr, GAIN: tl.constexpr, SEARCH: tl.constexpr = False, CANDIDATES: tl.constexpr = 127):
+def pack_nvfp4(x, M: tl.constexpr, K: tl.constexpr, GAIN: tl.constexpr, SEARCH: tl.constexpr = False, CANDIDATES: tl.constexpr = 127):
     blocks = x.reshape(M, K // 16, 16).to(tl.float32)
     peak = tl.max(tl.abs(blocks), 2) * GAIN
     if GAIN != 1.0 or SEARCH:
@@ -50,7 +50,7 @@ def _pack(x, M: tl.constexpr, K: tl.constexpr, GAIN: tl.constexpr, SEARCH: tl.co
 def _quant(x, q, s, K: tl.constexpr, GAIN: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     a = tl.load(x + row * K + tl.arange(0, K))
-    packed, sf = _pack(a, 1, K, GAIN)
+    packed, sf = pack_nvfp4(a, 1, K, GAIN)
     tl.store(q + row * (K // 2) + tl.arange(0, K // 2), packed.reshape(K // 2))
     tl.store(s + row * (K // 16) + tl.arange(0, K // 16), sf.reshape(K // 16))
 
@@ -86,7 +86,7 @@ def _gemm(x, xs, w, ws, experts, padded, y, ys, alpha, limit, N: tl.constexpr, K
             g, u = tl.split(acc.reshape(BM, BN // 2, 2))
             g = tl.minimum(g, limit)
             h = g * tl.sigmoid(alpha * g) * (tl.clamp(u, -limit, limit) + 1.0)
-            q, sf = _pack(h, BM, BN // 2, 1.0)
+            q, sf = pack_nvfp4(h, BM, BN // 2, 1.0)
             tl.store(y + m[:, None] * (N // 4) + col // 4 + tl.arange(0, BN // 4)[None, :], q)
             tl.store(ys + m[:, None] * (N // 32) + col // 32 + tl.arange(0, BN // 32)[None, :], sf)
         else:

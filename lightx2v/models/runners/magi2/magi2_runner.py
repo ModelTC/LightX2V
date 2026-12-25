@@ -16,6 +16,7 @@ from loguru import logger
 from lightx2v.models.audio_encoders.hf.magi2 import Magi2EarVAE, load_magi2_ear_vae
 from lightx2v.models.input_encoders.hf.magi2 import Magi2JointQwen35Encoder
 from lightx2v.models.networks.magi2 import Magi2Model
+from lightx2v.models.networks.magi2.infer.feature_caching.taylor_cache import Magi2TaylorCache
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.magi2_packing import (
     MAGI2_AUDIO_LATENT_FPS,
@@ -35,7 +36,6 @@ from lightx2v.models.networks.magi2.references import (
     split_groups,
 )
 from lightx2v.models.runners.magi2.base_magi2_runner import Magi2BaseRunner
-from lightx2v.models.runners.magi2.taylor_cache import Magi2TaylorCache
 from lightx2v.models.schedulers.magi2 import Magi2EulerScheduler
 from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2_turbo_vae
 from lightx2v.server.metrics import monitor_cli

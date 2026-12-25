@@ -31,17 +31,45 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /path/t
     - Replace the previous numeric residency budget in custom configurations with the two boolean settings.
   - **8×240GB GPUs** ([magi2_8gpu_sp8_ep8.json](../../configs/magi2/magi2_8gpu_sp8_ep8.json)): Full-resident DiT (`"cpu_offload": false`) with resident VAEs (`"vae_cpu_offload": false`).
   - **Contiguous block offload**: Defaults to per-tensor async copies (`"cpu_offload_block_contiguous": false`). Set `"cpu_offload_block_contiguous": true` together with `"cpu_offload": true` and `"offload_granularity": "block"` to pack each offloaded block into one contiguous pinned host buffer and copy it with a single async DMA per block.
-- **Compile & Warmup**: Both `"use_compile": true` and `"warmup": true` are enabled by default in the config JSONs and can be disabled independently by setting either key to `false`.
+- **Compile & Warmup**: Both `"use_compile": true` and `"warmup": true` are enabled in the H100 and fully resident presets and can be disabled independently by setting either key to `false`.
 
 ### 8 × RTX 5090 (32 GiB)
 
-- Official MAGI-2 optionally supports first-order velocity extrapolation inspired by [TaylorSeer](https://github.com/Shenyi-Z/TaylorSeer). With top-level `"taylor_skip_steps": [6, 9]`, a 16-step request runs 14 full DiT forwards and all 16 Euler updates. Steps 6 and 9 extrapolate the two most recent real predictions using separate audio and video schedules. Use strictly increasing one-based indices with at most two consecutive skips and keep the first two and final steps. Omit the option or use `[]` to disable it. History is per request. Check appearance and motion when changing the skip list or step count.
+| Preset | Routed experts | Attention | SP / EP communication |
+|---|---|---|---|
+| [BF16](../../configs/magi2/magi2_5090_bf16.json) | BF16 | SageAttention 2 | BF16 |
+| [FP8](../../configs/magi2/magi2_5090_fp8.json) | FP8 with FP16 accumulation | SageAttention 2 | FP8 |
+| [NVFP4](../../configs/magi2/magi2_5090_nvfp4.json) | NVFP4 W4A4 | FlashInfer NVFP4 | FP8 |
 
-The [SM120 config](../../configs/magi2/magi2_5090.json) uses SP8, EP8 and the SM120 FP8 × FP8 kernel with FP16 accumulation from the LightX2V CUDA extension. Tested with PyTorch 2.11 + CUDA 13.0, Triton 3.6, SageAttention 2.2, Transformers 5.17.0 and tokenizers 0.23.3. Allow about 650 GiB of host memory for pinned FP8 weights across eight ranks plus loading headroom.
+All three presets use SP8, EP8, block offload, overlapped EP communication and parallel Wan BF16 decoding. They default to 10 silent seconds and 16 steps. The NVFP4 preset pipelines two local Q heads at a time. Both quantized presets use FP8 inputs and FP16 accumulation for dense projections and the text encoder. This requires the SM120 FP8 kernel in the LightX2V CUDA extension. Allow about 650 GiB of host memory for pinned FP8 weights plus loading headroom.
+
+#### Install FlashInfer NVFP4
+
+Run from the repository root in a dedicated LightX2V environment. The tested stack uses RTX 5090, PyTorch 2.11, CUDA 13.0 and Triton 3.6. Check the CUDA Toolkit with `nvcc --version` and allow a writable cache for first-run JIT compilation. See the [FlashInfer installation guide](https://docs.flashinfer.ai/installation.html). For the first two presets, install SageAttention 2 with `return_lse` support (tested with 2.2) and skip this step.
+
+```bash
+python -m pip install "flashinfer-python==0.7.8" "nvidia-cutlass-dsl[cu13]==4.8.1" ninja
+python - <<'PYTHON'
+import torch
+from flashinfer import nvfp4_attention_sm120_fwd
+from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason
+
+assert torch.cuda.get_device_capability() == (12, 0)
+reason = fp8_f16_accum_mm_unavailable_reason()
+if reason:
+    raise RuntimeError(reason)
+print(torch.__version__, torch.version.cuda, nvfp4_attention_sm120_fwd.__name__)
+PYTHON
+```
+
+#### Convert weights and run inference
 
 From the repository root, set `src` to the original BF16 checkpoint directory and `fp8` and `nvfp4` to fresh output directories. Both conversions read BF16 directly and share the text encoder and original VAEs. Regenerate older `fp8-sgl` checkpoints. Use `--overwrite` only when replacing existing output shards.
 
 ```bash
+src=/path/to/MAGI-2-Dev
+fp8=/path/to/magi2-fp8
+nvfp4=/path/to/magi2-nvfp4
 export PYTHONPATH="$PWD:${PYTHONPATH:-}" DTYPE=BF16 PYTORCH_ALLOC_CONF=expandable_segments:True
 torchrun --standalone --nproc_per_node=8 -m tools.convert.quant_magi2 \
   --model_path "$src" --output_path "$fp8" --scheme fp8-f16-accum
@@ -54,37 +82,15 @@ for path in "$fp8" "$nvfp4"; do
   done
 done
 
-model_path="$fp8"  # or "$nvfp4"
-MAGI2_MOE_MAX_H_GB=1 torchrun --standalone --nproc_per_node=8 --numa-binding=node scripts/magi2/benchmark.py \
+model_path="$nvfp4"
+torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
   --model_cls magi2 --task t2av --model_path "$model_path" \
-  --config_json configs/magi2/magi2_5090.json \
-  --prompt 'A red sailboat crosses a calm lake at sunset, mountains reflected in the water.' \
-  --save_result_path "save_results/$(basename "$model_path").mp4" \
-  --warmups 0 --repeats 1 --durations 10 30 --json "save_results/$(basename "$model_path").json" \
-  --save-latents "save_results/$(basename "$model_path").pt"
+  --config_json configs/magi2/magi2_5090_nvfp4.json \
+  --prompt "A mountain biker racing down a winding forest trail." \
+  --save_result_path ./magi2-5090.mp4
 ```
 
-- The [eight-card RTX 5090 pipeline preset](../../configs/magi2/magi2_5090_overlap.json) targets 10-second 720p requests with NVFP4 routed experts, FlashInfer and all 16 forwards. Use the `$nvfp4` checkpoint above with `MAGI2_MOE_MAX_H_GB=2`. The original preset remains available.
-- The [5090 compile preset](../../configs/magi2/magi2_5090_compile.json) uses Inductor with `magi2_fullgraph` per dense and MoE DiT block family. Use `TORCH_LOGS=graph_breaks,recompiles` to check tracing. The first call includes compilation. New input shapes may trigger new graphs.
-- The [5090 compile and CUDA Graph preset](../../configs/magi2/magi2_5090_compile_graph.json) enables `magi2_slot_graph` to capture compute per fixed GPU weight slot while keeping prefetch outside capture. The first use warms each slot and the second captures and replays it. Leave Inductor automatic capture disabled to avoid nested graphs. Use this with MAGI-2 Dev, all blocks offloaded and no LoRA. Local rows must fit in `token_chunk_size`. Use the compile preset for longer sequences. Each new sequence recaptures the graphs.
-- `parallel.sp_head_chunk=2` pipelines Ulysses in pairs of local Q heads. Each rank must own one KV head and the chunk size must divide the local Q count. K/V travel with the first chunk and are packed once per layer. Quantized returns fuse decoding, gating and layout conversion. Set this option to 0 or omit it to disable pipelining. `nvfp4_attn_waves=3` batches up to three times the SM count in query tiles, reducing quantization and attention launches. Reduce it to 1 if longer clips need more memory.
-- The pipeline preset uses 32768 local MLP rows and `parallel.ep_chunk_size=3584`. Enabling `share_moe_input_quant` also fuses SwiGLU7 and FP8 quantization for compatible shared experts. These settings use additional temporary storage. Gains depend on sequence length.
-- Optional `nvfp4_attn_scale_divisors` restricts the E4M3 scale search per 16 Q/K/V values. The default tries all divisors from 4 through 7 in increments of 0.5. A calibrated subset such as `[4, 6, 6.5]` evaluates only three candidates and changes numerical results. Expert weight and activation global gains are independent of this setting.
-- SM120 can also use `attn_type="flashinfer_nvfp4"`. Install [FlashInfer](https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/nvfp4_attention_sm120.py) with the SM120 NVFP4 forward API. We tested `flashinfer-python==0.7.8` and CUTLASS DSL 4.8.1 in an isolated CUDA 13 environment. This backend uses the same grouped Q schedule, NVFP4 packing, tail mask and sink correction as `sage_attn3`. It runs without the Sage3 extension. Allow for JIT compilation on first use.
-- With `parallel.overlap_ep=true`, set `parallel.ep_chunk_size` to pipeline dispatch and return across local row chunks. Try 2048 for FP8 communication with 8192 local MLP rows on eight 5090s. Omitting it sends one chunk. The ranked MoE workspace target `MAGI2_MOE_MAX_H_GB` defaults to 2 GiB. Both settings affect the speed and peak memory tradeoff. Set `share_moe_input_quant=true` to quantize the FP8 input once for split and both shared projections in eager and compiled FP8-F16 mode. It is off by default because EP overlap can hide the cost of separate quantizations. EP chunking and compressed EP transfers apply to the fused path without LoRA.
-- Requests that omit audio generation and audio references skip loading the audio VAE. The original Wan2.2 video VAE defaults to BF16.
-- Default output is silent 720p at 25 fps with 16 steps. Request time includes encoding, denoising, parallel BF16 Wan2.2 decoding and MP4 output. Model loading is excluded. `--durations` runs several lengths on the same model and adds a duration suffix to each output. This example runs once per length, including compilation in the first request. For steady-state measurements use `--warmups 1 --repeats 3`. Omit `--numa-binding=node` if numactl is unavailable.
-- `fp8-f16-accum` uses per-channel weight qmax 14 and per-token input qmax 7. Routed experts fuse SwiGLU7 with intermediate activation quantization. Optional `--experts nvfp4` runs routed experts with native W4A4, packed E2M1, one E4M3 scale per 16 values and a global weight multiplier of 1/448. Routing, normalization and mHC retain high precision.
-- Set `parallel.seq_p_quant_scheme` and `parallel.ep_quant_scheme` independently to `fp8` or `fp4` for Ulysses and expert transfers. Omitting a field preserves the original transfer dtype. FP4 generally incurs larger errors. `token_chunk_size` bounds local rows for the adapters and MLP and enables residual storage reuse in eager mode. Attention still covers the entire valid sequence.
-- `offload_resident_blocks` overrides `first_block_resident`. Keeping all multimodal layers resident when the budget allows saves two staging slots. To run BF16 remove the four DiT and text encoder quantization settings and both communication quantization fields. When RAM is limited use `pin_cpu_weights=false`. Optional `pin_expert_down_blocks` pins down projections for a uniformly distributed subset of MoE layers at about 1 GiB per layer per rank.
-- The default is `sage_attn2`. For `sage_attn3` on SM120, install SageAttention3 and build the private extension from source including CUTLASS. Set `sage_src` to the SageAttention source root and `deps` to the extension output directory. MAGI-2 attention sinks require correct log-sum-exp and tail masking. The build patches only a temporary copy.
-
-```bash
-export CUDA_HOME=/usr/local/cuda
-export PATH="$CUDA_HOME/bin:$PATH" LIBRARY_PATH="$CUDA_HOME/lib64/stubs:${LIBRARY_PATH:-}"
-python scripts/magi2/build_sage3_lse.py "$sage_src/sageattention3_blackwell" "$deps"
-export PYTHONPATH="$deps:$PYTHONPATH"
-```
+Change both `model_path` and `--config_json` when switching presets. BF16 uses the original weights. Skip conversion for existing compatible checkpoints. NVFP4 attention uses three waves. The 5090 defaults use 32768 local rows per chunk and share input quantization for compatible FP8 projections. Warmup, compilation and caching are off. Set top-level `"taylor_skip_steps": [5, 7, 9, 11]` for first-order extrapolation (may affect quality) or `"use_compile": true` for compilation. For CUDA Graphs on fixed offload slots, also set `"magi2_fullgraph": true` and `"magi2_slot_graph": true`. All local tokens must fit in one chunk.
 
 ### MAGI-2 FP8 on eight H100 GPUs
 

@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Quantized all-to-all of rank-major MAGI-2 tensors."""
+"""Quantized all-to-all of rank-major SP and EP tensors."""
 
 import torch
 import triton
 import triton.language as tl
 
 from lightx2v.common.ops.attn.ulysses_a2a import TorchUlyssesA2A
-
-from .nvfp4 import _pack
+from lightx2v.common.ops.mm.nvfp4_grouped import pack_nvfp4
 
 
 @triton.jit
@@ -26,7 +25,7 @@ def _codec(x, payload, scales, rows, stride_x, stride_t, gate, gate_peer, gate_t
     if ENCODE:
         a = tl.load(x + i, mask[:, None], other=0.0).to(tl.float32)
         if FP4:
-            q, s = _pack(a, B, D, 1.0)
+            q, s = pack_nvfp4(a, B, D, 1.0)
         else:
             s = tl.maximum(tl.max(tl.abs(a), 1), 1e-5)[:, None] / 448.0
             q = (a / s).to(tl.float8e4nv)

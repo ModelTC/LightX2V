@@ -54,7 +54,7 @@ def quantize(weight, device, limit):
 
 
 def quantize_experts(weight, device):
-    from lightx2v.models.networks.magi2.nvfp4 import quantize as pack
+    from lightx2v.common.ops.mm.nvfp4_grouped import quantize as pack
 
     k = weight.size(-1)
     out = torch.empty((*weight.shape[:-1], k // 2), dtype=torch.uint8)

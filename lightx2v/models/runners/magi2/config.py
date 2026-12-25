@@ -89,9 +89,13 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn3", "flashinfer_nvfp4")
+    attention_backends = ("flash_attn3", "sage_attn2", "flashinfer_nvfp4")
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
+
+    if config["attn_type"] in ("sage_attn2", "flashinfer_nvfp4"):
+        config.setdefault("token_chunk_size", 32768)
+        config.setdefault("share_moe_input_quant", True)
 
     # Resolve component checkpoints (official directory layout with explicit per-component overrides).
     config["base_ckpt"] = _require_path(
@@ -161,16 +165,13 @@ def load_config(deployment_config: dict) -> dict:
     chunk = parallel.get("sp_head_chunk", 0)
     if type(chunk) is not int or chunk < 0 or (chunk and (seq_p_size != arch.num_query_groups or arch.num_attention_heads % (seq_p_size * chunk))):
         raise ValueError("parallel.sp_head_chunk needs one KV head per rank and must divide the local query head count")
-    waves = config.get("nvfp4_attn_waves", 1)
-    if type(waves) is not int or not 1 <= waves <= 4:
-        raise ValueError("nvfp4_attn_waves must be an integer from 1 to 4")
     divisors = config.get("nvfp4_attn_scale_divisors")
     if divisors is not None:
         allowed = (4, 4.5, 5, 5.5, 6, 6.5, 7)
         if not isinstance(divisors, list) or not divisors or any(d not in allowed for d in divisors) or len(set(divisors)) != len(divisors):
             raise ValueError(f"nvfp4_attn_scale_divisors must be a nonempty list of unique values from {allowed}")
-    if (chunk or waves != 1 or divisors is not None) and config["attn_type"] not in ("sage_attn3", "flashinfer_nvfp4"):
-        raise ValueError("SP head pipelining and NVFP4 attention options require sage_attn3 or flashinfer_nvfp4")
+    if (chunk or divisors is not None) and config["attn_type"] != "flashinfer_nvfp4":
+        raise ValueError("SP head pipelining and NVFP4 attention options require flashinfer_nvfp4")
 
     if dist.is_initialized():
         world = dist.get_world_size()

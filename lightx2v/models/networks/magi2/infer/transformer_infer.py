@@ -308,7 +308,6 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
     ) -> None:
         super().__init__(config, arch, sp_group=sp_group, ep_group=ep_group)
         self.sp_head_chunk = (config.get("parallel") or {}).get("sp_head_chunk", 0)
-        self.attn_waves = config.get("nvfp4_attn_waves", 1)
         divisors = config.get("nvfp4_attn_scale_divisors")
         self.scale_candidates = 127 if divisors is None else sum(1 << int(2 * (d - 4)) for d in divisors)
         self.seq_p_quant_scheme = (config.get("parallel") or {}).get("seq_p_quant_scheme")
@@ -368,7 +367,6 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             self.seq_p_quant_scheme,
             self.sp_head_chunk,
             self.scale_candidates,
-            self.attn_waves,
         )
         return attn_w.linear_proj.apply(out, modality_ids)
 

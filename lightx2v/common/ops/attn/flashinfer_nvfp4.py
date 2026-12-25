@@ -6,16 +6,11 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from .nvfp4 import _pack
-
-try:
-    import sageattn3_lse_cuda
-except ImportError:
-    sageattn3_lse_cuda = None
+from lightx2v.common.ops.mm.nvfp4_grouped import pack_nvfp4
 
 
 @triton.jit
-def _pack_for_sage(src, dst, scale, ncols, stride_r, stride_c, KEY: tl.constexpr, CANDIDATES: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
+def _pack_for_flashinfer(src, dst, scale, ncols, stride_r, stride_c, KEY: tl.constexpr, CANDIDATES: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
     rows = tl.program_id(0) * BM + tl.arange(0, BM)
     # The SM120 kernel consumes K with its two groups of four row pairs exchanged.
     if KEY:
@@ -24,10 +19,10 @@ def _pack_for_sage(src, dst, scale, ncols, stride_r, stride_c, KEY: tl.constexpr
         r = rows
     col0 = tl.program_id(1) * BK
     values = tl.load(src + r[:, None] * stride_r + (col0 + tl.arange(0, BK))[None, :] * stride_c)
-    packed, sf = _pack(values, BM, BK, 1.0, SEARCH=True, CANDIDATES=CANDIDATES)
+    packed, sf = pack_nvfp4(values, BM, BK, 1.0, SEARCH=True, CANDIDATES=CANDIDATES)
     tl.store(dst + rows[:, None] * (ncols // 2) + (col0 // 2 + tl.arange(0, BK // 2))[None, :], packed)
 
-    # Write the packed E4M3 scale tiles in Sage3's 64-row order.
+    # Write the packed E4M3 scale tiles in FlashInfer's 64-row order.
     col = col0 // 16 + tl.arange(0, BK // 16)
     srow = (rows // 64) * 64 * (ncols // 16) + (rows % 64 // 16) * 4 + (rows % 16) * 16
     scol = (col // 4) * 256 + col % 4
@@ -38,7 +33,7 @@ def _quantize(x, *, key=False, candidates=127):
     rows, cols = x.shape
     payload = x.new_empty((1, 1, rows, cols // 2), dtype=torch.uint8)
     scales = x.new_empty((1, 1, rows, cols // 16), dtype=torch.float8_e4m3fn)
-    _pack_for_sage[(rows // 16, cols // 128)](x, payload, scales, cols, *x.stride(), key, candidates, 16, 128)
+    _pack_for_flashinfer[(rows // 16, cols // 128)](x, payload, scales, cols, *x.stride(), key, candidates, 16, 128)
     return payload, scales
 
 
@@ -85,14 +80,12 @@ def prepare_kv(key, value, candidates):
     return km, kp, ki, ks, vi, vs
 
 
-def sage3_with_sinks(q, k, v, sinks, used_tokens, softmax_scale, *, use_flashinfer=False, candidates=127, packed_kv=None, waves=1):
+def flashinfer_nvfp4_with_sinks(q, k, v, sinks, used_tokens, softmax_scale, *, candidates=127, packed_kv=None):
     """Pack KV once per group and schedule the group's Q tiles together."""
     if torch.cuda.get_device_capability(q.device) != (12, 0) or q.size(-1) != 128:
         raise ValueError("MAGI-2 NVFP4 attention requires SM120 and head_dim=128")
-    if use_flashinfer:
-        from flashinfer import nvfp4_attention_sm120_fwd
-    elif sageattn3_lse_cuda is None:
-        raise ImportError("MAGI-2 sage_attn3 requires the extension built by scripts/magi2/build_sage3_lse.py")
+    from flashinfer import nvfp4_attention_sm120_fwd
+
     used = used_tokens if 0 < used_tokens <= q.size(0) else q.size(0)
     out = torch.empty_like(q)
     out[used:].zero_()
@@ -101,8 +94,8 @@ def sage3_with_sinks(q, k, v, sinks, used_tokens, softmax_scale, *, use_flashinf
     heads_per_group = q.size(1) // k.size(1)
     padded = triton.cdiv(used, 128) * 128
     total = padded * heads_per_group
-    # Bound the FP32 correction matrix by the requested number of waves.
-    step = min(total, torch.cuda.get_device_properties(q.device).multi_processor_count * 128 * waves)
+    # Bound the FP32 correction matrix by three waves.
+    step = min(total, torch.cuda.get_device_properties(q.device).multi_processor_count * 128 * 3)
     if sinks is not None:
         sinks = sinks.float().flatten().repeat_interleave(padded // 128)
     smooth = q.new_empty((step, 128))
@@ -117,10 +110,7 @@ def sage3_with_sinks(q, k, v, sinks, used_tokens, softmax_scale, *, use_flashinf
             _center_q[(tiles,)](q, smooth, means, x_raw, used, padded, offset, *q.stride())
             qi, qs = _quantize(smooth[:length], candidates=candidates)
             delta = torch.mm(means[:tiles], kp.T, out_dtype=torch.float32)[None, None]
-            if use_flashinfer:
-                y, lse = nvfp4_attention_sm120_fwd(qi, ki, vi, qs, ks, vs, delta, sm_scale=softmax_scale, unpadded_k_len=used, out_dtype=q.dtype)
-            else:
-                y, lse = sageattn3_lse_cuda.fwd(qi, ki, vi, qs, ks, vs, delta, used, None, softmax_scale, False, True, q.dtype == torch.bfloat16)
+            y, lse = nvfp4_attention_sm120_fwd(qi, ki, vi, qs, ks, vs, delta, sm_scale=softmax_scale, unpadded_k_len=used, out_dtype=q.dtype)
             del delta
             factors = None
             if sinks is not None:

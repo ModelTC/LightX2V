@@ -937,7 +937,7 @@ def magi2_moe_bf16_ranked(
     # Reuse the scatter buffer for the BF16 down-projection output.
     y = torch.empty((m_max, d), dtype=torch.bfloat16, device=dev)
     if nvfp4:
-        from .nvfp4 import _pack, ranked_experts
+        from lightx2v.common.ops.mm.nvfp4_grouped import pack_nvfp4, ranked_experts
 
         # Pack each input once, before routing replicates it across top-k experts.
         x, tok_scale = tokens.contiguous(), None
@@ -977,7 +977,7 @@ def magi2_moe_bf16_ranked(
         R=r_rows,
         tok_scale_ptr=tok_scale,
         a_scale_ptr=a_scale,
-        NVFP4_PACK=_pack if nvfp4 else None,
+        NVFP4_PACK=pack_nvfp4 if nvfp4 else None,
         num_warps=4,
     )
 
@@ -1304,7 +1304,7 @@ def magi2_ep_moe_overlapped_op(
         owned = moe_in.view(num_tokens, local_num_heads, head_dim)
         return _merge(_routed(owned).reshape(num_tokens, moe_hidden)) + _shared() + _run_per_modality_shared()
 
-    from .communication import start_exchange
+    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
 
     # Decode return traffic directly into token-major slices, ready for merge.
     heads = moe_in.view(num_tokens, ep_size, local_num_heads, head_dim)
@@ -2137,7 +2137,7 @@ def _magi2_qkvg_linear_fake(
 
 def _sp_exchange(send, group, quant_scheme):
     if quant_scheme:
-        from .communication import quantized_all_to_all
+        from lightx2v.common.ops.attn.ulysses_a2a_quant import quantized_all_to_all
 
         return quantized_all_to_all(send, group, quant_scheme)
     recv = torch.empty_like(send)
@@ -2623,10 +2623,10 @@ def _run_sage_with_sinks(
     return result
 
 
-def _pipelined_sp_attention(send, gate, sinks, used_tokens, scale, group, scheme, chunk, use_flashinfer, candidates, waves):
+def _pipelined_sp_attention(send, gate, sinks, used_tokens, scale, group, scheme, chunk, candidates):
     """One local KV head. Send it with the last Q slice, then overlap A2A with attention."""
-    from .communication import start_exchange
-    from .sage3 import prepare_kv, sage3_with_sinks
+    from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks, prepare_kv
+    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
 
     peers, tokens, heads, dim = send.shape
     nq = heads - 2
@@ -2650,17 +2650,15 @@ def _pipelined_sp_attention(send, gate, sinks, used_tokens, scale, group, scheme
             v = incoming[:, chunk + 1 :].contiguous()
             packed = prepare_kv(k[:used, 0], v[:used, 0], candidates)
         local_sinks = None if sinks is None else sinks[..., start : start + chunk]
-        out = sage3_with_sinks(
+        out = flashinfer_nvfp4_with_sinks(
             incoming[:, :chunk],
             k,
             v,
             local_sinks,
             used,
             scale,
-            use_flashinfer=use_flashinfer,
             candidates=candidates,
             packed_kv=packed,
-            waves=waves,
         )
         target = result[:, :, start : start + chunk]
         part_gate = gates[:, :, start : start + chunk] if scheme else None
@@ -2693,24 +2691,23 @@ def magi2_sink_attn_qkv_op(
     seq_p_quant_scheme: str | None = None,
     sp_head_chunk: int = 0,
     scale_candidates: int = 127,
-    waves: int = 1,
 ) -> torch.Tensor:
     sp_group = _get_process_group(sp_group_key)
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
-    if sp_head_chunk and sp_group is not None and attn_type in ("sage_attn3", "flashinfer_nvfp4"):
+    if sp_head_chunk and sp_group is not None and attn_type == "flashinfer_nvfp4":
         peers = dist.get_world_size(sp_group)
         if peers == num_kv and peers > 1 and num_q % (peers * sp_head_chunk) == 0 and head_dim == 128 and qkv.is_cuda and 64 <= rope.size(-1) <= 128 and rope.size(-1) % 2 == 0:
             send = _pack_sp_heads(qkv.contiguous(), q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, peers)
-            return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, attn_type == "flashinfer_nvfp4", scale_candidates, waves)
+            return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
     if attn_type == "flash_attn3":
         out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
     elif attn_type == "sage_attn2":
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
-    elif attn_type in ("sage_attn3", "flashinfer_nvfp4"):
-        from .sage3 import sage3_with_sinks
+    elif attn_type == "flashinfer_nvfp4":
+        from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
 
-        out = sage3_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, use_flashinfer=attn_type == "flashinfer_nvfp4", candidates=scale_candidates, waves=waves)
+        out = flashinfer_nvfp4_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, candidates=scale_candidates)
     else:
         raise ValueError(f"Unsupported MAGI-2 attn_type: {attn_type!r}")
     del q, k, v
@@ -2738,7 +2735,6 @@ def _magi2_sink_attn_qkv_fake(
     seq_p_quant_scheme: str | None = None,
     sp_head_chunk: int = 0,
     scale_candidates: int = 127,
-    waves: int = 1,
 ) -> torch.Tensor:
     return qkv.new_empty((qkv.shape[0], num_q * head_dim))
 

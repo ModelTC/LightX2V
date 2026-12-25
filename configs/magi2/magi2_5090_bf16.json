@@ -1,0 +1,20 @@
+{
+  "attn_type": "sage_attn2",
+  "cpu_offload": true,
+  "offload_resident_blocks": 0,
+  "use_turbo_vae": false,
+  "use_compile": false,
+  "warmup": false,
+  "pin_cpu_weights": false,
+  "pin_expert_down_blocks": 16,
+  "parallel": {
+    "seq_p_size": 8,
+    "seq_p_attn_type": "ulysses",
+    "ep_size": 8,
+    "ep_chunk_size": 3584
+  },
+  "request_defaults": {
+    "generate_audio": false,
+    "video_decoder": "wan"
+  }
+}
