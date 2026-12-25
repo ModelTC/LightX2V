@@ -19,6 +19,12 @@ VGGT-1B 根据同一场景的图片预测相机参数、深度和三维点图，
 
 国产平台使用与厂商驱动、SDK 匹配的 PyTorch 发行版，并按仓库环境文档安装 LightX2V 通用依赖。
 
+在运行命令行或 HTTP 服务的 Python 环境中安装 VGGT，供预测头、点跟踪和相机参数转换使用。
+
+```bash
+python -m pip install --no-deps "vggt @ git+https://github.com/facebookresearch/vggt.git@a288dd0f14786c93483e45524328726ab7b1b4ce"
+```
+
 下载 [VGGT-1B 权重](https://huggingface.co/facebook/VGGT-1B)：
 
 ```bash

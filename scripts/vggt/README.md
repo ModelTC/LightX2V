@@ -19,6 +19,12 @@ Complete the [LightX2V environment setup](../../docs/EN/source/getting_started/q
 
 Use the vendor-provided PyTorch stack for non-NVIDIA platforms, and install the shared LightX2V dependencies according to the environment guide.
 
+Install VGGT in the Python environment used by the CLI or HTTP server for prediction heads, point tracking, and camera conversion.
+
+```bash
+python -m pip install --no-deps "vggt @ git+https://github.com/facebookresearch/vggt.git@a288dd0f14786c93483e45524328726ab7b1b4ce"
+```
+
 Download the [VGGT-1B checkpoint](https://huggingface.co/facebook/VGGT-1B):
 
 ```bash

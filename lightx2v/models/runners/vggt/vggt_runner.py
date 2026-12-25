@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from PIL import Image
 from torchvision.transforms.functional import to_tensor
+from vggt.utils.rotation import quat_to_mat
 
 from lightx2v.models.networks.vggt.model import VGGTModel
 from lightx2v.models.runners.base_runner import BaseRunner
@@ -75,37 +76,6 @@ def load_images(paths, target_size=518, workers=1, mode="crop"):
             image = torch.nn.functional.pad(image, (w_padding // 2, w_padding - w_padding // 2, h_padding // 2, h_padding - h_padding // 2), value=1.0)
         padded.append(image)
     return torch.stack(padded), torch.from_numpy(np.asarray(coords)).float() if mode == "square" else None
-
-
-def quat_to_mat(quaternions: torch.Tensor) -> torch.Tensor:
-    """
-    Quaternion Order: XYZW or say ijkr, scalar-last
-
-    Convert rotations given as quaternions to rotation matrices.
-    Args:
-        quaternions: quaternions with real part last,
-            as tensor of shape (..., 4).
-
-    Returns:
-        Rotation matrices as tensor of shape (..., 3, 3).
-    """
-    (i, j, k, r) = torch.unbind(quaternions, -1)
-    two_s = 2.0 / (quaternions * quaternions).sum(-1)
-    o = torch.stack(
-        (
-            1 - two_s * (j * j + k * k),
-            two_s * (i * j - k * r),
-            two_s * (i * k + j * r),
-            two_s * (i * j + k * r),
-            1 - two_s * (i * i + k * k),
-            two_s * (j * k - i * r),
-            two_s * (i * k - j * r),
-            two_s * (j * k + i * r),
-            1 - two_s * (i * i + j * j),
-        ),
-        -1,
-    )
-    return o.reshape(quaternions.shape[:-1] + (3, 3))
 
 
 def pose_encoding_to_extri_intri(pose_encoding, image_size_hw):

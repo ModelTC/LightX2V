@@ -3,121 +3,24 @@
 # ViT layer portions retain the Apache-2.0 licensing of the source implementation.
 
 import math
-from typing import Dict, List, Tuple
+from typing import List, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from vggt.heads.camera_head import modulate
+from vggt.heads.head_act import activate_head, activate_pose
+from vggt.layers.rope import PositionGetter
 
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.vggt.infer.tracking_infer import VGGTTrackingInfer
 from lightx2v_platform.ops.utils.image import get_image_ops
 
 
-def activate_pose(pred_pose_enc, trans_act="linear", quat_act="linear", fl_act="linear"):
-    """Activate pose parameters with specified activation functions."""
-    T = pred_pose_enc[..., :3]
-    quat = pred_pose_enc[..., 3:7]
-    fl = pred_pose_enc[..., 7:]
-    T = base_pose_act(T, trans_act)
-    quat = base_pose_act(quat, quat_act)
-    fl = base_pose_act(fl, fl_act)
-    pred_pose_enc = torch.cat([T, quat, fl], dim=-1)
-    return pred_pose_enc
-
-
-def base_pose_act(pose_enc, act_type="linear"):
-    """Apply basic activation function to pose parameters."""
-    if act_type == "linear":
-        return pose_enc
-    elif act_type == "inv_log":
-        return inverse_log_transform(pose_enc)
-    elif act_type == "exp":
-        return torch.exp(pose_enc)
-    elif act_type == "relu":
-        return F.relu(pose_enc)
-    else:
-        raise ValueError(f"Unknown act_type: {act_type}")
-
-
-def activate_head(out, activation="norm_exp", conf_activation="expp1"):
-    """Process network output to extract 3D points and confidence values."""
-    fmap = out.permute(0, 2, 3, 1)
-    xyz = fmap[:, :, :, :-1]
-    conf = fmap[:, :, :, -1]
-    if activation == "norm_exp":
-        d = xyz.norm(dim=-1, keepdim=True).clamp(min=1e-08)
-        xyz_normed = xyz / d
-        pts3d = xyz_normed * torch.expm1(d)
-    elif activation == "norm":
-        pts3d = xyz / xyz.norm(dim=-1, keepdim=True)
-    elif activation == "exp":
-        pts3d = torch.exp(xyz)
-    elif activation == "relu":
-        pts3d = F.relu(xyz)
-    elif activation == "inv_log":
-        pts3d = inverse_log_transform(xyz)
-    elif activation == "xy_inv_log":
-        (xy, z) = xyz.split([2, 1], dim=-1)
-        z = inverse_log_transform(z)
-        pts3d = torch.cat([xy * z, z], dim=-1)
-    elif activation == "sigmoid":
-        pts3d = torch.sigmoid(xyz)
-    elif activation == "linear":
-        pts3d = xyz
-    else:
-        raise ValueError(f"Unknown activation: {activation}")
-    if conf_activation == "expp1":
-        conf_out = 1 + conf.exp()
-    elif conf_activation == "expp0":
-        conf_out = conf.exp()
-    elif conf_activation == "sigmoid":
-        conf_out = torch.sigmoid(conf)
-    else:
-        raise ValueError(f"Unknown conf_activation: {conf_activation}")
-    return (pts3d, conf_out)
-
-
-def inverse_log_transform(y):
-    """Apply inverse log transform: sign(y) * (exp(|y|) - 1)"""
-    return torch.sign(y) * torch.expm1(torch.abs(y))
-
-
-class PositionGetter:
-    """Generates and caches 2D spatial positions for patches in a grid.
-
-    This class efficiently manages the generation of spatial coordinates for patches
-    in a 2D grid, caching results to avoid redundant computations.
-
-    Attributes:
-        position_cache: Dictionary storing precomputed position tensors for different
-            grid dimensions.
-    """
-
-    def __init__(self):
-        """Initializes the position generator with an empty cache."""
-        self.position_cache: Dict[Tuple[int, int], torch.Tensor] = {}
-
-    def __call__(self, batch_size: int, height: int, width: int, device: torch.device) -> torch.Tensor:
-        """Generates spatial positions for a batch of patches."""
-        if (height, width) not in self.position_cache:
-            y_coords = torch.arange(height, device=device)
-            x_coords = torch.arange(width, device=device)
-            positions = torch.cartesian_prod(y_coords, x_coords)
-            self.position_cache[height, width] = positions
-        cached_positions = self.position_cache[height, width]
-        return cached_positions.view(1, height * width, 2).expand(batch_size, -1, -1).clone()
-
-
 def _expand_tokens(tokens, batch, views):
     first = tokens[:, :1].expand(batch, 1, *tokens.shape[2:])
     others = tokens[:, 1:].expand(batch, views - 1, *tokens.shape[2:])
     return torch.cat((first, others), dim=1).reshape(batch * views, *tokens.shape[2:])
-
-
-def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Modulate the input tensor using scaling and shifting parameters."""
-    return x * (1 + scale) + shift
 
 
 class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
