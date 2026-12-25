@@ -63,6 +63,7 @@ from lightx2v.utils.fp8_f16_accum_checkpoint import H3_QUANTIZATION_PROFILE, H3_
 from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.mm import prefers_contiguous_columns
 
 try:
     try:
@@ -798,6 +799,10 @@ class MiniMaxH3VideoVAE(nn.Module):
         for module in self.decoder.modules():
             if isinstance(module, nn.Linear):
                 module.to(dtype=self.infer_dtype)
+        for block in self.decoder.transformer_blocks:
+            weight = block.ff.net[2].weight
+            if prefers_contiguous_columns(weight, self.execution_device):
+                weight.data = weight.data.t().contiguous().t()
 
     def _enable_encoder_fp8_convs(
         self,
