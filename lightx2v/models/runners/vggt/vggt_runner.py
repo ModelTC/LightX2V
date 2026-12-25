@@ -140,13 +140,18 @@ class VGGTRunner(BaseRunner):
             predictions = self.model.infer(images, query_points=query_points)
         extrinsic, intrinsic = pose_encoding_to_extri_intri(predictions["pose_enc"], image_size_hw=images.shape[-2:])
         predictions.update(extrinsic=extrinsic, intrinsic=intrinsic)
+        unproject = getattr(self.model.transformer_infer.image_ops, "unproject", None)
+        device_depth = predictions["depth"] if unproject else None
         for name, value in predictions.items():
             if isinstance(value, torch.Tensor):
                 if value.dtype == torch.bfloat16:
                     value = value.float()
                 predictions[name] = value.cpu().numpy().squeeze(0)
         predictions["pose_enc_list"] = None
-        predictions["world_points_from_depth"] = unproject_depth_map_to_point_map(predictions["depth"], predictions["extrinsic"], predictions["intrinsic"])
+        points = unproject(device_depth, predictions["extrinsic"], predictions["intrinsic"]) if unproject else None
+        if points is None:
+            points = unproject_depth_map_to_point_map(predictions["depth"], predictions["extrinsic"], predictions["intrinsic"])
+        predictions["world_points_from_depth"] = points
         if input_info.save_result_path:
             output = Path(input_info.save_result_path)
             if not output.suffix:

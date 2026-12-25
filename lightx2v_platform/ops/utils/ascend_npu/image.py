@@ -7,6 +7,8 @@ import torch
 
 from lightx2v_platform.ops.utils import image as torch_image
 
+from .vggt import apply_rope_2d, prepare_rope_2d, resize, resize_with_position, vggt_attention  # noqa: F401
+
 _position_embedding_cache = {}
 
 
@@ -14,6 +16,10 @@ def interpolate(x, size=None, scale_factor=None, mode="bilinear", align_corners=
     size = torch_image._output_size(x, size, scale_factor)
     if mode != "bilinear" or torch_image._interpolation_elements(x, size) > torch_image._MAX_INTERPOLATE_ELEMENTS:
         return torch_image.interpolate(x, size=size, mode=mode, align_corners=align_corners)
+    if align_corners:
+        result = resize(x, size)
+        if result is not None:
+            return result
     in_h, in_w = x.shape[-2:]
     out_h, out_w = size
 
