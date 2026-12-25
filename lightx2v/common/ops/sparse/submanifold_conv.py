@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 from .neighbor_map import cpu_hash_neighbors
+from .plan import active_plan
 
 
 def _triple(value):
@@ -37,6 +38,12 @@ class SparseConv3d(nn.Module):
         features = x.feats.to(self.weight.dtype)
         output = features.new_zeros((features.shape[0], self.out_channels))
         from lightx2v_platform.ops.sparse import get_submanifold_override
+
+        plan = active_plan.get()
+        if plan is not None and self.kernel_size == (3, 3, 3) and self.dilation == (1, 1, 1):
+            result = plan.conv(self, x, features, output)
+            if result is not None:
+                return result
 
         override = get_submanifold_override()
         if override is not None:

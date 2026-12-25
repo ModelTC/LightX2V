@@ -84,6 +84,15 @@ Additional request controls:
 
 Sampler overrides use JSON, for example `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'`. Omitted values follow `pipeline.json`. With preprocessing disabled, prepare an appropriately cropped input. The image feature encoder converts its input to RGB and ignores alpha. `decimation_target`, `texture_size` and `remesh` affect GLB export only.
 
+## Optional acceleration for 512 inference
+
+Ascend, MLU and MetaX enable request-local acceleration for `pipeline_type="512"` by default. Compatible BF16 SDPA samplers cache image keys and values separately for each condition. The shape and texture decoders reuse sparse neighborhoods when coordinates match. Set `"trellis2_optimize": false` at the top level of the deployment JSON to disable these paths.
+
+Ascend needs no additional build. MLU590 and MetaX C500 can optionally use native kernels. Run only the command for your device from the repository root. Without the corresponding shared library these operations use PyTorch. MLU mesh hole filling still requires the extension listed above.
+
+- MLU590 neighbor lookup with Neuware `cncc` on PATH — `bash lightx2v_kernel/cambricon_mlu/trellis2/build.sh`
+- MetaX C500 attention preparation with `MACA_PATH` (default `/opt/maca`) — `bash lightx2v_kernel/metax_cuda/trellis2/build.sh`
+
 ## Outputs
 
 - `.glb`: mesh cleaning, decimation, UV unwrapping and PBR texture baking with O-Voxel. Requires the NVIDIA export extensions.

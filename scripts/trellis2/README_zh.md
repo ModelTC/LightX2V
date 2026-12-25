@@ -84,6 +84,15 @@ NVIDIA 默认保存带纹理的 GLB，其他平台默认保存 NPZ。用环境�
 
 采样覆盖值使用 JSON，例如 `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'`；省略的字段仍使用 `pipeline.json`。关闭预处理时应提供已适当裁剪的输入。图像特征编码器将输入转为 RGB，不使用 alpha 通道。`decimation_target`、`texture_size`、`remesh` 仅影响 GLB 导出。
 
+## 512 模式推理加速
+
+Ascend、MLU 和沐曦在 `pipeline_type="512"` 下默认启用请求内加速。满足条件的 BF16 SDPA 采样器在各自的采样阶段分别缓存正负条件的 K/V，形状和纹理解码器在坐标一致时复用稀疏邻域。可在部署 JSON 顶层设置 `"trellis2_optimize": false` 关闭这些优化。
+
+Ascend 无需额外编译。MLU590 和沐曦 C500 可从仓库根目录运行对应平台的命令，编译可选内核。缺少对应动态库时使用 PyTorch 实现。MLU 网格补洞仍需安装上文所列扩展。
+
+- MLU590 邻域查找需要将 Neuware 的 `cncc` 加入 PATH，运行 `bash lightx2v_kernel/cambricon_mlu/trellis2/build.sh`。
+- 沐曦 C500 注意力预处理使用 `MACA_PATH`（默认 `/opt/maca`），运行 `bash lightx2v_kernel/metax_cuda/trellis2/build.sh`。
+
 ## 输出结果
 
 - `.glb`：使用 O-Voxel 完成网格清理、简化、UV 展开和 PBR 纹理烘焙，需要 NVIDIA 导出扩展。

@@ -7,7 +7,9 @@ import torch.nn.functional as F
 from PIL import Image
 
 from lightx2v.common.ops.sparse import SparseTensor
+from lightx2v.common.ops.sparse.plan import sparse_plan
 from lightx2v.models.input_encoders.hf.trellis2.encoder import TrellisImageEncoder
+from lightx2v.models.networks.trellis2.infer.shared_flow import SharedFlow, supports_shared_flow
 from lightx2v.models.networks.trellis2.model import Trellis2FlowModel
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.models.schedulers.trellis2.flow_euler import FlowEulerSampler
@@ -15,6 +17,7 @@ from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.mesh import default_mesh_extension, export_textured_mesh, fill_mesh_holes
+from lightx2v_platform.ops.sparse import get_trellis2_decoder
 
 
 @RUNNER_REGISTER("trellis2")
@@ -45,17 +48,20 @@ class Trellis2Runner(BaseRunner):
         )
         self.samplers = {stage: FlowEulerSampler(**self.pipeline_config[f"{stage}_sampler"]["args"]) for stage in ("sparse_structure", "shape_slat", "tex_slat")}
 
-    def _sample(self, stage, model, noise, cond, sampler_params=None, **kwargs):
+    def _sample(self, stage, model, noise, cond, sampler_params=None, plan=None, **kwargs):
         params = self.pipeline_config[f"{stage}_sampler"]["params"] | (sampler_params or {})
+        if plan is not None and supports_shared_flow(model, noise, **cond):
+            cond = {key: value.to(model.weights.dtype) for key, value in cond.items()}
+            model = SharedFlow(model, noise, plan)
         return self.samplers[stage].sample(model, noise, **cond, **params, **kwargs)
 
     def _normalization(self, stage):
         values = self.pipeline_config[f"{stage}_normalization"]
         return (torch.tensor(values[key], device=self.device)[None] for key in ("std", "mean"))
 
-    def _shape(self, cond, model, coords, sampler_params=None):
+    def _shape(self, cond, model, coords, sampler_params=None, plan=None):
         noise = SparseTensor(torch.randn(coords.shape[0], model.in_channels).to(self.device), coords)
-        shape = self._sample("shape_slat", model, noise, cond, sampler_params=sampler_params)
+        shape = self._sample("shape_slat", model, noise, cond, sampler_params=sampler_params, plan=plan)
         std, mean = self._normalization("shape_slat")
         return shape * std + mean
 
@@ -74,6 +80,7 @@ class Trellis2Runner(BaseRunner):
     @ProfilingContext4DebugL1("Run Pipeline")
     def run_pipeline(self, input_info):
         mode = input_info.pipeline_type or self.pipeline_config.get("default_pipeline_type", "1024_cascade")
+        plan = get_trellis2_decoder() if mode == "512" and self.config.get("trellis2_optimize", True) else None
         with Image.open(input_info.image_path) as source:
             image = source.copy()
         with torch.autocast(self.device.type, enabled=False):
@@ -84,7 +91,7 @@ class Trellis2Runner(BaseRunner):
             cond_1024 = self.encoder(image, resolution=1024, preprocess=False) if mode != "512" else None
             structure_flow = self.models["sparse_structure_flow_model"]
             noise = torch.randn(1, structure_flow.in_channels, *([structure_flow.resolution] * 3)).to(self.device)
-            structure = self._sample("sparse_structure", structure_flow, noise, cond_512, sampler_params=input_info.sparse_structure_sampler_params)
+            structure = self._sample("sparse_structure", structure_flow, noise, cond_512, sampler_params=input_info.sparse_structure_sampler_params, plan=plan)
             decoded = self.models["sparse_structure_decoder"](structure) > 0
             target = 64 if mode == "1024" else 32
             if decoded.shape[2] != target:
@@ -97,18 +104,19 @@ class Trellis2Runner(BaseRunner):
                 shape, resolution = self._cascade(cond_512, cond_1024, coords, 1024 if mode == "1024_cascade" else 1536, input_info.max_num_tokens, input_info.shape_slat_sampler_params)
             else:
                 resolution = int(mode)
-                shape = self._shape(cond_512 if mode == "512" else cond_1024, self.models[f"shape_slat_flow_model_{resolution}"], coords, input_info.shape_slat_sampler_params)
+                shape = self._shape(cond_512 if mode == "512" else cond_1024, self.models[f"shape_slat_flow_model_{resolution}"], coords, input_info.shape_slat_sampler_params, plan=plan)
             shape_std, shape_mean = self._normalization("shape_slat")
             shape_condition = (shape - shape_mean) / shape_std
             texture_flow = self.models["tex_slat_flow_model_512" if mode == "512" else "tex_slat_flow_model_1024"]
             noise = shape.replace(torch.randn(shape.coords.shape[0], texture_flow.in_channels - shape.feats.shape[1]).to(self.device))
-            texture = self._sample("tex_slat", texture_flow, noise, cond_512 if mode == "512" else cond_1024, concat_cond=shape_condition, sampler_params=input_info.tex_slat_sampler_params)
+            texture = self._sample("tex_slat", texture_flow, noise, cond_512 if mode == "512" else cond_1024, concat_cond=shape_condition, sampler_params=input_info.tex_slat_sampler_params, plan=plan)
             texture_std, texture_mean = self._normalization("tex_slat")
             texture = texture * texture_std + texture_mean
             decoder = self.models["shape_slat_decoder"]
             decoder.resolution = resolution
-            meshes, subdivisions = decoder(shape, return_subs=True)
-            voxels = self.models["tex_slat_decoder"](texture, guide_subs=subdivisions) * 0.5 + 0.5
+            with sparse_plan(plan):
+                meshes, subdivisions = decoder(shape, return_subs=True)
+                voxels = self.models["tex_slat_decoder"](texture, guide_subs=subdivisions) * 0.5 + 0.5
         vertices, faces = fill_mesh_holes(*meshes[0])
         result = dict(
             vertices=vertices,

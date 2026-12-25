@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 from ..basic import SparseTensor
+from ..plan import active_plan
 
 
 class SparseChannel2Spatial(nn.Module):
@@ -17,6 +18,11 @@ class SparseChannel2Spatial(nn.Module):
     def forward(self, x, subdivision):
         if subdivision is None:
             raise ValueError("Channel-to-spatial upsampling requires a subdivision mask")
+        plan = active_plan.get()
+        if plan is not None and self.factor == 2 and x.coords.shape[1] == 4:
+            result = plan.upsample(x, subdivision)
+            if result is not None:
+                return result
         dim = x.coords.shape[-1] - 1
         mask = subdivision.feats
         children = mask.nonzero()[:, -1]

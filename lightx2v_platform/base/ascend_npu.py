@@ -7,6 +7,7 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 @PLATFORM_DEVICE_REGISTER("ascend_npu")
 class NpuDevice:
     submanifold_conv3d = "lightx2v_platform.ops.sparse.ascend_npu.submanifold_conv3d"
+    trellis2_decoder = "lightx2v_platform.ops.sparse.ascend_npu.Trellis2Decoder"
     name = "ascend_npu"
     block_offload_backend = "lightx2v_platform.ops.offload.ascend_npu.NpuBlockOffload"
 
