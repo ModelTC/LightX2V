@@ -7,6 +7,19 @@ Generate human motion from a text prompt on one NVIDIA, Cambricon MLU, MetaX/Mux
 ## Environment and weights
 
 Complete the [LightX2V environment setup](../../docs/EN/source/getting_started/quickstart.md). The validated runtime uses PyTorch 2.6.0 / CUDA 12.4 and Transformers 4.53.3.
+
+Motion decoding imports rotation helpers from the official HY-Motion module. Download it once and repeat the last line in each new inference shell.
+
+```bash
+rev=4e426f5a1021cbcf7f375458c37b840ee7225229
+src_dir="$HOME/.local/share/lightx2v/hymotion-4e426f5a"
+mkdir -p "$src_dir/hymotion/utils"
+curl -fL -H 'Accept: application/vnd.github.raw+json' \
+  "https://api.github.com/repos/Tencent-Hunyuan/HY-Motion-1.0/contents/hymotion/utils/geometry.py?ref=$rev" \
+  -o "$src_dir/hymotion/utils/geometry.py"
+export PYTHONPATH="$HOME/.local/share/lightx2v/hymotion-4e426f5a${PYTHONPATH:+:$PYTHONPATH}"
+```
+
 Prepare these local model directories; existing downloads can be reused:
 
 | Weights | Local directory / required files |

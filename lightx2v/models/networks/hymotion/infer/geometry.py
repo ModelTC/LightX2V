@@ -2,22 +2,8 @@
 import numpy as np
 import torch
 import torch.nn.functional as F
+from hymotion.utils.geometry import standardize_quaternion
 from torch import Tensor
-
-
-def standardize_quaternion(quaternions: Tensor) -> Tensor:
-    """
-    Convert a unit quaternion to a standard form: one in which the real
-    part is non negative.
-
-    Args:
-        quaternions: Quaternions with real part first,
-            as tensor of shape (..., 4).
-
-    Returns:
-        Standardized quaternions as tensor of shape (..., 4).
-    """
-    return torch.where(quaternions[..., 0:1] < 0, -quaternions, quaternions)
 
 
 def _sqrt_positive_part(x: Tensor) -> Tensor:
@@ -120,20 +106,6 @@ def rot6d_to_rotation_matrix(rot6d):
     b2 = F.normalize(a2 - torch.einsum("...i,...i->...", b1, a2).unsqueeze(-1) * b1, dim=-1)
     b3 = torch.cross(b1, b2, dim=-1)
     return torch.stack((b1, b2, b3), dim=-1)
-
-
-def rotation_matrix_to_rot6d(rotation_matrix):
-    """Convert 3x3 rotation matrix to 6D rotation representation.
-
-    Args:
-        rotation_matrix: torch tensor of shape (batch_size, 3, 3) of corresponding rotation matrices.
-    Returns:
-        rot6d: torch tensor of shape (batch_size, 6) of 6d rotation representations.
-    """
-    v1 = rotation_matrix[..., 0:1]
-    v2 = rotation_matrix[..., 1:2]
-    rot6d = torch.cat([v1, v2], dim=-1).reshape(*v1.shape[:-2], 6)
-    return rot6d
 
 
 def quaternion_to_angle_axis(quaternion: Tensor) -> Tensor:

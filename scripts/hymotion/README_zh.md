@@ -7,6 +7,19 @@
 ## 环境与权重
 
 完成 [LightX2V 环境准备](../../docs/ZH_CN/source/getting_started/quickstart.md)。已验证的运行环境为 PyTorch 2.6.0 / CUDA 12.4、Transformers 4.53.3。
+
+动作解码直接使用官方的旋转转换函数。首次准备时下载以下模块。每次启动新的推理终端时，在该终端重新执行最后一行。
+
+```bash
+rev=4e426f5a1021cbcf7f375458c37b840ee7225229
+src_dir="$HOME/.local/share/lightx2v/hymotion-4e426f5a"
+mkdir -p "$src_dir/hymotion/utils"
+curl -fL -H 'Accept: application/vnd.github.raw+json' \
+  "https://api.github.com/repos/Tencent-Hunyuan/HY-Motion-1.0/contents/hymotion/utils/geometry.py?ref=$rev" \
+  -o "$src_dir/hymotion/utils/geometry.py"
+export PYTHONPATH="$HOME/.local/share/lightx2v/hymotion-4e426f5a${PYTHONPATH:+:$PYTHONPATH}"
+```
+
 准备以下本地模型目录，已有下载可以复用：
 
 | 权重 | 本地目录 / 必需文件 |

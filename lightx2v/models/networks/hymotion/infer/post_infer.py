@@ -4,10 +4,11 @@
 import numpy as np
 import torch
 import torch.nn.functional as F
+from hymotion.utils.geometry import rotation_matrix_to_rot6d
 from scipy.signal import savgol_filter
 from torch import Tensor
 
-from .geometry import gaussian_kernel1d, matrix_to_quaternion, quaternion_to_matrix, rot6d_to_rotation_matrix, rotation_matrix_to_angle_axis, rotation_matrix_to_rot6d, wavg_quaternion_markley
+from .geometry import gaussian_kernel1d, matrix_to_quaternion, quaternion_to_matrix, rot6d_to_rotation_matrix, rotation_matrix_to_angle_axis, wavg_quaternion_markley
 
 LEFT_HAND_MEAN_AA = [
     0.1117,
