@@ -7,3 +7,10 @@ def get_fp8_gemm_triton_configs(device):
     platform = PLATFORM_DEVICE_REGISTER[global_var.PLATFORM]
     get_configs = getattr(platform, "fp8_gemm_triton_configs", None)
     return get_configs(device) if get_configs is not None else None
+
+
+def prefers_contiguous_columns(weight, device):
+    """Return whether the platform multiplies by this linear weight faster with contiguous columns than with contiguous rows."""
+    platform = PLATFORM_DEVICE_REGISTER[global_var.PLATFORM]
+    prefers = getattr(platform, "prefers_contiguous_columns", None)
+    return prefers is not None and prefers(weight, device)

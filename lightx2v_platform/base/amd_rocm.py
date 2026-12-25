@@ -129,6 +129,12 @@ class AmdRocmDevice:
             logger.info("  - aiter sgl_kernel compatibility layer enabled (RMSNorm, GEMM)")
 
     @staticmethod
+    def prefers_contiguous_columns(weight, device):
+        # The FFN down projection of the MiniMax-H3 video VAE. Its input and weight rows are 16 KiB apart, which halves the
+        # speed of the kernel that ROCm 7.2.4 picks for contiguous rows. Some other shapes get slower, so match only this one.
+        return weight.shape == (2048, 8192) and weight.dtype == torch.float16 and device.type == "cuda" and is_rdna4(device)
+
+    @staticmethod
     def fp8_gemm_triton_configs(device):
         if not is_rdna4(device):
             return None
