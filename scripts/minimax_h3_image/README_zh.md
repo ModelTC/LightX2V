@@ -22,7 +22,7 @@ source "$lightx2v_path/scripts/base/base.sh"
 
 `model_path` 指向完整的模型根目录，包含 Transformer、Qwen3-VL、VAE、Tokenizer／Processor，以及 `pdd_config.json`、`pdd_fused_heads.safetensors`。
 
-使用推理脚本或缓存生成脚本前，先修改脚本内的 `lightx2v_path`、`model_path` 和 `CUDA_VISIBLE_DEVICES`。
+使用推理脚本、服务启动脚本或缓存生成脚本前，先修改脚本内的 `lightx2v_path`、`model_path` 和 `CUDA_VISIBLE_DEVICES`。
 
 ## AdaLN 缓存
 
@@ -66,7 +66,7 @@ bash tools/cache_minimax_h3_adaln/run_cache_minimax_h3_image_adaln.sh
 | [默认多卡](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | 4 × H100 | SP4 | 关闭 | 2048 × 2048 | [`run_minimax_h3_image_t2i_sp4.sh`](run_minimax_h3_image_t2i_sp4.sh) |
 | [线上 I2I](../../configs/minimax_h3_image/online/minimax_h3_image_i2i_5090.json) | 4 × 5090 | TP4 | DiT 分块 | 1024 × 1024 | [`run_minimax_h3_image_i2i_5090.sh`](online/run_minimax_h3_image_i2i_5090.sh) |
 
-在仓库根目录运行表中对应的脚本，如 `bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh`。PNG 输出到 `save_results/`，线上 I2I 默认读取 `$model_path/examples/reference1.png`。
+在仓库根目录运行表中对应的脚本，如 `bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh`。两个 T2I 脚本默认输出 4096 × 4096，线上 I2I 脚本默认读取 `$model_path/examples/reference1.png` 并输出 1024 × 1024。PNG 保存到 `save_results/`。
 
 两份 H100 配置都支持 T2I 和 I2I，预热和编译默认开启。两份四卡配置都使用 Qwen3-VL TP4 和 VAE 分块并行，启动时设 `--nproc_per_node=4`。
 
@@ -83,7 +83,7 @@ bash tools/cache_minimax_h3_adaln/run_cache_minimax_h3_image_adaln.sh
 | 1 × H100 | [`minimax_h3_image.json`](../../configs/minimax_h3_image/minimax_h3_image.json) | `bash scripts/minimax_h3_image/server/start_server.sh` |
 | 4 × H100 · SP4 | [`minimax_h3_image_sp4.json`](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | `bash scripts/minimax_h3_image/server/start_server_sp4.sh` |
 
-模型加载完成后，在另一终端运行请求脚本。单卡和四卡共用同一个脚本。
+模型加载完成后，在另一终端运行 T2I 请求脚本。单卡和四卡共用同一个脚本，默认请求 4096 × 4096 的图片。
 
 ```bash
 python scripts/minimax_h3_image/server/post_t2i.py

@@ -71,23 +71,15 @@ The first call compiles the shape-specific kernel; exclude it from performance t
 
 ### Sol-Attn on MiniMax-H3
 
-Copy `configs/minimax_h3/minimax_h3.json` to a local file and update these fields. Set `--config_json` in `scripts/minimax_h3/run_minimax_h3_t2av.sh` and the cache generator to the same file.
+Make a local copy of `configs/minimax_h3/minimax_h3.json`. Set `attn_type` to `sol_attn` for the main transformer and `refiner_attn_type` to `torch_sdpa` for the text refiner. Use this copy for `--config_json` in the AdaLN cache generator and `scripts/minimax_h3/run_minimax_h3_t2av.sh`.
+
+H3 packs text, audio and video into one sequence, so set `reorder` to `none`. The following `sol_attn_setting` values use SageAttention2 for the first six steps and layer 0.
 
 ```json
 {
-  "attn_type": "sol_attn",
-  "refiner_attn_type": "torch_sdpa",
   "sol_attn_setting": {
-    "tau": 1.5,
-    "thresh_type": "diag",
-    "kv_splits": "auto",
-    "reorder": "none",
-    "dense_steps": 6,
-    "dense_layers": [0],
-    "dense_backend": "sage_attn2",
-    "strict": true
+    "tau": 1.5, "thresh_type": "diag", "kv_splits": "auto", "reorder": "none",
+    "dense_steps": 6, "dense_layers": [0], "dense_backend": "sage_attn2", "strict": true
   }
 }
 ```
-
-Sol-Attn runs on the main transformer. The text refiner uses Torch SDPA. The first six steps and layer 0 use SageAttention2. Keep `reorder` set to `none` because H3 packs text, audio and video in one sequence.

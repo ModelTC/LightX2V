@@ -71,23 +71,15 @@ bash scripts/wan/inference/run_wan_i2v_sol_attn.sh
 
 ### 在 MiniMax-H3 上使用 Sol-Attn
 
-将 `configs/minimax_h3/minimax_h3.json` 复制到本地，更新下列字段。将 `scripts/minimax_h3/run_minimax_h3_t2av.sh` 和缓存脚本的 `--config_json` 都指向这个文件。
+在 `configs/minimax_h3/minimax_h3.json` 的本地副本中，将主干的 `attn_type` 设为 `sol_attn`，文本 refiner 的 `refiner_attn_type` 设为 `torch_sdpa`。在 AdaLN 缓存生成脚本和 `scripts/minimax_h3/run_minimax_h3_t2av.sh` 中用 `--config_json` 指定同一份副本。
+
+H3 将文本、音频和视频拼在同一序列中，需将 `reorder` 设为 `none`。以下 `sol_attn_setting` 设置让前六步和第 0 层使用 SageAttention2。
 
 ```json
 {
-  "attn_type": "sol_attn",
-  "refiner_attn_type": "torch_sdpa",
   "sol_attn_setting": {
-    "tau": 1.5,
-    "thresh_type": "diag",
-    "kv_splits": "auto",
-    "reorder": "none",
-    "dense_steps": 6,
-    "dense_layers": [0],
-    "dense_backend": "sage_attn2",
-    "strict": true
+    "tau": 1.5, "thresh_type": "diag", "kv_splits": "auto", "reorder": "none",
+    "dense_steps": 6, "dense_layers": [0], "dense_backend": "sage_attn2", "strict": true
   }
 }
 ```
-
-Sol-Attn 用于主干 Transformer，文本 refiner 使用 Torch SDPA。前六步和第 0 层使用 SageAttention2。H3 将文本、音频和视频拼在同一序列中，因此 `reorder` 保持为 `none`。

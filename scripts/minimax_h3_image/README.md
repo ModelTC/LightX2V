@@ -22,7 +22,7 @@ source "$lightx2v_path/scripts/base/base.sh"
 
 Set `model_path` to the complete model root containing the Transformer, Qwen3-VL, VAE, tokenizer/processor, `pdd_config.json`, and `pdd_fused_heads.safetensors`.
 
-Before using an inference or cache generation script, update its `lightx2v_path`, `model_path`, and `CUDA_VISIBLE_DEVICES`.
+Before using an inference script, server startup script, or the cache generation script, update its `lightx2v_path`, `model_path`, and `CUDA_VISIBLE_DEVICES`.
 
 ## AdaLN cache
 
@@ -66,7 +66,7 @@ The generation tool raises `FileExistsError` if the target directory already exi
 | [Default multi-GPU](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | 4 × H100 | SP4 | Disabled | 2048 × 2048 | [`run_minimax_h3_image_t2i_sp4.sh`](run_minimax_h3_image_t2i_sp4.sh) |
 | [Online I2I](../../configs/minimax_h3_image/online/minimax_h3_image_i2i_5090.json) | 4 × 5090 | TP4 | DiT blocks | 1024 × 1024 | [`run_minimax_h3_image_i2i_5090.sh`](online/run_minimax_h3_image_i2i_5090.sh) |
 
-Run the selected script from the repository root, e.g. `bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh`. The scripts save PNGs under `save_results/`. Online I2I reads `$model_path/examples/reference1.png` by default.
+Run the selected script from the repository root, e.g. `bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh`. Both T2I scripts request 4096 × 4096 output. Online I2I uses `$model_path/examples/reference1.png` and requests 1024 × 1024. The scripts save PNGs under `save_results/`.
 
 Both H100 configs support T2I and I2I with compilation and warmup enabled. Both four-GPU configs use Qwen3-VL TP4 and parallel VAE tiles. Launch with `--nproc_per_node=4`.
 
@@ -83,7 +83,7 @@ Both launchers serve `t2i` and `i2i`. After preparing the AdaLN cache, set `ligh
 | 1 × H100 | [`minimax_h3_image.json`](../../configs/minimax_h3_image/minimax_h3_image.json) | `bash scripts/minimax_h3_image/server/start_server.sh` |
 | 4 × H100 · SP4 | [`minimax_h3_image_sp4.json`](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | `bash scripts/minimax_h3_image/server/start_server_sp4.sh` |
 
-After the model loads, run the same request client in a second terminal for either launcher.
+After the model loads, run the T2I client in a second terminal. Both launchers accept the same 4096 × 4096 example request.
 
 ```bash
 python scripts/minimax_h3_image/server/post_t2i.py

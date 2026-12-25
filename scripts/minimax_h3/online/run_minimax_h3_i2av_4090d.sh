@@ -1,5 +1,12 @@
 #!/bin/bash
 
+# AdaLN cache setup:
+# Set lightx2v_path, model_path, --config_json and --model-variant fl2av in
+# tools/cache_minimax_h3_adaln/run_cache_minimax_h3_adaln.sh to match this script.
+# Use the same LoRA, lora_mode, LORA_DTYPE and adaln_cache_dir as inference.
+# If no matching cache exists, run from the repository root on one GPU:
+#   LORA_DTYPE=BF16 bash tools/cache_minimax_h3_adaln/run_cache_minimax_h3_adaln.sh
+
 lightx2v_path=/path/to/LightX2V
 model_path=/path/to/MiniMax-H3
 

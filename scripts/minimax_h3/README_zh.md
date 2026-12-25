@@ -90,7 +90,7 @@ bash scripts/minimax_h3/run_minimax_h3_t2av.sh
 
 ## 视频编辑
 
-视频编辑需自行提供对应模型的 JSON 配置，先准备权重与 AdaLN 缓存。下面以动作迁移为例，将视频中的动作应用到角色图。多图映射与分段提示词见[提示词指南](../../.agents/skills/h3-video-edit/SKILL.md)。
+四种编辑模式都使用 `ref2av`，输入一段驱动视频和一张或多张参考图。按需在本地创建对应的编辑配置。
 
 | 模型 | 编辑效果 |
 | --- | --- |
@@ -99,14 +99,82 @@ bash scripts/minimax_h3/run_minimax_h3_t2av.sh
 | `minimax_h3_subject_replace` | **主体替换** 保留原片镜头，同时替换指定商品、衣服、配饰、人物或背景。 |
 | `minimax_h3_remake` | **创意复刻** 用新素材重新设计画面和动作，参考原片的运镜、转场和节奏。 |
 
+### 自备编辑配置
+
+将下方示例保存为 `configs/minimax_h3/<model_cls>.json`。动作迁移的文件名为 `minimax_h3_animate.json`。切换模式时，同步修改文件名、`model_cls`、`request_defaults.prompt` 和下方命令中的 `model`，保留 `model_variant` 为 `ref2av`。
+
+```json
+{
+  "model_cls": "minimax_h3_animate",
+  "lora_mode": "merge",
+  "model_variant": "ref2av",
+  "infer_steps": 6,
+  "fps": 24,
+  "enable_cfg": false,
+  "cpu_offload": false,
+  "use_adaln_cache": true,
+  "adaln_cache_dir": "adaln",
+  "text_encoder_cpu_offload": true,
+  "text_encoder_offload_granularity": "block",
+  "reference_image_resize_mode": "match",
+  "attn_type": "flash_attn3",
+  "rms_type": "torch_native",
+  "rope_type": "torch_real_rope",
+  "feature_caching": "NoCaching",
+  "video_flow_shift": 12.0,
+  "audio_flow_shift": 3.0,
+  "scheduler_type": "lcm",
+  "distilled_sigma_values": [1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0],
+  "request_defaults": {
+    "seed": 42,
+    "prompt": "Animate the subject and scene in <Picture 1> using the actions and timing in <Video 1>. Preserve the reference subject and background."
+  },
+  "text_encoder_load_on_init": false,
+  "text_encoder_release_block_offload_buffers": false,
+  "hybrid_checkpoint": "editing/minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+  "dit_original_ckpt": "editing/character_swap_pika6_bf16.safetensors",
+  "premerged_loras": [
+    {"path": "loras/pika_h3_flex_ref2va_v1_bf16.safetensors", "strength": 1.0},
+    {"path": "loras/h3_character_swap_v1.5.safetensors", "strength": 0.5}
+  ]
+}
+```
+
+### 准备权重和 AdaLN 缓存
+
+保留 `H3_MODEL_PATH` 下原始的 `transformer_ref` 权重分片和索引。示例使用混合底模、Pika Flex 和 Character Swap LoRA。在仓库根目录运行以下命令，合并 LoRA 并生成 AdaLN 缓存。四种模式的权重、LoRA 强度和调度参数相同时，可共用合并后的权重与缓存。
+
 ```bash
 export H3_MODEL_PATH=/path/to/MiniMax-H3
-config=/path/to/edit.json
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+
+hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
+  --local-dir "$H3_MODEL_PATH/editing"
+hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH"
+hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+
+model=minimax_h3_animate
+config="configs/minimax_h3/$model.json"
 python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$config"
-python -m lightx2v.infer --model_cls minimax_h3_animate --model-variant ref2av --task ref2av \
-  --model_path "$H3_MODEL_PATH" --config_json "$config" \
-  --video_path driving.mp4 --image_path character.png --save_result_path animate.mp4
 ```
+
+### 离线推理
+
+```bash
+python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "$config" \
+  --video_path driving.mp4 --image_path character.png --save_result_path "$model.mp4"
+```
+
+默认按 24 fps 处理整段视频，保留原声，种子为 42。输出按驱动视频的宽高比选择 768p 画布，宽高对齐到 32 的倍数。可用 `--size 768 1344` 指定高、宽，或用 `--num_frames 240` 只处理前 10 秒。
+
+剩余超过 141 帧时，每段处理 124 帧，向前推进 119 帧。下一段复用上一段末尾 5 帧对应的两个视频 latent。拼接时裁掉重复帧和尾段补帧。
+
+多人场景可传 `--image_path first.png second.png`，在 `--prompt` 里用 `<Picture 1>` 和 `<Picture 2>` 指明角色。默认每段共用同一条提示词。要按段描述动作，可按顺序传入每段的完整提示词，例如 240 帧用 `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"`。参见[提示词编写指南](../../.agents/skills/h3-video-edit/SKILL.md)。
+
+主体替换和创意复刻时，按图片顺序给 `--reference_roles` 传入每张图的角色，同一主体的不同视角使用相同名称。使用以 `subject_definitions:` 开头的完整提示词时，省略 `--reference_roles`。通过 `--guide_scale` 调整原视频提供的细节。局部主体替换使用全尺寸引导，例如 `--edit_range 48 120` 只编辑第 48 至 119 帧。
 
 ## 少步草片与 RGB 视频重生成
 

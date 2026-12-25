@@ -91,7 +91,7 @@ for generator setup and configuration precedence.
 
 ## Video editing
 
-For editing, supply your own JSON for the selected model and prepare its weights and AdaLN cache. The following example transfers motion from a video to a character image. See the [prompt guide](../../.agents/skills/h3-video-edit/SKILL.md) for reference mapping and per-window prompts.
+All four modes use `ref2av` with a driving video and one or more reference images. Create a local JSON file for the mode you need.
 
 | Model | Result |
 | --- | --- |
@@ -100,14 +100,82 @@ For editing, supply your own JSON for the selected model and prepare its weights
 | `minimax_h3_subject_replace` | **Subject replacement** Change specific products, outfits, accessories, characters or backgrounds while keeping the shot. |
 | `minimax_h3_remake` | **Creative remake** Reshoot the concept with new assets and follow the original camera, transitions and pace. |
 
+### Create the edit configuration
+
+Save the example below as `configs/minimax_h3/<model_cls>.json`. For motion transfer the filename is `minimax_h3_animate.json`. For another mode, change the filename, `model_cls`, `request_defaults.prompt` and the shell variable `model` together. Keep `model_variant` set to `ref2av`.
+
+```json
+{
+  "model_cls": "minimax_h3_animate",
+  "lora_mode": "merge",
+  "model_variant": "ref2av",
+  "infer_steps": 6,
+  "fps": 24,
+  "enable_cfg": false,
+  "cpu_offload": false,
+  "use_adaln_cache": true,
+  "adaln_cache_dir": "adaln",
+  "text_encoder_cpu_offload": true,
+  "text_encoder_offload_granularity": "block",
+  "reference_image_resize_mode": "match",
+  "attn_type": "flash_attn3",
+  "rms_type": "torch_native",
+  "rope_type": "torch_real_rope",
+  "feature_caching": "NoCaching",
+  "video_flow_shift": 12.0,
+  "audio_flow_shift": 3.0,
+  "scheduler_type": "lcm",
+  "distilled_sigma_values": [1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0],
+  "request_defaults": {
+    "seed": 42,
+    "prompt": "Animate the subject and scene in <Picture 1> using the actions and timing in <Video 1>. Preserve the reference subject and background."
+  },
+  "text_encoder_load_on_init": false,
+  "text_encoder_release_block_offload_buffers": false,
+  "hybrid_checkpoint": "editing/minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
+  "dit_original_ckpt": "editing/character_swap_pika6_bf16.safetensors",
+  "premerged_loras": [
+    {"path": "loras/pika_h3_flex_ref2va_v1_bf16.safetensors", "strength": 1.0},
+    {"path": "loras/h3_character_swap_v1.5.safetensors", "strength": 0.5}
+  ]
+}
+```
+
+### Prepare the weights and AdaLN cache
+
+Keep the original `transformer_ref` shards and index under `H3_MODEL_PATH`. The example uses a hybrid checkpoint with Pika Flex and Character Swap LoRAs. Run the following commands from the repository root. The converter merges the adapters and builds the AdaLN cache. All four modes can share these files when the weights, LoRA strengths and schedule match.
+
 ```bash
 export H3_MODEL_PATH=/path/to/MiniMax-H3
-config=/path/to/edit.json
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+
+hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
+  --local-dir "$H3_MODEL_PATH/editing"
+hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH"
+hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+
+model=minimax_h3_animate
+config="configs/minimax_h3/$model.json"
 python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$config"
-python -m lightx2v.infer --model_cls minimax_h3_animate --model-variant ref2av --task ref2av \
-  --model_path "$H3_MODEL_PATH" --config_json "$config" \
-  --video_path driving.mp4 --image_path character.png --save_result_path animate.mp4
 ```
+
+### Run an edit
+
+```bash
+python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "$config" \
+  --video_path driving.mp4 --image_path character.png --save_result_path "$model.mp4"
+```
+
+By default, all four modes edit the full video at 24 fps with seed 42 and keep its soundtrack. H3 fits the driving video's aspect ratio to a 768p canvas with dimensions divisible by 32. Set the height and width with `--size 768 1344` or limit the edit to the first ten seconds with `--num_frames 240`.
+
+While more than 141 frames remain, H3 processes 124 frames and advances by 119. The next window reuses the last five generated frames as two video latents. The runner trims the overlap and any final padding.
+
+For multiple characters, pass `--image_path first.png second.png` and assign `<Picture 1>` and `<Picture 2>` to their roles in `--prompt`. One prompt applies to all windows by default. To describe actions separately, provide one complete prompt per window in playback order, e.g. `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"` for 240 frames. See the [prompt writing guide](../../.agents/skills/h3-video-edit/SKILL.md).
+
+For subject replacement and creative remakes, pass one `--reference_roles` entry per image in input order. Repeat a role for different views of the same subject. With complete prompts starting with `subject_definitions:`, omit `--reference_roles`. Use `--guide_scale` to control how much detail the driving video provides. For a partial subject replacement such as `--edit_range 48 120`, use a full-size guide to edit frames 48 through 119.
 
 ## Low-cost candidate generation
 
