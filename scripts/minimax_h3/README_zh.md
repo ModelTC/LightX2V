@@ -219,7 +219,7 @@ bash scripts/minimax_h3/run_minimax_h3_fl2av.sh
 bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 ```
 
-单卡 BF16 基础配置使用 SageAttention2 和 SGL。下表中的 29 步 BF16 多卡配置为 DiT 和 VAE 解码启用 FlashAttention 3。SP4 将 VAE 常驻显卡，TP2 和 TP2 × SP2 将 VAE 卸载到 CPU。使用 CUDA IPC 时，同一序列并行组内的 GPU 须位于同一台机器并支持彼此直接访问显存。
+单卡 BF16 基础配置使用 SageAttention2 和 Triton。下表中的 29 步 BF16 多卡配置为 DiT 和 VAE 解码启用 FlashAttention 3。SP4 将 VAE 常驻显卡，TP2 和 TP2 × SP2 将 VAE 卸载到 CPU。使用 CUDA IPC 时，同一序列并行组内的 GPU 须位于同一台机器并支持彼此直接访问显存。
 
 通过 `--config_json` 选择配置，下表列出 `configs/minimax_h3/` 中的代表配置。单卡使用对应任务脚本；SP、TP 和混合并行参考 `run_minimax_h3_t2av_parallel.sh`，其他任务同步设置分支、任务及输入。
 

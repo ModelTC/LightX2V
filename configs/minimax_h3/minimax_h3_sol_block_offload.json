@@ -21,7 +21,7 @@
     "dense_backend": "sage_attn2",
     "strict": true
   },
-  "rms_type": "sgl-kernel",
+  "rms_type": "rmsnorm-triton",
   "rope_type": "minimax_h3_triton_rope",
   "feature_caching": "NoCaching",
   "video_flow_shift": 12.0,

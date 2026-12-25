@@ -100,7 +100,7 @@ cd /path/to/LightX2V
 bash scripts/wan/inference/shared_offload/run_wan_block_shared_offload.sh
 ```
 
-默认配置需要模型配置、FP8-vLLM DiT `block_*.safetensors`、FP8 T5／CLIP 和 `Wan2.1_VAE.pth`。沿用 `scripts/base/base.sh` 的默认 BF16 推理，注意力后端为 FlashAttention 3。JSON 中的相对权重路径以运行时的工作目录为基准，因此使用上述仓库根目录启动方式；也可填写绝对路径。
+默认配置需要模型配置、FP8 DiT `block_*.safetensors`、FP8 T5／CLIP 和 `Wan2.1_VAE.pth`。沿用 `scripts/base/base.sh` 的默认 BF16 推理，注意力后端为 FlashAttention 3。JSON 中的相对权重路径以运行时的工作目录为基准，因此使用上述仓库根目录启动方式；也可填写绝对路径。
 
 ## 修改显卡数量
 
@@ -155,7 +155,7 @@ host 在同机同一 IPC 域共享一份兼容的 DiT block CPU 权重；NUMA �
 3. 准备匹配的 T2V 共享 offload JSON，并修改 `--config_json`。可复制默认 JSON，再更换 DiT、T5、VAE 路径，移除 I2V 专用的 CLIP 配置。
 4. 同步修改提示词和输出文件名。
 
-共享适配器要求 FP8-vLLM block 权重，不能仅修改任务名后继续使用 I2V checkpoint。上述卡数列表针对 14B 模型；T2V 的完整生成效果需用实际权重验证。
+共享适配器要求 FP8 block 权重，不能仅修改任务名后继续使用 I2V checkpoint。上述卡数列表针对 14B 模型；T2V 的完整生成效果需用实际权重验证。
 
 ## 其他参数
 

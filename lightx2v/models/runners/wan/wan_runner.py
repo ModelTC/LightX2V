@@ -384,7 +384,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
             cpu_offload=t5_offload,
             resident_blocks=self.config.get("text_encoder_resident_blocks", 0),
             release_resident_after_infer=self.config.get("text_encoder_release_block_offload_buffers", False),
-            rms_norm_type=self.config.get("t5_rms_norm_type", "sgl-kernel"),
+            rms_norm_type=self.config.get("t5_rms_norm_type", "rmsnorm-triton"),
             t5_quantized=t5_quantized,
             t5_quantized_ckpt=t5_quantized_ckpt,
             quant_scheme=t5_quant_scheme,

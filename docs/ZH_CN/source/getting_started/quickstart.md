@@ -66,6 +66,7 @@ docker run --gpus all -it --ipc=host --name lightx2v \
 
 ```bash
 pip install -v -e .
+pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 仓库目录中的模型和输出文件会保留在宿主机。退出容器后，可用 `docker start -ai lightx2v` 再次进入。
@@ -134,30 +135,19 @@ git clone https://github.com/thu-ml/SageAttention.git
 
 #### 步骤 5: 安装量化算子（可选）
 
-量化算子用于支持模型量化功能，可以显著降低显存占用并加速推理。根据您的需求选择合适的量化算子：
+**普通 FP8 和 INT8**
 
-**选项 A: VLLM Kernels（推荐）**
-适用于多种量化方案，支持 FP8 等量化格式。
-
-```bash
-pip install vllm
-```
-
-或者从源码安装以获得最新功能：
+在仓库根目录安装独立的 NVIDIA Triton 算子包。该包也提供 RMSNorm。普通量化无需手动编译 CUDA 扩展，首次执行时 Triton 会即时编译。
 
 ```bash
-git clone https://github.com/vllm-project/vllm.git
-(cd vllm && pip install -e .)
+pip install -e lightx2v_kernel/nvidia/triton
+python -c "from lightx2v_kernel_nvidia_triton import fp8_linear, int8_linear"
 ```
 
-**选项 B: SGL Kernels**
-适用于 SGL 量化方案。请选择与当前 PyTorch、CUDA 匹配的版本；不同 sgl-kernel 版本的依赖要求不同，详见 [SGL Kernel 安装说明](https://github.com/sgl-project/sglang/tree/main/sgl-kernel)。
+请按权重格式将量化模式设为 `fp8-triton` 或 `int8-triton`。A100 仅支持这两种模式中的 `int8-triton`，请求 FP8 会报错。指定专用累加模式时，另需安装匹配架构的 `lightx2v-kernel-nvidia-cuda`，详见[量化指南](../method_tutorials/quantization.md)。
 
-```bash
-pip install sgl-kernel --upgrade
-```
+**可选的 Q8 Kernels**
 
-**选项 C: Q8 Kernels**
 适用于 Ada 架构显卡（如 RTX 4090、L40S 等）。
 
 ```bash
@@ -166,7 +156,7 @@ git clone https://github.com/KONAKONA666/q8_kernels.git
 ```
 
 > 💡 **提示**:
-> - 如果不需要使用量化功能，可以跳过此步骤
+> - 仅当配置不使用 Triton 量化或 RMSNorm 等算子时才可跳过独立算子包。
 > - 量化模型可以从 [LightX2V HuggingFace](https://huggingface.co/lightx2v) 下载
 > - 更多量化相关信息请参考 [量化文档](../method_tutorials/quantization.md)
 
@@ -239,8 +229,6 @@ REM 克隆项目代码
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
 
-REM 安装 Windows 专用依赖
-pip install -r requirements_win.txt
 pip install -v -e .
 ```
 
@@ -267,25 +255,17 @@ pip install sageattention-2.1.1+cu126torch2.6.0-cp312-cp312-win_amd64.whl
 
 #### 步骤 6 (可选): 安装量化算子
 
-默认使用 Triton kernel 进行量化推理，实现高效且无需安装额外依赖，只需确保已安装 `triton-windows` 即可。
+**普通 FP8 和 INT8**
 
-如需使用其他量化算子，可安装以下选项：
-
-**1. 安装 Windows 版 vLLM**
-
-从 [vllm-windows releases](https://github.com/SystemPanic/vllm-windows/releases) 下载对应的 wheel 包。
-
-**版本匹配要求：**
-- Python 版本匹配
-- PyTorch 版本匹配
-- CUDA 版本匹配
+如需试用 Windows 路径，先确认当前环境已安装兼容的 PyTorch 2.6+ 和 `triton-windows` 3.3+。由于 Windows 包的发行名与 Linux 不同，先检查导入，再从仓库根目录安装算子包。此路径尚未在 Windows 实机验证。
 
 ```bat
-REM 安装 vLLM（请根据实际文件名调整）
-pip install vllm-0.9.1+cu124-cp312-cp312-win_amd64.whl
+python -c "import torch, triton; print(torch.__version__, triton.__version__)"
+pip install --no-deps -e lightx2v_kernel/nvidia/triton
+python -c "from lightx2v_kernel_nvidia_triton import fp8_linear, int8_linear"
 ```
 
-**2. 安装 q8-kernels**
+**可选的 Q8 Kernels**
 
 对于 RTX 40 系显卡，推荐安装 `q8_kernel==0.1.0`：
 

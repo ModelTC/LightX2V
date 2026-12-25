@@ -26,19 +26,11 @@ except ImportError:
     _HAS_GLUON = False
 
 try:
-    from sgl_kernel.flash_attn import flash_attn_varlen_func as _sgl_fa3_varlen_func
-
-    _HAS_SGL_FA3 = True
-except ImportError:
-    _sgl_fa3_varlen_func = None
-    _HAS_SGL_FA3 = False
-
-try:
-    from flash_attn_interface import flash_attn_func as _fa3_func_fallback
+    from flash_attn_interface import flash_attn_func as _fa3_func
 
     _HAS_FA3_INTERFACE = True
 except ImportError:
-    _fa3_func_fallback = None
+    _fa3_func = None
     _HAS_FA3_INTERFACE = False
 
 try:
@@ -1864,32 +1856,8 @@ def _run_fa_with_sinks(
     if used <= 0:
         return q.new_zeros(total_tokens, num_heads, head_dim)
 
-    if _HAS_SGL_FA3:
-        sinks_arg = None if sinks_local is None else sinks_local.to(q.dtype).contiguous()
-        out = q.new_empty(total_tokens, num_heads, head_dim)
-        if used < total_tokens:
-            out[used:].zero_()
-        live = _sgl_fa3_varlen_func(
-            q[None, :used],
-            k[None, :used],
-            v[None, :used],
-            cu_seqlens_q=None,
-            cu_seqlens_k=None,
-            max_seqlen_q=used,
-            max_seqlen_k=used,
-            softmax_scale=softmax_scale,
-            causal=False,
-            sinks=sinks_arg,
-            ver=3,
-            out=out[None, :used],
-        )
-        live = live[0] if isinstance(live, tuple) else live
-        if live.data_ptr() != out.data_ptr():
-            out[:used] = live[0]
-        return out
-
-    if _HAS_FA3_INTERFACE:
-        out_raw, lse = _fa3_func_fallback(
+    if _HAS_FA3_INTERFACE and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 9:
+        out_raw, lse, *_ = _fa3_func(
             q[None, :used],
             k[None, :used],
             v[None, :used],
@@ -1898,8 +1866,9 @@ def _run_fa_with_sinks(
             return_attn_probs=True,
         )
         out_raw = out_raw[0]
-        lse_t = lse[0].transpose(0, 1)
         if sinks_local is not None:
+            # A virtual key with logit sink and zero value scales the live attention.
+            lse_t = lse[0].transpose(0, 1)
             scale = torch.sigmoid(lse_t.float() - sinks_local.float().unsqueeze(0)).unsqueeze(-1)
             out_raw = (out_raw.float() * scale).to(q.dtype)
         if used < total_tokens:
@@ -1913,13 +1882,18 @@ def _run_fa_with_sinks(
     repeat = num_heads // k.shape[1]
     k_seg = k[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used]
     v_seg = v[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else v[:used]
-    logits = torch.einsum("qhd,khd->hqk", q[:used].float(), k_seg.float()) * softmax_scale
-    if sinks_local is not None:
-        sink_col = sinks_local.float().view(num_heads, 1, 1).expand(num_heads, used, 1)
-        probs = F.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
-    else:
-        probs = F.softmax(logits, dim=-1)
-    out[:used] = torch.einsum("hqk,khd->qhd", probs, v_seg.float()).to(q.dtype)
+    # Bound the reference path's score buffer for long sequences.
+    k_seg, v_seg = k_seg.float(), v_seg.float()
+    query_rows = max(1, (16 * 1024 * 1024) // (num_heads * used))
+    for start in range(0, used, query_rows):
+        stop = min(start + query_rows, used)
+        logits = torch.einsum("qhd,khd->hqk", q[start:stop].float(), k_seg) * softmax_scale
+        if sinks_local is not None:
+            sink_col = sinks_local.float().view(num_heads, 1, 1).expand(num_heads, stop - start, 1)
+            probs = F.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
+        else:
+            probs = F.softmax(logits, dim=-1)
+        out[start:stop] = torch.einsum("hqk,khd->qhd", probs, v_seg).to(q.dtype)
     return out
 
 

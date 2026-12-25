@@ -3,31 +3,6 @@ from loguru import logger
 
 from lightx2v_platform.base.global_var import AI_DEVICE
 
-try:
-    try:
-        from lightx2v_kernel_nvidia.gemm import (
-            cutlass_scaled_mxfp8_mm,
-            cutlass_scaled_mxfp8_mm_residual_gate,
-            scaled_mxfp8_gelu_quant,
-            scaled_mxfp8_modulate_quant,
-        )
-    except ModuleNotFoundError as exc:
-        if exc.name != "lightx2v_kernel_nvidia":
-            raise
-        from lightx2v_kernel.gemm import (
-            cutlass_scaled_mxfp8_mm,
-            cutlass_scaled_mxfp8_mm_residual_gate,
-            scaled_mxfp8_gelu_quant,
-            scaled_mxfp8_modulate_quant,
-        )
-
-    _WAN_MXFP8_FFN_IMPORT_ERROR = None
-except Exception as exc:
-    cutlass_scaled_mxfp8_mm, cutlass_scaled_mxfp8_mm_residual_gate = None, None
-    scaled_mxfp8_gelu_quant = None
-    scaled_mxfp8_modulate_quant = None
-    _WAN_MXFP8_FFN_IMPORT_ERROR = exc
-
 torch_device_module = getattr(torch, AI_DEVICE)
 
 
@@ -43,10 +18,15 @@ class WanMxfp8FuseMixin:
         if not torch.cuda.is_available():
             logger.warning("MXFP8 fused ops require a CUDA device, falling back to non-fused path")
             return False
-        if cutlass_scaled_mxfp8_mm is None or cutlass_scaled_mxfp8_mm_residual_gate is None or scaled_mxfp8_gelu_quant is None or scaled_mxfp8_modulate_quant is None:
-            detail = f": {type(_WAN_MXFP8_FFN_IMPORT_ERROR).__name__}: {_WAN_MXFP8_FFN_IMPORT_ERROR}" if _WAN_MXFP8_FFN_IMPORT_ERROR is not None else ""
-            logger.warning(f"MXFP8 fused ops unavailable, falling back to non-fused path{detail}")
+        try:
+            from lightx2v_kernel_nvidia_cuda import gemm
+        except ImportError as exc:
+            logger.warning(f"MXFP8 fused ops unavailable, falling back to non-fused path: {exc}")
             return False
+        if not all(callable(getattr(gemm, name, None)) for name in ("cutlass_scaled_mxfp8_mm", "cutlass_scaled_mxfp8_mm_residual_gate", "scaled_mxfp8_gelu_quant", "scaled_mxfp8_modulate_quant")):
+            logger.warning("MXFP8 fused ops unavailable, falling back to non-fused path")
+            return False
+        self._mxfp8_gemm = gemm
         major, minor = torch.cuda.get_device_capability()
         if major != 12:
             logger.warning(f"MXFP8 fused ops require SM120/SM120a, got SM{major}.{minor}, falling back to non-fused path")
@@ -70,9 +50,6 @@ class WanMxfp8FuseMixin:
         major, _minor = torch.cuda.get_device_capability(device_tensor.device)
         if major != 12:
             raise RuntimeError("mxfp8_quant_fuse is only enabled on SM120/SM120a GPUs")
-        if cutlass_scaled_mxfp8_mm is None or cutlass_scaled_mxfp8_mm_residual_gate is None or scaled_mxfp8_gelu_quant is None or scaled_mxfp8_modulate_quant is None:
-            detail = f": {type(_WAN_MXFP8_FFN_IMPORT_ERROR).__name__}: {_WAN_MXFP8_FFN_IMPORT_ERROR}" if _WAN_MXFP8_FFN_IMPORT_ERROR is not None else ""
-            raise RuntimeError(f"mxfp8_quant_fuse requires lightx2v_kernel_nvidia (or compatible legacy lightx2v_kernel) with MXFP8 fused quant ops{detail}")
         for name in module_names:
             module = getattr(phase, name)
             if getattr(module, "has_lora_branch", False) or getattr(module, "has_diff", False):
@@ -102,8 +79,6 @@ class WanMxfp8FuseMixin:
             self._ensure_mxfp8_quant_fuse_ready(phase, *extra_tensors)
 
     def _can_use_mxfp8_modulate_quant(self, norm2_out, c_scale_msa, c_shift_msa):
-        if scaled_mxfp8_modulate_quant is None:
-            return False
         if not self._use_mxfp8_quant_fuse():
             return False
         if self.sensitive_layer_dtype != self.infer_dtype:
@@ -122,8 +97,6 @@ class WanMxfp8FuseMixin:
         return c_scale_msa.numel() in valid_numel and c_shift_msa.numel() in valid_numel
 
     def _can_reuse_self_attn_mxfp8_quant(self, phase, norm1_out, scale_msa, shift_msa):
-        if cutlass_scaled_mxfp8_mm is None:
-            return False
         if not self._can_use_mxfp8_modulate_quant(norm1_out, scale_msa, shift_msa):
             return False
         for name in ("self_attn_q", "self_attn_k", "self_attn_v"):
@@ -146,7 +119,7 @@ class WanMxfp8FuseMixin:
     def _mxfp8_apply_quantized(self, module, input_tensor_quant, input_tensor_scale):
         if module.alpha.device != module.weight.device:
             module.alpha = module.alpha.to(module.weight.device)
-        return cutlass_scaled_mxfp8_mm(
+        return self._mxfp8_gemm.cutlass_scaled_mxfp8_mm(
             input_tensor_quant,
             module.weight,
             input_tensor_scale,
@@ -162,7 +135,7 @@ class WanMxfp8FuseMixin:
     def _mxfp8_apply_residual_gate_quantized(self, module, input_tensor_quant, input_tensor_scale, residual, gate):
         if module.alpha.device != module.weight.device:
             module.alpha = module.alpha.to(module.weight.device)
-        return cutlass_scaled_mxfp8_mm_residual_gate(
+        return self._mxfp8_gemm.cutlass_scaled_mxfp8_mm_residual_gate(
             input_tensor_quant,
             module.weight,
             input_tensor_scale,
@@ -182,13 +155,13 @@ class WanMxfp8FuseMixin:
         """
         self._ensure_mxfp8_quant_ffn_ready(phase, norm2_out, residual, c_gate_msa, c_scale_msa, c_shift_msa)
         if c_scale_msa is not None and c_shift_msa is not None and self._can_use_mxfp8_modulate_quant(norm2_out, c_scale_msa, c_shift_msa):
-            norm2_quant, norm2_scale = scaled_mxfp8_modulate_quant(norm2_out, c_scale_msa, c_shift_msa)
+            norm2_quant, norm2_scale = self._mxfp8_gemm.scaled_mxfp8_modulate_quant(norm2_out, c_scale_msa, c_shift_msa)
             y = self._mxfp8_apply_quantized(phase.ffn_0, norm2_quant, norm2_scale)
         else:
             norm2_quant = None
             norm2_scale = None
             y = self._mxfp8_apply(phase.ffn_0, norm2_out)
-        y_quant, y_scale = scaled_mxfp8_gelu_quant(y)
+        y_quant, y_scale = self._mxfp8_gemm.scaled_mxfp8_gelu_quant(y)
         self._mxfp8_apply_residual_gate_quantized(phase.ffn_2, y_quant, y_scale, residual, c_gate_msa.squeeze())
         if self.clean_cuda_cache:
             del norm2_out

@@ -5,41 +5,9 @@ import torch
 
 from lightx2v.utils.quant_utils import quantize_weight_per_channel
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.mm.nvidia import cuda_gemm
 from lightx2v_platform.ops.offload import copy_to_cpu
 from lightx2v_platform.ops.offload.weight_storage import StorageDescription, WeightStorage, require_dtype
-
-try:
-    try:
-        from lightx2v_kernel_nvidia.gemm import (
-            scaled_mxfp4_quant,
-            scaled_mxfp6_quant,
-            scaled_mxfp8_quant,
-            scaled_nvfp4_quant,
-        )
-    except ModuleNotFoundError as exc:
-        if exc.name != "lightx2v_kernel_nvidia":
-            raise
-        from lightx2v_kernel.gemm import (
-            scaled_mxfp4_quant,
-            scaled_mxfp6_quant,
-            scaled_mxfp8_quant,
-            scaled_nvfp4_quant,
-        )
-except ImportError:
-    scaled_mxfp4_quant = None
-    scaled_mxfp6_quant = None
-    scaled_mxfp8_quant = None
-    scaled_nvfp4_quant = None
-
-try:
-    from vllm import _custom_ops as ops
-except ImportError:
-    ops = None
-
-try:
-    import sgl_kernel
-except ImportError:
-    sgl_kernel = None
 
 try:
     import deep_gemm
@@ -280,7 +248,7 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         if self.config.get("weight_auto_quant", False):
             device = weight_dict[self.weight_name].device
             self.weight = weight_dict[self.weight_name].to(AI_DEVICE).to(torch.bfloat16)
-            self.weight, self.weight_scale = scaled_mxfp4_quant(self.weight)
+            self.weight, self.weight_scale = cuda_gemm().scaled_mxfp4_quant(self.weight)
             self.weight, self.weight_scale = self.weight.to(device), self.weight_scale.to(device)
         else:
             device = weight_dict[self.weight_name].device
@@ -303,7 +271,7 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         if self.config.get("weight_auto_quant", False):
             device = weight_dict[self.weight_name].device
             self.weight = weight_dict[self.weight_name].to(AI_DEVICE).to(torch.bfloat16)
-            self.weight, self.weight_scale = scaled_mxfp6_quant(self.weight)
+            self.weight, self.weight_scale = cuda_gemm().scaled_mxfp6_quant(self.weight)
             self.weight, self.weight_scale = self.weight.to(device), self.weight_scale.to(device)
         else:
             device = weight_dict[self.weight_name].device
@@ -326,7 +294,7 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         if self.config.get("weight_auto_quant", False):
             device = weight_dict[self.weight_name].device
             self.weight = weight_dict[self.weight_name].to(AI_DEVICE).to(torch.bfloat16)
-            self.weight, self.weight_scale = scaled_mxfp8_quant(self.weight)
+            self.weight, self.weight_scale = cuda_gemm().scaled_mxfp8_quant(self.weight)
             self.weight, self.weight_scale = self.weight.to(device), self.weight_scale.to(device)
         else:
             device = weight_dict[self.weight_name].device
@@ -425,53 +393,16 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         input_tensor_quant, input_tensor_scale = quantize_activation_per_token_absmax(x)
         return input_tensor_quant, input_tensor_scale
 
-    def act_quant_fp8_perchannel_sym_vllm(self, x):
-        input_tensor_quant, input_tensor_scale = ops.scaled_fp8_quant(x, None, scale_ub=None, use_per_token_if_dynamic=True)
-        return input_tensor_quant, input_tensor_scale
-
-    def act_quant_fp8_perchannel_sym_sgl(self, x):
-        m, k = x.shape
-        input_tensor_quant = torch.empty((m, k), dtype=torch.float8_e4m3fn, device="cuda", requires_grad=False)
-        input_tensor_scale = torch.empty((m, 1), dtype=torch.float32, device="cuda", requires_grad=False)
-        sgl_kernel.sgl_per_token_quant_fp8(x, input_tensor_quant, input_tensor_scale)
-        return input_tensor_quant, input_tensor_scale
-
-    def act_quant_int8_perchannel_sym_vllm(self, x):
-        input_tensor_quant, input_tensor_scale, _ = ops.scaled_int8_quant(x, scale=None, azp=None, symmetric=True)
-        return input_tensor_quant, input_tensor_scale
-
     def act_quant_nvfp4(self, x):
-        input_tensor_quant, input_tensor_scale = scaled_nvfp4_quant(x, self.input_global_scale)
+        input_tensor_quant, input_tensor_scale = cuda_gemm().scaled_nvfp4_quant(x, self.input_global_scale)
         return input_tensor_quant, input_tensor_scale
 
     def act_quant_mxfp4(self, x):
-        input_tensor_quant, input_tensor_scale = scaled_mxfp4_quant(x)
+        input_tensor_quant, input_tensor_scale = cuda_gemm().scaled_mxfp4_quant(x)
         return input_tensor_quant, input_tensor_scale
 
     def act_quant_mxfp8(self, x):
-        input_tensor_quant, input_tensor_scale = scaled_mxfp8_quant(x)
-        return input_tensor_quant, input_tensor_scale
-
-    def act_quant_fp8_perchannelgroup128_sym_deepgemm(self, x):
-        assert x.dim() == 2 and x.size(1) % 128 == 0
-        m, n = x.shape
-        x_view = x.view(m, -1, 128)
-        x_amax = x_view.abs().float().amax(dim=2).view(m, -1).clamp(1e-4)
-        return (x_view * (448.0 / x_amax.unsqueeze(2))).to(torch.float8_e4m3fn).view(m, n), (x_amax / 448.0).view(m, -1)
-
-    def act_quant_fp8_perchannelgroup128_sym_sgl(self, x):
-        m, k = x.shape
-        input_tensor_quant = torch.empty((m, k), dtype=torch.float8_e4m3fn, device="cuda", requires_grad=False)
-        input_tensor_scale = torch.empty((m, k // 128), dtype=torch.float32, device="cuda", requires_grad=False)
-        sgl_kernel.sgl_per_token_group_quant_fp8(
-            x,
-            input_tensor_quant,
-            input_tensor_scale,
-            group_size=128,
-            eps=1e-10,
-            fp8_min=-448.0,
-            fp8_max=448.0,
-        )
+        input_tensor_quant, input_tensor_scale = cuda_gemm().scaled_mxfp8_quant(x)
         return input_tensor_quant, input_tensor_scale
 
     def state_dict(self, destination=None):

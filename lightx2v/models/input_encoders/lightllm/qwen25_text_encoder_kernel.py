@@ -3,7 +3,7 @@ Kernel-Optimized Text Encoder
 
 Key optimizations:
 1. Flash Attention
-2. Fused RMSNorm - frequent operation (sgl_kernel version)
+2. Fused RMSNorm - frequent operation (Triton)
 """
 
 import math
@@ -126,13 +126,13 @@ class LightLLMKernelTextEncoder:
 
         if self.use_rmsnorm_kernel:
             try:
-                from sgl_kernel.elementwise import rmsnorm
+                from lightx2v_platform.ops.norm.rms_norm import rms_norm
 
-                self._rmsnorm_kernel = rmsnorm
+                self._rmsnorm_kernel = rms_norm
                 self._replace_rmsnorm_with_kernel()
-                logger.info("  ✓ RMSNorm kernel integrated (from sgl_kernel)")
+                logger.info("  ✓ RMSNorm kernel integrated (Triton)")
             except ImportError as e:
-                logger.warning(f"  ✗ Failed to import sgl_kernel: {e}. RMSNorm optimization disabled.")
+                logger.warning(f"  ✗ Failed to import Triton RMSNorm: {e}. RMSNorm optimization disabled.")
                 self.use_rmsnorm_kernel = False
 
     def _replace_rmsnorm_with_kernel(self):
@@ -155,11 +155,7 @@ class LightLLMKernelTextEncoder:
                 self.kernel_fn = kernel_fn
 
             def forward(self, hidden_states):
-                orig_shape = hidden_states.shape
-                # Reshape to (-1, hidden_dim) as sgl_kernel expects 2D
-                x_2d = hidden_states.view(-1, orig_shape[-1])
-                out_2d = self.kernel_fn(x_2d, self.weight, self.variance_epsilon)
-                return out_2d.view(orig_shape)
+                return self.kernel_fn(hidden_states, self.weight, self.variance_epsilon)
 
         # Replace all RMSNorm layers
         def replace_rmsnorm_recursive(module, parent_name=""):

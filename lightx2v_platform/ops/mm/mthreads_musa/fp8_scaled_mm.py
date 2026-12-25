@@ -1,7 +1,6 @@
 """MUSA FP8 per-token/per-channel scaled matrix multiplication.
 
-This module intentionally does not depend on DeepGEMM or sgl-kernel.  It uses
-the row-wise scale support exposed by ``torch_musa`` through
+This module uses the row-wise scale support exposed by ``torch_musa`` through
 ``torch._scaled_mm``:
 
 * activations are quantized per token and use scales shaped ``[M, 1]``;
@@ -12,12 +11,6 @@ the row-wise scale support exposed by ``torch_musa`` through
 from __future__ import annotations
 
 import torch
-
-try:
-    from vllm import _custom_ops as vllm_ops
-except ImportError:  # pragma: no cover - exercised only without vLLM installed
-    vllm_ops = None
-
 
 FP8_DTYPE = torch.float8_e4m3fn
 _OUTPUT_DTYPES = (torch.bfloat16, torch.float16)
@@ -51,7 +44,7 @@ def per_token_quant_fp8(
     Args:
         input_tensor: Floating-point activation matrix shaped ``[M, K]``.
         output: Optional preallocated FP8 output shaped ``[M, K]``.
-        eps: Minimum absolute maximum used by the PyTorch fallback.
+        eps: Minimum absolute maximum used for zero rows.
 
     Returns:
         ``(quantized, scale)`` where scale is FP32 and shaped ``[M, 1]``.
@@ -68,16 +61,6 @@ def per_token_quant_fp8(
             raise ValueError(f"output shape {tuple(output.shape)} does not match input shape {tuple(input_tensor.shape)}")
         if output.dtype != FP8_DTYPE or output.device != input_tensor.device:
             raise ValueError(f"output must use {FP8_DTYPE} on {input_tensor.device}, got {output.dtype} on {output.device}")
-
-    if vllm_ops is not None:
-        quantized, scale = vllm_ops.scaled_fp8_quant(
-            input_tensor,
-            scale=None,
-            scale_ub=None,
-            use_per_token_if_dynamic=True,
-            output=output,
-        )
-        return quantized, scale.reshape(input_tensor.shape[0], 1).float()
 
     fp8_max = torch.finfo(FP8_DTYPE).max
     scale = input_tensor.abs().float().amax(dim=-1, keepdim=True).clamp_min(eps) / fp8_max

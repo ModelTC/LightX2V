@@ -1606,17 +1606,12 @@ class HunyuanImage3Runner(DefaultRunner):
         return {"image": None}
 
     def close(self):
-        """Release graph and collective resources."""
+        """Release graphs and shared CPU weights."""
         controller = self.__dict__.pop("_hunyuan_ar_cuda_graph_controller", None)
         try:
             if controller is not None:
                 controller.close()
         finally:
-            try:
-                model = getattr(self, "model", None)
-                if model is not None:
-                    model.close_shared_cpu_weights()
-            finally:
-                context = self.config.get("parallel_context")
-                if context is not None:
-                    context.close()
+            model = getattr(self, "model", None)
+            if model is not None:
+                model.close_shared_cpu_weights()

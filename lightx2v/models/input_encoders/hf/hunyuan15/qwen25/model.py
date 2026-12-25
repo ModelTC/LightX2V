@@ -29,10 +29,10 @@ from lightx2v.common.ops.utils import create_pin_tensor  # noqa E402
 from lightx2v.models.input_encoders.hf.q_linear import (  # noqa E402
     Q8FQuantLinearFp8,  # noqa E402
     Q8FQuantLinearInt8,  # noqa E402
-    SglQuantLinearFp8,  # noqa E402
+    QuantLinearFp8,  # noqa E402
     TorchaoQuantLinearInt8,  # noqa E402
     TorchaoQuantLinearFp8,  # noqa E402
-    VllmQuantLinearInt8,  # noqa E402
+    QuantLinearInt8,  # noqa E402
 )
 from lightx2v_platform.base.global_var import AI_DEVICE  # noqa E402
 
@@ -127,10 +127,10 @@ def load_text_encoder(
             text_encoder = AutoModel.from_config(config)
         text_encoder = text_encoder.language_model
 
-        if text_encoder_quant_scheme in ["int8", "int8-vllm"]:
-            linear_cls = VllmQuantLinearInt8
-        elif text_encoder_quant_scheme in ["fp8", "fp8-sgl"]:
-            linear_cls = SglQuantLinearFp8
+        if text_encoder_quant_scheme == "int8-triton":
+            linear_cls = QuantLinearInt8
+        elif text_encoder_quant_scheme == "fp8-triton":
+            linear_cls = QuantLinearFp8
         elif text_encoder_quant_scheme == "int8-torchao":
             linear_cls = TorchaoQuantLinearInt8
         elif text_encoder_quant_scheme == "fp8-torchao":
@@ -140,7 +140,7 @@ def load_text_encoder(
         elif text_encoder_quant_scheme == "fp8-q8f":
             linear_cls = Q8FQuantLinearFp8
         else:
-            NotImplementedError(f"Unsupported Qwen25_vl quant scheme: {text_encoder_quant_scheme}")
+            raise NotImplementedError(f"Unsupported Qwen25_vl quant scheme: {text_encoder_quant_scheme}")
 
         replace_linear(text_encoder.layers, linear_cls)
 
@@ -597,7 +597,7 @@ class Qwen25VL_TextEncoder:
             if self.qwen25vl_quantized:
                 # Quantized linear weights and scales are registered buffers.
                 for module in self.text_encoder.modules():
-                    if isinstance(module, (VllmQuantLinearInt8, SglQuantLinearFp8, TorchaoQuantLinearInt8, TorchaoQuantLinearFp8, Q8FQuantLinearInt8, Q8FQuantLinearFp8)):
+                    if isinstance(module, (QuantLinearInt8, QuantLinearFp8, TorchaoQuantLinearInt8, TorchaoQuantLinearFp8, Q8FQuantLinearInt8, Q8FQuantLinearFp8)):
                         for name, buffer in module.named_buffers(recurse=False):
                             pinned_buffer = create_pin_tensor(buffer)
                             setattr(module, name, pinned_buffer)
