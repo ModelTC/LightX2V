@@ -8,7 +8,7 @@ VGGT-1B 根据同一场景的图片预测相机参数、深度和三维点图，
 
 ## 环境与权重
 
-先完成 [LightX2V 环境安装](../../docs/ZH_CN/source/getting_started/quickstart.md)。VGGT 使用 BF16 推理和 PyTorch SDPA，需要支持 BF16 的设备及配套的 PyTorch、torchvision 环境：
+先完成 [LightX2V 环境安装](../../docs/ZH_CN/source/getting_started/quickstart.md)。VGGT 使用 BF16 推理，默认注意力后端为 PyTorch SDPA，需要支持 BF16 的设备及配套的 PyTorch、torchvision 环境：
 
 | 平台 | 运行环境要求 |
 | --- | --- |
@@ -36,6 +36,26 @@ hf download facebook/VGGT-1B --include model.pt --local-dir weights/vggt
 ```text
 weights/vggt/
 └── model.pt
+```
+
+### 可选的平台加速
+
+以下内核按需编译。请在启动推理或 HTTP 服务的同一终端中设置对应的环境变量，使用可信共享库的绝对路径。未设置时使用平台自带的算子。
+
+**MLU590** 可使用二维 RoPE 内核。按 [MLU 编译说明](../../lightx2v_kernel/cambricon_mlu/vggt/README.md) 使用 `cncc` 编译并设置 `LIGHTX2V_VGGT_MLU_KERNEL`。
+
+**MetaX C500** 支持 RoPE 和残差缩放加法。五视图、518 × 518 输入还可使用融合上采样和深度反投影。若 MACA 安装在其他目录，先设置 `MACA_PATH`。
+
+```bash
+bash lightx2v_kernel/metax_cuda/vggt/build.sh
+export LIGHTX2V_VGGT_METAX_KERNEL="$PWD/lightx2v_kernel/metax_cuda/vggt/vggt_c500.so"
+```
+
+**Ascend** 在支持的五视图注意力布局下自动选择 `torch_npu` 融合注意力。Ascend 910B2C 还可编译 DPT 插值内核，支持 148 → 296 和 296 → 518 的方形特征图。将 `CANN_ENV` 指向 CANN 环境脚本。
+
+```bash
+CANN_ENV=/path/to/cann/set_env.sh bash lightx2v_kernel/ascend_npu/vggt/build.sh
+export LIGHTX2V_VGGT_ASCEND_KERNEL="$PWD/lightx2v_kernel/ascend_npu/vggt/resize.so"
 ```
 
 ## 推理

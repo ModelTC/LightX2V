@@ -8,7 +8,7 @@ Run the commands below from the LightX2V repository root.
 
 ## Environment and weights
 
-Complete the [LightX2V environment setup](../../docs/EN/source/getting_started/quickstart.md). VGGT runs BF16 inference with PyTorch SDPA. Prepare a BF16-capable device and a matching PyTorch/torchvision environment:
+Complete the [LightX2V environment setup](../../docs/EN/source/getting_started/quickstart.md). VGGT uses BF16 inference and defaults to PyTorch SDPA. Prepare a BF16-capable device and a matching PyTorch/torchvision environment:
 
 | Platform | Runtime prerequisites |
 | --- | --- |
@@ -36,6 +36,26 @@ The loader requires `model.pt`. `MODEL_PATH` points to its containing directory,
 ```text
 weights/vggt/
 └── model.pt
+```
+
+### Optional platform acceleration
+
+Build only the kernels you need. Set the variables in the terminal that launches inference or the HTTP server. Use absolute paths to trusted shared libraries. With these variables unset, VGGT uses the platform's built-in operations.
+
+**MLU590** supports a 2D RoPE kernel. Follow the [MLU build instructions](../../lightx2v_kernel/cambricon_mlu/vggt/README.md) to compile it with `cncc` and set `LIGHTX2V_VGGT_MLU_KERNEL`.
+
+**MetaX C500** supports RoPE and scaled residual addition. Five 518 × 518 views also support fused upsampling and depth unprojection. Set `MACA_PATH` first if MACA is installed outside its default directory.
+
+```bash
+bash lightx2v_kernel/metax_cuda/vggt/build.sh
+export LIGHTX2V_VGGT_METAX_KERNEL="$PWD/lightx2v_kernel/metax_cuda/vggt/vggt_c500.so"
+```
+
+**Ascend** selects `torch_npu` fused attention automatically for supported five-view layouts. On Ascend 910B2C, you can also build a DPT interpolation kernel for square feature maps of sizes 148 → 296 and 296 → 518. Set `CANN_ENV` to your CANN environment script.
+
+```bash
+CANN_ENV=/path/to/cann/set_env.sh bash lightx2v_kernel/ascend_npu/vggt/build.sh
+export LIGHTX2V_VGGT_ASCEND_KERNEL="$PWD/lightx2v_kernel/ascend_npu/vggt/resize.so"
 ```
 
 ## Inference
