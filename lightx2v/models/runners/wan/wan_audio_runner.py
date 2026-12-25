@@ -5,7 +5,7 @@ import json
 import os
 import warnings
 from collections import deque
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from math import gcd
 from typing import Dict, List, Optional, Tuple, Union
@@ -32,6 +32,7 @@ from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.audio_io import load_audio_file
 from lightx2v.utils.envs import *
+from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
@@ -703,6 +704,12 @@ class WanAudioRunner(WanRunner):  # type:ignore
     def get_video_segment_num(self):
         self.video_segment_num = len(self.inputs["audio_segments"])
 
+    def _init_result_tensors(self, num_frames):
+        height, width = self.va_controller.record_h, self.va_controller.record_w
+        self.gen_video_final = torch.zeros((num_frames, height, width, 3), dtype=torch.float32, device="cpu")
+        _, audio_end = self._audio_processor.get_audio_range(0, num_frames)
+        self.cut_audio_final = torch.zeros(audio_end, dtype=torch.float32, device="cpu")
+
     def init_run(self):
         super().init_run()
         self.scheduler.set_audio_adapter(self.audio_adapter)
@@ -710,13 +717,9 @@ class WanAudioRunner(WanRunner):  # type:ignore
             self.prev_video = self.ref_img.unsqueeze(2)
         else:
             self.prev_video = None
-        if self.input_info.return_result_tensor:
-            self.gen_video_final = torch.zeros((self.inputs["expected_frames"], self.input_info.size[0], self.input_info.size[1], 3), dtype=torch.float32, device="cpu")
-            _, audio_end = self._audio_processor.get_audio_range(0, self.inputs["expected_frames"])
-            self.cut_audio_final = torch.zeros(audio_end, dtype=torch.float32, device="cpu")
-        else:
-            self.gen_video_final = None
-            self.cut_audio_final = None
+        self.cut_audio_final = None
+        if self.input_info.return_result_tensor and self.va_controller.reader is None:
+            self._init_result_tensors(self.inputs["expected_frames"])
 
     @ProfilingContext4DebugL1(
         "Init run segment",
@@ -754,13 +757,21 @@ class WanAudioRunner(WanRunner):  # type:ignore
         metrics_labels=["WanAudioRunner"],
     )
     def end_run_segment(self, segment_idx, valid_duration=1e9):
-        self.gen_video = self.publish_video_segment(segment_idx, self.gen_video, self.segment, valid_duration)
+        # The final fixed-audio segment is checked together with recorder shutdown.
+        check_segment = self.va_controller.reader is None and self.va_controller.output_video_path and segment_idx + 1 < self.video_segment_num
+        with sync_rank_errors("Audio/video segment") if check_segment else nullcontext():
+            self.gen_video = self.publish_video_segment(segment_idx, self.gen_video, self.segment, valid_duration)
         self.prev_video = self.gen_video
 
     def publish_video_segment(self, segment_idx, video, segment, valid_duration):
         video = torch.clamp(video, -1, 1).to(torch.float)
         useful_length = segment.end_frame - segment.start_frame
-        video_seg = video[:, :, :useful_length].cpu()
+        controller = self.va_controller
+        recorder = controller.recorder
+        gen_video = video[:, :, :useful_length]
+        # The live buffer reuses raw frames after a voice switch. Display normalization is in-place.
+        keep_reference = controller.reader is not None and recorder is not None and recorder.realtime and not controller.is_seko_talk_ar
+        video_seg = gen_video.to("cpu", copy=keep_reference)
         audio_start, audio_end = self._audio_processor.get_audio_range(segment.start_frame, segment.end_frame)
         audio_seg = segment.audio_array[:, : audio_end - audio_start]
         audio_seg = audio_seg.sum(dim=0)  # Multiple audio tracks, mixed into one track
@@ -774,13 +785,11 @@ class WanAudioRunner(WanRunner):  # type:ignore
                 scale=self.config["video_super_resolution"]["scale"],
             )
 
-        if self.va_controller.recorder is not None:
-            gen_video = video[:, :, :useful_length]
-            # only save segment idx for seko_talk_ar
-            if self.config.get("model_cls") == "seko_talk_ar":
+        if recorder is not None:
+            if controller.is_seko_talk_ar:
                 gen_video = torch.full((1, 1, useful_length), int(segment_idx), dtype=torch.int64, device=AI_DEVICE)
-            self.va_controller.pub_livestream(video_seg, audio_seg, gen_video, valid_duration=valid_duration)
-        elif self.input_info.return_result_tensor:
+            controller.pub_livestream(video_seg, audio_seg, gen_video, valid_duration=valid_duration)
+        if self.gen_video_final is not None:
             self.gen_video_final[segment.start_frame : segment.end_frame].copy_(video_seg)
             self.cut_audio_final[audio_start:audio_end].copy_(audio_seg)
 
@@ -822,22 +831,26 @@ class WanAudioRunner(WanRunner):  # type:ignore
         self.prev_video = torch.cat(frame_segments, dim=2)
         torch.cuda.empty_cache()
 
+    def _init_va_controller(self):
+        with sync_rank_errors("Audio/video startup"):
+            self.va_controller = VAController(self)
+            logger.info(f"init va_recorder: {self.va_controller.recorder} and va_reader: {self.va_controller.reader}")
+            if self.va_controller.reader is not None:
+                self.va_controller.start()
+
     def run_main(self):
         try:
             self.va_controller = None
-            self.va_controller = VAController(self)
-            logger.info(f"init va_recorder: {self.va_controller.recorder} and va_reader: {self.va_controller.reader}")
+            self._init_va_controller()
 
             # fixed audio segments inputs
             if self.va_controller.reader is None:
-                result = super().run_main()
-                # Stop VARecorder so ffmpeg finishes writing the file
-                if self.va_controller is not None:
-                    self.va_controller.clear()
-                    self.va_controller = None
-                return result
+                with sync_rank_errors("Audio/video recording") if self.va_controller.output_video_path else nullcontext():
+                    result = super().run_main()
+                    controller, self.va_controller = self.va_controller, None
+                    controller.clear()
+                    return result
 
-            self.va_controller.start()
             self.init_run()
             # steam audio input, video segment num is unlimited
             self.video_segment_num = 1000000
@@ -892,11 +905,11 @@ class WanAudioRunner(WanRunner):  # type:ignore
                         else:
                             raise
         finally:
+            if self.va_controller is not None:
+                controller, self.va_controller = self.va_controller, None
+                controller.clear(success=False)
             if hasattr(self.model, "inputs"):
                 self.end_run()
-            if self.va_controller is not None:
-                self.va_controller.clear()
-                self.va_controller = None
 
     @ProfilingContext4DebugL1("Process after vae decoder")
     def process_images_after_vae_decoder(self):
@@ -1429,6 +1442,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
 
     def init_run(self):
         self.gen_video_final = None
+        self.cut_audio_final = None
         # A new AR request never consumes the preceding published video.
         # Retaining it here can keep an entire FP32 GPU clip alive.
         self.gen_video = None
@@ -1437,13 +1451,6 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
             self.model = self.load_transformer()
             self.model.set_scheduler(self.scheduler)
         self.scheduler.set_audio_adapter(self.audio_adapter)
-        self.va_controller = VAController(self)
-        if self.input_info.return_result_tensor:
-            self.gen_video_final = torch.zeros((self.inputs["expected_frames"], self.input_info.size[0], self.input_info.size[1], 3), dtype=torch.float32, device="cpu")
-            _, audio_end = self._audio_processor.get_audio_range(0, self.inputs["expected_frames"])
-            self.cut_audio_final = torch.zeros(audio_end, dtype=torch.float32, device="cpu")
-        else:
-            self.cut_audio_final = None
 
     def get_video_segment_num(self):
         self.video_segment_num = self.model.scheduler.num_chunks
@@ -1545,9 +1552,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
         self.inputs["generated_frames"] = output_frames
         self.segment.end_frame = min(self.segment.end_frame, self.segment.start_frame + output_frames)
         if self.input_info.return_result_tensor:
-            self.gen_video_final = self.gen_video_final[:output_frames]
-            _, audio_end = self._audio_processor.get_audio_range(0, output_frames)
-            self.cut_audio_final = self.cut_audio_final[:audio_end]
+            self._init_result_tensors(output_frames)
 
     @staticmethod
     def _assemble_fixed_audio_video(chunks):
@@ -1568,6 +1573,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
 
     @ProfilingContext4DebugL2("Run DiT")
     def run_main_with_fixed_audio(self):
+        success = False
         try:
             logger.info("start ar audio generation")
             self.check_stop()
@@ -1627,6 +1633,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
             if self.streaming_video_only:
                 self.check_stop()
                 self.end_run()
+                success = True
                 return {"video": None, "audio": None}
             if len(segment_videos) != self.video_segment_num or any(chunk is None for chunk in segment_videos):
                 raise RuntimeError("Fixed audio decoding did not produce every output chunk")
@@ -1636,11 +1643,12 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
             self.end_run_segment(0)
             result = self.process_images_after_vae_decoder()
             self.end_run()
+            success = True
             return result
         finally:
             if getattr(self, "va_controller", None) is not None:
-                self.va_controller.clear()
-                self.va_controller = None
+                controller, self.va_controller = self.va_controller, None
+                controller.clear(success=success)
 
     # origin_audio: (4 * latent_per_chunk / fps * sr), eg. (4 * 3 / 16 * 16000)
     # latent_audio: (latent_per_chunk, audio_window * sr) eg. (3, 1.0 * 16000)
@@ -1720,13 +1728,13 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
             self.vae_decode_states = {}
             self.va_controller = None
             self.init_run()
-            logger.info(f"init va_recorder: {self.va_controller.recorder} and va_reader: {self.va_controller.reader}")
+            self._init_va_controller()
 
             # fixed audio segments inputs
             if self.va_controller.reader is None:
-                return self.run_main_with_fixed_audio()
+                with sync_rank_errors("Audio/video recording") if self.va_controller.output_video_path else nullcontext():
+                    return self.run_main_with_fixed_audio()
 
-            self.va_controller.start()
             if lazy_vae:
                 self.vae_decoder = self.load_vae_decoder()
             self._pending_vae_segments = deque()
@@ -1804,6 +1812,9 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
                 if decoder is not None:
                     decoder.finish()
             finally:
+                if self.va_controller is not None:
+                    controller, self.va_controller = self.va_controller, None
+                    controller.clear(success=False)
                 if decoder is not None:
                     self.vae_decoder.reset_decode_state()
                     if lazy_vae:
@@ -1811,6 +1822,3 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
                 self.vae_decode_states = {}
                 if hasattr(self.model, "inputs"):
                     self.end_run()
-                if self.va_controller is not None:
-                    self.va_controller.clear()
-                    self.va_controller = None

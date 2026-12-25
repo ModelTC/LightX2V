@@ -25,7 +25,7 @@ from lightx2v.utils.envs import *
 from lightx2v.utils.ggml_tensor import GGMLTensor
 from lightx2v.utils.ggml_tensor import dequantize_tensor as gguf_dequantize_tensor
 from lightx2v.utils.global_paras import CALIB
-from lightx2v.utils.quant_utils import FloatQuantizer, IntegerQuantizer
+from lightx2v.utils.quant_utils import quantize_weight_per_channel
 from lightx2v.utils.registry_factory import MM_WEIGHT_REGISTER
 from lightx2v_platform.ops.offload.weight_storage import FloatingWeightStorage, StorageDescription, WeightStorage, require_dtype
 
@@ -601,21 +601,13 @@ class MMWeightQuantTemplate(MMWeightTemplate):
 
     def load_fp8_perchannel_sym(self, weight_dict):
         if self.config.get("weight_auto_quant", False):
-            self.weight = weight_dict[self.weight_name].to(torch.float32)
-            w_quantizer = FloatQuantizer("e4m3", True, "per_channel")
-            self.weight, self.weight_scale, _ = w_quantizer.real_quant_tensor(self.weight)
-            self.weight = self.weight.to(torch.float8_e4m3fn)
-            self.weight_scale = self.weight_scale.to(torch.float32)
+            self.weight, self.weight_scale = quantize_weight_per_channel(weight_dict[self.weight_name], torch.float8_e4m3fn)
         else:
             self.load_quantized(weight_dict)
 
     def load_int8_perchannel_sym(self, weight_dict):
         if self.config.get("weight_auto_quant", False):
-            self.weight = weight_dict[self.weight_name].to(torch.float32)
-            w_quantizer = IntegerQuantizer(8, True, "per_channel")
-            self.weight, self.weight_scale, _ = w_quantizer.real_quant_tensor(self.weight)
-            self.weight = self.weight.to(torch.int8)
-            self.weight_scale = self.weight_scale.to(torch.float32)
+            self.weight, self.weight_scale = quantize_weight_per_channel(weight_dict[self.weight_name], torch.int8)
         else:
             self.load_quantized(weight_dict)
 
@@ -2417,8 +2409,7 @@ class MMWeightGGUFTemplate(MMWeightQuantTemplate):
         for name, attr, _ in self.base_attrs:
             tensor = weight_dict[name]
             if isinstance(tensor, GGMLTensor):
-                pinned = GGMLTensor.empty_pinned(tensor.shape, orig_shape=tensor.orig_shape, dtype=tensor.dtype, gguf_type=tensor.gguf_type)
-                pinned.copy_from(tensor)
+                pinned = GGMLTensor(create_pin_tensor(tensor.data), tensor.orig_shape, tensor.gguf_type)
             else:
                 pinned = create_pin_tensor(tensor)
             setattr(self, attr, tensor)
@@ -2829,8 +2820,12 @@ class MMWeightTP(MMWeightTemplate):
         self.config = config
         self._mm.set_config(config)
 
+    @property
+    def _needs_row_reduction(self):
+        return self.split_dim == "row" and self.reduce_output and self.tp_size > 1 and self.tp_group is not None
+
     def _extract_row_split_bias(self, clone=False):
-        if self.split_dim != "row":
+        if not self._needs_row_reduction:
             return
         bias = getattr(self._mm, "bias", None)
         if bias is not None:
@@ -2844,15 +2839,11 @@ class MMWeightTP(MMWeightTemplate):
         The format is [out_dim/tp_size, in_dim] for column split or [out_dim, in_dim/tp_size] for row split.
         MMWeight.load will handle the transposition via create_default_tensors.
 
-        For row split, bias is not split and should be added after all-reduce.
-        We temporarily remove bias from _mm to prevent it from being added before all-reduce.
+        When row shards are reduced, add the replicated bias once after the reduction.
         """
         self._mm.load(weight_dict)
-        if self.split_dim == "row" and self.bias_name is not None and self.bias_name in weight_dict:
-            # Preserve the original resident-weight behavior. Buffer-only
-            # modules do not have a materialized bias yet and are handled when
-            # load_state_dict fills the buffer.
-            self._extract_row_split_bias(clone=True)
+        # The loader may have consumed the bias entry from weight_dict.
+        self._extract_row_split_bias(clone=True)
 
     def state_dict(self, destination=None):
         return self._mm.state_dict(destination)
@@ -2880,12 +2871,8 @@ class MMWeightTP(MMWeightTemplate):
 
     def apply(self, input_tensor):
         """Apply matrix multiplication with tensor parallel support."""
-        # Use internal MMWeight's apply method (handles fp8, int8, etc.)
-        # For row split, _mm.bias is None, so bias won't be added here
         output = self._mm.apply(input_tensor)
-
-        # For row split, need all-reduce to combine results from all ranks
-        if self.split_dim == "row" and self.reduce_output and self.tp_size > 1 and self.tp_group is not None:
+        if self._needs_row_reduction:
             dist.all_reduce(output, op=dist.ReduceOp.SUM, group=self.tp_group)
             # Add bias after all-reduce (bias is not split for row split)
             if self._row_split_bias is not None:

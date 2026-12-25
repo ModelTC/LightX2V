@@ -3,10 +3,10 @@ from pathlib import Path
 import safetensors
 import torch
 
+from lightx2v.models.networks.ltx2.checkpoint import KeyValueOperationResult, ModelConfigurator, SDOps, read_ltx2_config
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.diffusion_video_decoder import DiffusionVideoDecoder
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.enums import LogVarianceType, NormLayerType, PaddingModeType
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.video_vae import VideoDecoder, VideoEncoder
-from lightx2v.utils.ltx2_utils import KeyValueOperationResult, ModelConfigurator, SDOps
 
 _CONV_VAE_CLASS_NAME = "CausalVideoAutoencoder"
 
@@ -151,7 +151,7 @@ def _strip_decoder_prefix(key: str) -> str | None:
 
 def _read_diffusion_vae_gates(checkpoint_path: str | Path) -> dict[str, torch.Tensor]:
     gates: dict[str, torch.Tensor] = {}
-    with safetensors.safe_open(str(checkpoint_path), framework="pt", device="cpu") as handle:
+    with safetensors.safe_open(checkpoint_path, framework="pt", device="cpu") as handle:
         for key in handle.keys():  # noqa: SIM118 - SafeOpen is not a Mapping
             stripped = _strip_decoder_prefix(key)
             if stripped is not None and stripped.endswith((".gate_msa", ".gate_mlp", ".gate_ctx")):
@@ -210,9 +210,7 @@ DIFFUSION_VAE_DECODER_KEYS_FILTER = _build_diffusion_decoder_sd_ops({})
 def video_decoder_sd_ops_for_checkpoint(checkpoint_path: str, config: dict | None = None) -> SDOps:
     """Select ConvVAE or DiffVAE key transforms, including legacy gate folding."""
     if config is None:
-        from lightx2v.utils.ltx2_utils import SafetensorsModelStateDictLoader
-
-        config = SafetensorsModelStateDictLoader().metadata(checkpoint_path)
+        config = read_ltx2_config(checkpoint_path)
     if not is_diffusion_video_vae(config):
         return VAE_DECODER_COMFY_KEYS_FILTER
     return _build_diffusion_decoder_sd_ops(_read_diffusion_vae_gates(checkpoint_path))
