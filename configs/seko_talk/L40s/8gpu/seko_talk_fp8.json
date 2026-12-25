@@ -15,7 +15,7 @@
     "dit_quantized": true,
     "dit_quant_scheme": "fp8-q8f",
     "adapter_quantized": true,
-    "adapter_quant_scheme": "fp8",
+    "adapter_quant_scheme": "fp8-triton",
     "cpu_offload": false,
     "t5_cpu_offload": true,
     "clip_cpu_offload": true,

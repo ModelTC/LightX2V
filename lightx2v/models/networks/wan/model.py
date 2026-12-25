@@ -31,7 +31,7 @@ from lightx2v.models.networks.wan.infer.transformer_infer import (
 )
 from lightx2v.models.networks.wan.shared_block_weights import (
     WAN_SENSITIVE_LAYERS,
-    WanFp8VllmSharedBlockAdapter,
+    WanFp8SharedBlockAdapter,
     wan_dit_store_layout,
 )
 from lightx2v.models.networks.wan.weights.pre_weights import WanPreWeights
@@ -157,7 +157,7 @@ class WanModel(BaseTransformerModel):
         """Load rank-private non-block tensors plus NUMA-shared DiT blocks."""
         local_error = None
         try:
-            adapter = WanFp8VllmSharedBlockAdapter(self.config, lora_path=self.lora_path)
+            adapter = WanFp8SharedBlockAdapter(self.config, lora_path=self.lora_path)
             non_block_path = os.path.join(self.config["dit_quantized_ckpt"], "non_block.safetensors")
             if not os.path.isfile(non_block_path):
                 raise FileNotFoundError(f"Wan non-block checkpoint not found: {non_block_path}")

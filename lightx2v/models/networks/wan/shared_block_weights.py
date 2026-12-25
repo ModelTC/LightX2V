@@ -46,21 +46,15 @@ class _CheckpointTensor:
     path: str
     target_dtype: torch.dtype
     shape: tuple[int, ...]
-    cast_scale_through_infer_dtype: bool
 
 
-def _target_dtype(name: str, source_dtype: torch.dtype, infer_dtype: torch.dtype) -> tuple[torch.dtype, bool]:
-    # Match BaseTransformerModel._load_quant_ckpt followed by
-    # MMWeightQuantTemplate.post_process.  The released fp8-vllm scales are
-    # F32, but the legacy path first rounds them to inference dtype and then
-    # stores the CPU staging tensor as F32.
-    if source_dtype == torch.float8_e4m3fn:
-        return source_dtype, False
+def _target_dtype(name: str, source_dtype: torch.dtype, infer_dtype: torch.dtype) -> torch.dtype:
+    # Use the same scale precision as the ordinary FP8 checkpoint reader.
     if name.endswith(".weight_scale"):
-        return torch.float32, source_dtype != infer_dtype
+        return torch.float32
     if source_dtype in (torch.float16, torch.bfloat16, torch.float32):
-        return infer_dtype, source_dtype != infer_dtype
-    return source_dtype, False
+        return infer_dtype
+    return source_dtype
 
 
 WAN_SENSITIVE_LAYERS = frozenset(
@@ -78,17 +72,14 @@ WAN_SENSITIVE_LAYERS = frozenset(
 
 _QUANT_SCALE_FP32_SCHEMES = frozenset(
     {
-        "fp8-vllm",
-        "int8-vllm",
+        "fp8-triton",
+        "int8-triton",
         "int8-metal",
         "fp8-q8f",
         "int8-q8f",
-        "int8-triton",
         "int8-convrot",
-        "fp8-sgl",
         "fp8-f16-accum",
         "fp8-f32-accum",
-        "int8-sgl",
         "fp8-torchao",
         "int8-torchao",
         "fp8-pertensor",
@@ -96,7 +87,7 @@ _QUANT_SCALE_FP32_SCHEMES = frozenset(
         "fp8-musa",
     }
 )
-_QUANT_BIAS_FP32_SCHEMES = frozenset({"fp8-q8f", "int8-q8f", "fp8-triton", "int8-triton"})
+_QUANT_BIAS_FP32_SCHEMES = frozenset({"fp8-q8f", "int8-q8f"})
 _FLOAT_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float32})
 
 
@@ -124,7 +115,7 @@ def wan_dit_store_layout(config):
         if dtype not in _FLOAT_DTYPES:
             return dtype
         if quantized:
-            # The ordinary loader rounds first, then MM operators widen their CPU buffers.
+            # Match post-processing by the selected weight operator.
             if key.endswith(".weight_scale") and scheme in _QUANT_SCALE_FP32_SCHEMES:
                 return torch.float32
             if key.endswith(".bias") and key.startswith("blocks.") and not any(s in key for s in WAN_SENSITIVE_LAYERS) and scheme in _QUANT_BIAS_FP32_SCHEMES:
@@ -145,10 +136,10 @@ def wan_dit_store_layout(config):
     return WeightLayout(name, manifest, loaded_dtype=loaded_dtype if quantized else None, sidecar=sidecar), None
 
 
-class WanFp8VllmSharedBlockAdapter:
+class WanFp8SharedBlockAdapter:
     """Describe and materialize Wan DiT blocks without private rank copies."""
 
-    FORMAT_VERSION = "wan-fp8-vllm-block-arena-v2"
+    FORMAT_VERSION = "wan-fp8-block-arena-v3"
 
     def __init__(self, config, *, lora_path=None):
         self.config = config
@@ -174,8 +165,8 @@ class WanFp8VllmSharedBlockAdapter:
             errors.append("offload_granularity must be 'block'")
         if self.config.get("lazy_load", False):
             errors.append("lazy_load must be false")
-        if not self.config.get("dit_quantized", False) or self.config.get("dit_quant_scheme") != "fp8-vllm":
-            errors.append("Wan shared adapter requires dit_quantized=true and dit_quant_scheme='fp8-vllm'")
+        if not self.config.get("dit_quantized", False) or self.config.get("dit_quant_scheme") != "fp8-triton":
+            errors.append("Wan shared adapter requires dit_quantized=true and dit_quant_scheme='fp8-triton'")
         if self.config.get("tensor_parallel", False):
             errors.append("tensor_parallel is not supported")
         if self.config.get("weight_auto_quant", False):
@@ -230,14 +221,13 @@ class WanFp8VllmSharedBlockAdapter:
                     source_dtype = _SAFETENSORS_DTYPES[raw_dtype]
                 except (KeyError, TypeError) as error:
                     raise ValueError(f"Unsupported safetensors dtype {raw_dtype!r} for {name}") from error
-                target_dtype, converted = _target_dtype(name, source_dtype, self.infer_dtype)
+                target_dtype = _target_dtype(name, source_dtype, self.infer_dtype)
                 tensors.append(
                     _CheckpointTensor(
                         name=name,
                         path=str(path),
                         target_dtype=target_dtype,
                         shape=tuple(entries[name]["shape"]),
-                        cast_scale_through_infer_dtype=name.endswith(".weight_scale") and converted,
                     )
                 )
 
@@ -274,9 +264,7 @@ class WanFp8VllmSharedBlockAdapter:
             with safe_open(path, framework="pt", device="cpu") as checkpoint:
                 for tensor_spec in specs_by_file[str(path)]:
                     source = checkpoint.get_tensor(tensor_spec.name)
-                    if tensor_spec.cast_scale_through_infer_dtype:
-                        source = source.to(self.infer_dtype).to(torch.float32)
-                    elif source.dtype != tensor_spec.target_dtype:
+                    if source.dtype != tensor_spec.target_dtype:
                         source = source.to(tensor_spec.target_dtype)
                     destination = views[tensor_spec.name]
                     if tuple(source.shape) != tuple(destination.shape) or source.dtype != destination.dtype:

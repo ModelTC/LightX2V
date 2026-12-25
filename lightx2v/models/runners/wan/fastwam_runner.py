@@ -224,7 +224,7 @@ class FastWAMPolicy:
             cpu_offload=self.t5_cpu_offload,
             resident_blocks=self.config.get("text_encoder_resident_blocks", 0),
             release_resident_after_infer=self.config.get("text_encoder_release_block_offload_buffers", False),
-            rms_norm_type=self.config.get("t5_rms_norm_type", "sgl-kernel"),
+            rms_norm_type=self.config.get("t5_rms_norm_type", "rmsnorm-triton"),
         )
 
     def _load_vae(self):

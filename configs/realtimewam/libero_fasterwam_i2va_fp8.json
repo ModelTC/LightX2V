@@ -23,6 +23,6 @@
   "action_condition_interval": 4,
   "num_video_frames": 9,
   "dit_quantized": true,
-  "dit_quant_scheme": "fp8-sgl",
+  "dit_quant_scheme": "fp8-triton",
   "dit_quantized_ckpt": "/path/to/RealtimeWAM/realtimewam_libero_faster_fp8.pt"
 }

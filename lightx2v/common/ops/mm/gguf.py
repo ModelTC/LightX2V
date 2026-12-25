@@ -2,17 +2,10 @@
 
 import torch
 from gguf import GGML_QUANT_SIZES
-from sgl_kernel import ggml_dequantize
 from torch import nn
 
-
-def _ggml_dequantize_fake(weight, qtype, rows, columns, dtype):
-    return weight.new_empty((rows, columns), dtype=dtype or torch.float16)
-
-
-_dequantize_op = torch.ops.sgl_kernel.ggml_dequantize.default
-if not _dequantize_op.has_kernel_for_dispatch_key("Meta"):
-    torch.library.register_fake(_dequantize_op, _ggml_dequantize_fake)
+from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, dequantize
+from lightx2v_platform.base import global_var
 
 
 def gguf_block_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, qtype: int, row_rank: int) -> torch.Tensor:
@@ -23,9 +16,14 @@ def gguf_block_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor 
     blocks = (offset + width + block - 1) // block
     if weight.dtype != torch.uint8 or nbytes != blocks * size:
         raise ValueError(f"Invalid GGML type {qtype} weight {weight.shape} ({weight.dtype}) for input {x.shape} and block offset {offset}")
-    padded_width = blocks * block
-    dense = ggml_dequantize(weight, qtype, rows, padded_width, x.dtype)
-    return nn.functional.linear(x, dense.narrow(1, offset, width), bias.to(x.dtype) if bias is not None else None)
+    if weight.is_cuda and global_var.PLATFORM == "cuda" and qtype in GGUF_BLOCK_TYPES.values():
+        from lightx2v_kernel_nvidia_triton.gguf import gguf_dequantize
+
+        dense = gguf_dequantize(weight, int(qtype), width, offset, x.dtype)
+    else:
+        padded = dequantize(weight, qtype, (rows, blocks * block), dtype=torch.float32)
+        dense = padded.narrow(1, offset, width).to(x.dtype)
+    return nn.functional.linear(x, dense, bias.to(x.dtype) if bias is not None else None)
 
 
 class GGUFLinear(nn.Module):
@@ -35,7 +33,7 @@ class GGUFLinear(nn.Module):
         self.out_features = out_features
         self.qtype = qtype
         block, size = GGML_QUANT_SIZES[qtype]
-        self.register_buffer("weight", torch.empty(out_features, in_features // block * size, dtype=torch.uint8))
+        self.register_buffer("weight", torch.empty(out_features, (in_features + block - 1) // block * size, dtype=torch.uint8))
         self.register_buffer("bias", torch.empty(out_features, dtype=dtype) if bias else None)
 
     def forward(self, x):

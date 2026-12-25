@@ -27,9 +27,9 @@ Set `--model-variant` at startup: `fl2av` supports the first four tasks in the t
 | [Online I2AV](../../configs/minimax_h3/online/minimax_h3_i2av_4090d.json) | 8 × 4090D | 8 steps, SP8, LoRA `consumer` | `i2av` with `--model-variant fl2av` | [`run_minimax_h3_i2av_4090d.sh`](online/run_minimax_h3_i2av_4090d.sh) |
 | [Online Ref2AV](../../configs/minimax_h3/online/minimax_h3_ref2av_4090d.json) | 8 × 4090D | 8 steps, TP2 × SP4, LoRA `merge` | `ref2av` with `--model-variant ref2av` | [`run_minimax_h3_ref2av_4090d.sh`](online/run_minimax_h3_ref2av_4090d.sh) |
 
-The single-H100 config uses SageAttention2. The four-H100 config uses FlashAttention 3 and CUDA IPC, which requires peer access across the four GPUs on one host. Both default to 124 frames at 544 × 960.
+Both H100 defaults use `rmsnorm-triton`. Run `pip install -e lightx2v_kernel/nvidia/triton` from the repository root. The single-H100 config uses SageAttention2. The four-H100 config uses FlashAttention 3 and CUDA IPC, which requires peer access across the four GPUs on one host. Both default to 124 frames at 544 × 960.
 
-Online configs default to 362 frames at 768 × 1344. Replace `/path/to/` in a local copy with the text encoder, video VAE, LoRA and cache paths. The two variants use different LoRAs and need separate caches. Use the same `--config_json` for cache generation and inference.
+Both online 4090D configs retain `fp8-sgl` and `sgl-kernel` and require a deployment runtime that supports them. Online configs default to 362 frames at 768 × 1344. Replace `/path/to/` in a local copy with the text encoder, video VAE, LoRA and cache paths. The two variants use different LoRAs and need separate caches. Use the same `--config_json` for cache generation and inference.
 
 ## AdaLN cache
 

@@ -137,6 +137,8 @@ pre-commit run --all-files
 ```bash
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
+# NVIDIA Triton 算子，供 FP8、INT8 和 RMSNorm 使用
+pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 <details>
@@ -148,12 +150,15 @@ cd LightX2V
 
 ```bash
 pip install -v git+https://github.com/ModelTC/LightX2V.git
+# NVIDIA Triton 算子，供 FP8、INT8 和 RMSNorm 使用
+pip install "git+https://github.com/ModelTC/LightX2V.git#subdirectory=lightx2v_kernel/nvidia/triton"
 ```
 
 #### 从源码安装（仓库根目录）
 
 ```bash
 uv pip install -v . # 或：pip install -v .
+uv pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 注意力与量化算子安装见 [环境准备指南](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/getting_started/quickstart.html#id9)。
@@ -343,7 +348,7 @@ LightX2V 支持多种图像、视频与世界模型，并提供量化权重、�
 | 低资源与低延迟部署 | [低资源部署](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/deploy_guides/for_low_resource.html) · [低延迟部署](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/deploy_guides/for_low_latency.html) |
 | 模型量化与 LoRA 部署 | [模型量化](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/quantization.html) · [LoRA 部署](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/deploy_guides/lora_deploy.html) |
 | 推理性能优化 | [权重卸载](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/offload.html) · [特征缓存](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/cache.html) · [注意力算子](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/attention.html) · [并行推理](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/parallel.html) · [变分辨率推理](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/changing_resolution.html) · [步数蒸馏](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/step_distill.html) |
-| Wan2.1 NVFP4 四步推理 | [I2V 示例](scripts/wan/inference/distill/wan_i2v_nvfp4.py) · [T2V 示例](scripts/wan/inference/distill/wan_t2v_nvfp4.py) · [量化算子安装](lightx2v_kernel/nvidia/README.md) |
+| Wan2.1 NVFP4 四步推理 | [I2V 示例](scripts/wan/inference/distill/wan_i2v_nvfp4.py) · [T2V 示例](scripts/wan/inference/distill/wan_t2v_nvfp4.py) · [量化算子安装](lightx2v_kernel/nvidia/cuda/README.md) |
 | 代码示例与开发参考 | [Python API](docs/ZH_CN/source/getting_started/python_api.md) · [scripts](scripts) |
 
 ## 🤝 致谢

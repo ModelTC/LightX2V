@@ -7,11 +7,11 @@ from safetensors.torch import load_file
 
 from lightx2v.common.modules.weight_module import WeightModule
 from lightx2v.common.ops.conv.conv1d import Conv1dWeight
-from lightx2v.common.ops.mm.mm_weight import MMWeightForceFp32, MMWeightWfp8channelAfp8channeldynamicSgl
+from lightx2v.common.ops.mm.mm_weight import MMWeightForceFp32, MMWeightWfp8channelAfp8channeldynamic
 from lightx2v.common.ops.norm.layer_norm_weight import LN_WEIGHT_REGISTER
 
 
-class HubertFP8Linear(MMWeightWfp8channelAfp8channeldynamicSgl):
+class HubertFP8Linear(MMWeightWfp8channelAfp8channeldynamic):
     def apply(self, input_tensor):
         return super().apply(input_tensor.to(self.infer_dtype).contiguous())
 

@@ -16,7 +16,7 @@
 
 | 测试类型 | 候选名称表达的维度 | 命名与显示规则 |
 |---|---|---|
-| `gemm` | 量化/计算格式、实现库、生产封装或直接调用 | 保留生产registry的`fp8-sgl`等精度-实现名；`Default`显示为Torch生产MM，`torch_linear`为直接MM，二者不冒充两种数学算法。 |
+| `gemm` | 量化/计算格式、实现库、生产封装或直接调用 | 沿用生产注册名 `fp8-triton`、`int8-triton`；`Default`显示为Torch生产MM，`torch_linear`为直接MM，二者不冒充两种数学算法。 |
 | `dense_attention` | 实现库及代际 | `flash_attn2/3/4`、`sage_attn2/3`、`torch_sdpa`；显示FA2/3/4、Sage2/3、Torch SDPA。Causal、GQA和shape属于输入合同。 |
 | `sparse_attention` | 稀疏算法、计算实现、生产调用入口 | ID统一为`算法.计算实现.入口`，如`sla.sage2.general`；显示SLA + Sage2（General）。 |
 | `moe` | 实现库、专家矩阵乘组织方式 | `torch_expert_loop`和`torch_grouped_mm`分别表示专家循环与分组MM；top-k、expert配置与实际路由属于输入。 |
@@ -71,7 +71,7 @@ Bench使用源码checkout；`tools`不随LightX2V wheel打包。默认推理与�
 
 稀疏区域是准确算量的必要输入，选择attention后自动读取；采样超限时不再归约/导出。Dynamic由实际分支函数记录，General由选定consumer记录；不因算法叫SLA或Sparge而复制算术。MoE总量只需shape/专家配置；`moe_distribution=True`才额外读取生产专家分布，原始输入导出由callback单独开启。
 
-边界dtype是Tensor存储类型，未列的名字原样保存；NVFP4/MXFP4等量化方案、计算/累加精度需backend合同，不能从BF16输入或uint8存储猜出。common之外的独立平台模板、paged decode、任意ATen和编译图内部仍有缺口。HF量化Linear的`nn.Module.forward`尚未共享接入；直接SGL调用在执行时明确报告绕过共同MM基类，不猜计算量或增加专用通道。普通SGL MM仍由基类统计。其他不可见旁路仅声明覆盖边界，不声称自动发现。
+边界dtype是Tensor存储类型，未列的名字原样保存；NVFP4/MXFP4等量化方案、计算/累加精度需backend合同，不能从BF16输入或uint8存储猜出。common之外的独立平台模板、paged decode、任意ATen和编译图内部仍有缺口。HF量化Linear的`nn.Module.forward`尚未共享接入，普通量化 MM 由共同基类统计。其他不可见旁路仅声明覆盖边界，不声称自动发现。
 
 稀疏候选从生产路径接入：Dynamic支持SLA的Triton/Triton AR、Sage2/3、FA4、Magi；General支持SLA/SPARGE与Triton、Sage2/3、FA4、Magi、FlexBlock、FlashInfer的组合，另保留已有SparseSage/SparseFlash及外部Sparge入口。Dense后端在独立dense attention测试中比较。实际可尝试集合由架构、依赖及输入筛选，不表示这些组合已在所有设备验证。
 
@@ -81,7 +81,7 @@ Bench使用源码checkout；`tools`不随LightX2V wheel打包。默认推理与�
 
 | 计算 | 逻辑计算量 | 范围 |
 |---|---|---|
-| MM | `2 * batch * m * n * k` | 仅矩阵乘；SGL沿用MM公式 |
+| MM | `2 * batch * m * n * k` | 仅矩阵乘 |
 | Attention | `2 * token_pairs * (qk_dim + value_dim)` | QK/PV，不含路由、softmax或量化 |
 | Sparse attention | 上式使用实际选中的有效token对 | sparsity给出固定区域数；mask/ranges给出实际区域；尾块按有效长度计 |
 | Conv2d/3d | `2 * output.numel() * product(weight.shape[1:])` | 含卷积padding计算，weight已反映groups |
@@ -247,13 +247,13 @@ Sparse attention 同时输出两套口径：
 
 ## 运行
 
-内置 Torch 基线、LightX2V production MM registry、Flash/Sage attention 和 Torch grouped MoE adapter。常规 per-channel MM adapter 覆盖 vLLM、SGL、TorchAO、Q8F 和 Triton；需要 checkpoint 专用 packing、scale 或校准元数据的 registry key 会在 probe 中带原因排除。以下示例比较 production GEMM backend：
+内置 Torch 基线、LightX2V production MM registry、Flash/Sage attention 和 Torch grouped MoE adapter。常规 per-channel MM adapter 覆盖 Triton、TorchAO 和 Q8F；需要 checkpoint 专用 packing、scale 或校准元数据的 registry key 会在 probe 中带原因排除。以下示例比较 production GEMM backend：
 
 ```bash
 python3 -m tools.benchmarks.operator_bench run \
   --suite /tmp/my_model.json \
   --output-dir /tmp/my_model_h100 \
-  --backend gemm=Default,fp8-vllm \
+  --backend gemm=Default,fp8-triton \
   --repeat-runs 3 \
   --warmup 10 \
   --iterations 30 \

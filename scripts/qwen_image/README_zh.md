@@ -89,7 +89,7 @@ python scripts/server/post_sync_i2i_base64.py --prompt "Turn the image into a wa
 ```json
 {
     "use_compile": true,
-    "rms_norm_type": "sgl-kernel"
+    "rms_norm_type": "rmsnorm-triton"
 }
 ```
 

@@ -27,9 +27,9 @@
 | [线上 I2AV](../../configs/minimax_h3/online/minimax_h3_i2av_4090d.json) | 8 × 4090D | 8 步，SP8，LoRA `consumer` | `i2av`，`--model-variant fl2av` | [`run_minimax_h3_i2av_4090d.sh`](online/run_minimax_h3_i2av_4090d.sh) |
 | [线上 Ref2AV](../../configs/minimax_h3/online/minimax_h3_ref2av_4090d.json) | 8 × 4090D | 8 步，TP2 × SP4，LoRA `merge` | `ref2av`，`--model-variant ref2av` | [`run_minimax_h3_ref2av_4090d.sh`](online/run_minimax_h3_ref2av_4090d.sh) |
 
-H100 单卡使用 SageAttention2，四卡使用 FlashAttention 3 和 CUDA IPC。同一台主机上的四张卡需支持显存互访。两份默认配置都生成 124 帧、544 × 960 的视频。
+两份 H100 默认配置都使用 `rmsnorm-triton`。请在仓库根目录运行 `pip install -e lightx2v_kernel/nvidia/triton`。单卡使用 SageAttention2，四卡使用 FlashAttention 3 和 CUDA IPC。同一台主机上的四张卡需支持显存互访。两份默认配置都生成 124 帧、544 × 960 的视频。
 
-线上配置默认 362 帧、768 × 1344。使用前将本地副本中的 `/path/to/` 换成实际的文本编码器、视频 VAE、LoRA 和缓存路径。两个分支的 LoRA 不同，分别生成缓存。用 `--config_json` 为缓存和推理指定同一份 JSON。
+两份 4090D 线上配置保留了 `fp8-sgl` 和 `sgl-kernel`，需要支持这些算子的部署环境。线上配置默认 362 帧、768 × 1344。使用前将本地副本中的 `/path/to/` 换成实际的文本编码器、视频 VAE、LoRA 和缓存路径。两个分支的 LoRA 不同，分别生成缓存。用 `--config_json` 为缓存和推理指定同一份 JSON。
 
 ## AdaLN 缓存
 

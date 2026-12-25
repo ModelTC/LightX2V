@@ -63,19 +63,7 @@ from lightx2v.utils.fp8_f16_accum_checkpoint import H3_QUANTIZATION_PROFILE, H3_
 from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
-
-try:
-    try:
-        from lightx2v_kernel_nvidia.conv3d import fp8_conv3d
-    except ModuleNotFoundError as exc:
-        if exc.name != "lightx2v_kernel_nvidia":
-            raise
-        from lightx2v_kernel.conv3d import fp8_conv3d
-except (AttributeError, ImportError, RuntimeError) as import_error:
-    fp8_conv3d = None
-    _FP8_CONV3D_IMPORT_ERROR = import_error
-else:
-    _FP8_CONV3D_IMPORT_ERROR = None
+from lightx2v_platform.ops.nvidia_cuda import cuda_fp8_conv3d
 
 MINIMAX_H3_PIXEL_MEAN = (0.485, 0.456, 0.406)
 MINIMAX_H3_PIXEL_STD = (0.229, 0.224, 0.225)
@@ -183,6 +171,8 @@ class MiniMaxH3VideoCausalConv3d(nn.Conv3d):
             self._fp8_activation_qmax,
         )
         quantized_input = scaled_input.to(torch.float8_e4m3fn).contiguous(memory_format=torch.channels_last_3d)
+        fp8_conv3d = cuda_fp8_conv3d()
+
         output = fp8_conv3d(quantized_input, self.weight, self.stride, self._fp8_accumulator_dtype)
         output = output.float() * input_scale * self.weight_scale
         if self.bias is not None:
@@ -636,7 +626,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         attn_type: str = "torch_sdpa",
     ) -> None:
         super().__init__()
-        if quant_scheme not in {None, *GGUF_BLOCK_TYPES, "fp8-intel-xpu", "fp8-f16-accum", "fp8-f32-accum", "fp8-musa", "fp8-sgl"}:
+        if quant_scheme not in {None, *GGUF_BLOCK_TYPES, "fp8-intel-xpu", "fp8-f16-accum", "fp8-f32-accum", "fp8-musa", "fp8-triton"}:
             raise NotImplementedError(f"Unsupported MiniMax-H3 video VAE quantization scheme: {quant_scheme!r}")
         if attn_type not in {"torch_sdpa", "sage_attn2", "flash_attn3", "minimax_h3_xpu_cute", "aiter_attn"}:
             raise ValueError(f"Unsupported MiniMax-H3 video VAE attention type: {attn_type!r}; expected torch_sdpa, sage_attn2, flash_attn3, minimax_h3_xpu_cute, or aiter_attn")
@@ -760,8 +750,8 @@ class MiniMaxH3VideoVAE(nn.Module):
             from lightx2v.models.input_encoders.hf.q_linear import MusaQuantLinearFp8 as linear_cls
         elif self.quant_scheme == "fp8-intel-xpu":
             from lightx2v_platform.ops.mm.intel_xpu.q_linear import IntelXpuQuantLinearFp8 as linear_cls
-        elif self.quant_scheme == "fp8-sgl":
-            from lightx2v.models.input_encoders.hf.q_linear import SglQuantLinearFp8 as linear_cls
+        elif self.quant_scheme == "fp8-triton":
+            from lightx2v.models.input_encoders.hf.q_linear import QuantLinearFp8 as linear_cls
         else:
             raise RuntimeError(f"Cannot create linear for quantization scheme {self.quant_scheme!r}")
 
@@ -804,8 +794,10 @@ class MiniMaxH3VideoVAE(nn.Module):
         checkpoint_info: Fp8EncoderConvCheckpointInfo,
         policy: Fp8EncoderConvPolicy,
     ) -> None:
-        if fp8_conv3d is None:
-            raise ImportError("MiniMax-H3 FP8 Encoder Conv3D requires lightx2v_kernel_nvidia (or compatible legacy lightx2v_kernel) Conv3D support") from _FP8_CONV3D_IMPORT_ERROR
+        try:
+            cuda_fp8_conv3d()
+        except (ImportError, AttributeError, RuntimeError) as exc:
+            raise ImportError("MiniMax-H3 FP8 Encoder Conv3D requires lightx2v-kernel-nvidia-cuda with Conv3D support") from exc
         if self.execution_device.type != "cuda":
             raise RuntimeError("MiniMax-H3 FP8 Encoder Conv3D requires CUDA")
 
@@ -897,16 +889,16 @@ class MiniMaxH3VideoVAE(nn.Module):
             validate_checkpoint(weight_path, profile=H3_QUANTIZATION_PROFILE)
             if quant_scheme == "fp8-f32-accum":
                 fp8_accum_gemm(torch.float32)
-            fallback_reason = fp8_f16_accum_mm_unavailable_reason()
-            if fallback_reason is None:
-                logger.info(
-                    "MiniMax-H3 Video VAE {} enabled for packed QKV, attention output, and FFN projections (weight qmax={}, activation qmax={})",
-                    quant_scheme,
-                    WEIGHT_QMAX,
-                    H3_VIDEO_VAE_ACTIVATION_QMAX,
-                )
             else:
-                logger.warning("MiniMax-H3 Video VAE FP8-F16 accumulation requested but {}; falling back to FP8-SGL", fallback_reason)
+                reason = fp8_f16_accum_mm_unavailable_reason()
+                if reason is not None:
+                    raise RuntimeError(f"MiniMax-H3 Video VAE {quant_scheme} is unavailable: {reason}")
+            logger.info(
+                "MiniMax-H3 Video VAE {} enabled for packed QKV, attention output, and FFN projections (weight qmax={}, activation qmax={})",
+                quant_scheme,
+                WEIGHT_QMAX,
+                H3_VIDEO_VAE_ACTIVATION_QMAX,
+            )
 
         # The released decoder is several GiB.  Constructing it on meta avoids
         # allocating and then immediately overwriting random initialized weights.
