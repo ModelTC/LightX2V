@@ -16,6 +16,7 @@ from PIL import Image
 from loguru import logger
 
 from lightx2v.common.kvcache.manager import KVCacheManager
+from lightx2v.common.kvcache.relayvsr import FrameRingHostBuffer
 from lightx2v.models.networks.relayvsr.attention import LOCAL_ATTENTION_BACKENDS
 from lightx2v.models.networks.relayvsr.geometry import RelayVSRGeometry
 from lightx2v.models.networks.relayvsr.model import RelayVSRModel
@@ -66,6 +67,8 @@ class RelayVSRRunner(DefaultRunner):
         if AI_DEVICE != "cuda" or not torch.get_device_module(torch.device(AI_DEVICE)).is_available() or GET_DTYPE() not in (torch.bfloat16, torch.float16):
             raise ValueError("RelayVSR local attention requires a CUDA-compatible accelerator with BF16 or FP16")
         self.device = torch.device("cuda", torch.cuda.current_device())
+        self.wan_cache = None
+        self.wan_kv_host = FrameRingHostBuffer() if config.get("cpu_offload", False) else None
         self.main_rank = not dist.is_initialized() or dist.get_rank() == 0
         self.seq_p_group = config["device_mesh"].get_group(mesh_dim="seq_p") if config.get("seq_parallel", False) else None
         world_size = dist.get_world_size() if dist.is_initialized() else 1
@@ -79,7 +82,6 @@ class RelayVSRRunner(DefaultRunner):
     def init_modules(self):
         started = time.perf_counter()
         self.model = RelayVSRModel(self.config, self.geometry, self.seq_p_group)
-        self.wan_cache = None
         self.model.set_scheduler(self.scheduler)
         torch.cuda.synchronize()
         self.config.lock()
@@ -138,6 +140,8 @@ class RelayVSRRunner(DefaultRunner):
         return prediction[0].add(1).mul_(127.5).clamp_(0, 255).to(torch.uint8).permute(1, 2, 0).contiguous()
 
     def init_run(self, height, width, seed):
+        resolution = (height, width)
+        height, width = self.geometry.padded_size(height, width)
         self.scheduler.prepare(seed, self.device)
         wan = self.model.wan_config
         offload = self.model.wan_weights.offload
@@ -156,7 +160,7 @@ class RelayVSRRunner(DefaultRunner):
             num_heads=wan["num_attention_heads"] // self.model.parallel.size,
         )
         if offload:
-            self.wan_cache.offload(wan["num_layers"], wan["temporal_context_frames"])
+            self.wan_cache.offload(wan["num_layers"], wan["temporal_context_frames"], host_buffer=self.wan_kv_host, resolution=resolution)
         self.flash_model_cache_manager = KVCacheManager({"num_layers": 10, "num_heads": 2, "dim": 128}, device=self.device)
         flash_model_heads = 2 if self.model.flash_model_transformer.query_parallel else 2 // self.model.parallel.size
         self.flash_model_history = self.flash_model_cache_manager.create_self_attn_kv_cache(
@@ -166,11 +170,18 @@ class RelayVSRRunner(DefaultRunner):
 
     def end_run(self):
         if self.wan_cache is not None:
-            self.wan_cache.sync_all()
+            self.wan_cache.close()
         self.scheduler.clear()
         self.model.clear()
         self.wan_cache = self.flash_model_history = None
         self.wan_cache_manager = self.flash_model_cache_manager = None
+
+    def close(self):
+        if self.wan_cache is not None:
+            self.end_run()
+        if self.wan_kv_host is not None:
+            self.wan_kv_host.close()
+        super().close()
 
     def reference(self, frame):
         lr = self.preprocess(frame)
@@ -191,8 +202,7 @@ class RelayVSRRunner(DefaultRunner):
         shape = first.shape
         height, width = shape[-2:]
         try:
-            padded_height, padded_width = self.geometry.padded_size(height, width)
-            self.init_run(padded_height, padded_width, seed)
+            self.init_run(height, width, seed)
             start_condition = self.reference(first)
             first_window = True
             start = first
