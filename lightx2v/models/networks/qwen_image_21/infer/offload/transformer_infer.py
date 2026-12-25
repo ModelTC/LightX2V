@@ -102,9 +102,9 @@ class QwenImage21OffloadTransformerInfer(QwenImage21TransformerInfer):
             (*modulation, state.rotary, state.rotary_positions),
         )
 
-    def _infer_blocks(self, blocks, x, modulation, state, cache):
+    def _infer_blocks(self, blocks, x, modulation, state, cache, head_major_kv):
         if not hasattr(self, "offload_manager"):
-            return super()._infer_blocks(blocks, x, modulation, state, cache)
+            return super()._infer_blocks(blocks, x, modulation, state, cache, head_major_kv)
         return self._run_blocks_offload(
             blocks,
             x,
@@ -117,6 +117,7 @@ class QwenImage21OffloadTransformerInfer(QwenImage21TransformerInfer):
                 state.rotary_positions,
                 cache.k_cache(index),
                 cache.v_cache(index),
+                head_major_kv,
             ),
             (*modulation, state.rotary, state.rotary_positions),
         )
