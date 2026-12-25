@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Isolate vLLM's pinned Torch/Transformers from RL and HPS dependencies.
+# Isolate UnifiedReward's pinned Torch/Transformers from RL and HPS dependencies.
 set -euo pipefail
 RL_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RL_MODULE_DIR="$(cd -- "$RL_SCRIPT_DIR/../.." && pwd)"
@@ -7,13 +7,9 @@ RL_UR_ENV="${LIGHTX2V_UNIFIEDREWARD_ENV:-$RL_MODULE_DIR/.venv-unifiedreward}"
 RL_UR_PYTHON="$RL_UR_ENV/bin/python"
 RL_SETUP_PYTHON="${LIGHTX2V_SETUP_PYTHON:-python3}"
 "$RL_SETUP_PYTHON" - <<'PY_CHECK'
-import platform
 import sys
-assert sys.version_info >= (3, 10), "Python >=3.10 is required"
-libc, version = platform.libc_ver()
-if platform.system() != "Linux" or libc != "glibc" or tuple(map(int, version.split(".")[:2])) < (2, 35):
-    raise SystemExit("The pinned vLLM GPU wheel requires Linux glibc >=2.35 (e.g. Ubuntu 22.04+). "
-                     "Run this setup on the GPU server or in a compatible GPU container.")
+if sys.version_info < (3, 10):
+    raise SystemExit("Python >=3.10 is required")
 PY_CHECK
 
 if [[ ! -x "$RL_UR_PYTHON" ]]; then
@@ -57,3 +53,8 @@ else
     "$RL_UR_PYTHON" -m pip install --upgrade pip
     "$RL_UR_PYTHON" -m pip install -r "$RL_MODULE_DIR/requirements/unifiedreward.txt"
 fi
+
+"$RL_UR_PYTHON" - <<'PY_IMPORTS'
+import aiohttp, torch, torchvision
+from transformers import AutoModelForImageTextToText, AutoProcessor
+PY_IMPORTS

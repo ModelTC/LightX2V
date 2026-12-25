@@ -10,7 +10,7 @@ final norm, and LM head are never loaded.
 
 Only the Hugging Face tokenizer and pixel processor are reused. By default,
 model tensors are streamed directly from the official sharded ``text_encoder``
-checkpoint. An optional FP8-SGL or GGUF checkpoint can replace the language Linear
+checkpoint. An optional FP8 or GGUF checkpoint can replace the language Linear
 weights while config, tokenizer, and vision tensors keep using the original
 model directory.
 """

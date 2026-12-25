@@ -25,7 +25,7 @@ Toonflow 后端 · lightx2vHttpH3.ts
 
 ### 准备环境、权重与缓存
 
-激活支持 CUDA 的 LightX2V 环境，安装必要依赖，也可使用 LightX2V 官方的 Docker 镜像。示例配置使用 SageAttention 2，视频配置还用到 `sgl-kernel`，H3 Image 的 Qwen3-VL 编码器要求 `transformers>=5.15.0`。CPU 内存需能容纳配置卸载的权重。[LightX2V 环境安装](../getting_started/quickstart.md)
+请激活支持 CUDA 的 LightX2V 环境，也可直接使用现有 Docker 镜像。示例使用 SageAttention 2。在仓库根目录执行 `pip install -e lightx2v_kernel/nvidia/triton`，供视频模型的量化和归一化算子使用。H3 Image 的 Qwen3-VL 编码器需要 `transformers>=5.15.0`。主机内存需能容纳配置卸载到 CPU 的权重。详见 [LightX2V 环境安装](../getting_started/quickstart.md)。
 
 在 GPU 主机上开两个终端，各自进入同一个 LightX2V 仓库的根目录、激活同一个 Python 环境，并执行以下公共设置。已有权重时把路径改成现有的模型根目录。两个服务都使用仓库自带的单卡配置。
 

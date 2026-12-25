@@ -219,7 +219,7 @@ bash scripts/minimax_h3/run_minimax_h3_fl2av.sh
 bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 ```
 
-The single-GPU BF16 config uses SageAttention2 and SGL kernels. The 29-step BF16 parallel configs below use FlashAttention 3 for DiT and VAE decoding. SP4 keeps the VAE on the GPUs. TP2 and TP2 × SP2 offload the VAE to the CPU. CUDA IPC requires peer access between all GPUs in each sequence-parallel group on the same host.
+The single-GPU BF16 config uses SageAttention2 and Triton kernels. The 29-step BF16 parallel configs below use FlashAttention 3 for DiT and VAE decoding. SP4 keeps the VAE on the GPUs. TP2 and TP2 × SP2 offload the VAE to the CPU. CUDA IPC requires peer access between all GPUs in each sequence-parallel group on the same host.
 
 Select a config through `--config_json`; the table lists representative configs under `configs/minimax_h3/`. For one GPU, use the matching task script; for SP, TP, or mixed parallelism, use `run_minimax_h3_t2av_parallel.sh` as a reference and adjust the variant, task, and inputs for other tasks.
 

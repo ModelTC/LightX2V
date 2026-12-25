@@ -30,7 +30,7 @@
   "dit_quant_scheme": "fp8-f32-accum",
   "dit_quantized_ckpt": "/data/models/lightx2v/SenseNova-Realita-V1.0-FP8/realita_dit_fp8.safetensors",
   "text_encoder_quantized": true,
-  "text_encoder_quant_scheme": "fp8-sgl",
+  "text_encoder_quant_scheme": "fp8-triton",
   "text_encoder_quantized_ckpt": "/data/models/lightx2v/SenseNova-Realita-V1.0-FP8/realita_text_encoder_fp8.safetensors",
   "video_vae_quantized": true,
   "video_vae_quant_scheme": "fp8-f32-accum",

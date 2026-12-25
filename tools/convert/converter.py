@@ -404,7 +404,7 @@ def _convert_qwen3vl_text_encoder_fp8(args, required_names, quantized_names, mod
             metadata={
                 "format": "pt",
                 "model": metadata_model,
-                "quantization": "fp8-sgl",
+                "quantization": "fp8",
             },
         )
         os.replace(temporary_path, output_path)
@@ -435,8 +435,8 @@ def convert_qwen_image_21_text_encoder_fp8(args):
     Example:
         python tools/convert/converter.py \
             --source /path/to/Qwen-Image-2.1/text_encoder \
-            --output /path/to/Qwen-Image-2.1-qwenvl-language-fp8-sgl \
-            --output_name qwen_image_21_qwenvl_language_fp8_sgl \
+            --output /path/to/Qwen-Image-2.1-qwenvl-language-fp8 \
+            --output_name qwen_image_21_qwenvl_language_fp8 \
             --model_type qwen_image_21_text_encoder \
             --quantized --linear_type fp8 --device cuda:0 --single_file
     """

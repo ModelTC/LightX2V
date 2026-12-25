@@ -16,11 +16,11 @@
         "seq_p_attn_type": "ulysses"
     },
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "adapter_quantized": true,
-    "adapter_quant_scheme": "fp8-sgl",
+    "adapter_quant_scheme": "fp8-triton",
     "t5_quantized": true,
-    "t5_quant_scheme": "fp8-sgl",
+    "t5_quant_scheme": "fp8-triton",
     "request_defaults": {
         "video_duration": 360,
         "num_frames": 81,

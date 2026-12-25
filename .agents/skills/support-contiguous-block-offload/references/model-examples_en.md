@@ -10,7 +10,7 @@ Trace block definitions from `register_offload_group` in [TransformerWeights](..
 
 Inference uses the existing [offload TransformerInfer](../../../../lightx2v/models/networks/wan/infer/offload/transformer_infer.py); common code handles loading, layout, and transfers. The former Wan-specific `models/networks/wan/weights/block_layout.py` has been replaced by the common loader. Do not restore it based on stale IDE tabs or historical paths.
 
-- [CUDA contiguous configuration](../../../../configs/wan/layout/contiguous.json): the current example uses LightX2V FP8-vLLM weights and CUDA attention. T5 and CLIP also have their own quantization settings.
+- [CUDA contiguous configuration](../../../../configs/wan/layout/contiguous.json): the current example uses LightX2V FP8 weights and CUDA attention. T5 and CLIP also have their own quantization settings.
 - [NPU contiguous configuration](../../../../configs/wan/layout/contiguous_npu.json): original floating-point weights, explicit NPU operators, and component offload.
 - The [T5 weight implementation](../../../../lightx2v/models/input_encoders/hf/wan/t5/model.py) accepts `rms_norm_type`, selected through the runner's `t5_rms_norm_type`, while preserving the original CUDA default. See [WanRunner](../../../../lightx2v/models/runners/wan/wan_runner.py); other callers must pass consistent arguments too.
 - The [CUDA entry point](../../../../scripts/wan/inference/offload_layout/run_contiguous.sh) and [NPU entry point](../../../../scripts/wan/inference/offload_layout/run_contiguous_npu.sh) each have a corresponding baseline script. Check paths, environment settings, and actual output names before running them.
