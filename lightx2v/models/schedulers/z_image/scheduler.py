@@ -11,8 +11,8 @@ import torch.distributed as dist
 from diffusers.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
 from torch.nn import functional as F
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.schedulers.scheduler import BaseScheduler
-from lightx2v.utils.request_defaults import get_input_value
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

@@ -5,9 +5,9 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.runners.vsr.vsr_wrapper import compute_scaled_and_target_dims
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import get_rank_and_world_size
+from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

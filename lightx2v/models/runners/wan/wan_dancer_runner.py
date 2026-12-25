@@ -17,8 +17,9 @@ from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.dancer import WanDancerScheduler, WanDancerStepDistillScheduler
 from lightx2v.models.video_encoders.hf.wan.dancer_vae import WanDancerVAE
 from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_video
+from lightx2v.utils.video_io import mux_audio_from_video, normalize_vae_frames_, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -131,8 +132,8 @@ class WanDancerRunner(WanRunner):
     @staticmethod
     def _to_comfy(video, crop_box):
         left, top, right, bottom = crop_box
-        video = video[0, :, :, top:bottom, left:right]
-        return video.permute(1, 2, 3, 0).float().add_(1).mul_(0.5).clamp_(0, 1).cpu()
+        cropped = video[:1, :, :, top:bottom, left:right]
+        return normalize_vae_frames_(cropped.float()).cpu()
 
     def _global_pipeline(self):
         width, height = self.config["size"][1], self.config["size"][0]

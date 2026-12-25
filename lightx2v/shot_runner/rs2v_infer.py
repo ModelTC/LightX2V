@@ -7,17 +7,23 @@ import torch
 import torchaudio as ta
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
+from lightx2v.models.runners.config import align_num_frames
 from lightx2v.shot_runner.shot_base import ClipConfig, ShotPipeline, load_clip_configs
 from lightx2v.shot_runner.utils import RS2V_SlidingWindowReader, merge_and_save_clips
 from lightx2v.utils.audio_io import load_audio_file
 from lightx2v.utils.cli import build_cli_inputs
-from lightx2v.utils.input_info import calculate_num_frames_from_duration
+from lightx2v.utils.envs import seed_all
 from lightx2v.utils.parallel import init_parallel, sync_rank_errors
 from lightx2v.utils.profiler import *
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import seed_all, wan_vae_to_comfy
 from lightx2v.utils.va_controller import VAController
+from lightx2v.utils.video_io import normalize_vae_frames_
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
+
+
+def calculate_num_frames_from_duration(duration_seconds: float, fps: int) -> int:
+    """Round up to the next clip boundary for the four-frame VAE stride."""
+    return align_num_frames(int(fps * duration_seconds) + 3, 4)
 
 
 def get_reference_state_sequence(frames_per_clip=17, target_fps=16):
@@ -211,7 +217,7 @@ class ShotRS2VPipeline(ShotPipeline):  # type:ignore
             with sync_rank_errors("RS2V recording"):
                 if self.va_controller.recorder is not None:
                     video_seg = torch.clamp(video_seg, -1, 1).to(torch.float).cpu()
-                    video_seg = wan_vae_to_comfy(video_seg)
+                    video_seg = normalize_vae_frames_(video_seg)
                     self.va_controller.pub_livestream(video_seg, audio_seg, None)
                 if idx + 1 == total_clips:
                     controller, self.va_controller = self.va_controller, None
@@ -232,7 +238,7 @@ class ShotRS2VPipeline(ShotPipeline):  # type:ignore
                 controller, self.va_controller = self.va_controller, None
                 controller.clear(success=False)
         if self.clip_generators["rs2v_clip"].input_info.return_result_tensor:
-            video = wan_vae_to_comfy(gen_lvideo)
+            video = normalize_vae_frames_(gen_lvideo)
             audio_waveform = merge_audio.unsqueeze(0).unsqueeze(0)
             return {"video": video, "audio": {"waveform": audio_waveform, "sample_rate": audio_sr}}
         return {"video": None, "audio": None}

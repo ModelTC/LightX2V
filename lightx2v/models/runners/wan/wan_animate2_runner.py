@@ -22,10 +22,9 @@ from lightx2v.models.networks.wan.animate2_model import WanAnimate2Model
 from lightx2v.models.runners.wan.wan_runner import WanRunner, build_wan_model_with_lora
 from lightx2v.models.schedulers.wan.animate2 import WanAnimate2Scheduler
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.parallel import sync_rank_errors
+from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video, wan_vae_to_comfy
-from lightx2v.utils.video_io import atomic_video_output
+from lightx2v.utils.video_io import atomic_video_output, mux_audio_from_video, normalize_vae_frames_
 from lightx2v.utils.video_recorder import VideoRecorder, is_livestream
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -588,7 +587,7 @@ class WanAnimate2Runner(WanRunner):
         if valid_frames <= 0:
             return
         video = self._crop_output_video(video[:, :, :valid_frames]).cpu()
-        frames = wan_vae_to_comfy(video).contiguous()
+        frames = normalize_vae_frames_(video).contiguous()
         self.stream_video_recorder.pub_video(frames)
         self.stream_written_frames += valid_frames
 

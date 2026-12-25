@@ -20,6 +20,7 @@ from torch import nn
 
 from lightx2v.common.offload.module_adapter import assign_module_tensor
 from lightx2v.models.networks.magi2.arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
+from lightx2v.utils.parallel import is_main_process
 
 _INDEX_NAME = "model.safetensors.index.json"
 _SINGLE_NAME = "model.safetensors"
@@ -381,7 +382,7 @@ def load_dit_weights_from_dir(
     loaded: set[str] = set()
     unit_names = sorted(units, key=_unit_sort_key)
     total_units = len(unit_names)
-    is_rank0 = not dist.is_initialized() or dist.get_rank() == 0
+    is_rank0 = is_main_process()
     t_load_start = time.perf_counter()
 
     def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:

@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional
 
 from loguru import logger
 
-from lightx2v.utils.outputs import Output
+from lightx2v.common.request import Output
 
 from .metrics import monitor_cli
 from .schema import Usage

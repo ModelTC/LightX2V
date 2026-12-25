@@ -9,8 +9,7 @@
 在模型自己的 `request_spec.py` 中，为需要支持的任务声明 `Argument`，保留原有字段。Qwen-Image-2.1 的声明位于 `lightx2v/models/runners/qwen_image_21/request_spec.py`：
 
 ```python
-from lightx2v.models.runners.request_args import IMAGE
-from lightx2v.utils.request_spec import Argument
+from lightx2v.models.runners.request_args import IMAGE, Argument
 
 SPECS = {
     "qwen_image_21": QwenImage21Spec(
@@ -64,7 +63,7 @@ CLI/server 未提交的字段仍为 `None`，表示不覆盖启动配置；不�
 
 CLI 和 POST 请求格式保持不变，例如 `--resolution 768` 和 `{"resolution": 768}`，POST 不包裹 `request_defaults`。显式请求值覆盖配置默认值；请求省略字段或传入 `None` 时保留默认值。创建每次请求时会复制列表和字典。
 
-公共的 `ShapeState`、`ImageState`、`AudioVideoState` 和 `SRState` 放在 `lightx2v/utils/input_info.py`。模型专属运行状态放在自己的 runner 目录，例如：
+公共的 `ShapeState`、`ImageState`、`AudioVideoState` 和 `SRState` 放在 `lightx2v/common/request.py`。模型专属运行状态放在自己的 runner 目录，例如：
 
 ```python
 @dataclass

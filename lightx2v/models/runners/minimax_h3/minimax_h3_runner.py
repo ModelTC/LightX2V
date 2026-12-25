@@ -8,6 +8,7 @@ import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import AudioVideoState, get_input_value
 from lightx2v.models.audio_encoders.hf.minimax_h3 import MiniMaxH3AudioVAE
 from lightx2v.models.input_encoders.hf.minimax_h3 import MiniMaxH3MpsQwen3VLTextEncoder, MiniMaxH3Qwen3VLTextEncoder
 from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import MiniMaxH3OffloadTransformerInfer
@@ -44,18 +45,15 @@ from lightx2v.models.networks.minimax_h3.packing_ref2av import (
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.minimax_h3 import MiniMaxH3Scheduler
 from lightx2v.models.schedulers.minimax_h3.resampling import validate_draft_steps, validate_resample_start_step
-from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
 from lightx2v.models.video_encoders.hf.minimax_h3 import MiniMaxH3VideoVAE
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.video_writer import MiniMaxH3StreamingVideoWriter
 from lightx2v.server.metrics import monitor_cli
+from lightx2v.utils.audio_io import Audio
 from lightx2v.utils.envs import DTYPE_MAP, GET_RECORDER_MODE
 from lightx2v.utils.image_io import load_rgb_image
-from lightx2v.utils.input_info import AudioVideoState
-from lightx2v.utils.parallel import sync_rank_errors
+from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process
 from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, resize_rgb_frames
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -321,15 +319,14 @@ class MiniMaxH3Runner(DefaultRunner):
         )
         self._vae_decode_tile_shapes = self.config.get("vae_decode_tile_shape", {})
         self._validate_vae_decode_tile_shapes(self._vae_decode_tile_shapes, video_vae)
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
         if self.config.get("vae_encode_parallel", False):
-            world_size = dist.get_world_size() if dist.is_initialized() else 1
             if world_size > 1:
                 video_vae.enable_encode_parallel()
                 logger.info(f"MiniMax-H3 spatiotemporal-tile VAE encode parallel enabled over {world_size} ranks")
             else:
                 logger.info("MiniMax-H3 VAE encode parallel disabled for single-rank inference")
         if self.config.get("vae_decode_parallel", False):
-            world_size = dist.get_world_size() if dist.is_initialized() else 1
             if world_size > 1:
                 tile_batch_size = self.config.get("vae_decode_tile_batch_size", 1)
                 video_vae.enable_decode_parallel(tile_batch_size=tile_batch_size)

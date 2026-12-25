@@ -19,6 +19,7 @@ import torchvision.transforms.functional as TF
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.infinitetalk.audio_encoder import InfiniteTalkAudioEncoder
 from lightx2v.models.networks.wan.infinitetalk_model import WanInfiniteTalkModel
 from lightx2v.models.runners.config import check_path_exists
@@ -28,14 +29,12 @@ from lightx2v.models.schedulers.wan.infinitetalk.scheduler import InfiniteTalkSc
 from lightx2v.models.video_encoders.hf.wan.vae import WanVAE
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.audio_io import load_audio_file
-from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
-from lightx2v.utils.parallel import sync_rank_errors
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE, seed_all
+from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, wan_vae_to_comfy
 from lightx2v.utils.va_controller import VAController
-from lightx2v.utils.video_io import atomic_video_output, resolve_video_output_path, write_muxed_mp4, write_rgb_video, x264_ffmpeg_args
+from lightx2v.utils.video_io import atomic_video_output, normalize_vae_frames_, resolve_video_output_path, write_muxed_mp4, write_rgb_video, x264_ffmpeg_args
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -991,8 +990,9 @@ class InfiniteTalkRunner(WanRunner):
         self.full_audio_embs = list(self.inputs["full_audio_embs"])
         self.human_num = int(self.inputs["human_num"])
         self.expected_frames = self._resolve_expected_frames()
-        self.seed = self.scheduler.seed_everything(self.input_info.seed)
-        logger.info(f"InfiniteTalk seed: {self.seed}")
+        # Conditioning can consume randomness before the first segment.
+        seed_all(self.input_info.seed)
+        logger.info(f"InfiniteTalk seed: {self.input_info.seed}")
         logger.info(f"InfiniteTalk expected_frames: {self.expected_frames}, fps: {self.target_fps}, duration: {self.expected_frames / self.target_fps:.3f}s")
 
         self.cond_image = self._prepare_cond_image(0)
@@ -1046,7 +1046,6 @@ class InfiniteTalkRunner(WanRunner):
 
         latent_shape = (16, (self.frame_num - 1) // 4 + 1, latent_h, latent_w)
         self.scheduler.prepare(
-            seed=self.seed,
             latent_shape=latent_shape,
             latent_motion_frames=latent_motion_frames,
             is_first_clip=self.is_first_segment,
@@ -1077,7 +1076,7 @@ class InfiniteTalkRunner(WanRunner):
 
         # In-place normalization must leave the next segment's motion frames unchanged.
         video = videos.to(torch.float32, copy=True)
-        frames = wan_vae_to_comfy(video)
+        frames = normalize_vae_frames_(video)
         self.va_controller.pub_livestream(frames, torch.from_numpy(audio), video, valid_duration=frame_count / self.target_fps)
 
     @ProfilingContext4DebugL1(
@@ -1154,7 +1153,7 @@ class InfiniteTalkRunner(WanRunner):
 
     @ProfilingContext4DebugL1("Process after vae decoder")
     def _collect_video_frames(self):
-        return wan_vae_to_comfy(torch.cat(self.gen_video_list, dim=2).float())
+        return normalize_vae_frames_(torch.cat(self.gen_video_list, dim=2).float())
 
     def _record_segments(self, video_path):
         # Only one rank initializes the recorder, before the first segment's collectives.

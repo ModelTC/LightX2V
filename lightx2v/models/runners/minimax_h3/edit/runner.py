@@ -2,7 +2,6 @@
 
 from contextlib import closing
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import torch
 from loguru import logger
@@ -12,10 +11,10 @@ from lightx2v.models.runners.minimax_h3.edit.prompt import validate_reference_ro
 from lightx2v.models.runners.minimax_h3.edit.reference import iter_reference_requests, prepare_reference_edit
 from lightx2v.models.runners.minimax_h3.minimax_h3_runner import MiniMaxH3Runner
 from lightx2v.models.schedulers.minimax_h3.edit.scheduler import H3ReferenceEditScheduler
-from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
-from lightx2v.utils.ltx2_media_io import encode_video
+from lightx2v.utils.audio_io import Audio
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process
+from lightx2v.utils.video_io import encode_video
 
 
 def restore_unedited_frames(video, frames, offset, edit_range):
@@ -119,22 +118,18 @@ class MiniMaxH3ReferenceEditRunner(MiniMaxH3Runner):
                     audio = soundtrack if soundtrack is not None else torch.zeros(2, round(count * rate / FPS))
                     return {"video": result, "audio": audio.unsqueeze(0), "sampling_rate": rate}
             elif request.save_result_path and is_main_process():
-                target = Path(request.save_result_path)
-                if target.suffix.lower() != ".mp4":
+                target = request.save_result_path
+                if Path(target).suffix.lower() != ".mp4":
                     raise ValueError("MiniMax-H3 save_result_path must end in .mp4")
-                target.parent.mkdir(parents=True, exist_ok=True)
                 audio = Audio(waveform=soundtrack, sampling_rate=rate) if soundtrack is not None else None
-                with TemporaryDirectory(dir=target.parent) as directory:
-                    output = Path(directory) / target.name
-                    encode_video(
-                        video=(self.video_vae.rgb_to_uint8(chunk)[0].permute(1, 2, 3, 0).contiguous().cpu() for chunk in chunks),
-                        fps=FPS,
-                        audio=audio,
-                        output_path=str(output),
-                        video_chunks_number=len(windows),
-                        video_codec_options=self.config.get("video_codec_options"),
-                    )
-                    output.replace(target)
+                encode_video(
+                    video=(self.video_vae.rgb_to_uint8(chunk)[0].permute(1, 2, 3, 0).contiguous().cpu() for chunk in chunks),
+                    fps=FPS,
+                    audio=audio,
+                    output_path=target,
+                    video_chunks_number=len(windows),
+                    video_codec_options=self.config.get("video_codec_options"),
+                )
                 logger.info("MiniMax-H3 output saved to {}", target)
             else:
                 # Non-writing ranks still participate in parallel denoising and VAE decode.

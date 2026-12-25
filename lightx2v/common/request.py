@@ -1,5 +1,6 @@
-"""Build mutable inference contexts from request definitions and runtime state."""
+"""Request data and inference outputs shared by runners, services and tools."""
 
+import mimetypes
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, make_dataclass
 from typing import Any
@@ -66,27 +67,35 @@ class SRState(ShapeState):
     output_fps: float | None = field(default=None, repr=False)
 
 
-def calculate_num_frames_from_duration(duration_seconds: float, fps: int = 16) -> int:
-    """Calculate num_frames from video duration using the formula:
-    num_frames = (fps * seconds + 3) // 4 * 4 + 1
+@dataclass
+class Output:
+    name: str
+    type: str
+    path: str | None = None
+    content: bytes | None = None
+    image_format: str | None = None
 
-    This ensures the result satisfies the VAE stride constraint: (n-1) % 4 == 0
+    @property
+    def media_type(self):
+        if self.image_format is not None:
+            return f"image/{self.image_format}"
+        return mimetypes.guess_type(self.path or "")[0] or "application/octet-stream"
 
-    Args:
-        duration_seconds: Video duration in seconds
-        fps: Target frames per second (default 16)
 
-    Returns:
-        Frame count that satisfies VAE stride constraint
+_MISSING = object()
 
-    Examples:
-        1s: (16*1 + 3) // 4 * 4 + 1 = 17 frames
-        3s: (16*3 + 3) // 4 * 4 + 1 = 49 frames
-        5s: (16*5 + 3) // 4 * 4 + 1 = 81 frames
+
+def get_input_value(config, name, default=_MISSING):
+    """Read a fixed/explicit input or a nested default without changing config.
+
+    Startup configs keep request fields exclusively in request_defaults. A
+    dispatched request may also carry explicit inputs at its top level.
     """
-    return align_num_frames(int(fps * duration_seconds) + 3, 4)
-
-
-def align_num_frames(num_frames: int, temporal_stride: int) -> int:
-    """Align a frame count so that ``num_frames - 1`` is stride-divisible."""
-    return num_frames // temporal_stride * temporal_stride + 1
+    if name in config:
+        return config[name]
+    defaults = config.get("request_defaults", {})
+    if name in defaults:
+        return defaults[name]
+    if default is _MISSING:
+        raise KeyError(name)
+    return default

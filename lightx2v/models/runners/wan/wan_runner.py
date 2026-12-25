@@ -25,19 +25,19 @@ from lightx2v.models.networks.wan.infer.offload.transformer_infer import WanOffl
 from lightx2v.models.networks.wan.infer.utils import image_latent_size
 from lightx2v.models.networks.wan.lingbot_model import WanLingbotModel
 from lightx2v.models.networks.wan.model import WanModel
+from lightx2v.models.runners.config import align_num_frames
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.runners.wan.config import find_torch_model_path, resolve_moe_paths
+from lightx2v.models.runners.wan.request_spec import has_fixed_num_frames
 from lightx2v.models.schedulers.wan.scheduler_factory import create_wan_scheduler, get_wan_distill_method
 from lightx2v.models.video_encoders.hf.wan.vae import WanVAE
 from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE
 from lightx2v.models.video_encoders.hf.wan.vae_tiny import Wan2_2_VAE_tiny, WanVAE_tiny
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import DTYPE_MAP, GET_DTYPE, GET_RECORDER_MODE
-from lightx2v.utils.input_info import align_num_frames
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import FIXED_FRAME_ATTENTION_TYPES
-from lightx2v.utils.utils import best_output_size
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -72,7 +72,6 @@ def get_wan_model_class(distill_method):
 class WanRunner(DisaggMixin, DefaultRunner):
     supported_lora_modes = ("merge", "separate")
 
-    FIXED_FRAME_ATTENTION_TYPES = FIXED_FRAME_ATTENTION_TYPES
     _WARMUP_SHAPES = ((480, 480), (720, 1280))
     _WARMUP_PROMPTS = (
         "A boat crosses a lake.",
@@ -98,15 +97,17 @@ class WanRunner(DisaggMixin, DefaultRunner):
         if self.config.get("cpu_weight_store"):
             self.model = self.text_encoders = self.vae_encoder = self.vae_decoder = None
 
-    def check_num_frames_override(self, request_data):
-        attention_type = self.config.get("self_attn_1_type")
-        if attention_type in self.FIXED_FRAME_ATTENTION_TYPES and request_data.get("num_frames") is not None:
+    def check_num_frames_override(self, request_data) -> bool:
+        """Reject explicit overrides and report whether the frame count is fixed."""
+        fixed_frames = has_fixed_num_frames(self.config)
+        if fixed_frames and request_data.get("num_frames") is not None:
+            attention_type = self.config["self_attn_1_type"]
             raise ValueError(f"Wan num_frames cannot be overridden with self_attn_1_type={attention_type!r}; set num_frames in the startup config or choose another attention backend.")
+        return fixed_frames
 
     def prepare_request(self, request_data):
         input_info = super().prepare_request(request_data)
-        self.check_num_frames_override(request_data)
-        fixed_frames = self.config.get("self_attn_1_type") in self.FIXED_FRAME_ATTENTION_TYPES
+        fixed_frames = self.check_num_frames_override(request_data)
         num_frames = getattr(input_info, "num_frames", None)
         if not fixed_frames and "num_frames" in self.get_supported_request_fields(input_info.task) and num_frames is not None:
             if num_frames < 1:
@@ -114,7 +115,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
             temporal_stride = int(self.config["vae_stride"][0])
             if (num_frames - 1) % temporal_stride != 0:
                 aligned_frames = align_num_frames(num_frames, temporal_stride)
-                if not dist.is_initialized() or dist.get_rank() == 0:
+                if is_main_process():
                     logger.warning(f"Wan num_frames must satisfy {temporal_stride}n+1; using {aligned_frames} instead of {num_frames}.")
                 input_info.num_frames = aligned_frames
 
@@ -1395,6 +1396,25 @@ class Wan22DenseRunner(WanRunner):
             "vae_encoder_out": self.get_vae_encoder_output(first_frame),
         }
 
+    def _aligned_image_size(self, image):
+        target_height, target_width = self.get_target_size()
+        area = target_height * target_width
+        dh = self.config.patch_size[1] * self.config.vae_stride[1]
+        dw = self.config.patch_size[2] * self.config.vae_stride[2]
+        ratio = image.width / image.height
+        width = (area * ratio) ** 0.5
+        height = area / width
+
+        # Fit the area budget from each axis and keep the closer aspect ratio.
+        w1 = int(width // dw * dw)
+        h1 = area // w1 // dh * dh
+        h2 = int(height // dh * dh)
+        w2 = area // h2 // dw * dw
+        ratio1, ratio2 = w1 / h1, w2 / h2
+        if max(ratio / ratio1, ratio1 / ratio) < max(ratio / ratio2, ratio2 / ratio):
+            return w1, h1
+        return w2, h2
+
     @ProfilingContext4DebugL1(
         "Run VAE Encoder",
         recorder_mode=GET_RECORDER_MODE(),
@@ -1402,14 +1422,9 @@ class Wan22DenseRunner(WanRunner):
         metrics_labels=["Wan22DenseRunner"],
     )
     def run_vae_encoder(self, img):
-        target_height, target_width = self.get_target_size()
-        max_area = target_height * target_width
-        ih, iw = img.height, img.width
-        dh, dw = self.config.patch_size[1] * self.config.vae_stride[1], self.config.patch_size[2] * self.config.vae_stride[2]
-        ow, oh = best_output_size(iw, ih, dw, dh, max_area)
-
-        scale = max(ow / iw, oh / ih)
-        img = img.resize((round(iw * scale), round(ih * scale)), Image.LANCZOS)
+        ow, oh = self._aligned_image_size(img)
+        scale = max(ow / img.width, oh / img.height)
+        img = img.resize((round(img.width * scale), round(img.height * scale)), Image.LANCZOS)
 
         # center-crop
         x1 = (img.width - ow) // 2

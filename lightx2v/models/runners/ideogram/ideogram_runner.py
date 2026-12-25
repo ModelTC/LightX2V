@@ -6,6 +6,7 @@ import torch
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import ImageState, get_input_value
 from lightx2v.models.input_encoders.hf.ideogram.text_encoder import IdeogramTextEncoder
 from lightx2v.models.networks.ideogram.image_utils import check_size, reference_sizes, snapback
 from lightx2v.models.networks.ideogram.model import IdeogramModel
@@ -13,11 +14,9 @@ from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.ideogram.scheduler import IdeogramScheduler
 from lightx2v.models.video_encoders.hf.ideogram.vae import IdeogramVAE
 from lightx2v.utils.image_io import load_rgb_image, save_image
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

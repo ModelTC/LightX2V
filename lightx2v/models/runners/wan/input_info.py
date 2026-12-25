@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from lightx2v.utils.input_info import ShapeState
+from lightx2v.common.request import ShapeState
 
 
 @dataclass

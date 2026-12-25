@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 import torch
 
+from lightx2v.common.request import get_input_value
 from lightx2v.disagg.conn import MONITOR_POLLING_PORT, REQUEST_POLLING_PORT, DataArgs, DataManager, DataReceiver, DisaggregationMode, DisaggregationPhase, ReqManager
 from lightx2v.disagg.monitor import Reporter
 from lightx2v.disagg.protocol import AllocationRequest, MemoryHandle, RemoteBuffer
@@ -17,9 +18,8 @@ from lightx2v.disagg.rdma_client import RDMAClient
 from lightx2v.disagg.services.base import BaseService
 from lightx2v.disagg.services.data_mgr_sidecar import DataMgrSidecar
 from lightx2v.disagg.utils import estimate_transformer_buffer_sizes, load_wan_vae_decoder
-from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import save_to_video, seed_all, wan_vae_to_comfy
+from lightx2v.utils.envs import GET_DTYPE, seed_all
+from lightx2v.utils.video_io import normalize_vae_frames_, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -302,7 +302,7 @@ class DecoderService(BaseService):
 
         self.logger.info("Decoding latents in DecoderService...")
         gen_video = self.vae_decoder.decode(latents.to(GET_DTYPE()))
-        gen_video_final = wan_vae_to_comfy(gen_video)
+        gen_video_final = normalize_vae_frames_(gen_video)
         decoder_metrics["compute_end_ts"] = time.time()
 
         self.logger.info(f"Saving video to {save_result_path}...")

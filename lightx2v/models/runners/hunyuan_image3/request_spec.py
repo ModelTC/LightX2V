@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import COMMON, IMAGE
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import COMMON, IMAGE, Argument, MultiTaskSpec
 
 REFERENCE_IMAGE = {
     "image_path": Argument(input_info_default=[], type=list[str], help="Input image paths."),

@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import COMMON, VIDEO
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import COMMON, VIDEO, Argument, MultiTaskSpec
 
 REF2AV = COMMON | {
     "prompt": Argument(input_info_default="", help="Edit instructions shared by all windows."),

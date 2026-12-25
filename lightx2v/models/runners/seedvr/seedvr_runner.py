@@ -21,6 +21,7 @@ from einops import rearrange
 from loguru import logger
 from torch import Tensor
 
+from lightx2v.common.request import SRState
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.seedvr.scheduler import SeedVRScheduler
 from lightx2v.models.video_encoders.hf.seedvr import attn_video_vae_v3_s8_c16_t4_inflation_sd3_init
@@ -29,12 +30,10 @@ from lightx2v.models.video_encoders.hf.seedvr.common.distributed.advanced import
 from lightx2v.models.video_encoders.hf.seedvr.common.distributed.ops import set_sequence_parallel_a2a_backend
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
-from lightx2v.utils.input_info import SRState
 from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import mux_audio_from_video, save_to_video, wan_vae_to_comfy
-from lightx2v.utils.video_io import atomic_video_output, resolve_video_pixel_format
+from lightx2v.utils.video_io import atomic_video_output, mux_audio_from_video, normalize_vae_frames_, resolve_video_pixel_format, save_to_video
 from lightx2v.utils.video_recorder import VideoRecorder
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -766,7 +765,7 @@ class SeedVRRunner(DefaultRunner):
                                     continue
                                 if idx == 0:
                                     write_segment = files.enter_context(self._segment_writer(original_save_path, video_path))
-                                write_segment(wan_vae_to_comfy(raw).float())
+                                write_segment(normalize_vae_frames_(raw).float())
                                 if idx == len(segments) - 1:
                                     # Finish encoding and publish before peers report success.
                                     files.close()
