@@ -20,6 +20,8 @@ Use the vendor PyTorch build with native BF16 support. Keep the matching device 
 | MetaX C500 | `metax_cuda` | `MACA_VISIBLE_DEVICES` or `CUDA_VISIBLE_DEVICES` | `scripts/platforms/metax/run_sdxl.sh` |
 | Ascend NPU | `ascend_npu` | `ASCEND_RT_VISIBLE_DEVICES` | `scripts/platforms/ascend_npu/run_sdxl.sh` |
 
+On MLU590, a matching `torch_mlu_ops` build with Flash Attention and gated GELU enables the optimized UNet for 1024 × 1024 inputs with an effective batch of two and 77 text tokens. It uses channels-last convolutions and mixed-input LayerNorm with FP32 parameters. Other shapes use the standard UNet. Both paths reuse text K/V within a request and save lossless PNGs with compression level 1 and RLE. Packed weights require extra device memory and fused kernels can change pixels. Set `LIGHTX2V_SDXL_MLU_OPTIMIZE=0` before model initialization to restore the original kernels, memory usage and PNG encoding.
+
 On Ascend, source CANN's `set_env.sh` first. Generation temporarily disables HF32 for convolution and matmul and restores both settings on exit. Two optional UNet optimizations are off by default. Set `LIGHTX2V_SDXL_ASCEND_BSH_ATTN=1` for fused BSH attention with BF16 inputs and head dimension 64, or `LIGHTX2V_SDXL_ASCEND_MIXED_LN=1` for contiguous BF16 LayerNorm inputs of shape `[2, 1024, 1280]` with FP32 parameters and epsilon `1e-5`. Other inputs follow the default path.
 
 ## Inference

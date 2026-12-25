@@ -20,6 +20,8 @@
 | 沐曦 C500 | `metax_cuda` | `MACA_VISIBLE_DEVICES` 或 `CUDA_VISIBLE_DEVICES` | `scripts/platforms/metax/run_sdxl.sh` |
 | 昇腾 NPU | `ascend_npu` | `ASCEND_RT_VISIBLE_DEVICES` | `scripts/platforms/ascend_npu/run_sdxl.sh` |
 
+在 MLU590 上，安装提供 Flash Attention 和门控 GELU 的配套 `torch_mlu_ops` 后，1024 × 1024、进入 UNet 的批量为 2、文本长度为 77 的输入默认启用融合算子、channels-last 卷积和使用 FP32 参数的混合精度 LayerNorm。其他形状使用原有 UNet。两条路径均在单次请求内复用文本 K/V，并以压缩级别 1 和 RLE 无损保存 PNG。预排布权重会占用额外显存，融合算子可能改变输出像素。初始化模型前设置 `LIGHTX2V_SDXL_MLU_OPTIMIZE=0` 可恢复原有算子、显存占用和 PNG 编码方式。
+
 昇腾环境需先加载 CANN 的 `set_env.sh`。生成期间临时关闭卷积和矩阵乘法的 HF32，退出时恢复原设置。两项 UNet 优化默认关闭。设置 `LIGHTX2V_SDXL_ASCEND_BSH_ATTN=1` 可为头维度为 64 的 BF16 输入启用 BSH 融合注意力。设置 `LIGHTX2V_SDXL_ASCEND_MIXED_LN=1` 可为形状为 `[2, 1024, 1280]` 的连续 BF16 输入启用混合精度 LayerNorm，要求参数为 FP32 且 epsilon 为 `1e-5`。其余输入沿用默认计算路径。
 
 ## 推理

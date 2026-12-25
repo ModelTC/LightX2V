@@ -1,3 +1,4 @@
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -44,7 +45,10 @@ class SDXLRunner(BaseRunner):
             if output:
                 for index, picture in enumerate(pictures):
                     path = output if len(pictures) == 1 else output.with_name(f"{output.stem}_{index:03d}{output.suffix}")
-                    picture.save(path)
+                    if self.model.unet_ops and path.suffix.lower() == ".png":
+                        picture.save(path, compress_level=1, compress_type=zlib.Z_RLE)
+                    else:
+                        picture.save(path)
                     self.record_output("image", path)
             if not input_info.return_result_tensor:
                 images = pictures[0] if len(pictures) == 1 else pictures

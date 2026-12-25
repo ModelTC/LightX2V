@@ -18,7 +18,9 @@ from .weights.loader import SDXLWeights
 class SDXLModel(BaseTransformerModel):
     def __init__(self, config, device):
         super().__init__(config["model_path"], config, device, model_type="sdxl")
-        self.precision = getattr(PLATFORM_DEVICE_REGISTER[PLATFORM], "native_precision", nullcontext)
+        platform = PLATFORM_DEVICE_REGISTER[PLATFORM]
+        self.precision = getattr(platform, "native_precision", nullcontext)
+        self.unet_ops = platform.sdxl_unet_ops() if hasattr(platform, "sdxl_unet_ops") else None
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
@@ -31,17 +33,21 @@ class SDXLModel(BaseTransformerModel):
     def _init_weights_impl(self, weight_dict=None):
         if weight_dict is not None:
             raise NotImplementedError("SDXL loads its native checkpoint through model_path")
-        self.weights = SDXLWeights(self.model_path, self.device)
+        self.weights = SDXLWeights(self.model_path, self.device, self.unet_ops)
 
     def _init_infer(self):
         root = Path(self.model_path)
         self.tokenizers = [CLIPTokenizerFast.from_pretrained(root / name, local_files_only=True) for name in ("tokenizer", "tokenizer_2")]
         self.text_infers = [self.pre_infer_class(self.weights.configs[name]) for name in ("text_encoder", "text_encoder_2")]
         self.transformer_infer = self.transformer_infer_class(self.weights.configs["unet"])
+        if self.unet_ops:
+            self.packed_infer = self.transformer_infer_class(self.weights.configs["unet"], self.unet_ops)
         self.post_infer = self.post_infer_class()
 
     @torch.no_grad()
     def infer(self, inputs):
+        if self.unet_ops and self.unet_ops.supports(inputs["sample"], inputs["context"]):
+            return self.packed_infer.infer(self.weights.packed_unet, **inputs)
         return self.transformer_infer.infer(self.weights.unet, **inputs)
 
     _infer_cond_uncond = infer
@@ -117,9 +123,11 @@ class SDXLModel(BaseTransformerModel):
             time_ids = self._time_ids(request, batch, do_cfg)
             scheduler, timesteps = prepare_schedule(self.weights.scheduler_config, request, steps, self.device)
             latents = prepare_latents(request, (batch, 4, height // 8, width // 8), self.device, scheduler.init_noise_sigma)
+            # Text is constant across Euler steps. Never share projections across requests.
+            cross_kv = {} if self.unet_ops else None
             for t in timesteps:
                 model_input = scheduler.scale_model_input(torch.cat((latents, latents)) if do_cfg else latents, t)
-                noise = self.infer(dict(sample=model_input.to(torch.bfloat16), timestep=t, context=context, pooled=pooled, time_ids=time_ids)).float()
+                noise = self.infer(dict(sample=model_input.to(torch.bfloat16), timestep=t, context=context, pooled=pooled, time_ids=time_ids, cross_kv=cross_kv)).float()
                 if do_cfg:
                     noise = apply_guidance(noise, scale, request.guidance_rescale)
                 latents = scheduler.step(noise, t, latents, return_dict=False)[0]

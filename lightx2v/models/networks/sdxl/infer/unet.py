@@ -24,19 +24,31 @@ def resnet(w, p, x, temb=None, eps=1e-5):
     return x + y
 
 
-class SDXLUNetInfer:
-    def __init__(self, config):
-        self.config = config
-        self.attention = PLATFORM_ATTN_WEIGHT_REGISTER.get("sdxl_unet", TorchSDPAWeight)()
+def geglu(x):
+    value, gate = x.chunk(2, dim=-1)
+    return value * F.gelu(gate)
 
-    def attend(self, w, p, x, context, heads):
+
+class SDXLUNetInfer:
+    def __init__(self, config, ops=None):
+        self.config = config
+        self.attention = ops.attention_cls() if ops else PLATFORM_ATTN_WEIGHT_REGISTER.get("sdxl_unet", TorchSDPAWeight)()
+        self.geglu = ops.geglu if ops else geglu
+        self.memory_format = ops.memory_format if ops else torch.contiguous_format
+
+    def attend(self, w, p, x, context, heads, cross_kv=None):
         b, n, c = x.shape
         q = w.linear(p + ".to_q")(x).reshape(b, n, heads, -1)
-        k, v = [w.linear(p + ".to_" + t)(context).reshape(b, context.shape[1], heads, -1) for t in ("k", "v")]
+        if cross_kv is not None and p in cross_kv:
+            k, v = cross_kv[p]
+        else:
+            k, v = [w.linear(p + ".to_" + t)(context).reshape(b, context.shape[1], heads, -1) for t in ("k", "v")]
+            if cross_kv is not None:
+                cross_kv[p] = (k, v)
         y = self.attention.apply(q, k, v).reshape(b, n, c)
         return w.linear(p + ".to_out.0")(y)
 
-    def spatial_transformer(self, w, p, x, context, heads, depth):
+    def spatial_transformer(self, w, p, x, context, heads, depth, cross_kv):
         residual = x
         x = group_norm(w, p + ".norm", x, 1e-6)
         b, c, h, width = x.shape
@@ -46,19 +58,20 @@ class SDXLUNetInfer:
             y = w.norm(q + ".norm1").apply(x)
             x = x + self.attend(w, q + ".attn1", y, y, heads)
             y = w.norm(q + ".norm2").apply(x)
-            x = x + self.attend(w, q + ".attn2", y, context, heads)
+            x = x + self.attend(w, q + ".attn2", y, context, heads, cross_kv)
             y = w.linear(q + ".ff.net.0.proj")(w.norm(q + ".norm3").apply(x))
-            value, gate = y.chunk(2, dim=-1)
-            x = x + w.linear(q + ".ff.net.2")(value * F.gelu(gate))
-        return w.linear(p + ".proj_out")(x).transpose(1, 2).reshape(b, c, h, width).contiguous() + residual
+            x = x + w.linear(q + ".ff.net.2")(self.geglu(y))
+        return w.linear(p + ".proj_out")(x).transpose(1, 2).reshape(b, c, h, width).contiguous(memory_format=self.memory_format) + residual
 
-    def infer(self, w, sample, timestep, context, pooled, time_ids):
+    def infer(self, w, sample, timestep, context, pooled, time_ids, cross_kv=None):
         cfg = self.config
         t = timestep_embedding(timestep.expand(sample.shape[0]), 320).to(sample.dtype)
         temb = w.linear("time_embedding.linear_2")(F.silu(w.linear("time_embedding.linear_1")(t)))
         extra = timestep_embedding(time_ids.flatten(), 256).reshape(sample.shape[0], -1).to(sample.dtype)
         extra = torch.cat((pooled, extra), dim=-1)
         temb = temb + w.linear("add_embedding.linear_2")(F.silu(w.linear("add_embedding.linear_1")(extra)))
+        if self.memory_format == torch.channels_last:
+            sample = sample.contiguous(memory_format=self.memory_format)
         x = w.conv("conv_in", padding=1).apply(sample)
         skips = [x]
         for i in range(3):
@@ -66,20 +79,20 @@ class SDXLUNetInfer:
             for j in range(2):
                 x = resnet(w, p + f".resnets.{j}", x, temb)
                 if i > 0:
-                    x = self.spatial_transformer(w, p + f".attentions.{j}", x, context, cfg["attention_head_dim"][i], cfg["transformer_layers_per_block"][i])
+                    x = self.spatial_transformer(w, p + f".attentions.{j}", x, context, cfg["attention_head_dim"][i], cfg["transformer_layers_per_block"][i], cross_kv)
                 skips.append(x)
             if i < 2:
                 x = w.conv(p + ".downsamplers.0.conv", stride=2, padding=1).apply(x)
                 skips.append(x)
         x = resnet(w, "mid_block.resnets.0", x, temb)
-        x = self.spatial_transformer(w, "mid_block.attentions.0", x, context, cfg["attention_head_dim"][-1], cfg["transformer_layers_per_block"][-1])
+        x = self.spatial_transformer(w, "mid_block.attentions.0", x, context, cfg["attention_head_dim"][-1], cfg["transformer_layers_per_block"][-1], cross_kv)
         x = resnet(w, "mid_block.resnets.1", x, temb)
         for i in range(3):
             p = f"up_blocks.{i}"
             for j in range(3):
                 x = resnet(w, p + f".resnets.{j}", torch.cat((x, skips.pop()), dim=1), temb)
                 if i < 2:
-                    x = self.spatial_transformer(w, p + f".attentions.{j}", x, context, cfg["attention_head_dim"][2 - i], cfg["transformer_layers_per_block"][2 - i])
+                    x = self.spatial_transformer(w, p + f".attentions.{j}", x, context, cfg["attention_head_dim"][2 - i], cfg["transformer_layers_per_block"][2 - i], cross_kv)
             if i < 2:
                 x = w.conv(p + ".upsamplers.0.conv", padding=1).apply(F.interpolate(x, size=skips[-1].shape[-2:], mode="nearest"))
         return w.conv("conv_out", padding=1).apply(F.silu(group_norm(w, "conv_norm_out", x)))
