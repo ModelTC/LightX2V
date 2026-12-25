@@ -10,14 +10,21 @@
 
 先按设备完成 [LightX2V 环境安装](../../docs/ZH_CN/source/getting_started/quickstart.md)，再执行 `pip install -e .`。使用与平台 SDK 匹配的 PyTorch/torchvision：NVIDIA 使用 CUDA，MLU 使用 Neuware/torch_mlu，MetaX 使用 MACA，Ascend 使用 CANN/torch_npu。
 
+所有平台都需要 TRELLIS.2 的 Python 模块。首次使用时下载源码，在每个启动推理或 HTTP 服务的终端中设置 `PYTHONPATH`。
+
+```bash
+git clone https://github.com/microsoft/TRELLIS.2.git ../TRELLIS.2
+git -C ../TRELLIS.2 checkout --detach 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+export TRELLIS2_ROOT="$(cd ../TRELLIS.2 && pwd)"
+export PYTHONPATH="${TRELLIS2_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+```
+
 NVIDIA 推理需要 FlashAttention 2、FlexGEMM 和 CuMesh；带纹理的 GLB 导出还需要 O-Voxel、nvdiffrast。在同一 Python 环境中，使用与 PyTorch 匹配的 CUDA 编译器安装以下扩展：
 
 ```bash
 pip install ninja
-git clone --recursive https://github.com/microsoft/TRELLIS.2.git /path/to/trellis2-extensions
-cd /path/to/trellis2-extensions
-bash setup.sh --flash-attn --flexgemm --cumesh --o-voxel --nvdiffrast
-cd /path/to/LightX2V
+git -C "$TRELLIS2_ROOT" submodule update --init --recursive
+(cd "$TRELLIS2_ROOT" && bash setup.sh --flash-attn --flexgemm --cumesh --o-voxel --nvdiffrast)
 ```
 
 MLU 补洞需要编译 [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md)。带纹理 GLB 烘焙需要 CUDA 导出扩展；各平台均可保存包含完整几何与材质体素的 NPZ，或仅包含几何的 PLY。

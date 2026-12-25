@@ -2,10 +2,11 @@
 # Licensed under the MIT License; see lightx2v/models/networks/trellis2/LICENSE.
 
 import torch
+from trellis2.modules.transformer.blocks import AbsolutePositionEmbedder
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
 from lightx2v.common.ops.sparse.attention.packed import PackedAttention
-from lightx2v.common.ops.sparse.attention.rope import AbsolutePositionEmbedder, RotaryPositionEmbedder, SparseRotaryPositionEmbedder
+from lightx2v.common.ops.sparse.attention.rope import RotaryPositionEmbedder, SparseRotaryPositionEmbedder
 from lightx2v.utils.registry_factory import LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, TENSOR_REGISTER
 
 

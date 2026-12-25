@@ -10,14 +10,21 @@ Supported modes are `512`, `1024`, `1024_cascade` and `1536_cascade`. Run the fo
 
 Install the [LightX2V environment](../../docs/EN/source/getting_started/quickstart.md) for your device, then install this repository with `pip install -e .`. Use the matching PyTorch/torchvision and vendor runtime: CUDA for NVIDIA, Neuware/torch_mlu for MLU, MACA for MetaX, or CANN/torch_npu for Ascend.
 
+All platforms use the TRELLIS.2 Python modules. Clone the source once and set `PYTHONPATH` in each shell that runs inference or starts the HTTP server.
+
+```bash
+git clone https://github.com/microsoft/TRELLIS.2.git ../TRELLIS.2
+git -C ../TRELLIS.2 checkout --detach 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+export TRELLIS2_ROOT="$(cd ../TRELLIS.2 && pwd)"
+export PYTHONPATH="${TRELLIS2_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+```
+
 NVIDIA requires FlashAttention 2, FlexGEMM and CuMesh. Textured GLB export additionally requires O-Voxel and nvdiffrast. Install these extensions in the same Python environment, using the CUDA compiler matching PyTorch:
 
 ```bash
 pip install ninja
-git clone --recursive https://github.com/microsoft/TRELLIS.2.git /path/to/trellis2-extensions
-cd /path/to/trellis2-extensions
-bash setup.sh --flash-attn --flexgemm --cumesh --o-voxel --nvdiffrast
-cd /path/to/LightX2V
+git -C "$TRELLIS2_ROOT" submodule update --init --recursive
+(cd "$TRELLIS2_ROOT" && bash setup.sh --flash-attn --flexgemm --cumesh --o-voxel --nvdiffrast)
 ```
 
 MLU mesh hole filling requires the package in [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md). Textured GLB baking requires the CUDA export extensions; all platforms can save complete geometry/PBR voxels as NPZ and geometry as PLY.

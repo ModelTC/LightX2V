@@ -5,6 +5,7 @@ from fractions import Fraction
 from typing import List, Optional, Tuple, Union
 
 import torch
+from trellis2.modules.sparse.basic import sparse_unbind, varlen_unbind
 
 __all__ = ["VarLenTensor", "varlen_unbind", "SparseTensor", "sparse_cat", "sparse_unbind"]
 
@@ -180,19 +181,6 @@ class VarLenTensor:
 
     def __repr__(self) -> str:
         return f"VarLenTensor(shape={self.shape}, dtype={self.dtype}, device={self.device})"
-
-
-def varlen_unbind(input: VarLenTensor, dim: int) -> Union[List[VarLenTensor]]:
-    """Unbind a varlen tensor along a dimension.
-
-    Args:
-        input (VarLenTensor): Varlen tensor to unbind.
-        dim (int): Dimension to unbind."""
-    if dim == 0:
-        return [input[i] for i in range(len(input))]
-    else:
-        feats = input.feats.unbind(dim)
-        return [input.replace(f) for f in feats]
 
 
 class SparseTensor(VarLenTensor):
@@ -384,16 +372,3 @@ def sparse_cat(inputs: List[SparseTensor], dim: int) -> SparseTensor:
         inputs (List[SparseTensor]): List of sparse tensors to concatenate."""
     feats = torch.cat([input.feats for input in inputs], dim=dim)
     return inputs[0].replace(feats)
-
-
-def sparse_unbind(input: SparseTensor, dim: int) -> List[SparseTensor]:
-    """Unbind a sparse tensor along a dimension.
-
-    Args:
-        input (SparseTensor): Sparse tensor to unbind.
-        dim (int): Dimension to unbind."""
-    if dim == 0:
-        return [input[i] for i in range(input.shape[0])]
-    else:
-        feats = input.feats.unbind(dim)
-        return [input.replace(f) for f in feats]

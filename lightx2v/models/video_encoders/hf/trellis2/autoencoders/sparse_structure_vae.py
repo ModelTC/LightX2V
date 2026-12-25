@@ -6,9 +6,9 @@ from typing import List, Literal, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from trellis2.models.sparse_structure_vae import UpsampleBlock3d
 
 from lightx2v.common.ops.module_norm import ChannelLayerNorm32, GroupNorm32
-from lightx2v.common.ops.sparse.dense_spatial import pixel_shuffle_3d
 
 
 def norm_layer(norm_type: str, *args, **kwargs) -> nn.Module:
@@ -41,25 +41,6 @@ class ResBlock3d(nn.Module):
         h = self.conv2(h)
         h = h + self.skip_connection(x)
         return h
-
-
-class UpsampleBlock3d(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int, mode: Literal["conv", "nearest"] = "conv"):
-        assert mode in ["conv", "nearest"], f"Invalid mode {mode}"
-        super().__init__()
-        self.in_channels = in_channels
-        self.out_channels = out_channels
-        if mode == "conv":
-            self.conv = nn.Conv3d(in_channels, out_channels * 8, 3, padding=1)
-        elif mode == "nearest":
-            assert in_channels == out_channels, "Nearest mode requires in_channels to be equal to out_channels"
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if hasattr(self, "conv"):
-            x = self.conv(x)
-            return pixel_shuffle_3d(x, 2)
-        else:
-            return F.interpolate(x, scale_factor=2, mode="nearest")
 
 
 class SparseStructureDecoder(nn.Module):

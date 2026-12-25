@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from trellis2.modules.sparse.linear import SparseLinear
 
 import lightx2v.common.ops.sparse as sp
 from lightx2v.common.ops.module_norm import LayerNorm32
@@ -23,7 +24,7 @@ class SparseResBlockC2S3d(nn.Module):
         self.conv2 = sp.SparseConv3d(self.out_channels, self.out_channels, 3)
         self.skip_connection = lambda x: x.replace(x.feats.repeat_interleave(out_channels // (channels // 8), dim=1))
         if pred_subdiv:
-            self.to_subdiv = sp.SparseLinear(channels, 8)
+            self.to_subdiv = SparseLinear(channels, 8)
         self.updown = sp.SparseChannel2Spatial(2)
 
     def forward(self, x: sp.SparseTensor, subdiv: sp.SparseTensor = None) -> sp.SparseTensor:
@@ -82,8 +83,8 @@ class SparseUnetVaeDecoder(nn.Module):
         self.num_blocks = num_blocks
         self.pred_subdiv = pred_subdiv
         self.dtype = torch.bfloat16
-        self.output_layer = sp.SparseLinear(model_channels[-1], out_channels)
-        self.from_latent = sp.SparseLinear(latent_channels, model_channels[0])
+        self.output_layer = SparseLinear(model_channels[-1], out_channels)
+        self.from_latent = SparseLinear(latent_channels, model_channels[0])
         self.blocks = nn.ModuleList([])
         for i in range(len(num_blocks)):
             self.blocks.append(nn.ModuleList([]))
