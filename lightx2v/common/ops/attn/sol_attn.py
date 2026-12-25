@@ -144,6 +144,29 @@ def _run_sol_attn(q, k, v, *, scale, tau, thresh_type, kv_splits, sink_tokens, s
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _is_gfx1201(device_index):
+    if getattr(torch.version, "hip", None) is None:
+        return False
+    return torch.cuda.get_device_properties(device_index).gcnArchName.split(":")[0] == "gfx1201"
+
+
+@functools.lru_cache(maxsize=1)
+def _load_gfx1201_sol_attn():
+    try:
+        from aiter import gfx1201_sol_attention
+    except ImportError as exc:
+        raise ImportError("Sol-Attn on gfx1201 needs an AITER build with gfx1201_sol_attention (ROCm/aiter#10035).") from exc
+    return gfx1201_sol_attention
+
+
+@torch.compiler.disable
+def _run_gfx1201_sol_attn(q, k, v, *, scale, tau, thresh_type, kv_splits, sink_tokens, sink_start):
+    """Sol-Attn diag routing on top of AITER's gfx1201 SageAttention; kv_splits does not apply."""
+
+    return _load_gfx1201_sol_attn()(q, k, v, tau=tau, sink_tokens=sink_tokens, sink_start=sink_start, softmax_scale=scale)
+
+
 @torch.compiler.disable
 def _run_sol_attn_sm120_compile_once(q, k, v, *, scale, tau, thresh_type, kv_splits, sink_tokens, sink_start):
     """Run the shape-polymorphic SM120 kernel with fixed Triton launch metadata."""
@@ -510,6 +533,9 @@ class SolAttnWeight(AttnWeightTemplate):
         )
         if reason is not None:
             return self._fallback_or_raise(reason, q, k, v, dense_kwargs)
+        on_gfx1201 = _is_gfx1201(q.device.index if q.device.index is not None else torch.cuda.current_device())
+        if on_gfx1201 and (self.thresh_type != "diag" or self.compile_mode != "default"):
+            return self._fallback_or_raise("gfx1201 supports thresh_type='diag' with compile_mode='default' only", q, k, v, dense_kwargs)
 
         input_was_3d = q.ndim == 3
         if input_was_3d:
@@ -530,7 +556,12 @@ class SolAttnWeight(AttnWeightTemplate):
             v = v.index_select(1, permutation)
 
         try:
-            run_kernel = _run_sol_attn_sm120_compile_once if self.compile_mode == "sm120_compile_once" else _run_sol_attn
+            if on_gfx1201:
+                run_kernel = _run_gfx1201_sol_attn
+            elif self.compile_mode == "sm120_compile_once":
+                run_kernel = _run_sol_attn_sm120_compile_once
+            else:
+                run_kernel = _run_sol_attn
             out = run_kernel(
                 q,
                 k,
@@ -558,9 +589,8 @@ class SolAttnWeight(AttnWeightTemplate):
         kernel_log_key = (arch, self.tau, self.thresh_type, self._resolve_kv_splits(q, self.kv_splits), reorder_mode, self.compile_mode)
         if kernel_log_key not in _KERNEL_LOGS:
             logger.info(
-                "Sol-Attn active: SM{}{}, tau={}, thresh_type={}, kv_splits={}, reorder={}, compile_mode={}.",
-                arch[0],
-                arch[1],
+                "Sol-Attn active: {}, tau={}, thresh_type={}, kv_splits={}, reorder={}, compile_mode={}.",
+                "gfx1201" if on_gfx1201 else f"SM{arch[0]}{arch[1]}",
                 self.tau,
                 self.thresh_type,
                 self._resolve_kv_splits(q, self.kv_splits),
