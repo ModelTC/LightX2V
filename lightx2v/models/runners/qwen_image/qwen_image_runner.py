@@ -5,6 +5,7 @@ import torchvision.transforms.functional as TF
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import ImageState
 from lightx2v.disagg.disagg_mixin import DisaggMixin
 from lightx2v.models.input_encoders.hf.qwen25.qwen25_vlforconditionalgeneration import Qwen25_VLForConditionalGeneration_TextEncoder
 from lightx2v.models.networks.lora_adapter import LoraAdapter
@@ -17,12 +18,11 @@ from lightx2v.models.video_encoders.hf.qwen_image.vae import AutoencoderKLQwenIm
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
 from lightx2v.utils.image_io import resolve_image_output_path
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import *
 
 # from lightx2v.utils.torch_trace_profiler import TorchTraceProfileContext
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)

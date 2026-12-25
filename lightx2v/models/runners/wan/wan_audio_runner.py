@@ -19,7 +19,9 @@ import torchvision.transforms.functional as TF
 from PIL import Image, ImageCms, ImageOps
 from einops import rearrange
 from loguru import logger
+from torchvision.transforms import InterpolationMode
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.seko_audio.audio_adapter import AudioAdapter, CausalAudioSlidingProcessor
 from lightx2v.models.input_encoders.hf.seko_audio.audio_encoder import SekoAudioEncoderModel
 from lightx2v.models.networks.wan.audio_model import WanAudioARModel, WanAudioModel
@@ -35,95 +37,36 @@ from lightx2v.utils.envs import *
 from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import fixed_shape_resize, isotropic_crop_resize, load_weights, wan_vae_to_comfy
+from lightx2v.utils.utils import load_weights
 from lightx2v.utils.va_controller import VAController
+from lightx2v.utils.video_io import normalize_vae_frames_
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 warnings.filterwarnings("ignore", category=UserWarning, module="torchaudio")
 warnings.filterwarnings("ignore", category=UserWarning, module="torchvision.io")
 
 
-def resize_image(img, resize_mode="adaptive", bucket_shape=None, fixed_area=None, size=None):
-    assert resize_mode in ["adaptive", "keep_ratio_fixed_area", "fixed_min_area", "fixed_max_area", "fixed_shape", "fixed_min_side"]
+_RESOLUTION_BUCKETS = {
+    0.667: [(480, 832), (544, 960), (720, 1280)],
+    1.500: [(832, 480), (960, 544), (1280, 720)],
+    1.000: [(480, 480), (576, 576), (704, 704), (960, 960)],
+}
 
-    if resize_mode == "fixed_shape":
-        assert size is not None
-        logger.info(f"[wan_audio] fixed_shape_resize fixed_height: {size[0]}, fixed_width: {size[1]}")
-        return fixed_shape_resize(img, size[0], size[1])
 
-    if bucket_shape is not None:
-        """
-        "bucket_shape": {
-            "0.667": [[480, 832], [544, 960], [720, 1280]],
-            "1.500": [[832, 480], [960, 544], [1280, 720]],
-            "1.000": [[480, 480], [576, 576], [704, 704], [960, 960]]
-        }
-        """
-        bucket_config = {}
-        for ratio, resolutions in bucket_shape.items():
-            bucket_config[float(ratio)] = np.array(resolutions, dtype=np.int64)
-    else:
-        bucket_config = {
-            0.667: np.array([[480, 832], [544, 960], [720, 1280]], dtype=np.int64),
-            1.500: np.array([[832, 480], [960, 544], [1280, 720]], dtype=np.int64),
-            1.000: np.array([[480, 480], [576, 576], [704, 704], [960, 960]], dtype=np.int64),
-        }
-
-    ori_height = img.shape[-2]
-    ori_weight = img.shape[-1]
-    ori_ratio = ori_height / ori_weight
-
-    if resize_mode in ("adaptive", "fixed_min_area", "fixed_max_area"):
-        aspect_ratios = np.array(list(bucket_config.keys()))
-        closet_aspect_idx = np.argmin(np.abs(aspect_ratios - ori_ratio))
-        closet_ratio = aspect_ratios[closet_aspect_idx]
-
-    if resize_mode == "adaptive":
-        if ori_ratio < 1.0:
-            target_h, target_w = 480, 832
-        elif ori_ratio == 1.0:
-            target_h, target_w = 480, 480
+def _crop_resize(image, height, width):
+    """SekoTalk skips center cropping when the aspect ratios nearly match."""
+    h, w = image.shape[-2:]
+    ratio = height / width
+    if abs(h / w - ratio) >= 0.01:
+        if h / w > ratio:
+            crop_h = max(1, int(w * ratio))
+            top = (h - crop_h) // 2
+            image = image[..., top : top + crop_h, :]
         else:
-            target_h, target_w = 832, 480
-        for resolution in bucket_config[closet_ratio]:
-            if ori_height * ori_weight >= resolution[0] * resolution[1]:
-                target_h, target_w = resolution
-    elif resize_mode == "keep_ratio_fixed_area":
-        if fixed_area == "480p":
-            area_in_pixels = 480 * 832
-        elif fixed_area == "720p":
-            area_in_pixels = 720 * 1280
-        elif fixed_area == "1080p":
-            area_in_pixels = 1080 * 1920
-        else:
-            area_in_pixels = 480 * 832
-        target_h = round(np.sqrt(area_in_pixels * ori_ratio))
-        target_w = round(np.sqrt(area_in_pixels / ori_ratio))
-    elif resize_mode == "fixed_min_area":
-        target_h, target_w = bucket_config[closet_ratio][0]
-    elif resize_mode == "fixed_min_side":
-        if fixed_area == "1080p":
-            min_side = 1080
-        elif fixed_area == "720p":
-            min_side = 720
-        elif fixed_area == "480p":
-            min_side = 480
-        else:
-            logger.warning(f"[wan_audio] fixed_area is not '480p', '720p' or '1080p', using default 720p: {fixed_area}")
-            min_side = 720
-        if ori_ratio < 1.0:
-            target_h = min_side
-            target_w = round(target_h / ori_ratio)
-        else:
-            target_w = min_side
-            target_h = round(target_w * ori_ratio)
-    elif resize_mode == "fixed_max_area":
-        target_h, target_w = bucket_config[closet_ratio][-1]
-
-    cropped_img = isotropic_crop_resize(img, (target_h, target_w))
-    logger.info(f"[wan_audio] resize_image: {img.shape} -> {cropped_img.shape}, resize_mode: {resize_mode}, target_h: {target_h}, target_w: {target_w}")
-    return cropped_img, target_h, target_w
+            crop_w = max(1, int(h / ratio))
+            left = (w - crop_w) // 2
+            image = image[..., left : left + crop_w]
+    return TF.resize(image, [height, width], InterpolationMode.BICUBIC, antialias=True)
 
 
 @dataclass
@@ -478,13 +421,43 @@ class WanAudioRunner(WanRunner):  # type:ignore
 
         return audio_files, mask_files
 
-    def _get_image_resize_kwargs(self):
-        return {
-            "resize_mode": self.input_info.resize_mode,
-            "bucket_shape": self.config.get("bucket_shape", None),
-            "fixed_area": self.input_info.fixed_area,
-            "size": self.input_info.size or get_input_value(self.config, "size", None),
-        }
+    def _resize_image(self, image):
+        mode = self.input_info.resize_mode
+        h, w = image.shape[-2:]
+        ratio = h / w
+        if mode == "fixed_shape":
+            height, width = self.get_target_size()
+            target_ratio = height / width
+            # Fixed shape uses torchvision's center rounding and bilinear resize.
+            crop = [int(w * target_ratio), w] if ratio > target_ratio else [h, int(h / target_ratio)]
+            return TF.resize(TF.center_crop(image, crop), [height, width], antialias=True)
+
+        if mode == "keep_ratio_fixed_area":
+            area = {"720p": 720 * 1280, "1080p": 1080 * 1920}.get(self.input_info.fixed_area, 480 * 832)
+            height, width = round(np.sqrt(area * ratio)), round(np.sqrt(area / ratio))
+        elif mode == "fixed_min_side":
+            side = {"480p": 480, "720p": 720, "1080p": 1080}.get(self.input_info.fixed_area)
+            if side is None:
+                logger.warning("[wan_audio] Unknown fixed_area {}, using 720p", self.input_info.fixed_area)
+                side = 720
+            height, width = (side, round(side / ratio)) if h < w else (round(side * ratio), side)
+        elif mode in ("adaptive", "fixed_min_area", "fixed_max_area"):
+            buckets = self.config.get("bucket_shape") or _RESOLUTION_BUCKETS
+            closest = min(buckets, key=lambda aspect: abs(float(aspect) - ratio))
+            resolutions = buckets[closest]
+            if mode == "fixed_min_area":
+                height, width = resolutions[0]
+            elif mode == "fixed_max_area":
+                height, width = resolutions[-1]
+            else:
+                height = 832 if h > w else 480
+                width = 832 if w > h else 480
+                for bh, bw in resolutions:
+                    if h * w >= bh * bw:
+                        height, width = bh, bw
+        else:
+            raise ValueError(f"Unknown SekoTalk resize mode: {mode}")
+        return _crop_resize(image, height, width)
 
     def _resolve_patched_spatial_size(self, h, w, *, align_vae_grid=False):
         patched_h = h // self.config["vae_stride"][1] // self.config["patch_size"][1]
@@ -511,9 +484,9 @@ class WanAudioRunner(WanRunner):  # type:ignore
         if mask_img.shape[1] == 3:  # If it is an RGB three-channel image
             mask_img = mask_img[:, :1]  # Only take the first channel
 
-        mask_img, h, w = resize_image(mask_img, **self._get_image_resize_kwargs())
+        mask_img = self._resize_image(mask_img)
         if spatial_size is None:
-            size, patched_h, patched_w = self._resolve_patched_spatial_size(h, w)
+            size, patched_h, patched_w = self._resolve_patched_spatial_size(*mask_img.shape[-2:])
         else:
             size = spatial_size
             patched_h = size[0] // self.config["vae_stride"][1] // self.config["patch_size"][1]
@@ -530,9 +503,8 @@ class WanAudioRunner(WanRunner):  # type:ignore
             ref_img = load_image(img_path)
         ref_img = TF.to_tensor(ref_img).sub_(0.5).div_(0.5).unsqueeze(0).to(AI_DEVICE)
 
-        ref_img, h, w = resize_image(ref_img, **self._get_image_resize_kwargs())
-        logger.info(f"[wan_audio] resize_image target_h: {h}, target_w: {w}")
-        size, patched_h, patched_w = self._resolve_patched_spatial_size(h, w, align_vae_grid=True)
+        ref_img = self._resize_image(ref_img)
+        size, patched_h, patched_w = self._resolve_patched_spatial_size(*ref_img.shape[-2:], align_vae_grid=True)
         latent_h = patched_h * self.config["patch_size"][1]
         latent_w = patched_w * self.config["patch_size"][2]
 
@@ -775,7 +747,7 @@ class WanAudioRunner(WanRunner):  # type:ignore
         audio_start, audio_end = self._audio_processor.get_audio_range(segment.start_frame, segment.end_frame)
         audio_seg = segment.audio_array[:, : audio_end - audio_start]
         audio_seg = audio_seg.sum(dim=0)  # Multiple audio tracks, mixed into one track
-        video_seg = wan_vae_to_comfy(video_seg)
+        video_seg = normalize_vae_frames_(video_seg)
 
         if "video_super_resolution" in self.config and self.vsr_model is not None:
             # logger.info(f"Applying video super resolution with scale {self.config['video_super_resolution']['scale']}")
@@ -814,7 +786,7 @@ class WanAudioRunner(WanRunner):  # type:ignore
             origin_seg = torch.clamp(origin_seg, -1, 1).to(torch.float)
             valid_T = min(valid_length - frame_idx, origin_seg.shape[2])
 
-            video_seg = wan_vae_to_comfy(origin_seg[:, :, :valid_T].cpu())
+            video_seg = normalize_vae_frames_(origin_seg[:, :, :valid_T].cpu())
             audio_start, audio_end = self._audio_processor.get_audio_range(self.segment.start_frame + frame_idx, self.segment.start_frame + frame_idx + valid_T)
             audio_seg = self.segment.audio_array[:, audio_start - segment_audio_start : audio_end - segment_audio_start].sum(dim=0)
 
@@ -1233,7 +1205,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
         if ref_img.ndim == 2:
             ref_img = ref_img.unsqueeze(-1).expand(-1, -1, 3)
         ref_img = rearrange(ref_img[..., :3], "H W C -> 1 C H W").contiguous().to(AI_DEVICE)
-        ref_img = isotropic_crop_resize(ref_img, (target_h, target_w))
+        ref_img = _crop_resize(ref_img, target_h, target_w)
         ref_img = (ref_img - 127.5) / 127.5
 
         latent_h = target_h // self.config["vae_stride"][1]

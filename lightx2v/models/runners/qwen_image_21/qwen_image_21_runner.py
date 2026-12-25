@@ -5,11 +5,11 @@ from tempfile import TemporaryDirectory
 import cv2
 import numpy as np
 import torch
-import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason, validate_fp8_f16_accum_qmax
+from lightx2v.common.request import ImageState
 from lightx2v.models.input_encoders.hf.qwen_image_21.qwen3vl import QwenImage21TextEncoder
 from lightx2v.models.networks.qwen_image_21.infer.offload.transformer_infer import QwenImage21OffloadTransformerInfer
 from lightx2v.models.networks.qwen_image_21.infer.pre_infer import build_token_layout
@@ -21,7 +21,7 @@ from lightx2v.models.schedulers.qwen_image_21.scheduler import QwenImage21Schedu
 from lightx2v.models.video_encoders.hf.qwen_image_21.vae import QwenImage21VAE
 from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, QWEN_IMAGE_21_QUANTIZATION_PROFILE, validate_checkpoint
 from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -332,7 +332,7 @@ class QwenImage21Runner(DefaultRunner):
 
     def process_images_after_vae_decoder(self, value):
         input_info = self.input_info
-        if input_info.save_result_path and not input_info.return_result_tensor and dist.is_initialized() and dist.get_rank() != 0:
+        if input_info.save_result_path and not input_info.return_result_tensor and not is_main_process():
             return {"images": None}
         if not input_info.return_result_tensor:
             if input_info.save_result_path:

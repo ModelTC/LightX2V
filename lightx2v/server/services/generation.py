@@ -6,7 +6,7 @@ from typing import Any, Dict, Optional
 from PIL import Image
 from loguru import logger
 
-from lightx2v.utils.request_spec import is_list_type
+from lightx2v.models.runners.request_args import is_list_type
 
 from ..media.audio import resolve_audio_path
 from ..media.image import resolve_image_path

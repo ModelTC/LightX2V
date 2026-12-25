@@ -5,7 +5,8 @@ import os
 
 from loguru import logger
 
-from lightx2v.utils.request_defaults import get_input_value, set_input_value
+from lightx2v.common.request import get_input_value
+from lightx2v.models.runners.request_args import set_input_value
 from lightx2v.utils.set_config import merge_config
 
 CHECKPOINT_SUBFOLDERS = ("", "low_noise_model", "distill_models/low_noise_model", "original", "transformer")
@@ -65,6 +66,11 @@ def load_checkpoint_config(deployment_config):
     return read_checkpoint_config(deployment_config["model_path"]) | load_quantized_config(deployment_config) | load_vae_config(deployment_config)
 
 
+def align_num_frames(num_frames: int, temporal_stride: int) -> int:
+    """Align a frame count so that ``num_frames - 1`` is stride-divisible."""
+    return num_frames // temporal_stride * temporal_stride + 1
+
+
 def normalize_num_frames(config):
     if config.get("task") not in ("i2v", "t2av", "i2av", "i2va", "s2v", "rs2v", "ltx2_s2v", "v2av"):
         return
@@ -73,7 +79,7 @@ def normalize_num_frames(config):
         return
     temporal_stride = int(config["vae_stride"][0])
     if (num_frames - 1) % temporal_stride != 0:
-        aligned = num_frames // temporal_stride * temporal_stride + 1
+        aligned = align_num_frames(num_frames, temporal_stride)
         set_input_value(config, "num_frames", aligned)
         logger.warning(f"`num_frames - 1` must be divisible by {temporal_stride}; using {aligned} instead of {num_frames}.")
 

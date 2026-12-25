@@ -1,26 +1,9 @@
-from dataclasses import dataclass, replace
-
 import torch
 import torchaudio
 from torch import nn
 
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.real_mel import RealMelSpectrogram
-
-
-@dataclass(frozen=True)
-class Audio:
-    """
-    Container for decoded audio samples and metadata.
-    Attributes:
-        waveform: Audio waveform tensor.
-        sampling_rate: Sampling rate (Hz) of the waveform.
-    """
-
-    waveform: torch.Tensor
-    sampling_rate: int
-
-    def to(self, **kwargs: object) -> "Audio":
-        return replace(self, waveform=self.waveform.to(**kwargs))
+from lightx2v.utils.audio_io import Audio
 
 
 class AudioProcessor(nn.Module):

@@ -17,6 +17,7 @@ from torch.overrides import TorchFunctionMode
 from tqdm.auto import tqdm
 from transformers import GenerationConfig
 
+from lightx2v.common.request import ImageState
 from lightx2v.models.networks.hunyuan_image3.infer.kv_cache import HunyuanImage3StaticKVCache
 from lightx2v.models.networks.hunyuan_image3.model import HunyuanImage3Model
 from lightx2v.models.runners.default_runner import DefaultRunner
@@ -27,7 +28,7 @@ from lightx2v.models.runners.hunyuan_image3.flashinfer_autotune import (
 )
 from lightx2v.models.schedulers.hunyuan_image3.scheduler import HunyuanImage3Scheduler
 from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -217,7 +218,7 @@ class HunyuanImage3Runner(DefaultRunner):
             return
 
         task = self.input_info.task
-        load_vae_on_this_rank = not (task == "t2i" and self._sequence_parallel_enabled() and not self._is_output_rank())
+        load_vae_on_this_rank = not (task == "t2i" and self._sequence_parallel_enabled() and not is_main_process())
         if load_vae_on_this_rank:
             self.vae_decoder = self._load_vae_decoder()
         else:
@@ -443,7 +444,7 @@ class HunyuanImage3Runner(DefaultRunner):
             coordination_required=distributed_parallel_active,
             process_group=self._parallel_control_group() if distributed_parallel_active else None,
             status_device_resolver=self._pipeline_latent_device if distributed_parallel_active else None,
-            is_cache_writer=self._is_output_rank() if distributed_parallel_active else False,
+            is_cache_writer=distributed_parallel_active and is_main_process(),
         )
         return FlashInferAutotuneController.from_config(
             config=self._flashinfer_autotune_config(),
@@ -558,9 +559,6 @@ class HunyuanImage3Runner(DefaultRunner):
             return self._active_seq_group()
         return None
 
-    def _is_output_rank(self):
-        return not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0
-
     def _broadcast_parallel_tensor(self, tensor):
         group = self._parallel_control_group()
         if group is None:
@@ -667,9 +665,6 @@ class HunyuanImage3Runner(DefaultRunner):
 
     def _cfg_parallel_enabled(self):
         return bool(self.config.get("cfg_parallel", False)) and bool(self.config.get("enable_cfg", False))
-
-    def _is_distributed_nonzero_rank(self):
-        return dist.is_available() and dist.is_initialized() and dist.get_rank() != 0
 
     def _cfg_parallel_rank(self):
         if not self._cfg_parallel_enabled():
@@ -983,7 +978,7 @@ class HunyuanImage3Runner(DefaultRunner):
         return self.hunyuan_tokenizer.decode(token_tensor)
 
     def _print_text_generation_chunk(self, text="", end=""):
-        if self._is_output_rank():
+        if is_main_process():
             print(text, end=end, flush=True)
 
     @torch.no_grad()
@@ -1070,7 +1065,7 @@ class HunyuanImage3Runner(DefaultRunner):
             generated.append(next_token_id)
             if stream_output:
                 text_chunk = self._decode_generated_text_token(next_token_id)
-                if stream_callback is not None and self._is_output_rank():
+                if stream_callback is not None and is_main_process():
                     stream_callback(text_chunk)
                 else:
                     self._print_text_generation_chunk(text_chunk)
@@ -1361,7 +1356,7 @@ class HunyuanImage3Runner(DefaultRunner):
             total=len(self.scheduler.timesteps),
             desc="HunyuanImage3 denoise",
             dynamic_ncols=True,
-            disable=bool(self.config.get("disable_progress_bar", False)) or not self._is_output_rank(),
+            disable=bool(self.config.get("disable_progress_bar", False)) or not is_main_process(),
         )
         autotune_controller = self._build_flashinfer_autotune_controller()
         with autotune_controller.context():
@@ -1529,7 +1524,7 @@ class HunyuanImage3Runner(DefaultRunner):
             cot_text=cot_text,
         )
         latents = self._denoise_latents(prepared_inputs, image_size)
-        if not self._is_output_rank():
+        if not is_main_process():
             return []
         return self._decode_latents(latents, prepared_inputs["generator"])
 
@@ -1561,7 +1556,7 @@ class HunyuanImage3Runner(DefaultRunner):
             cond_inputs=gen_cond_inputs,
         )
         latents = self._denoise_latents(prepared_inputs, image_size)
-        if not self._is_output_rank():
+        if not is_main_process():
             return []
         images = self._decode_latents(latents, prepared_inputs["generator"])
         if input_info.save_result_path and not input_info.return_result_tensor:
@@ -1594,7 +1589,7 @@ class HunyuanImage3Runner(DefaultRunner):
         else:
             raise NotImplementedError("HunyuanImage3 native runner supports task=t2i/ti2i (i2i is a compatibility alias).")
 
-        if not self._is_output_rank():
+        if not is_main_process():
             return {"image": None}
 
         if getattr(input_info, "return_result_tensor", False):

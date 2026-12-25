@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import IMAGE, without
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import IMAGE, Argument, MultiTaskSpec, without
 
 GENERATION = without(IMAGE, "negative_prompt", "aspect_ratio")
 

@@ -1,5 +1,3 @@
-import random
-
 import numpy as np
 import torch
 
@@ -27,14 +25,6 @@ class InfiniteTalkScheduler(BaseScheduler):
         self.is_first_clip = True
         self.rope_request_id = 0
 
-    def seed_everything(self, seed):
-        torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
-        np.random.seed(seed)
-        random.seed(seed)
-        torch.backends.cudnn.deterministic = True
-        return seed
-
     def begin_request(self):
         self.rope_request_id += 1
 
@@ -49,7 +39,7 @@ class InfiniteTalkScheduler(BaseScheduler):
         self.noise_pred_drop_text = None
         self.noise_pred_guided = None
 
-    def prepare(self, seed, latent_shape, latent_motion_frames=None, is_first_clip=True, cur_motion_frames_latent_num=1):
+    def prepare(self, latent_shape, latent_motion_frames=None, is_first_clip=True, cur_motion_frames_latent_num=1):
         if is_first_clip:
             self.begin_request()
         self.latents = torch.randn(*latent_shape, dtype=torch.float32, device=AI_DEVICE)

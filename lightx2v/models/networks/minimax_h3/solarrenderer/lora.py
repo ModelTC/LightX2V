@@ -4,9 +4,10 @@ import math
 from contextlib import ExitStack
 
 import torch
-import torch.distributed as dist
 from loguru import logger
 from safetensors import safe_open
+
+from lightx2v.utils.parallel import is_main_process
 
 
 def read_pairs(source):
@@ -66,7 +67,7 @@ def merge_solar_loras(weights, config):
                     factors.append((down, up, alpha / down.shape[0] * float(entry.get("strength", 1.0))))
                 parameter.copy_(merge_pair(parameter.to(device), factors))
                 del factors, down, up
-                if (index + 1) % 52 == 0 and (not dist.is_initialized() or dist.get_rank() == 0):
+                if (index + 1) % 52 == 0 and is_main_process():
                     logger.info("Solar joint LoRA merge: {}/{} linear weights", index + 1, len(parsed[0][0]))
         finally:
             torch.backends.cuda.matmul.allow_tf32 = previous_tf32

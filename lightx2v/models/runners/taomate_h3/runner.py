@@ -12,18 +12,20 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.networks.minimax_h3.packing import unpack_audio_tokens, unpatchify_video_tokens
 from lightx2v.models.networks.minimax_h3.taomate.base10.producer import TaoMateBase10Producer
 from lightx2v.models.networks.minimax_h3.taomate.model import TaoMateH3NativeModel
 from lightx2v.models.networks.minimax_h3.taomate.publication import TaoMateVideoPublication
 from lightx2v.models.runners.h3.autoregressive_runner import H3AutoregressiveRunnerMixin
 from lightx2v.models.runners.minimax_h3.minimax_h3_runner import MiniMaxH3Runner
+from lightx2v.models.runners.request_args import set_input_value
 from lightx2v.models.schedulers.taomate_h3.geometry import request_plan
 from lightx2v.models.schedulers.taomate_h3.scheduler import TaoMateH3Scheduler
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3StreamingVideoDecoder
 from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value, set_input_value
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 _VIDEO_NOISE_REQUEST_STRIDE = 1_000_003
@@ -70,7 +72,7 @@ class TaoMateH3Runner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         return TaoMateH3NativeModel(self.config["model_path"], self.config, self.init_device)
 
     def _decode_on_this_rank(self):
-        return self.config.get("vae_decode_parallel", False) or not dist.is_initialized() or dist.get_rank() == 0
+        return self.config.get("vae_decode_parallel", False) or is_main_process()
 
     def load_vae(self):
         if not self._decode_on_this_rank():
@@ -351,7 +353,7 @@ class TaoMateH3Runner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                 return {"video": None, "audio": None}
             self.gen_video = torch.cat(video_chunks, dim=2) if video_chunks else None
             self.gen_audio = None
-            if not self.video_vae.decode_parallel or not dist.is_initialized() or dist.get_rank() == 0:
+            if not self.video_vae.decode_parallel or is_main_process():
                 audio_rows = torch.cat(audio_chunks, dim=1).reshape(-1, 32)
                 self.gen_audio = self.audio_vae.decode(unpack_audio_tokens(audio_rows, sum(chunk.shape[1] for chunk in audio_chunks)))
             if self.gen_video is not None:

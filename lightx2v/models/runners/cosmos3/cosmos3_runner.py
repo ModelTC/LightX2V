@@ -10,11 +10,11 @@ import imageio
 import imageio_ffmpeg as ffmpeg
 import numpy as np
 import torch
-import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 from transformers import AutoTokenizer
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.audio_encoders.hf.cosmos3.sound_tokenizer import Cosmos3SoundTokenizer
 from lightx2v.models.networks.cosmos3.model import Cosmos3TransformerModel
 from lightx2v.models.runners.cosmos3.input_info import Cosmos3State
@@ -29,10 +29,10 @@ from lightx2v.models.schedulers.cosmos3.scheduler import Cosmos3Scheduler
 from lightx2v.models.video_encoders.hf.cosmos3.vae import Cosmos3WanVAE
 from lightx2v.utils.envs import *
 from lightx2v.utils.image_io import resolve_image_output_path
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, save_to_video
+from lightx2v.utils.video_io import save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -339,7 +339,7 @@ class Cosmos3Runner(DefaultRunner):
                     cond_text = build_official_policy_prompt(prompt, framing, num_frames, fps, height, width)
                 else:
                     cond_text = build_json_policy_prompt(prompt, framing, num_frames, fps, height, width)
-                if not dist.is_initialized() or dist.get_rank() == 0:
+                if is_main_process():
                     logger.info(f"Cosmos3 policy effective prompt ({prompt_format}): {cond_text}")
             else:
                 cond_text = self._build_action_json_prompt(
@@ -831,7 +831,7 @@ class Cosmos3Runner(DefaultRunner):
         return action
 
     def _save_action_output(self, action):
-        if dist.is_initialized() and dist.get_rank() != 0:
+        if not is_main_process():
             return
         if action is None:
             return
@@ -1071,7 +1071,7 @@ class Cosmos3Policy:
             "policy_state": state,
         }
 
-        if not dist.is_initialized() or dist.get_rank() == 0:
+        if is_main_process():
             logger.info(f"Cosmos3 policy plan: seed={request_data['seed']}, prompt_format={self.prompt_format}")
 
         input_info = self.runner.prepare_request(request_data)

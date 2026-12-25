@@ -20,6 +20,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import create_causal_mask, cre
 
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager, record_stream
 from lightx2v.common.offload.module_adapter import NativeModuleBlockSlot, NativeModuleBlockSource
+from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -132,8 +133,9 @@ class Magi2Qwen35Encoder:
         self.skip_layer = int(skip_layer)
         self.max_length = int(max_length)
         self.cpu_offload = bool(cpu_offload)
-        self.is_distributed = dist.is_initialized() and dist.get_world_size() > 1
-        self.is_src_rank = (not dist.is_initialized()) or dist.get_rank() == 0
+        rank, world_size = get_rank_and_world_size()
+        self.is_distributed = world_size > 1
+        self.is_src_rank = rank == 0
 
         self.tokenizer = AutoTokenizer.from_pretrained(checkpoint_dir, padding_side="right")
         _isolate_cjk_characters(self.tokenizer)

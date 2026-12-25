@@ -6,6 +6,21 @@ from contextlib import contextmanager
 from loguru import logger
 
 
+def is_main_process() -> bool:
+    """Use global rank zero, including single-process inference."""
+    import torch.distributed as dist
+
+    return not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0
+
+
+def get_rank_and_world_size() -> tuple[int, int]:
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank(), dist.get_world_size()
+    return 0, 1
+
+
 @contextmanager
 def sync_rank_errors(stage: str):
     """Propagate local failures before the next collective.

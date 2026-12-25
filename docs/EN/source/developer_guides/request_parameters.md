@@ -9,8 +9,7 @@ Make the model use the new value first, then connect the required entry points. 
 Declare an `Argument` for the intended tasks in the model's own `request_spec.py`, keeping its existing fields. Qwen-Image-2.1 declares these in `lightx2v/models/runners/qwen_image_21/request_spec.py`:
 
 ```python
-from lightx2v.models.runners.request_args import IMAGE
-from lightx2v.utils.request_spec import Argument
+from lightx2v.models.runners.request_args import IMAGE, Argument
 
 SPECS = {
     "qwen_image_21": QwenImage21Spec(
@@ -78,7 +77,7 @@ The model configuration loader validates the names and types and keeps the value
 
 CLI options and POST bodies remain unchanged, for example `--resolution 768` and `{"resolution": 768}`. Do not wrap a POST request in `request_defaults`. Explicit requests override configured defaults; omitted or `None` request values keep them. Lists and dictionaries are copied when constructing each request.
 
-Shared `ShapeState`, `ImageState`, `AudioVideoState` and `SRState` classes live in `lightx2v/utils/input_info.py`. Put model-specific runtime state in its runner directory:
+Shared `ShapeState`, `ImageState`, `AudioVideoState` and `SRState` classes live in `lightx2v/common/request.py`. Put model-specific runtime state in its runner directory:
 
 ```python
 @dataclass

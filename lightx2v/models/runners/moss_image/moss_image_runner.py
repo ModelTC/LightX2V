@@ -13,9 +13,9 @@ from lightx2v.models.networks.moss_image.model import MossImageModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.moss_image.scheduler import MossImageScheduler
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
