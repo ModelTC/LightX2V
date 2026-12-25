@@ -13,6 +13,12 @@ Install the image/mesh dependencies in that environment:
 python -m pip install omegaconf==2.3.0 jaxtyping==0.2.31 trimesh==4.4.1 rembg==2.0.57 onnxruntime==1.23.2 pillow-heif
 ```
 
+On Cambricon MLU, install the two additional packages below. The runner converts the same U2Net weights to a PyTorch graph once at startup and runs background removal in FP32 on the MLU. Keep the vendor PyTorch and torchvision packages installed.
+
+```bash
+python -m pip install onnx==1.17.0 onnx2torch==1.5.15
+```
+
 Build both geometry extensions from the [official SF3D source](https://github.com/Stability-AI/stable-fast-3d). Reuse compatible builds if available. For MLU, MetaX and Ascend, keep the vendor builds of PyTorch and torchvision when installing the dependencies above.
 
 ```bash

@@ -4,9 +4,8 @@ import torch
 import torch.nn.functional as F
 from jaxtyping import Float, Integer
 from torch import Tensor
-from uv_unwrapper import Unwrapper
 
-from lightx2v_platform.ops.sf3d import BAKER_DEVICE, UV_DEVICE
+from lightx2v_platform.ops.sf3d import BAKER_DEVICE, UV_DEVICE, Unwrapper
 
 from .geometry import dot
 

@@ -13,6 +13,12 @@
 python -m pip install omegaconf==2.3.0 jaxtyping==0.2.31 trimesh==4.4.1 rembg==2.0.57 onnxruntime==1.23.2 pillow-heif
 ```
 
+寒武纪 MLU 还需安装以下两个依赖。启动时会将同一份 U2Net 权重转换为 PyTorch 计算图，背景去除在 MLU 上以 FP32 运行。请保留厂商提供的 PyTorch 和 torchvision。
+
+```bash
+python -m pip install onnx==1.17.0 onnx2torch==1.5.15
+```
+
 从 [SF3D 官方源码](https://github.com/Stability-AI/stable-fast-3d)编译两个几何扩展。已有兼容版本可复用。非 NVIDIA 平台请先准备对应厂商的 PyTorch 和 torchvision，安装上述依赖时保留厂商版本。
 
 ```bash

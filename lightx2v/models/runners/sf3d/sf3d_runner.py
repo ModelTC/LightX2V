@@ -1,6 +1,5 @@
 from pathlib import Path
 
-import rembg
 import torch
 from PIL import Image
 
@@ -9,6 +8,7 @@ from lightx2v.models.networks.sf3d.model import SF3DModel
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.sf3d import create_background_session
 
 
 @RUNNER_REGISTER("sf3d")
@@ -19,7 +19,11 @@ class SF3DRunner(BaseRunner):
     def init_modules(self):
         self.device = torch.device(AI_DEVICE)
         self.model = SF3DModel(self.config, self.device)
-        self.background = rembg.new_session(providers=["CPUExecutionProvider"])
+        self.background = create_background_session(self.device)
+
+    def close(self):
+        self.background = None
+        super().close()
 
     @torch.inference_mode()
     def run_pipeline(self, input_info):

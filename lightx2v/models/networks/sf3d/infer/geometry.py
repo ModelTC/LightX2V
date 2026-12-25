@@ -4,7 +4,7 @@ import torch.nn.functional as F
 from jaxtyping import Float, Int, Num
 from torch import Tensor
 
-from lightx2v_platform.ops.sf3d import fold_3x3
+from lightx2v_platform.ops.sf3d import UV_PADDING, fold_3x3
 
 EPS_DTYPE = {
     torch.float16: 1e-4,
@@ -33,6 +33,9 @@ def scale_tensor(dat: Num[Tensor, "... D"], inp_scale: ValidScale, tgt_scale: Va
 
 
 def dilate_fill(img, mask, iterations=10):
+    if UV_PADDING is not None and img.dtype == torch.float32:
+        return UV_PADDING(img, mask, iterations)
+
     oldMask = mask.float()
     oldImg = img
 
