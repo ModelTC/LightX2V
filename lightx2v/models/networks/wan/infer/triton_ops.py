@@ -466,17 +466,18 @@ def maybe_contiguous(x):
 
 
 def triton_autotune_configs():
-    if not torch.cuda.is_available():
-        return []
     # Return configs with a valid warp count for the current device
-    configs = []
-    # Maximum threads per block is architecture-dependent in theory, but in reality all are 1024
-    max_threads_per_block = 1024
-    # Default to warp size 32 if not defined by device
-    warp_size = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "warp_size", 32)
-    # Autotune for warp counts which are powers of 2 and do not exceed thread per block limit
-    return [triton.Config({}, num_warps=warp_count) for warp_count in [1, 2, 4, 8, 16, 32] if warp_count * warp_size <= max_threads_per_block]
-    # return [triton.Config({}, num_warps=8)]
+    if torch.cuda.is_available():
+        # Maximum threads per block is architecture-dependent in theory, but in reality all are 1024
+        max_threads_per_block = 1024
+        # Default to warp size 32 if not defined by device
+        warp_size = getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "warp_size", 32)
+        # Autotune for warp counts which are powers of 2 and do not exceed thread per block limit
+        return [triton.Config({}, num_warps=warp_count) for warp_count in [1, 2, 4, 8, 16, 32] if warp_count * warp_size <= max_threads_per_block]
+    if hasattr(torch, "xpu") and torch.xpu.is_available():
+        # Intel Xe sub-groups are 16/32; keep warp counts conservative to avoid GRF spilling.
+        return [triton.Config({}, num_warps=warp_count) for warp_count in [2, 4, 8]]
+    return []
 
 
 # Copied from flash-attn
