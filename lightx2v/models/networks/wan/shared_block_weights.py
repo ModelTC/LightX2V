@@ -14,13 +14,13 @@ import torch
 from loguru import logger
 from safetensors import safe_open
 
+from lightx2v.common.checkpoint.quantized import load_nvfp4_calibration, quantized_checkpoint_dtype
 from lightx2v.common.offload.checkpoint_metadata import checkpoint_content_digest as _checkpoint_content_digest
 from lightx2v.common.offload.checkpoint_metadata import read_safetensors_header as _read_header
 from lightx2v.common.offload.shared_pinned_arena import SharedWeightManifest
 from lightx2v.common.offload.shared_weight_coordinator import SharedArenaAllocation, materialize_shared_weight_arena, validate_shared_weight_config
 from lightx2v.common.offload.shared_weight_map import SharedWeightViewMap
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
-from lightx2v.utils.quantized_checkpoint import keep_fp32_weight_scale, load_nvfp4_calibration, quantized_checkpoint_dtype
 
 _BLOCK_FILE_RE = re.compile(r"^block_(\d+)\.safetensors$")
 _BLOCK_KEY_RE = re.compile(r"^blocks\.(\d+)\.")
@@ -109,7 +109,7 @@ def wan_dit_store_layout(config):
         return None, infer_dtype
 
     def loaded_dtype(key, source_dtype):
-        return quantized_checkpoint_dtype(key, source_dtype, infer_dtype, sensitive_dtype, WAN_SENSITIVE_LAYERS, keep_fp32_scale=keep_fp32_weight_scale(key, scheme))
+        return quantized_checkpoint_dtype(key, source_dtype, infer_dtype, sensitive_dtype, WAN_SENSITIVE_LAYERS, scheme=scheme)
 
     def storage_dtype(key, dtype):
         if dtype not in _FLOAT_DTYPES:

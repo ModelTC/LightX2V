@@ -8,6 +8,7 @@ from loguru import logger
 from safetensors import safe_open
 from safetensors.torch import load_file
 
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, H3_QUANTIZATION_PROFILE, WEIGHT_QMAX, quantized_checkpoint_dtype, validate_fp8_checkpoint
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_accum_gemm, fp8_f16_accum_mm_unavailable_reason
 from lightx2v.models.networks.minimax_h3.adaln_cache import load_persistent_adaln_cache, validate_adaln_cache_config
 from lightx2v.models.networks.minimax_h3.adaln_cache_guide import get_adaln_cache_guide
@@ -27,8 +28,6 @@ from lightx2v.models.networks.minimax_h3.weights import (
 )
 from lightx2v.models.networks.minimax_h3.weights.tensor_parallel import unwrap_tp_linear
 from lightx2v.utils.envs import GET_DTYPE, GET_LORA_DTYPE, GET_SENSITIVE_DTYPE
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, H3_QUANTIZATION_PROFILE, WEIGHT_QMAX, validate_checkpoint
-from lightx2v.utils.quantized_checkpoint import quantized_checkpoint_dtype
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 H3_CHANNEL_QUANT_SCHEMES = {
@@ -107,7 +106,7 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
             if not config.get("dit_quantized_ckpt"):
                 raise ValueError("MiniMax-H3 quantized inference requires dit_quantized_ckpt")
             if quant_scheme in ("fp8-f16-accum", "fp8-f32-accum"):
-                validate_checkpoint(config["dit_quantized_ckpt"], profile=H3_QUANTIZATION_PROFILE)
+                validate_fp8_checkpoint(config["dit_quantized_ckpt"], profile=H3_QUANTIZATION_PROFILE)
                 if quant_scheme == "fp8-f32-accum":
                     fp8_accum_gemm(torch.float32)
                 else:
@@ -451,7 +450,8 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
         if store := self.config.get("cpu_weight_store"):
             return self._attach_stored_weights(store, checkpoint_path)
 
-        fp8_f16_profile = self.config.get("dit_quant_scheme") in ("fp8-f16-accum", "fp8-f32-accum")
+        scheme = self.config.get("dit_quant_scheme")
+        fp8_f16_profile = scheme in ("fp8-f16-accum", "fp8-f32-accum")
         infer_dtype = GET_DTYPE()
         sensitive_dtype = infer_dtype if unified_dtype else GET_SENSITIVE_DTYPE()
         load_device = "cpu" if self._uses_rank0_loading() else self._checkpoint_load_device()
@@ -467,7 +467,7 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
                     if self.use_tp:
                         tensor = self._select_tensor_parallel_shard(key, tensor)
                     elif not fp8_f16_profile:
-                        dtype = quantized_checkpoint_dtype(key, tensor.dtype, infer_dtype, sensitive_dtype, sensitive_layer, keep_fp32_scale=self._keep_fp32_weight_scale(key))
+                        dtype = quantized_checkpoint_dtype(key, tensor.dtype, infer_dtype, sensitive_dtype, sensitive_layer, scheme=scheme)
                         # ForceFp32 cannot recover projection precision lost during loading.
                         if tensor.dtype == torch.float32 and key.split(".", 1)[0] in sensitive_layer:
                             dtype = torch.float32

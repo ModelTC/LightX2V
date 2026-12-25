@@ -22,12 +22,12 @@ import torch.distributed as dist
 from loguru import logger
 from safetensors import safe_open
 
+from lightx2v.common.checkpoint.quantized import load_nvfp4_calibration, quantized_checkpoint_dtype
 from lightx2v.common.offload.shared_weight_coordinator import coordinate_rank_local_error
 from lightx2v.common.offload.shared_weight_map import validate_shared_operator_views
 from lightx2v.utils.envs import GET_DTYPE, GET_LORA_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.ggml_tensor import load_gguf_sd_ckpt
 from lightx2v.utils.parallel import sync_rank_errors
-from lightx2v.utils.quantized_checkpoint import keep_fp32_weight_scale, load_nvfp4_calibration, quantized_checkpoint_dtype
 from lightx2v.utils.utils import broadcast_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -633,15 +633,13 @@ class BaseTransformerModel(ABC):
                 weight_dict.update(file_weights)
         return weight_dict
 
-    def _keep_fp32_weight_scale(self, key):
-        return keep_fp32_weight_scale(key, self.config.get("dit_quant_scheme"))
-
     def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
         safetensors_path = self._checkpoint_path(quantized=True)
+        scheme = self.config.get("dit_quant_scheme", "")
         with self._tp_checkpoint_device():
-            if "gguf" in self.config.get("dit_quant_scheme", ""):
+            if "gguf" in scheme:
                 if os.path.isdir(safetensors_path):
-                    gguf_type = self.config.get("dit_quant_scheme").replace("gguf-", "")
+                    gguf_type = scheme.replace("gguf-", "")
                     gguf_files = [path for path in glob.glob(os.path.join(safetensors_path, "*.gguf")) if gguf_type in os.path.basename(path)]
                     if not gguf_files:
                         raise FileNotFoundError(f"No GGUF file matching {gguf_type} in {safetensors_path}. Set dit_quantized_ckpt to the checkpoint file.")
@@ -664,11 +662,11 @@ class BaseTransformerModel(ABC):
                         if any(remove_key in k for remove_key in remove_keys):
                             continue
                         tensor = f.get_tensor(k)
-                        dtype = quantized_checkpoint_dtype(k, tensor.dtype, infer_dtype, sensitive_dtype, sensitive_layer, keep_fp32_scale=self._keep_fp32_weight_scale(k))
+                        dtype = quantized_checkpoint_dtype(k, tensor.dtype, infer_dtype, sensitive_dtype, sensitive_layer, scheme=scheme)
                         weight_dict[k] = tensor.to(dtype).to(self.device)
 
             # Load calibration data for nvfp4
-            if self.config.get("dit_quant_scheme") == "nvfp4" and not self.config.get("nvfp4_dynamic_activation_scale", False):
+            if scheme == "nvfp4" and not self.config.get("nvfp4_dynamic_activation_scale", False):
                 checkpoint_dir = safetensors_path if os.path.isdir(safetensors_path) else os.path.dirname(safetensors_path)
                 calib_path = os.path.join(checkpoint_dir, "calib.pt")
                 if os.path.exists(calib_path):

@@ -131,6 +131,8 @@ def convert_release(source, output, overwrite):
 def quantize_dit(source, output, linear_type, output_name, device, overwrite):
     from safetensors import safe_open
 
+    from lightx2v.common.checkpoint.quantized import WAN_QUANTIZATION_PROFILE, validate_fp8_checkpoint
+
     checkpoint = source / "diffusion_pytorch_model.safetensors" if source.is_dir() else source
     with safe_open(str(checkpoint), framework="pt", device="cpu") as handle:
         if "head.head.weight" not in handle.keys():
@@ -138,9 +140,7 @@ def quantize_dit(source, output, linear_type, output_name, device, overwrite):
     name = output_name or f"{source.stem}-{linear_type}"
     if skip_checkpoint(output / f"{name}.safetensors", "head.head.weight", overwrite):
         if linear_type == "fp8-f16-accum":
-            from lightx2v.utils.fp8_f16_accum_checkpoint import WAN_QUANTIZATION_PROFILE, validate_checkpoint
-
-            validate_checkpoint(output / f"{name}.safetensors", profile=WAN_QUANTIZATION_PROFILE)
+            validate_fp8_checkpoint(output / f"{name}.safetensors", profile=WAN_QUANTIZATION_PROFILE)
         return
     command = [
         sys.executable,
@@ -165,7 +165,7 @@ def quantize_dit(source, output, linear_type, output_name, device, overwrite):
         "--single_file",
     ]
     if linear_type == "fp8-f16-accum":
-        command.extend(["--quantization_profile", "wan-ar-fp8-f16-accum"])
+        command.extend(["--quantization_profile", WAN_QUANTIZATION_PROFILE])
     subprocess.run(command, check=True)
 
 

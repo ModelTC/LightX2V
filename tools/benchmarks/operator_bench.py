@@ -456,7 +456,7 @@ def _sparse_work(prepared):
     """Read production compute facts outside timing; retain no QKV or mask."""
     import tempfile
 
-    from lightx2v.utils.workload_stats import WorkloadStats
+    from lightx2v.common.workload_stats import WorkloadStats
 
     with tempfile.TemporaryDirectory(prefix="lightx2v-bench-stats-") as directory:
         with WorkloadStats(Path(directory) / "stats", families=["attention"], max_calls=2):
