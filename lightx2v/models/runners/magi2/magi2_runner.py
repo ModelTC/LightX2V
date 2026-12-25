@@ -7,7 +7,6 @@ import os
 import time
 from contextlib import suppress
 from fractions import Fraction
-from pathlib import Path
 
 import av
 import torch
@@ -17,7 +16,6 @@ from loguru import logger
 
 from lightx2v.models.audio_encoders.hf.magi2 import load_magi2_audio_vae
 from lightx2v.models.input_encoders.hf.magi2 import Magi2Qwen35Encoder, ensure_figure_phrase
-from lightx2v.models.networks.magi2 import Magi2PreviewModel, Magi2RefinerModel
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.packing import (
     AUDIO_LATENT_DIM,
@@ -29,13 +27,15 @@ from lightx2v.models.networks.magi2.packing import (
     build_layout,
     build_timesteps,
 )
+from lightx2v.models.networks.magi2.preview_model import Magi2PreviewModel
+from lightx2v.models.networks.magi2.refiner_model import Magi2RefinerModel
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.models.runners.magi2.config import MAGI2_NEGATIVE_PROMPT
 from lightx2v.models.schedulers.magi2 import Magi2Scheduler, apply_guidance
 from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2_turbo_vae
 from lightx2v.utils.ltx2_media_io import Audio, _prepare_audio_stream, _write_audio
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, atomic_video_output
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -62,12 +62,9 @@ def _save_av_mp4(
     if height % 2 or width % 2:
         raise ValueError(f"H.264 requires even dimensions, got {width}x{height}")
 
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     fps_frac = Fraction(25, 2) if abs(fps - 12.5) < 1e-3 else Fraction(int(round(fps)), 1)
 
-    container = av.open(output_path, mode="w")
-    success = False
-    try:
+    with atomic_video_output(output_path) as temporary, av.open(temporary, mode="w") as container:
         options = dict(DEFAULT_X264_OPTIONS if video_codec_options is None else video_codec_options)
         stream = container.add_stream("libx264", rate=fps_frac)
         stream.width = width
@@ -88,11 +85,6 @@ def _save_av_mp4(
 
         if audio_stream is not None and audio_waveform is not None:
             _write_audio(container, audio_stream, Audio(waveform=audio_waveform.float().cpu(), sampling_rate=audio_sample_rate))
-        success = True
-    finally:
-        container.close()
-        if not success:
-            Path(output_path).unlink(missing_ok=True)
 
 
 def _load_pil_images(image_path) -> list[Image.Image]:
