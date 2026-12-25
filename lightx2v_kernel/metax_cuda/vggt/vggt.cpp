@@ -27,7 +27,7 @@ __global__ void rotate_grid(const float* q, const float* k, const float* c, cons
     out[(key * count + token) * 1024 + head * 64 + lane] = to_bf16(y);
 }
 
-extern "kChannels" int rotate(const float* q, const float* k, const float* c, const float* s, u16* out, int n,
+extern "C" int rotate(const float* q, const float* k, const float* c, const float* s, u16* out, int n,
                               int count, mcStream_t stream) {
     rotate_grid<<<count * 8, 256, 0, stream>>>(q, k, c, s, out, n, count);
     return int(mcGetLastError());
@@ -63,7 +63,7 @@ __global__ void rays(const float* depth, const double* params, double* xyz) {
     }
 }
 
-extern "kChannels" int project(const float* depth, const double* params, double* xyz, mcStream_t stream) {
+extern "C" int project(const float* depth, const double* params, double* xyz, mcStream_t stream) {
     rays<<<dim3((kOutputSize * kOutputSize + 255) / 256, 5), 256, 0, stream>>>(depth, params, xyz);
     return int(mcGetLastError());
 }
@@ -89,7 +89,7 @@ __global__ void scale_add(const float* x, const unsigned short* y, const float* 
     }
 }
 
-extern "kChannels" int residual(const float* x, const unsigned short* y, const float* gamma, float* out, int rows,
+extern "C" int residual(const float* x, const unsigned short* y, const float* gamma, float* out, int rows,
                                 mcStream_t stream) {
     scale_add<<<dim3(4, (rows + 3) / 4), 256, 0, stream>>>(x, y, gamma, out, rows);
     return int(mcGetLastError());
@@ -113,7 +113,7 @@ __global__ void channel_tile(const float* x, const float* axes, const float* coo
         (1 - dy) * p + dy * q + axes[(a < 64 ? col : y) * kChannels + a];
 }
 
-extern "kChannels" int up_nhwc(const float* x, const float* axes, const float* coords, float* out, mcStream_t stream) {
+extern "C" int up_nhwc(const float* x, const float* axes, const float* coords, float* out, mcStream_t stream) {
     channel_tile<<<dim3((kOutputSize * kOutputSize + 1) / 2, 5), 256, 0, stream>>>(x, axes, coords, out);
     return int(mcGetLastError());
 }
