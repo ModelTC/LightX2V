@@ -45,6 +45,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from loguru import logger
 
+from lightx2v.common.checkpoint.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt
 from lightx2v.common.checkpoint.quantized import H3_QUANTIZATION_PROFILE, WEIGHT_QMAX, validate_fp8_checkpoint
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_accum_gemm, fp8_f16_accum_mm_unavailable_reason
 from lightx2v.models.video_encoders.hf.minimax_h3.fp8_encoder_conv_policy import (
@@ -60,7 +61,6 @@ from lightx2v.models.video_encoders.hf.minimax_h3.weights import (
     inspect_fp8_encoder_conv_checkpoint,
     load_safetensors_subset,
 )
-from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.nvidia_cuda import cuda_fp8_conv3d

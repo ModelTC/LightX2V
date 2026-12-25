@@ -3,6 +3,7 @@
 import torch
 import torch.distributed as dist
 
+from lightx2v.common.checkpoint.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt, shard_gguf_columns
 from lightx2v.common.ops.attn.utils.all2all import all2all_seq2head_qkv
 from lightx2v.models.networks.minimax_h3.autoregressive_model import H3AutoregressiveModel
 from lightx2v.models.networks.minimax_h3.infer.autoregressive.transformer_infer import shard_attention_output
@@ -14,7 +15,6 @@ from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH
 from lightx2v.models.networks.minimax_h3.model import MiniMaxH3Model
 from lightx2v.models.networks.minimax_h3_causal.clean.fp8_communication import FP8QKV, exchange_output_fp8, exchange_qkv_fp8
 from lightx2v.models.networks.minimax_h3_causal.clean.module_io import MiniMaxH3CleanPreInferOutput
-from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt, shard_gguf_columns
 
 
 class MiniMaxH3CleanPreInfer(MiniMaxH3PreInfer):

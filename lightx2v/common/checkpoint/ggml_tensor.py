@@ -70,8 +70,8 @@ class GGMLTensor:
         return self
 
 
-def load_gguf_sd_ckpt(gguf_path, return_arch=False, to_device=None, *, packed_type=None, remove_keys=()):
-    """Load GGUF weights, optionally returning (weights, architecture)."""
+def load_gguf_sd_ckpt(gguf_path, *, to_device=None, packed_type=None, remove_keys=()):
+    """Load GGUF weights without dequantizing packed tensors."""
     logger.info(f"Loading GGUF checkpoint from {gguf_path}")
 
     # Copy-on-write lets CPU tensors accept updates without modifying the checkpoint.
@@ -101,11 +101,6 @@ def load_gguf_sd_ckpt(gguf_path, return_arch=False, to_device=None, *, packed_ty
         else:
             state_dict[tensor_name] = GGMLTensor(torch_tensor.to(device=to_device), shape, tensor.tensor_type)
 
-    if return_arch:
-        field = reader.get_field("general.architecture")
-        if field is not None and field.types != [gguf.GGUFValueType.STRING]:
-            raise TypeError(f"Bad type for GGUF general.architecture key: expected string, got {field.types!r}")
-        return state_dict, field.contents() if field is not None else None
     return state_dict
 
 

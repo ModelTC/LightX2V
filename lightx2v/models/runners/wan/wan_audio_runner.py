@@ -21,6 +21,7 @@ from einops import rearrange
 from loguru import logger
 from torchvision.transforms import InterpolationMode
 
+from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.seko_audio.audio_adapter import AudioAdapter, CausalAudioSlidingProcessor
 from lightx2v.models.input_encoders.hf.seko_audio.audio_encoder import SekoAudioEncoderModel
@@ -37,7 +38,6 @@ from lightx2v.utils.envs import *
 from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import load_weights
 from lightx2v.utils.va_controller import VAController
 from lightx2v.utils.video_io import normalize_vae_frames_
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -929,7 +929,7 @@ class WanAudioRunner(WanRunner):  # type:ignore
 
         audio_adapter.to(device)
         if not self.config.get("dummy_model", False):
-            weights_dict = load_weights(self.config["adapter_model_path"], cpu_offload=audio_adapter_offload, remove_key="ca", load_from_rank0=False)
+            weights_dict = load_weights(self.config["adapter_model_path"], remove_key="ca")
             audio_adapter.load_state_dict(weights_dict, strict=False)
         else:
             logger.info("[DummyModel] Skipping audio adapter weight loading, using random init")
@@ -1181,7 +1181,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
         )
         audio_adapter.to(device)
         if not self.config.get("dummy_model", False):
-            weights_dict = load_weights(self.config["adapter_model_path"], cpu_offload=audio_adapter_offload, remove_key="ca", load_from_rank0=False)
+            weights_dict = load_weights(self.config["adapter_model_path"], remove_key="ca")
             audio_adapter.load_state_dict(weights_dict, strict=False)
         else:
             logger.info("[DummyModel] Skipping causal audio adapter weight loading, using random init")

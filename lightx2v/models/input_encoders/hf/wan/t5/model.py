@@ -45,7 +45,7 @@ from lightx2v.utils.registry_factory import (  # noqa E402
     MM_WEIGHT_REGISTER,  # noqa E402
     RMS_WEIGHT_REGISTER,  # noqa E402
 )
-from lightx2v.utils.utils import load_weights  # noqa E402
+from lightx2v.common.checkpoint.weights import load_weights  # noqa E402
 from lightx2v_platform.base.global_var import AI_DEVICE  # noqa E402
 
 __all__ = [
