@@ -624,7 +624,7 @@ def _layer_norm_fwd_impl(
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(N))
     if N > BLOCK_N:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
-    with torch.cuda.device(x.device.index):
+    with torch.get_device_module(x.device).device(x.device):
         torch.library.wrap_triton(_layer_norm_fwd_1pass_kernel)[(M,)](
             x,
             out,
@@ -981,7 +981,7 @@ def rms_norm_kernel(
     BLOCK_SIZE_SEQ = min(16, triton.next_power_of_2(max(1, S // 512)))
     grid = (triton.cdiv(S, BLOCK_SIZE_SEQ),)
 
-    with torch.cuda.device(x.device):
+    with torch.get_device_module(x.device).device(x.device):
         torch.library.wrap_triton(_rms_norm_tiled_onepass)[grid](
             y_view,
             x_view,
@@ -1048,8 +1048,8 @@ def fused_qk_rms_norm(
     match_torch_rms_cast: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """In-place RMSNorm on q [Nq, D] and k [Nk, D] in one Triton launch."""
-    if not q.is_cuda or not k.is_cuda:
-        raise RuntimeError("fused_qk_rms_norm requires CUDA tensors")
+    if q.device.type not in ("cuda", "xpu") or k.device.type not in ("cuda", "xpu"):
+        raise RuntimeError("fused_qk_rms_norm requires CUDA or XPU tensors")
     q = q.contiguous()
     k = k.contiguous()
     n_q, d = q.shape
@@ -1061,7 +1061,7 @@ def fused_qk_rms_norm(
     kernel = _fused_qk_rms_norm_kernel
     if torch.compiler.is_compiling() or _get_current_dispatch_mode() is not None:
         kernel = torch.library.wrap_triton(kernel)
-    with torch.cuda.device(q.device):
+    with torch.get_device_module(q.device).device(q.device):
         kernel[grid](
             q,
             k,
@@ -1333,7 +1333,7 @@ def fused_qk_norm_3drope(
     sin_w_sq = sin_w.squeeze(0).contiguous()
 
     total = seq * num_heads + seq * num_kv_heads
-    with torch.cuda.device(q.device):
+    with torch.get_device_module(q.device).device(q.device):
         _fused_qk_norm_3drope_kernel[(total,)](
             q,
             k,

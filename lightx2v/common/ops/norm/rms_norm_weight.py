@@ -580,7 +580,7 @@ def apply_qk_rms_norm(
     if norm_q is None and norm_k is None:
         return query, key
 
-    if use_triton and norm_q is not None and norm_k is not None and norm_q.eps == norm_k.eps and query.is_cuda and key.is_cuda and query.shape[-1] == key.shape[-1]:
+    if use_triton and norm_q is not None and norm_k is not None and norm_q.eps == norm_k.eps and query.device.type in ("cuda", "xpu") and key.device.type in ("cuda", "xpu") and query.shape[-1] == key.shape[-1]:
         if fused_qk_rms_norm is None:
             raise ModuleNotFoundError("Fused QK RMSNorm requires Triton", name="triton")
 

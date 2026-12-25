@@ -240,7 +240,7 @@ class TritonQKVNormRope:
     def apply(q, k, v, norm_q, norm_k, rope, freqs):
         if triton is None:
             return None
-        args = prepare_qkv_norm_rope(q, k, v, norm_q, norm_k, rope, freqs, allow_bf16_rope=q.is_cuda)
+        args = prepare_qkv_norm_rope(q, k, v, norm_q, norm_k, rope, freqs, allow_bf16_rope=q.device.type in ("cuda", "xpu"))
         if args is None:
             return None
         return split_prepared_qkv(*args, inplace_bf16=rope.compute_dtype == torch.bfloat16)
