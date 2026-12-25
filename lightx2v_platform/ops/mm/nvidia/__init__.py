@@ -2,16 +2,12 @@
 
 import torch
 
+from lightx2v_platform.ops.nvidia_cuda import cuda_gemm as cuda_gemm
+
 try:
     from magi_compiler import magi_register_custom_op
 except ImportError:
     magi_register_custom_op = None
-
-
-def cuda_gemm():
-    from lightx2v_kernel_nvidia_cuda import gemm
-
-    return gemm
 
 
 def validate_fp8(device=None):

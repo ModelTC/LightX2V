@@ -5,7 +5,7 @@ import torch
 
 from lightx2v.utils.quant_utils import quantize_weight_per_channel
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.mm.nvidia import cuda_gemm
+from lightx2v_platform.ops.nvidia_cuda import sm120_gemm_op
 from lightx2v_platform.ops.offload import copy_to_cpu
 from lightx2v_platform.ops.offload.weight_storage import StorageDescription, WeightStorage, require_dtype
 
@@ -248,7 +248,7 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         if self.config.get("weight_auto_quant", False):
             device = weight_dict[self.weight_name].device
             self.weight = weight_dict[self.weight_name].to(AI_DEVICE).to(torch.bfloat16)
-            self.weight, self.weight_scale = cuda_gemm().scaled_mxfp4_quant(self.weight)
+            self.weight, self.weight_scale = sm120_gemm_op("scaled_mxfp4_quant")(self.weight)
             self.weight, self.weight_scale = self.weight.to(device), self.weight_scale.to(device)
         else:
             device = weight_dict[self.weight_name].device
@@ -271,7 +271,7 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         if self.config.get("weight_auto_quant", False):
             device = weight_dict[self.weight_name].device
             self.weight = weight_dict[self.weight_name].to(AI_DEVICE).to(torch.bfloat16)
-            self.weight, self.weight_scale = cuda_gemm().scaled_mxfp6_quant(self.weight)
+            self.weight, self.weight_scale = sm120_gemm_op("scaled_mxfp6_quant")(self.weight)
             self.weight, self.weight_scale = self.weight.to(device), self.weight_scale.to(device)
         else:
             device = weight_dict[self.weight_name].device
@@ -294,7 +294,7 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         if self.config.get("weight_auto_quant", False):
             device = weight_dict[self.weight_name].device
             self.weight = weight_dict[self.weight_name].to(AI_DEVICE).to(torch.bfloat16)
-            self.weight, self.weight_scale = cuda_gemm().scaled_mxfp8_quant(self.weight)
+            self.weight, self.weight_scale = sm120_gemm_op("scaled_mxfp8_quant")(self.weight)
             self.weight, self.weight_scale = self.weight.to(device), self.weight_scale.to(device)
         else:
             device = weight_dict[self.weight_name].device
@@ -394,15 +394,15 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         return input_tensor_quant, input_tensor_scale
 
     def act_quant_nvfp4(self, x):
-        input_tensor_quant, input_tensor_scale = cuda_gemm().scaled_nvfp4_quant(x, self.input_global_scale)
+        input_tensor_quant, input_tensor_scale = sm120_gemm_op("scaled_nvfp4_quant")(x, self.input_global_scale)
         return input_tensor_quant, input_tensor_scale
 
     def act_quant_mxfp4(self, x):
-        input_tensor_quant, input_tensor_scale = cuda_gemm().scaled_mxfp4_quant(x)
+        input_tensor_quant, input_tensor_scale = sm120_gemm_op("scaled_mxfp4_quant")(x)
         return input_tensor_quant, input_tensor_scale
 
     def act_quant_mxfp8(self, x):
-        input_tensor_quant, input_tensor_scale = cuda_gemm().scaled_mxfp8_quant(x)
+        input_tensor_quant, input_tensor_scale = sm120_gemm_op("scaled_mxfp8_quant")(x)
         return input_tensor_quant, input_tensor_scale
 
     def state_dict(self, destination=None):

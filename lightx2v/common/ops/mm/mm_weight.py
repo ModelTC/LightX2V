@@ -21,7 +21,7 @@ from lightx2v.utils.quant_utils import quantize_weight_per_channel
 from lightx2v.utils.registry_factory import MM_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.mm import w8a8
-from lightx2v_platform.ops.mm.nvidia import cuda_gemm
+from lightx2v_platform.ops.nvidia_cuda import sm120_gemm_op
 from lightx2v_platform.ops.offload.weight_storage import FloatingWeightStorage, StorageDescription, WeightStorage, require_dtype
 
 try:
@@ -545,7 +545,7 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         if self.config.get("weight_auto_quant", False):
             device = weight_dict[self.weight_name].device
             self.weight = weight_dict[self.weight_name].to(AI_DEVICE).to(torch.bfloat16)
-            self.weight, self.weight_scale = cuda_gemm().scaled_mxfp4_quant(self.weight)
+            self.weight, self.weight_scale = sm120_gemm_op("scaled_mxfp4_quant")(self.weight)
             self.weight, self.weight_scale = self.weight.to(device), self.weight_scale.to(device)
         else:
             self.load_quantized(weight_dict)
@@ -554,7 +554,7 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         if self.config.get("weight_auto_quant", False):
             device = weight_dict[self.weight_name].device
             self.weight = weight_dict[self.weight_name].to(AI_DEVICE).to(torch.bfloat16)
-            self.weight, self.weight_scale = cuda_gemm().scaled_mxfp6_quant(self.weight)
+            self.weight, self.weight_scale = sm120_gemm_op("scaled_mxfp6_quant")(self.weight)
             self.weight, self.weight_scale = self.weight.to(device), self.weight_scale.to(device)
         else:
             self.load_quantized(weight_dict)
@@ -563,7 +563,7 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         if self.config.get("weight_auto_quant", False):
             device = weight_dict[self.weight_name].device
             self.weight = weight_dict[self.weight_name].to(AI_DEVICE).to(torch.bfloat16)
-            self.weight, self.weight_scale = cuda_gemm().scaled_mxfp8_quant(self.weight)
+            self.weight, self.weight_scale = sm120_gemm_op("scaled_mxfp8_quant")(self.weight)
             self.weight, self.weight_scale = self.weight.to(device), self.weight_scale.to(device)
         else:
             self.load_quantized(weight_dict)
@@ -638,15 +638,15 @@ class MMWeightQuantTemplate(MMWeightTemplate):
 
     def act_quant_nvfp4(self, x):
         # input_global_scale= x.abs().max()
-        input_tensor_quant, input_tensor_scale = cuda_gemm().scaled_nvfp4_quant(x, self.input_global_scale)
+        input_tensor_quant, input_tensor_scale = sm120_gemm_op("scaled_nvfp4_quant")(x, self.input_global_scale)
         return input_tensor_quant, input_tensor_scale
 
     def act_quant_mxfp4(self, x):
-        input_tensor_quant, input_tensor_scale = cuda_gemm().scaled_mxfp4_quant(x)
+        input_tensor_quant, input_tensor_scale = sm120_gemm_op("scaled_mxfp4_quant")(x)
         return input_tensor_quant, input_tensor_scale
 
     def act_quant_mxfp8(self, x):
-        input_tensor_quant, input_tensor_scale = cuda_gemm().scaled_mxfp8_quant(x)
+        input_tensor_quant, input_tensor_scale = sm120_gemm_op("scaled_mxfp8_quant")(x)
         return input_tensor_quant, input_tensor_scale
 
 
@@ -828,7 +828,7 @@ class MMWeightWmxfp4Amxfp4dynamic(MMWeightQuantTemplate):
     def apply(self, input_tensor):
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
         self.alpha = self.alpha.to(self.weight.device)
-        output_tensor = cuda_gemm().cutlass_scaled_mxfp4_mm(
+        output_tensor = sm120_gemm_op("cutlass_scaled_mxfp4_mm")(
             input_tensor_quant,
             self.weight,
             input_tensor_scale,
@@ -885,7 +885,7 @@ class MMWeightWmxfp6Amxfp8dynamic(MMWeightQuantTemplate):
     def apply(self, input_tensor):
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
         self.alpha = self.alpha.to(self.weight.device)
-        output_tensor = cuda_gemm().cutlass_scaled_mxfp6_mxfp8_mm(
+        output_tensor = sm120_gemm_op("cutlass_scaled_mxfp6_mxfp8_mm")(
             input_tensor_quant,
             self.weight,
             input_tensor_scale,
@@ -942,7 +942,7 @@ class MMWeightWmxfp8Amxfp8dynamic(MMWeightQuantTemplate):
     def apply(self, input_tensor):
         input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
         self.alpha = self.alpha.to(self.weight.device)
-        output_tensor = cuda_gemm().cutlass_scaled_mxfp8_mm(
+        output_tensor = sm120_gemm_op("cutlass_scaled_mxfp8_mm")(
             input_tensor_quant,
             self.weight,
             input_tensor_scale,
@@ -1202,7 +1202,7 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
         if self.dynamic_activation_scale:
             # E2M1 values times E4M3 block scales span 6 * 448.
             scale = (6 * torch.finfo(torch.float8_e4m3fn).max) / x.abs().amax().float().clamp_min(1e-12)
-            packed, blocks = cuda_gemm().scaled_nvfp4_quant(x, scale)
+            packed, blocks = sm120_gemm_op("scaled_nvfp4_quant")(x, scale)
             return packed, blocks, scale
         packed, blocks = self.act_quant_func(x)
         return packed, blocks, None
@@ -1211,7 +1211,7 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
         return self.alpha if input_scale is None else (self.alpha * self.input_global_scale) / input_scale
 
     def project(self, packed, blocks, input_scale):
-        return cuda_gemm().cutlass_scaled_nvfp4_mm(packed, self.weight, blocks, self.weight_scale, alpha=self.gemm_alpha(input_scale), bias=self.bias)
+        return sm120_gemm_op("cutlass_scaled_nvfp4_mm")(packed, self.weight, blocks, self.weight_scale, alpha=self.gemm_alpha(input_scale), bias=self.bias)
 
     def apply(self, input_tensor):
         output = self.project(*self.quantize_input(input_tensor))
@@ -1342,7 +1342,7 @@ class MMWeightWnvfp4Anvfp4dynamicSplitNWorkaround(MMWeightWnvfp4Anvfp4dynamic):
         for start in range(0, n, shard_n):
             bias = None if self.bias is None else self.bias.narrow(0, start, shard_n)
             outputs.append(
-                cuda_gemm().cutlass_scaled_nvfp4_mm(
+                sm120_gemm_op("cutlass_scaled_nvfp4_mm")(
                     input_tensor_quant,
                     self.weight.narrow(0, start, shard_n),
                     input_tensor_scale,

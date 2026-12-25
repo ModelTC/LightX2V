@@ -2,6 +2,20 @@
 
 Install `lightx2v-kernel-nvidia-cuda` for the optional compiled operators. The Python module is `lightx2v_kernel_nvidia_cuda`. The dispatcher namespace is `torch.ops.lightx2v_kernel`.
 
+### Existing Docker images
+
+LightX2V loads CUDA operators on demand. If a compatible wheel is already installed,
+you can use it without rebuilding the extension. The loader searches for
+`lightx2v_kernel_nvidia_cuda`, `lightx2v_kernel_nvidia`, then `lightx2v_kernel`.
+It reuses a binary already loaded by the process to avoid duplicate PyTorch
+registrations. Errors from an installed wheel are reported without loading a
+second binary.
+
+The GPU and binary must support the requested operator. On SM120, older wheels
+may provide NVFP4, MXFP4, MXFP6 with MXFP8 activations, and MXFP8 but lack FP8
+Conv3D. Missing Conv3D support does not block quantized GEMM. The standalone
+Triton package does not require a CUDA wheel.
+
 ### Preparation
 ```
 # Install torch, at least version 2.7

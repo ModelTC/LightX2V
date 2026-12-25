@@ -2,6 +2,7 @@ import torch
 from loguru import logger
 
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.nvidia_cuda import cuda_gemm, sm120_gemm_op
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -18,19 +19,17 @@ class WanMxfp8FuseMixin:
         if not torch.cuda.is_available():
             logger.warning("MXFP8 fused ops require a CUDA device, falling back to non-fused path")
             return False
-        try:
-            from lightx2v_kernel_nvidia_cuda import gemm
-        except ImportError as exc:
-            logger.warning(f"MXFP8 fused ops unavailable, falling back to non-fused path: {exc}")
-            return False
-        if not all(callable(getattr(gemm, name, None)) for name in ("cutlass_scaled_mxfp8_mm", "cutlass_scaled_mxfp8_mm_residual_gate", "scaled_mxfp8_gelu_quant", "scaled_mxfp8_modulate_quant")):
-            logger.warning("MXFP8 fused ops unavailable, falling back to non-fused path")
-            return False
-        self._mxfp8_gemm = gemm
         major, minor = torch.cuda.get_device_capability()
         if major != 12:
             logger.warning(f"MXFP8 fused ops require SM120/SM120a, got SM{major}.{minor}, falling back to non-fused path")
             return False
+        try:
+            for name in ("cutlass_scaled_mxfp8_mm", "cutlass_scaled_mxfp8_mm_residual_gate", "scaled_mxfp8_gelu_quant", "scaled_mxfp8_modulate_quant"):
+                sm120_gemm_op(name)
+        except ImportError as exc:
+            logger.warning(f"MXFP8 fused ops unavailable, falling back to non-fused path: {exc}")
+            return False
+        self._mxfp8_gemm = cuda_gemm()
         return True
 
     def _use_mxfp8_quant_fuse(self):

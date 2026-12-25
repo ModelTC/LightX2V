@@ -1,20 +1,14 @@
 from abc import ABCMeta
 
 import torch
-from qtorch.quant import float_quantize
 
 from lightx2v.utils.registry_factory import CONVERT_WEIGHT_REGISTER
+from lightx2v_platform.ops.nvidia_cuda import sm120_gemm_op
 
 try:
     from comfy_kitchen.tensor.int8 import TensorWiseINT8Layout
 except ImportError:
     TensorWiseINT8Layout = None
-
-try:
-    from lightx2v_kernel_nvidia_cuda.gemm import scaled_mxfp4_quant, scaled_mxfp6_quant, scaled_mxfp8_quant, scaled_nvfp4_quant
-except ImportError:
-    pass
-
 
 CONVROT_GROUPSIZES = (256, 64, 16)
 
@@ -93,6 +87,9 @@ class QuantWeightFP8(QuantTemplate):
 
     @torch.no_grad()
     def load_fp8_weight(self, w, comfyui_mode=False):
+        # Importing qtorch builds its extensions. Only this converter uses them.
+        from qtorch.quant import float_quantize
+
         org_w_shape = w.shape
         if not comfyui_mode:
             max_val = w.abs().amax(dim=1, keepdim=True).clamp(min=1e-5)
@@ -125,7 +122,7 @@ class QuantWeightMxFP4(QuantTemplate):
     def load_mxfp4_weight(self, w, comfyui_mode=False):
         device = w.device
         w = w.cuda().to(torch.bfloat16)
-        w_q, scales = scaled_mxfp4_quant(w)
+        w_q, scales = sm120_gemm_op("scaled_mxfp4_quant")(w)
         w_q, scales = w_q.to(device), scales.to(device)
         return w_q, scales, self.extra
 
@@ -140,7 +137,7 @@ class QuantWeightMxFP6(QuantTemplate):
     def load_mxfp6_weight(self, w, comfyui_mode=False):
         device = w.device
         w = w.cuda().to(torch.bfloat16)
-        w_q, scales = scaled_mxfp6_quant(w)
+        w_q, scales = sm120_gemm_op("scaled_mxfp6_quant")(w)
         w_q, scales = w_q.to(device), scales.to(device)
         return w_q, scales, self.extra
 
@@ -155,7 +152,7 @@ class QuantWeightMxFP8(QuantTemplate):
     def load_mxfp8_weight(self, w, comfyui_mode=False):
         device = w.device
         w = w.cuda().to(torch.bfloat16)
-        w_q, scales = scaled_mxfp8_quant(w)
+        w_q, scales = sm120_gemm_op("scaled_mxfp8_quant")(w)
         w_q, scales = w_q.to(device), scales.to(device)
         return w_q, scales, self.extra
 
@@ -172,7 +169,7 @@ class QuantWeightNVFP4(QuantTemplate):
         w = w.cuda().to(torch.bfloat16)
         absmax = w.abs().amax()
         weight_global_scale = (2688.0 / torch.where(absmax == 0, 1.0, absmax)).to(torch.float32)
-        w_q, scales = scaled_nvfp4_quant(w, weight_global_scale)
+        w_q, scales = sm120_gemm_op("scaled_nvfp4_quant")(w, weight_global_scale)
         w_q, scales = w_q.to(device), scales.to(device)
         self.extra["weight_global_scale"] = weight_global_scale.to(device)
         return w_q, scales, self.extra

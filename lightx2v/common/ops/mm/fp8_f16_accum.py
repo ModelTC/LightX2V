@@ -3,7 +3,7 @@ import math
 import torch
 
 from lightx2v_platform.ops.mm import w8a8
-from lightx2v_platform.ops.mm.nvidia import cuda_gemm
+from lightx2v_platform.ops.nvidia_cuda import cuda_gemm
 
 
 def fp8_accum_gemm(accum_dtype=torch.float16):
@@ -11,7 +11,7 @@ def fp8_accum_gemm(accum_dtype=torch.float16):
         if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
             raise RuntimeError("The dedicated FP8-F32 accumulation extension requires SM90")
         gemm = cuda_gemm()
-        if not gemm.FP8_F32_ACCUM_MM_AVAILABLE:
+        if not getattr(gemm, "FP8_F32_ACCUM_MM_AVAILABLE", False):
             raise RuntimeError("FP8-F32 accumulation requires the SM90 lightx2v-kernel-nvidia-cuda extension")
         return gemm.cutlass_scaled_fp8_mm_f32_accum
     if accum_dtype != torch.float16:
@@ -29,11 +29,11 @@ def fp8_f16_accum_mm_unavailable_reason():
     if capability not in ((9, 0), (12, 0)):
         return f"SM90 or SM120 is required, but the current CUDA capability is SM{capability[0]}{capability[1]}"
     try:
-        available = cuda_gemm().FP8_F16_ACCUM_MM_AVAILABLE
+        available = getattr(cuda_gemm(), "FP8_F16_ACCUM_MM_AVAILABLE", False)
     except ImportError as exc:
         return f"FP8-F16 accumulation requires lightx2v-kernel-nvidia-cuda ({exc})"
     if not available:
-        return "The installed lightx2v-kernel-nvidia-cuda extension lacks FP8-F16 accumulation"
+        return "The installed LightX2V CUDA extension lacks FP8-F16 accumulation"
     return None
 
 

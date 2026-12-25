@@ -63,6 +63,7 @@ from lightx2v.utils.fp8_f16_accum_checkpoint import H3_QUANTIZATION_PROFILE, H3_
 from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.nvidia_cuda import cuda_fp8_conv3d
 
 MINIMAX_H3_PIXEL_MEAN = (0.485, 0.456, 0.406)
 MINIMAX_H3_PIXEL_STD = (0.229, 0.224, 0.225)
@@ -170,7 +171,7 @@ class MiniMaxH3VideoCausalConv3d(nn.Conv3d):
             self._fp8_activation_qmax,
         )
         quantized_input = scaled_input.to(torch.float8_e4m3fn).contiguous(memory_format=torch.channels_last_3d)
-        from lightx2v_kernel_nvidia_cuda.conv3d import fp8_conv3d
+        fp8_conv3d = cuda_fp8_conv3d()
 
         output = fp8_conv3d(quantized_input, self.weight, self.stride, self._fp8_accumulator_dtype)
         output = output.float() * input_scale * self.weight_scale
@@ -794,7 +795,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         policy: Fp8EncoderConvPolicy,
     ) -> None:
         try:
-            from lightx2v_kernel_nvidia_cuda.conv3d import fp8_conv3d  # noqa: F401
+            cuda_fp8_conv3d()
         except (ImportError, AttributeError, RuntimeError) as exc:
             raise ImportError("MiniMax-H3 FP8 Encoder Conv3D requires lightx2v-kernel-nvidia-cuda with Conv3D support") from exc
         if self.execution_device.type != "cuda":

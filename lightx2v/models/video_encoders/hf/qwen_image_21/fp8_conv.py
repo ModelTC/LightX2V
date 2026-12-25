@@ -4,6 +4,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from lightx2v_platform.ops.nvidia_cuda import cuda_fp8_conv3d
+
 FP8_DECODER_PROFILE_KEY = "qwen_image_21_vae_decoder_fp8_profile"
 FP8_DECODER_PROFILE = "mixed_f16_qmax21"
 FP8_DECODER_QMAX = 21.0
@@ -27,7 +29,7 @@ class FP8Conv2d(nn.Conv2d):
     def _conv_forward(self, x, weight, bias):
         if weight.dtype != torch.float8_e4m3fn:
             return super()._conv_forward(x, weight, bias)
-        from lightx2v_kernel_nvidia_cuda.conv3d import fp8_conv3d
+        fp8_conv3d = cuda_fp8_conv3d()
 
         if any(self.padding):
             x = F.pad(x, (self.padding[1], self.padding[1], self.padding[0], self.padding[0]))
