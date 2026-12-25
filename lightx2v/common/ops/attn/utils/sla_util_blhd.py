@@ -23,7 +23,7 @@ def compress_kernel(
 
     x_offset = idx_b * L * H * D + idx_h * D
     xm_offset = idx_bh * ((L + BLOCK_L - 1) // BLOCK_L) * D
-    x = tl.load(X + x_offset + offs_l[:, None] * (H * D) + offs_d[None, :], mask=offs_l[:, None] < L)
+    x = tl.load(X + x_offset + offs_l[:, None] * (H * D) + offs_d[None, :], mask=offs_l[:, None] < L, other=0.0)
 
     nx = min(BLOCK_L, L - idx_l * BLOCK_L)
     x_mean = tl.sum(x, axis=0, dtype=tl.float32) / nx
@@ -48,7 +48,7 @@ def get_block_map_blhd(q, k, topk_ratio, BLKQ=64, BLKK=64):
     pooled_score = pooled_qblocks @ pooled_kblocks.transpose(-1, -2)
 
     K = pooled_score.shape[-1]
-    topk = min(K, int(topk_ratio * K))
+    topk = min(K, max(1, int(topk_ratio * K)))
     lut = torch.topk(pooled_score, topk, dim=-1, sorted=False).indices
 
     sparse_map = torch.zeros_like(pooled_score, dtype=torch.int8)
