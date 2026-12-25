@@ -27,6 +27,13 @@ def load_config(deployment_config):
         raise ValueError(f"Expected a LongCat-Video-Avatar 1.6 BF16 checkpoint at {dit_path}")
     vae_config = read_config(Path(deployment_config["vae_path"]).with_name("config.json"))
 
+    nag_defaults = {
+        "enable_nag": False,
+        "nag_scale": 16.0,
+        "nag_tau": 3.5,
+        "nag_alpha": 0.65,
+        "nag_sigma_end": 0.9,
+    }
     model_config.update(
         vae_scale_factor=2 ** (len(vae_config["dim_mult"]) - 1),
         vae_latents_mean=vae_config["latents_mean"],
@@ -38,9 +45,13 @@ def load_config(deployment_config):
         mix_alpha=1.0,
         attn_type="flash_attn3",
         audio_vocal_separation=True,
-        request_defaults={"num_frames": 93},
+        request_defaults={"num_frames": 93, **nag_defaults},
     )
     config = merge_config(model_config, deployment_config)
+    defaults = config["request_defaults"]
+    for name in (*nag_defaults, "nag_negative_prompt"):
+        if name in defaults and defaults[name] is None:
+            raise ValueError(f"request_defaults.{name} cannot be null")
     _validate_config(config)
     return config
 

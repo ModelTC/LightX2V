@@ -43,6 +43,12 @@ bash scripts/longcat_video_avatar/run_longcat_video_avatar_s2v_sp4.sh
 
 ## Shared parameters
 
+NAG is off by default. Pass `--enable_nag` on the CLI or send `"enable_nag": true` in the HTTP request to suppress generated subtitles. Guidance can also change gestures.
+
+For one audio track the negative prompt is `White Chinese subtitles appear at the bottom of the screen.` For two tracks the runner prefixes it with `Two people talking to each other.` Set `nag_negative_prompt` under `request_defaults` in the startup JSON to override both prompts. An empty string selects empty text.
+
+The same section accepts `nag_scale` (16.0), `nag_tau` (3.5), `nag_alpha` (0.65) and `nag_sigma_end` (0.9). With the standard eight-step schedule (shift 7), guidance runs on the first four steps. All eight steps still run.
+
 For example, pass `--num_segments 2` on the command line or `"num_segments": 2` in the HTTP request.
 
 | Goal | Arguments |
