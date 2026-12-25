@@ -5,7 +5,6 @@ import torch
 from loguru import logger
 
 from lightx2v.models.schedulers.scheduler import BaseScheduler
-from lightx2v.utils.utils import masks_like
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -115,7 +114,8 @@ class WanScheduler(BaseScheduler):
             generator=self.generator,
         )
         if self._uses_conditioned_latent_prefix() and self.vae_encoder_out is not None:
-            self.mask = masks_like(self.latents, zero=True)
+            self.mask = torch.ones_like(self.latents)
+            self.mask[:, :1] = 0
             self.latents = (1.0 - self.mask) * self.vae_encoder_out + self.mask * self.latents
 
     def set_timesteps(

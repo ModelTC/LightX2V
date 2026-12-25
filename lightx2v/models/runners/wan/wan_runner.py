@@ -505,7 +505,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
             if str(decoder_path).endswith(".safetensors"):
                 from safetensors.torch import load_file
 
-                state = load_file(str(decoder_path), device="cpu")
+                state = load_file(decoder_path, device="cpu")
             else:
                 state = torch.load(decoder_path, map_location="cpu", weights_only=True)
             state = {key.removeprefix("decoder."): value for key, value in state.items() if key.startswith("decoder.")}
@@ -1352,8 +1352,8 @@ class Wan22DenseRunner(WanRunner):
             resolved_vae_type = "mg_lightvae"
             default_pruning_rate = 0.75
 
-        decoder_path = self.config.get("vae_path") or find_torch_model_path(self.config, filename=decoder_filename)
-        teacher_encoder_path = decoder_path if resolved_vae_type == "wan2.2" else self.config.get("lightvae_encoder_vae_pth") or find_torch_model_path(self.config, filename="Wan2.2_VAE.pth")
+        decoder_path = find_torch_model_path(self.config, "vae_path", decoder_filename)
+        teacher_encoder_path = decoder_path if resolved_vae_type == "wan2.2" else find_torch_model_path(self.config, "lightvae_encoder_vae_pth", "Wan2.2_VAE.pth")
 
         return {
             "vae_path": decoder_path,

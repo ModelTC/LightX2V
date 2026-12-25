@@ -55,10 +55,7 @@ class MotusRunner(Wan22DenseRunner):
         self.init_device = torch.device(AI_DEVICE)
 
     def _wan_lookup_config(self):
-        lookup_config = self.config.copy()
-        with lookup_config.temporarily_unlocked():
-            lookup_config["model_path"] = self.config["wan_path"]
-        return lookup_config
+        return self.config | {"model_path": self.config["wan_path"]}
 
     def init_scheduler(self):
         self.scheduler = MotusScheduler(self.config)

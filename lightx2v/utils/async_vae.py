@@ -9,16 +9,6 @@ import torch
 from loguru import logger
 
 
-def async_vae_decode_enabled(config: dict[str, Any]) -> bool:
-    """Read the shared top-level asynchronous decode switch."""
-    return bool(config.get("async_vae_decode", False))
-
-
-def normalize_async_vae_config(config: dict[str, Any]) -> None:
-    """Set the top-level decode switch to its explicit or default boolean."""
-    config["async_vae_decode"] = async_vae_decode_enabled(config)
-
-
 class AsyncVAEChunkDecoder:
     """Submit chunk VAE decodes on a side CUDA stream.
 
@@ -70,8 +60,7 @@ class AsyncVAEChunkDecoder:
         dispatch_in_worker: bool = False,
         collect_outputs: bool = True,
     ) -> "AsyncVAEChunkDecoder":
-        enabled = async_vae_decode_enabled(config)
-        decoder = cls(enabled=enabled, device=device, on_chunk=on_chunk, dispatch_in_worker=dispatch_in_worker, collect_outputs=collect_outputs)
+        decoder = cls(enabled=config.get("async_vae_decode", False), device=device, on_chunk=on_chunk, dispatch_in_worker=dispatch_in_worker, collect_outputs=collect_outputs)
         if vae_decoder is not None:
             decoder.prepare_vae(vae_decoder)
         return decoder
@@ -81,16 +70,16 @@ class AsyncVAEChunkDecoder:
         self._vae_decoder = vae_decoder
         if self.enabled:
             logger.info("[AsyncVAEChunkDecoder] async VAE decode enabled")
-            if hasattr(vae_decoder, "enable_async_decode"):
-                vae_decoder.enable_async_decode()
-        if not getattr(vae_decoder, "cpu_offload", False) or not torch.cuda.is_available() or (self._device is not None and self._device.type != "cuda"):
+            if hasattr(self._vae_decoder, "enable_async_decode"):
+                self._vae_decoder.enable_async_decode()
+        if not getattr(self._vae_decoder, "cpu_offload", False) or not torch.cuda.is_available() or (self._device is not None and self._device.type != "cuda"):
             return
         logger.info("[AsyncVAEChunkDecoder] keeping offloaded VAE weights on GPU until the decode session finishes")
         self._saved_vae_cpu_offload = True
-        vae_decoder.cpu_offload = False
+        self._vae_decoder.cpu_offload = False
         try:
-            if hasattr(vae_decoder, "to_cuda"):
-                vae_decoder.to_cuda()
+            if hasattr(self._vae_decoder, "to_cuda"):
+                self._vae_decoder.to_cuda()
         except BaseException:
             self._restore_vae()
             raise
@@ -114,7 +103,7 @@ class AsyncVAEChunkDecoder:
         for arg in args:
             if isinstance(arg, torch.Tensor) and arg.device.type == "cuda":
                 self._device = arg.device
-                return arg.device
+                return self._device
         self._device = torch.device("cuda")
         return self._device
 
@@ -215,13 +204,12 @@ class AsyncVAEChunkDecoder:
             end.record(self._stream)
             if self._collect_outputs:
                 self._chunks.append(output)
-            if self._collect_outputs:
                 self._decode_events.append((start, end))
-            else:
+            if not self._collect_outputs or self._on_chunk is not None:
                 end.synchronize()
+            if not self._collect_outputs:
                 self._async_decode_ms += start.elapsed_time(end)
             if self._on_chunk is not None:
-                end.synchronize()
                 self._on_chunk(output, index)
 
     def synchronize(self) -> None:

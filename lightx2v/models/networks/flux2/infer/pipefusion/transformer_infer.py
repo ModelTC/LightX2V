@@ -113,8 +113,6 @@ class Flux2PipeFusionTransformerInfer(Flux2TransformerInfer):
         hidden_states = pre_infer_out.hidden_states
         encoder_hidden_states = pre_infer_out.encoder_hidden_states
         timestep = pre_infer_out.timestep
-        image_rotary_emb = pre_infer_out.image_rotary_emb
-        image_rotary_positions = pre_infer_out.image_rotary_positions
 
         # Compute num_txt_tokens
         if encoder_hidden_states is not None:
@@ -141,8 +139,7 @@ class Flux2PipeFusionTransformerInfer(Flux2TransformerInfer):
                 encoder_hidden_states,
                 double_stream_mod_img,
                 double_stream_mod_txt,
-                image_rotary_emb,
-                image_rotary_positions,
+                pre_infer_out,
             )
 
         # Single-stream blocks: cat [text, image], run, then split back
@@ -156,8 +153,7 @@ class Flux2PipeFusionTransformerInfer(Flux2TransformerInfer):
                     hidden_states,
                     None,
                     single_stream_mod,
-                    image_rotary_emb,
-                    image_rotary_positions,
+                    pre_infer_out,
                     num_txt_tokens=num_txt_tokens,
                 )
 

@@ -65,11 +65,8 @@ For nvfp4, mxfp4, mxfp6 and mxfp8, please install them fllowing LightX2V/lightx2
 
 - `--lora_path`: LoRA file path(s), supports multiple (separated by spaces)
 - `--lora_strength`: LoRA strength coefficients, supports multiple (default: 1.0)
-- `--alpha`: LoRA alpha parameters, supports multiple
-- `--lora_key_convert`: LoRA key conversion mode
-  - `auto`: Auto-detect (default)
-  - `same`: Use original key names
-  - `convert`: Apply same conversion as model
+- `--lora_alpha` accepts one alpha for all LoRAs or one per LoRA. MiniMax-H3 requires this option.
+- `--lora_key_convert` defaults to `auto`. Both `auto` and `convert` follow the model's `--direction`. With `same` or no direction, the converter first tries the full target key. If it finds no match, it removes one leading `diffusion_model.`, `model.`, or `unet.` prefix and tries again.
 
 ### Saving Parameters
 
@@ -365,7 +362,7 @@ python converter.py \
 
 #### 2.4 LoRA Key Conversion Modes
 
-**Auto-detect mode (recommended)**
+**Follow the model's conversion direction (default)**
 ```bash
 python converter.py \
     --source /path/to/model/ \

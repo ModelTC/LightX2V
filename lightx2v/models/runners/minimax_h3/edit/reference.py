@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from lightx2v.models.networks.minimax_h3.packing import CANVAS_MULTIPLE, FPS, FRAMES_PER_CHUNK, MIN_DURATION, align_num_frames, resolve_canvas_size, validate_t2av_geometry
 from lightx2v.models.networks.minimax_h3.packing_ref2av import REFERENCE_OVERLAP, MiniMaxH3PreparedReference, decode_reference_audio, prepare_reference_waveform
 from lightx2v.models.runners.minimax_h3.edit.prompt import compose_edit_prompt
+from lightx2v.utils.video_io import get_videostream_metadata
 
 _MIN_FRAMES = round(MIN_DURATION * FPS)
 _EDIT_FRAMES = align_num_frames(5 * FPS)
@@ -59,14 +60,7 @@ def prepare_reference_edit(request, rate):
     path = request.video_path[0]
     if not Path(path).is_file():
         raise ValueError(f"Expected a local driving video, got {path!r}")
-    with av.open(path) as container:
-        if not container.streams.video:
-            raise ValueError(f"No video stream in {path}")
-        stream = container.streams.video[0]
-        fps = float(stream.average_rate or stream.guessed_rate or 0)
-        if fps <= 0:
-            raise ValueError(f"Missing frame rate for {path}")
-        native_count = stream.frames or sum(1 for _ in container.decode(stream))
+    fps, native_count, _, _ = get_videostream_metadata(path)
     count = max(1, math.floor(native_count * (FPS / fps) + 0.5))
     if request.num_frames is not None:
         count = min(count, request.num_frames)
