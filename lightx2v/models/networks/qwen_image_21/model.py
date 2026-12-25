@@ -23,6 +23,7 @@ from .weights.transformer_weights import QwenImage21TransformerWeights
 
 
 class QwenImage21TransformerModel(BaseTransformerModel):
+    _loads_tp_shards = True
     pre_weight_class = QwenImage21PreWeights
     transformer_weight_class = QwenImage21TransformerWeights
     post_weight_class = QwenImage21PostWeights
@@ -151,25 +152,11 @@ class QwenImage21TransformerModel(BaseTransformerModel):
             return tensor
         return torch.chunk(tensor, self.tp_size, dim=split_dim)[self.tp_rank].contiguous()
 
-    def _should_load_weights(self):
-        # Every rank reads its own TP shard. This also covers repeated TP
-        # coordinates in different SP lanes without cross-mesh broadcasts.
-        if self.use_tp:
-            return True
-        return super()._should_load_weights()
-
     def _load_dummy_ckpt(self, unified_dtype, sensitive_layer):
         weight_dict = super()._load_dummy_ckpt(unified_dtype, sensitive_layer)
         if not self.use_tp:
             return weight_dict
         return {key: self._select_tensor_parallel_shard(key, tensor) for key, tensor in weight_dict.items()}
-
-    def _load_weights_from_rank0(self, weight_dict, is_weight_loader):
-        if self.use_tp:
-            if not is_weight_loader:
-                raise RuntimeError("Qwen-Image-2.1 TP expects every rank to load its local checkpoint shards")
-            return weight_dict
-        return super()._load_weights_from_rank0(weight_dict, is_weight_loader)
 
     def _checkpoint_load_device(self):
         device = torch.device(self.device)
@@ -214,14 +201,7 @@ class QwenImage21TransformerModel(BaseTransformerModel):
             return super()._load_ckpt(unified_dtype, sensitive_layer)
         load_device = self._checkpoint_load_device()
         logger.info("Qwen-Image-2.1 rank {} (TP rank {}) loading local checkpoint shards on {}", dist.get_rank(), self.tp_rank, load_device)
-        # The base loader forces TP through CPU for rank-0 distribution.
-        # Local sharding below keeps the runner-selected load device instead.
-        use_tp = self.use_tp
-        self.use_tp = False
-        try:
-            weight_dict = super()._load_ckpt(unified_dtype, sensitive_layer)
-        finally:
-            self.use_tp = use_tp
+        weight_dict = super()._load_ckpt(unified_dtype, sensitive_layer)
         self._validate_checkpoint_devices(weight_dict, load_device)
         return weight_dict
 

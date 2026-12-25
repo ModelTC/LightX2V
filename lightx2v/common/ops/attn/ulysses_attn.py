@@ -149,7 +149,15 @@ class UlyssesAttnWeight(AttnWeightTemplate):
         from .ulysses_ipc import UlyssesIPC
 
         self.ipc = UlyssesIPC.shared(seq_p_group, q, k, group_size, aux_k, quant_scheme)
-        attend = partial(self._run_attention, attention_module, attention_kwargs=attention_kwargs, valid_seq_len=valid_seq_len)
+        attend = partial(
+            self._run_attention,
+            attention_module,
+            attention_kwargs=attention_kwargs,
+            valid_seq_len=valid_seq_len,
+            global_len=q.shape[0] * self.ipc.world,
+            aux_len=0,
+            aux_first=False,
+        )
         return self.ipc.apply(q, k, v, attend, qkv_transform, getattr(attention_module, "supports_strided_qkv", False))
 
     @staticmethod

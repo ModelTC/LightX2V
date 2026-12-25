@@ -38,7 +38,6 @@ class Flux2TransformerInfer(BaseTransformerInfer):
             self.seq_p_quant_scheme = None
             self.seq_p_tensor_fusion = False
             self.enable_head_parallel = False
-        self.seq_p_valid_len = None
 
     def _maybe_apply_stale_kv(self, key, value, num_txt_tokens, block_idx, block_type=None):
         """Hook for stale-KV cache in PipeFusion mode.  No-op in base class.
@@ -71,8 +70,7 @@ class Flux2TransformerInfer(BaseTransformerInfer):
         encoder_hidden_states,
         temb_mod_img,
         temb_mod_txt,
-        image_rotary_emb,
-        image_rotary_positions,
+        pre_infer_out,
         img_attn_hook=None,
     ):
         heads = self.config["num_attention_heads"] // self.tp_size
@@ -109,7 +107,7 @@ class Flux2TransformerInfer(BaseTransformerInfer):
         query = torch.cat([txt_query, img_query], dim=0)
         key = torch.cat([txt_key, img_key], dim=0)
 
-        query, key = block_weights.rope.apply(query, key, image_rotary_emb, positions=image_rotary_positions)
+        query, key = block_weights.rope.apply(query, key, pre_infer_out.image_rotary_emb, positions=pre_infer_out.image_rotary_positions)
 
         model_cls = self.config.get("model_cls", "flux2_klein")
 
@@ -130,8 +128,8 @@ class Flux2TransformerInfer(BaseTransformerInfer):
                 tensor_fusion=self.seq_p_tensor_fusion,
                 head_parallel=self.enable_head_parallel,
                 aux_first=True,
+                valid_seq_len=pre_infer_out.valid_image_seq_len,
                 attention_kwargs={"model_cls": model_cls},
-                valid_seq_len=self.seq_p_valid_len,
             )
             if txt_attn_output is None:
                 raise RuntimeError("Flux2 double-stream attention expected a text auxiliary output.")
@@ -191,8 +189,7 @@ class Flux2TransformerInfer(BaseTransformerInfer):
         hidden_states,
         encoder_hidden_states,
         temb_mod,
-        image_rotary_emb,
-        image_rotary_positions,
+        pre_infer_out,
         num_txt_tokens=0,
     ):
         heads = self.config["num_attention_heads"] // self.tp_size
@@ -220,7 +217,7 @@ class Flux2TransformerInfer(BaseTransformerInfer):
         query = block_weights.norm_q.apply(query)
         key = block_weights.norm_k.apply(key)
 
-        query, key = block_weights.rope.apply(query, key, image_rotary_emb, positions=image_rotary_positions)
+        query, key = block_weights.rope.apply(query, key, pre_infer_out.image_rotary_emb, positions=pre_infer_out.image_rotary_positions)
 
         model_cls = self.config.get("model_cls", "flux2_klein")
 
@@ -240,8 +237,8 @@ class Flux2TransformerInfer(BaseTransformerInfer):
                 tensor_fusion=self.seq_p_tensor_fusion,
                 head_parallel=self.enable_head_parallel,
                 aux_first=True,
+                valid_seq_len=pre_infer_out.valid_image_seq_len,
                 attention_kwargs={"model_cls": model_cls},
-                valid_seq_len=self.seq_p_valid_len,
             )
             if txt_attn_output is None:
                 raise RuntimeError("Flux2 single-stream attention expected a text auxiliary output.")
@@ -280,8 +277,6 @@ class Flux2TransformerInfer(BaseTransformerInfer):
         hidden_states = pre_infer_out.hidden_states
         encoder_hidden_states = pre_infer_out.encoder_hidden_states
         timestep = pre_infer_out.timestep
-        image_rotary_emb = pre_infer_out.image_rotary_emb
-        image_rotary_positions = pre_infer_out.image_rotary_positions
 
         num_txt_tokens = encoder_hidden_states.shape[0]
         timestep_act = F.silu(timestep)
@@ -297,8 +292,7 @@ class Flux2TransformerInfer(BaseTransformerInfer):
                 encoder_hidden_states,
                 double_stream_mod_img,
                 double_stream_mod_txt,
-                image_rotary_emb,
-                image_rotary_positions,
+                pre_infer_out,
                 img_attn_hook=block_hook,
             )
 
@@ -310,8 +304,7 @@ class Flux2TransformerInfer(BaseTransformerInfer):
                 hidden_states,
                 None,
                 single_stream_mod,
-                image_rotary_emb,
-                image_rotary_positions,
+                pre_infer_out,
                 num_txt_tokens=num_txt_tokens,
             )
         return hidden_states[num_txt_tokens:, ...]

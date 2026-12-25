@@ -9,7 +9,7 @@ from lightx2v.models.input_encoders.hf.ltx2.gemma.rope import (
     generate_freq_grid_pytorch,
     precompute_freqs_cis,
 )
-from lightx2v.models.input_encoders.hf.ltx2.utils import ModelConfigurator
+from lightx2v.models.networks.ltx2.checkpoint import ModelConfigurator
 
 
 class _BasicTransformerBlock1D(torch.nn.Module):
