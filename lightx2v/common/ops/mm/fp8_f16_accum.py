@@ -56,7 +56,7 @@ def validate_fp8_f16_accum_qmax(activation_qmax):
     return activation_qmax
 
 
-def fp8_f16_accum_linear(input_tensor, weight, weight_scale, bias, activation_qmax, gemm=cutlass_scaled_fp8_mm_f16_accum):
+def fp8_f16_accum_linear(input_tensor, weight, weight_scale, bias, activation_qmax, gemm=cutlass_scaled_fp8_mm_f16_accum, *, return_quantized=False):
     input_shape = input_tensor.shape
     input_matrix = input_tensor.reshape(-1, input_shape[-1])
     quantized, activation_scale = fp8_quantize_range_triton(input_matrix, activation_qmax)
@@ -68,4 +68,7 @@ def fp8_f16_accum_linear(input_tensor, weight, weight_scale, bias, activation_qm
         input_tensor.dtype,
         bias,
     )
-    return output.view(*input_shape[:-1], weight.shape[1])
+    output = output.view(*input_shape[:-1], weight.shape[1])
+    if return_quantized:
+        return output, quantized.view(input_shape), activation_scale.view(input_shape[:-1])
+    return output

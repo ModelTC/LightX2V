@@ -106,6 +106,7 @@ class Magi2PreviewRunner(Magi2BaseRunner):
             self.image_vae = Magi2WanImageVAE(
                 vae_pth=self.config["video_vae_ckpt"],
                 device=self.device,
+                dtype=torch.float32,
                 cpu_offload=bool(self.config.get("vae_cpu_offload", False) or self.config.get("use_turbo_vae", True)),
             )
             self.audio_vae = load_magi2_audio_vae(

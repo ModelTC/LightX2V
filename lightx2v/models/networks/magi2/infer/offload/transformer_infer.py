@@ -16,11 +16,41 @@ from lightx2v_platform.base.global_var import AI_DEVICE
 torch_device_module = getattr(torch, AI_DEVICE)
 
 
+class _SlotGraphs:
+    """Capture compute only. Slot prefetch and its ready/free events stay on the host."""
+
+    def __init__(self, streams, rope, ids, used):
+        self.state = torch.empty_like(streams)
+        self.rope = torch.empty_like(rope)
+        self.ids = ids
+        self.used = used
+        self.pool = torch.cuda.graph_pool_handle()
+        self.graphs = {}
+        self.warmed = set()
+
+    def run(self, infer, idx, slot, state):
+        key = id(slot)
+        if key not in self.warmed:
+            self.warmed.add(key)
+            return infer.run_block(idx, slot, state, self.rope, self.ids, self.used)
+        if state is not self.state:
+            self.state.copy_(state)
+        if key not in self.graphs:
+            graph = torch.cuda.CUDAGraph()
+            # Scratch is shared across serial replays. No graph output escapes the pool.
+            with torch.cuda.graph(graph, pool=self.pool):
+                self.state.copy_(infer.run_block(idx, slot, self.state, self.rope, self.ids, self.used))
+            self.graphs[key] = graph
+        self.graphs[key].replay()
+        return self.state
+
+
 class _Magi2TwoFamilyOffloadMixin:
     """Schedules resident and offloaded MM/Main WeightModule blocks via LightX2V EventSlotWeightAsyncStreamManager."""
 
     def _init_offload_state(self, config: dict) -> None:
         self.offload_granularity = config.get("offload_granularity", "block")
+        self._slot_graphs = None
         self.load_stream = None
         self.compute_stream = None
         self._family_managers: list[tuple[list[int], EventSlotWeightAsyncStreamManager]] = []
@@ -73,6 +103,7 @@ class _Magi2TwoFamilyOffloadMixin:
         for _, mgr in self._family_managers:
             if mgr.contiguous_transfer is not None:
                 mgr.contiguous_transfer.close()
+        self._slot_graphs = None
         super().close()
 
     def _run_two_family_offload(self, block_weights, state: torch.Tensor, step_args: tuple) -> torch.Tensor:
@@ -109,7 +140,10 @@ class _Magi2TwoFamilyOffloadMixin:
                     continue
                 indices, mgr, slot_idx = assigned.pop(block_idx)
                 slot = mgr.wait_ready(slot_idx, stream=self.compute_stream)
-                state = self.run_block(block_idx, slot, state, *step_args)
+                if self._slot_graphs is None:
+                    state = self.run_block(block_idx, slot, state, *step_args)
+                else:
+                    state = self._slot_graphs.run(self, block_idx, slot, state)
                 mgr.record_free(slot_idx, stream=self.compute_stream)
                 next_pos = cursors[id(mgr)]
                 if next_pos < len(indices):
@@ -131,6 +165,16 @@ class Magi2OffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2Transformer
 
     @torch.no_grad()
     def infer_with_blocks_offload(self, block_weights, pre_infer_out) -> torch.Tensor:
+        if self.config.get("magi2_slot_graph"):
+            streams, rope, ids, used = pre_infer_out.streams, pre_infer_out.rope, pre_infer_out.modality_ids, pre_infer_out.used_tokens
+            chunk = self.config.get("token_chunk_size")
+            if chunk and len(streams) > chunk:
+                raise ValueError("magi2_slot_graph requires token_chunk_size >= local token count or disabled chunking")
+            # A new sequence can change the modality runs even with identical shapes.
+            graphs = self._slot_graphs
+            if graphs is None or graphs.ids is not ids or graphs.used != used:
+                self._slot_graphs = _SlotGraphs(streams, rope, ids, used)
+            self._slot_graphs.rope.copy_(rope)
         return self._run_two_family_offload(
             block_weights,
             pre_infer_out.streams,

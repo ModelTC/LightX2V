@@ -44,15 +44,15 @@ class Magi2PostInfer:
         seq: Magi2OfficialSequence,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         flat = streams.reshape(streams.shape[0], self.arch.residual_stream_dim)
-        modality = seq.local_modality
         local_out = torch.zeros(flat.shape[0], self.out_dim, dtype=torch.float32, device=flat.device)
 
-        v_rows = (modality == MAGI2_MODALITY_VIDEO).nonzero().flatten()
-        if v_rows.numel():
-            normed = self._unscaled_rms_norm(flat.index_select(0, v_rows))
-            local_out[v_rows, : self.arch.video_in_channels] = weights.final_linear_video.apply(normed)
+        v_rows = seq.local_rows[MAGI2_MODALITY_VIDEO]
+        chunk = self.config.get("token_chunk_size") or len(flat)
+        for idx in v_rows.split(chunk) if v_rows.numel() else ():
+            normed = self._unscaled_rms_norm(flat.index_select(0, idx))
+            local_out[idx, : self.arch.video_in_channels] = weights.final_linear_video.apply(normed)
 
-        a_rows = (modality == MAGI2_MODALITY_AUDIO).nonzero().flatten()
+        a_rows = seq.local_rows[MAGI2_MODALITY_AUDIO]
         if a_rows.numel():
             normed = self._unscaled_rms_norm(flat.index_select(0, a_rows))
             local_out[a_rows, : self.arch.audio_in_channels] = weights.final_linear_audio.apply(normed)

@@ -16,13 +16,21 @@ def _require_path(path: str, label: str) -> str:
 
 
 def configure_expert_parallelism(config: dict, seq_p_size: int, moe_num_heads: int) -> None:
-    for key in ("ep_size", "overlap_ep"):
+    quant_keys = ("seq_p_quant_scheme", "ep_quant_scheme")
+    for key in ("ep_size", "overlap_ep", "ep_chunk_size", "sp_head_chunk", *quant_keys):
         if key in config:
             raise ValueError(f"Move {key} to parallel.{key} in the MAGI-2 configuration")
 
     parallel = config.get("parallel")
     if not parallel:
         return
+
+    for key in quant_keys:
+        if parallel.get(key) not in (None, "fp8", "fp4"):
+            raise ValueError(f"Unsupported parallel.{key}={parallel[key]!r}, expected 'fp8' or 'fp4'")
+
+    if parallel.get("ep_chunk_size") is not None and parallel["ep_chunk_size"] < 1:
+        raise ValueError("parallel.ep_chunk_size must be positive")
 
     ep_size = int(parallel.get("ep_size", seq_p_size))
     if ep_size < 1 or seq_p_size % ep_size != 0 or moe_num_heads % ep_size != 0:
@@ -73,18 +81,28 @@ def load_config(deployment_config: dict) -> dict:
         },
     }
     config = merge_config(config, deployment_config)
-    if config["attn_type"] not in ("flash_attn3", "sage_attn2"):
-        raise ValueError(f"MAGI-2 attn_type must be 'flash_attn3' or 'sage_attn2', got {config['attn_type']!r}")
+    if config.get("magi2_slot_graph"):
+        if not config["use_compile"] or config.get("compile_backend", "default") != "default" or not config.get("magi2_fullgraph"):
+            raise ValueError("magi2_slot_graph requires use_compile, magi2_fullgraph and the default backend")
+        if not config["cpu_offload"] or config["offload_granularity"] != "block" or config.get("offload_resident_blocks") != 0:
+            raise ValueError("magi2_slot_graph requires block CPU offload with offload_resident_blocks=0")
+        if config.get("compile_options", {}).get("triton.cudagraphs"):
+            raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
+        config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
+    attention_backends = ("flash_attn3", "sage_attn2", "flashinfer_nvfp4")
+    if config["attn_type"] not in attention_backends:
+        raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
+
+    if config["attn_type"] in ("sage_attn2", "flashinfer_nvfp4"):
+        config.setdefault("token_chunk_size", 32768)
+        config.setdefault("share_moe_input_quant", True)
 
     # Resolve component checkpoints (official directory layout with explicit per-component overrides).
     config["base_ckpt"] = _require_path(
         config.get("base_ckpt") or os.path.join(model_path, "base"),
         "MAGI-2 base DiT checkpoint",
     )
-    config["audio_latent_stats_path"] = _require_path(
-        config.get("audio_latent_stats_path") or os.path.join(config["base_ckpt"], "audio_latent_stats.safetensors"),
-        "audio_latent_stats.safetensors",
-    )
+    config["audio_latent_stats_path"] = config.get("audio_latent_stats_path") or os.path.join(config["base_ckpt"], "audio_latent_stats.safetensors")
     config["text_encoder_ckpt"] = _require_path(
         config.get("text_encoder_ckpt") or os.path.join(model_path, "text_encoder"),
         "Qwen3.5-27B text_encoder",
@@ -93,10 +111,7 @@ def load_config(deployment_config: dict) -> dict:
         config.get("video_vae_ckpt") or os.path.join(model_path, "vae", "Wan2.2_VAE.pth"),
         "Wan2.2_VAE.pth",
     )
-    config["audio_vae_ckpt"] = _require_path(
-        config.get("audio_vae_ckpt") or os.path.join(model_path, "ear_vae"),
-        "εar-VAE checkpoint",
-    )
+    config["audio_vae_ckpt"] = config.get("audio_vae_ckpt") or os.path.join(model_path, "ear_vae")
     req_defaults = config["request_defaults"]
     if config.get("use_turbo_vae", True) or req_defaults.get("video_decoder", "turbo") == "turbo":
         config["use_turbo_vae"] = True
@@ -111,8 +126,18 @@ def load_config(deployment_config: dict) -> dict:
         if not os.path.isfile(index):
             continue
         with open(index, encoding="utf-8") as f:
-            scheme = json.load(f).get("metadata", {}).get("quant_scheme")
-        if scheme not in (None, "fp8-sgl"):
+            metadata = json.load(f).get("metadata", {})
+        scheme = metadata.get("quant_scheme")
+        if scheme == "fp8-f16-accum":
+            from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason
+            from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, WEIGHT_QMAX
+
+            if (metadata.get("weight_qmax"), metadata.get("activation_qmax")) != (WEIGHT_QMAX, ACTIVATION_QMAX):
+                raise ValueError(f"Expected reduced-range MAGI-2 FP8 weights at {index}")
+            if reason := fp8_f16_accum_mm_unavailable_reason():
+                raise RuntimeError(reason)
+            config[f"{component}_fp8_activation_qmax"] = ACTIVATION_QMAX
+        elif scheme not in (None, "fp8-sgl"):
             raise ValueError(f"Unsupported MAGI-2 {component} quantization scheme {scheme!r}")
         configured = config.get(f"{component}_quant_scheme")
         if configured not in (None, "Default", scheme) or config.get(f"{component}_quantized", bool(scheme)) != bool(scheme):
@@ -136,6 +161,17 @@ def load_config(deployment_config: dict) -> dict:
     configure_expert_parallelism(config, seq_p_size, arch.moe_num_heads)
     if arch.num_attention_heads % seq_p_size != 0 or arch.num_query_groups % seq_p_size != 0:
         raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
+
+    chunk = parallel.get("sp_head_chunk", 0)
+    if type(chunk) is not int or chunk < 0 or (chunk and (seq_p_size != arch.num_query_groups or arch.num_attention_heads % (seq_p_size * chunk))):
+        raise ValueError("parallel.sp_head_chunk needs one KV head per rank and must divide the local query head count")
+    divisors = config.get("nvfp4_attn_scale_divisors")
+    if divisors is not None:
+        allowed = (4, 4.5, 5, 5.5, 6, 6.5, 7)
+        if not isinstance(divisors, list) or not divisors or any(d not in allowed for d in divisors) or len(set(divisors)) != len(divisors):
+            raise ValueError(f"nvfp4_attn_scale_divisors must be a nonempty list of unique values from {allowed}")
+    if (chunk or divisors is not None) and config["attn_type"] != "flashinfer_nvfp4":
+        raise ValueError("SP head pipelining and NVFP4 attention options require flashinfer_nvfp4")
 
     if dist.is_initialized():
         world = dist.get_world_size()
