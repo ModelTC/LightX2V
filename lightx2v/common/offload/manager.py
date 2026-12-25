@@ -24,6 +24,12 @@ class WeightAsyncStreamManager(object):
         if PLATFORM == "cuda" and torch_version >= parse("2.7"):
             self.cuda_load_stream = torch_device_module.Stream(priority=1)
             self.compute_stream = torch_device_module.Stream(priority=1)
+        elif AI_DEVICE == "xpu":
+            # Intel XPU streams do not support CUDA priority levels: priority=-1
+            # segfaults inside oneDNN GEMM launches and priority=1 is rejected as
+            # an unrecognized stream, so use default-priority streams.
+            self.cuda_load_stream = torch_device_module.Stream(priority=0)
+            self.compute_stream = torch_device_module.Stream(priority=0)
         else:
             self.cuda_load_stream = torch_device_module.Stream(priority=0)
             self.compute_stream = torch_device_module.Stream(priority=-1)
