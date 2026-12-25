@@ -17,8 +17,10 @@ from loguru import logger
 from safetensors.torch import load_file
 from torch import nn
 
+from lightx2v.common.offload.module_adapter import temporary_device_weights
 from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
-from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE, get_wan22_vae_scale
+from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE, convert_to_channels_last_3d, get_wan22_vae_scale
+from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
 from lightx2v.utils.registry_factory import COMPILE_BACKEND_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -697,25 +699,25 @@ def resizecrop(image: Image.Image, target_h: int, target_w: int) -> Image.Image:
     return image.crop((left, top, (w + new_w) / 2, (h + new_h) / 2))
 
 
-def _load_wan_vae(path: str, device: torch.device, cpu_offload: bool) -> Wan2_2_VAE:
+def _load_wan_vae(path: str, device: torch.device, cpu_offload: bool, dtype: torch.dtype) -> Wan2_2_VAE:
     target = torch.device("cpu") if cpu_offload else device
-    # Inspect only the metadata of modern PyTorch checkpoints. Keep Wan's
-    # original loader for all unquantized and legacy checkpoint formats.
+    # Map the source checkpoint before casting once to the requested precision.
     if os.path.isfile(path) and path.endswith(".pth") and zipfile.is_zipfile(path):
         state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        state = state.get("model_state", state)
         if any(isinstance(value, torch.Tensor) and value.dtype == torch.float8_e4m3fn for value in state.values()):
             restore_vae_weights(state)
-            # Build the original Wan wrapper without reading or initializing
-            # a second 2.7 GiB weight set. Preserve its native convolution layout.
-            with torch.device("meta"):
-                vae = Wan2_2_VAE(z_dim=48, dtype=torch.float32, device="meta", cpu_offload=cpu_offload, dummy_model=True)
-            vae.model.to_empty(device=target)
-            vae.model.load_state_dict(state, strict=True)
-            vae.device = target
-            vae.mean, vae.std, vae.inv_std = get_wan22_vae_scale(vae.dtype, target)
-            vae.scale = [vae.mean, vae.inv_std]
-            return vae
-    return Wan2_2_VAE(vae_path=path, z_dim=48, dtype=torch.float32, device=target, cpu_offload=cpu_offload)
+        with torch.device("meta"):
+            vae = Wan2_2_VAE(z_dim=48, dtype=dtype, device="meta", cpu_offload=cpu_offload, dummy_model=True)
+        vae.model.load_state_dict(state, assign=True)
+        vae.model.to(device=target, dtype=vae.dtype)
+        if GET_USE_CHANNELS_LAST_3D():
+            convert_to_channels_last_3d(vae.model)
+        vae.device = target
+        vae.mean, vae.std, vae.inv_std = get_wan22_vae_scale(vae.dtype, target)
+        vae.scale = [vae.mean, vae.inv_std]
+        return vae
+    return Wan2_2_VAE(vae_path=path, z_dim=48, dtype=dtype, device=target, cpu_offload=cpu_offload)
 
 
 class Magi2WanImageVAE:
@@ -727,8 +729,9 @@ class Magi2WanImageVAE:
         vae_pth: str,
         device: torch.device,
         cpu_offload: bool = False,
+        dtype: torch.dtype = torch.bfloat16,
     ) -> None:
-        self.vae = _load_wan_vae(os.fspath(vae_pth), device, cpu_offload)
+        self.vae = _load_wan_vae(os.fspath(vae_pth), device, cpu_offload, dtype)
         self.device = device
         self.ref_align = 32
 
@@ -751,7 +754,7 @@ class Magi2WanImageVAE:
                 fitted = fitted.resize((aw, ah), resample=Image.Resampling.LANCZOS)
             pixels = torch.from_numpy(np.asarray(fitted.convert("RGB"), dtype=np.float32))
             pixels = pixels.permute(2, 0, 1) / 127.5 - 1.0
-            pixels = pixels.to(device=self.device, dtype=torch.float32).unsqueeze(0).unsqueeze(2)
+            pixels = pixels.to(device=self.device, dtype=self.vae.dtype).unsqueeze(0).unsqueeze(2)
             encoded = self.vae.encode(pixels)
             latent = encoded[:, 0]
             channels, lat_h, lat_w = latent.shape
@@ -761,19 +764,41 @@ class Magi2WanImageVAE:
         return torch.cat(patches, dim=0), latent_hw, patch_counts
 
     @torch.no_grad()
-    def decode_to_uint8(self, grid_5d: torch.Tensor) -> torch.Tensor:
-        """Fallback Wan2.2 full decoder: input `(1, 48, T, H, W)` normalized -> `(F, H, W, 3)` uint8 CPU."""
-        # Wan2_2_VAE.decode un-normalizes internally via self.scale=[mean, inv_std].
-        pixels = self.vae.decode(grid_5d[0].to(device=self.device, dtype=torch.float32))
-        return _to_thwc_uint8_gpu(pixels).cpu()
+    def decode_to_uint8(self, grid_5d: torch.Tensor, *, parallel: bool = False) -> torch.Tensor | None:
+        """Stream causal latent frames, collecting only uint8 pixels on rank zero."""
+        model = self.vae.model
+        world = dist.get_world_size() if parallel and dist.is_initialized() else 1
+        rank = dist.get_rank() if world > 1 else 0
+        z = grid_5d.to(device=self.device, dtype=self.vae.dtype)
+        scale = [x.to(self.device) for x in self.vae.scale]
+        slices = None
+        if world > 1:
+            slices, widths = model.decoder.width_slices(z.shape[-1], rank, world)
+        frames = []
+        with temporary_device_weights(model.conv2, model.decoder, device=self.device, enabled=self.vae.cpu_offload):
+            for i, latent in enumerate(z.split(1, dim=2)):
+                pixels = model.cached_decode_withflag(latent, scale, i == 0, i == z.shape[2] - 1, width_slices=slices)
+                clip = _to_thwc_uint8_gpu(pixels)
+                if world > 1:
+                    # Widths can differ by one latent column. Gather equal-sized
+                    # buffers, removing any right padding before concatenation.
+                    if clip.size(2) < max(widths):
+                        clip = torch.nn.functional.pad(clip, (0, 0, 0, max(widths) - clip.size(2)))
+                    parts = [torch.empty_like(clip) for _ in range(world)] if rank == 0 else None
+                    dist.gather(clip, parts, dst=0)
+                    if rank:
+                        continue
+                    clip = torch.cat([part[:, :, :w] for part, w in zip(parts, widths)], dim=2)
+                frames.append(clip.cpu())
+        return torch.cat(frames) if rank == 0 else None
 
     @torch.no_grad()
     def encode_first_frame(self, image: Image.Image, *, width: int, height: int) -> torch.Tensor:
         """Encode official MAGI-2 I2V first frame -> `[48, 1, H//16, W//16]` normalized latent on CPU."""
         cropped = resizecrop(image, height, width).resize((width, height), Image.Resampling.LANCZOS)
         pixels = torch.from_numpy(np.asarray(cropped, dtype=np.float32) / 255.0).permute(2, 0, 1)
-        pixels = (2.0 * pixels - 1.0).to(device=self.device, dtype=torch.bfloat16)
-        encoded = self.vae.encode(pixels[None, :, None].float())
+        pixels = (2.0 * pixels - 1.0).to(device=self.device, dtype=self.vae.dtype)
+        encoded = self.vae.encode(pixels[None, :, None])
         return encoded.float().cpu()
 
     @torch.no_grad()
@@ -781,5 +806,5 @@ class Magi2WanImageVAE:
         """Encode `[T, H, W, 3]` uint8 frames -> `[48, T_lat, H//16, W//16]` normalized latent on CPU."""
         pixels = torch.as_tensor(frames).to(self.device).permute(3, 0, 1, 2).unsqueeze(0)
         pixels = pixels.to(torch.float32).div_(127.5).sub_(1.0)
-        encoded = self.vae.encode(pixels)
+        encoded = self.vae.encode(pixels.to(self.vae.dtype))
         return encoded.float().cpu()

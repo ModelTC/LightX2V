@@ -1,0 +1,39 @@
+{
+  "attn_type": "sage_attn2",
+  "dit_quantized": true,
+  "dit_quant_scheme": "fp8-f16-accum",
+  "text_encoder_quantized": true,
+  "text_encoder_quant_scheme": "fp8-f16-accum",
+  "use_turbo_vae": false,
+  "vae_decode_parallel": true,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": true,
+  "cpu_offload": true,
+  "offload_granularity": "block",
+  "cpu_offload_block_contiguous": false,
+  "pre_post_resident": true,
+  "offload_resident_blocks": 0,
+  "pin_cpu_weights": true,
+  "use_compile": false,
+  "warmup": false,
+  "parallel": {
+    "cfg_p_size": 1,
+    "seq_p_size": 8,
+    "seq_p_attn_type": "ulysses",
+    "ep_size": 8,
+    "overlap_ep": true,
+    "seq_p_quant_scheme": "fp8",
+    "ep_quant_scheme": "fp8"
+  },
+  "request_defaults": {
+    "seconds": 10.0,
+    "aspect_ratio": "16:9",
+    "infer_steps": 16,
+    "video_shift": 7.0,
+    "audio_shift": 3.0,
+    "generate_audio": false,
+    "video_decoder": "wan",
+    "seed": 42
+  },
+  "token_chunk_size": 8192
+}

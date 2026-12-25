@@ -34,6 +34,8 @@ def make_mm_weight(
         bias_name,
         create_cuda_buffer=create_cuda_buffer,
     )
+    if mm_type == "fp8-f16-accum":
+        mm.enable_fp8_f16_accum(config["dit_fp8_activation_qmax"])
     if bias_name is None:
         mm.bias = None
     return mm
@@ -212,6 +214,12 @@ class Magi2ModalityLinearWeights(WeightModule):
         return mm_w.apply(x)
 
     def apply(self, x: torch.Tensor, modality_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if torch.compiler.is_compiling() and not self.force_fp32:
+            # The FP8 extension and host modality runs must stay outside Dynamo tracing.
+            linears = self.linears if self.linear is None else (self.linear,)
+            qmax = getattr(linears[0], "fp8_activation_qmax", None)
+            if qmax is not None and all(mm.fp8_accum_dtype == torch.float16 and mm.fp8_activation_qmax == qmax and not mm.has_lora_branch for mm in linears):
+                return magi2_modality_fp8_linear_op(x, self.actual_weights, self.fp8_scales, modality_ids, qmax)
         if self.linear is not None:
             return self._apply_mm(self.linear, x)
         assert self.linears is not None and modality_ids is not None
@@ -340,4 +348,4 @@ class Magi2MoEMLPWeights(WeightModule):
                 create_cuda_buffer=create_cuda_buffer,
             ),
         )
-        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") == "fp8-sgl"))
+        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") in ("fp8-sgl", "fp8-f16-accum")))

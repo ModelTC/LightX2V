@@ -8,6 +8,7 @@ import os
 import re
 import time
 from collections import defaultdict
+from collections.abc import MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from typing import Any, Iterator
@@ -17,6 +18,7 @@ import torch.distributed as dist
 from loguru import logger
 from safetensors import safe_open
 
+from lightx2v.common.offload.resident import uniform_resident_indices
 from lightx2v.common.offload.shared_weight_map import SharedWeightViewMap
 from lightx2v.models.networks.magi2.arch_config import (
     Magi2ArchConfig,
@@ -91,7 +93,7 @@ class Magi2ExpertShard:
         return self.ep_rank * rows, (self.ep_rank + 1) * rows
 
 
-class _UnpinnedCPUWeightMap(SharedWeightViewMap):
+class _UnpinnedCPUWeightMap(SharedWeightViewMap, MutableMapping):
     """Mapping passed to WeightModule.load() when pin_cpu_weights=False to avoid pinning CPU tensors."""
 
     def __init__(self, data: dict[str, torch.Tensor]) -> None:
@@ -101,7 +103,8 @@ class _UnpinnedCPUWeightMap(SharedWeightViewMap):
         return key in self._data and self._data[key].device.type == "cpu"
 
     def take(self, key: str) -> torch.Tensor:
-        return self._data.pop(key)
+        # consume_weight checks is_shared after take. Keep the view until this unit is loaded.
+        return self._data[key]
 
     def __getitem__(self, key: str) -> torch.Tensor:
         return self._data[key]
@@ -204,7 +207,8 @@ def infer_magi2_official_arch(shapes: dict[str, tuple[int, ...]]) -> dict[str, A
 
     if moe_layers:
         moe = layers[moe_layers[0]]
-        total_experts, two_inter, moe_head_dim = moe["mlp.moe_mlp.W_gate_up"]
+        total_experts, two_inter, _ = moe["mlp.moe_mlp.W_gate_up"]
+        moe_head_dim = moe["mlp.moe_mlp.W_down"][1]
         split_merge_dim = moe["mlp.split_linear.weight"][0]
         moe_heads = split_merge_dim // moe_head_dim
         arch.update(
@@ -558,6 +562,7 @@ def stream_magi2_units(
     resident_block_indices: frozenset[int] | None,
     adapters_on_device: bool | None,
     pin_cpu: bool = True,
+    pin_expert_down_blocks: int = 0,
     max_workers: int = 8,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
@@ -588,6 +593,12 @@ def stream_magi2_units(
     if dropped:
         logger.info(f"[magi2] skipped {dropped} raw non-EMA tensor(s) while reading {checkpoint_dir}")
 
+    # Interleaving materializes gate/up in RAM. With partial CPU residency, cache a
+    # spread of the otherwise file-backed down projections to avoid cyclic eviction.
+    pinned_down = set()
+    if mode == "official" and not pin_cpu and pin_expert_down_blocks:
+        streamed = [i for i in arch_config.moe_layers if not resident_block_indices or i not in resident_block_indices]
+        pinned_down = {streamed[i] for i in uniform_resident_indices(len(streamed), pin_expert_down_blocks)}
     mm_set = set(arch_config.mm_layers)
     num_modality = arch_config.num_modality
     unit_names = sorted(units, key=unit_sort_key)
@@ -629,13 +640,13 @@ def stream_magi2_units(
                 dtype = torch.float32 if is_fp32_fn(name) else param_dtype
 
                 if mode == "official":
-                    # Per-channel scales follow the same EP slice, modality split and SwiGLU permutation as their weights.
+                    # Quantization scales follow the same EP slice, modality split and SwiGLU permutation as their weights.
                     weight_key = name.removesuffix("_scale")
                     if weight_key != name:
-                        dtype = torch.float32
-                    elif tensor.dtype == torch.float8_e4m3fn:
+                        dtype = tensor.dtype if tensor.dtype == torch.float8_e4m3fn else torch.float32
+                    elif tensor.dtype in (torch.float8_e4m3fn, torch.uint8):
                         if f"{name}_scale" not in raw and f"{name}_scale" not in unit_dict:
-                            raise ValueError(f"Missing FP8 channel scales for {name}")
+                            raise ValueError(f"Missing quantization scales for {name}")
                         dtype = tensor.dtype
                     if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
                         tensor = tensor.unsqueeze(0)
@@ -648,6 +659,8 @@ def stream_magi2_units(
                         tensor = _interleave_grouped_gate_up(tensor, num_modality=num_modality)
                     elif weight_key.endswith(".moe_mlp.experts.w13_weight"):
                         tensor = _interleave_expert_gate_up(tensor)
+                    elif block_idx in pinned_down and name.endswith(".moe_mlp.experts.w2") and unit_device.type == "cpu":
+                        tensor = tensor.pin_memory()
                 else:
                     if is_preview_rms_norm_key(name):
                         tensor = tensor.to(dtype=dtype) + 1.0

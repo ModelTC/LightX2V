@@ -12,6 +12,7 @@ import torch.distributed as dist
 from loguru import logger
 
 from lightx2v.common.modules.weight_module import WeightModule
+from lightx2v.common.offload.resident import uniform_resident_indices
 from lightx2v.common.ops.utils import create_pin_tensor
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.magi2.checkpoint_io import (
@@ -182,7 +183,15 @@ class Magi2BaseModel(BaseTransformerModel):
             if not isinstance(pre_post, bool) or not isinstance(first_block, bool):
                 raise ValueError("pre_post_resident and first_block_resident must be booleans")
             self.adapters_on_device = pre_post
-            self.resident_block_indices = frozenset({0}) if first_block else frozenset()
+            count = self.config.get("offload_resident_blocks", int(first_block))
+            # Keeping the entire multimodal family saves both of its staging slots.
+            arch = self.arch_config
+            if arch.mm_layers and count >= len(arch.mm_layers):
+                main = [i for i in range(arch.num_layers) if i not in arch.mm_layers]
+                selected = uniform_resident_indices(len(main), count - len(arch.mm_layers))
+                self.resident_block_indices = frozenset(arch.mm_layers).union(main[i] for i in selected)
+            else:
+                self.resident_block_indices = frozenset(uniform_resident_indices(arch.num_layers, count))
             logger.info(f"[magi2] {self._model_label} block offload: pre/post resident={pre_post}, resident blocks={sorted(self.resident_block_indices)}")
         elif not self.cpu_offload:
             self.resident_block_indices = frozenset(range(self.arch_config.num_layers))
@@ -323,6 +332,7 @@ class Magi2BaseModel(BaseTransformerModel):
             resident_block_indices=self.resident_block_indices if self._use_hybrid else None,
             adapters_on_device=self.adapters_on_device if self._use_hybrid else None,
             pin_cpu=self.pin_cpu_weights,
+            pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             max_workers=int(self.config.get("load_workers", 8)),
         ):
             if uname == "pre_adapter":

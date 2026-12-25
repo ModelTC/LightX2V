@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from functools import partial
 
 import torch
 import torch.distributed as dist
@@ -24,13 +25,16 @@ from lightx2v.models.networks.magi2.kernels import (
     get_magi2_sage_attn2,
     magi2_ep_moe_overlapped_op,
     magi2_ffa_block_attn_qkv_op,
+    magi2_fp8_split_op,
     magi2_mh_moe_ranked_op,
     magi2_mhc_pre_norm_fused_op,
     magi2_mhc_sinkhorn_mix_output_op,
     magi2_sink_attn_qkv_op,
     magi2_v2_mhc_pre_norm_fused_op,
     magi2_v2_mhc_sinkhorn_mix_output_op,
+    mix_residual_streams,
     register_process_group,
+    split_modality_ids,
     swiglu7_interleaved,
 )
 from lightx2v.models.networks.magi2.weights.common import (
@@ -76,6 +80,10 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self.sp_rank = 0 if sp_group is None else dist.get_rank(sp_group)
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
         self.overlap_ep = bool((config.get("parallel") or {}).get("overlap_ep", True))
+        self.ep_chunk_size = (config.get("parallel") or {}).get("ep_chunk_size")
+        self.ep_quant_scheme = (config.get("parallel") or {}).get("ep_quant_scheme")
+        self.fp8_qmax = config.get("dit_fp8_activation_qmax")
+        self.share_moe_input_quant = config.get("share_moe_input_quant", False)
         self.mm_indices = frozenset(arch.mm_layers)
         self.head_dim = arch.head_dim
         self.num_heads = arch.num_attention_heads
@@ -93,12 +101,6 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         del block
         return "mm" if block_idx in self.mm_indices else "main"
 
-    def _compile_family_fn(self, fn):
-        if self.compile_backend == "default":
-            options = {"options": self.compile_options} if self.compile_options else {}
-            return torch.compile(fn, dynamic=None, **options)
-        return torch.compile(fn, dynamic=None, backend=self._compile_backend_obj)
-
     def _infer_mm_block(self, block, *args):
         return self.infer_block(block, *args)
 
@@ -111,14 +113,9 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         if compiled is None:
             # Distinct methods give MM and Main separate Python code objects so Dynamo never shares guards across families.
             target = self._infer_mm_block if family == "mm" else self._infer_main_block
-            compiled = self._compile_family_fn(target)
+            compiled = self._compile_block_fn(target, fullgraph=self.config.get("magi2_fullgraph", False))
             self.compiled_blocks[family] = compiled
-        return compiled
-
-    def run_block(self, block_idx: int, block, *args):
-        if self.use_compile:
-            return self.get_compiled_block(block_idx, block)(block, *args)
-        return self.infer_block(block, *args)
+        return partial(compiled, block)
 
     def init_offload_managers(self, block_weights, device) -> None:
         del block_weights, device
@@ -147,7 +144,6 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         pre_normed: bool = False,
     ) -> torch.Tensor:
         h = x if pre_normed else apply_modality_rms_norm(x, mlp_w.pre_norm.weight, num_modality=mlp_w.num_modality, modality_ids=modality_ids, eps=mlp_w.pre_norm.eps)
-        moe_in = mlp_w.split_linear.apply(h)
         arch = self.arch
         moe = mlp_w.moe_mlp
         local_num_heads = arch.moe_num_heads // self.ep_size
@@ -172,6 +168,12 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             and mlp_w.modality_specific_shared_expert_fc1.is_plain_bf16
             and mlp_w.modality_specific_shared_expert_fc2.is_plain_bf16
         ):
+            split = mlp_w.split_linear
+            xq = xs = None
+            if self.share_moe_input_quant and getattr(split, "fp8_activation_qmax", None) and split.fp8_accum_dtype == torch.float16 and not split.has_lora_branch:
+                moe_in, xq, xs = magi2_fp8_split_op(h, split.weight, split.weight_scale, split._get_actual_bias(), split.fp8_activation_qmax)
+            else:
+                moe_in = split.apply(h)
             return magi2_ep_moe_overlapped_op(
                 h,
                 moe_in,
@@ -201,9 +203,15 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 mlp_w.merge_linear.weight_scale if moe.fp8 else None,
                 mlp_w.shared_expert_fc1.weight_scale if moe.fp8 else None,
                 mlp_w.shared_expert_fc2.weight_scale if moe.fp8 else None,
+                self.fp8_qmax,
+                self.ep_quant_scheme,
+                xq,
+                xs,
+                self.ep_chunk_size,
             )
 
         # Quantized / LoRA MMWeight path (uses native MMWeight.apply with EP all-to-all overlap).
+        moe_in = mlp_w.split_linear.apply(h)
         num_tokens = h.shape[0]
         moe_hidden = moe_in.shape[1]
         head_dim = moe_hidden // arch.moe_num_heads
@@ -227,6 +235,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 arch.moe_num_experts,
                 moe.w13_scale.tensor if moe.fp8 else None,
                 moe.w2_scale.tensor if moe.fp8 else None,
+                self.fp8_qmax,
             ).reshape(num_tokens, moe_hidden)
             routed = mlp_w.merge_linear.apply(routed)
             agnostic = mlp_w.shared_expert_fc2.apply(swiglu7_interleaved(mlp_w.shared_expert_fc1.apply(h)))
@@ -262,6 +271,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             arch.moe_num_experts,
             moe.w13_scale.tensor if moe.fp8 else None,
             moe.w2_scale.tensor if moe.fp8 else None,
+            self.fp8_qmax,
         )
         send_undisp = moe_out.view(self.ep_size, num_tokens, local_num_heads, head_dim).contiguous()
         recv_undisp = torch.empty_like(send_undisp)
@@ -297,12 +307,34 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         ep_group: dist.ProcessGroup | None = None,
     ) -> None:
         super().__init__(config, arch, sp_group=sp_group, ep_group=ep_group)
+        self.sp_head_chunk = (config.get("parallel") or {}).get("sp_head_chunk", 0)
+        self.attn_waves = config.get("nvfp4_attn_waves", 1)
+        divisors = config.get("nvfp4_attn_scale_divisors")
+        self.scale_candidates = 127 if divisors is None else sum(1 << int(2 * (d - 4)) for d in divisors)
+        self.seq_p_quant_scheme = (config.get("parallel") or {}).get("seq_p_quant_scheme")
         self.attn_type = config.get("attn_type", "flash_attn3")
         if self.attn_type == "sage_attn2":
             get_magi2_sage_attn2()
         self.mhc_sinkhorn_iters = arch.mhc_sinkhorn_iters
         self.mhc_eps = 1e-12
         self.mhc_rms_eps = 1e-6
+        self._chunk_ids = None
+
+    def _modality_chunks(self, ids, chunk):
+        # Keep views alive across layers so cached_modality_runs sees the same keys.
+        if self.use_compile:
+            return ids.split(chunk)
+        if self._chunk_ids is not ids or self._chunk_size != chunk:
+            self._chunk_ids = ids
+            self._chunk_size = chunk
+            self._chunk_views = split_modality_ids(ids, chunk)
+        return self._chunk_views
+
+    def _mix(self, streams, block_out, post, res):
+        args = streams, block_out, post, res, self.mhc_sinkhorn_iters, self.mhc_eps
+        if self.config.get("token_chunk_size") and not self.use_compile:
+            return mix_residual_streams(*args, inplace=True)
+        return magi2_v2_mhc_sinkhorn_mix_output_op(*args)
 
     def _infer_attention(
         self,
@@ -333,6 +365,10 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             self.softmax_scale,
             self.sp_group_key,
             self.attn_type,
+            self.seq_p_quant_scheme,
+            self.sp_head_chunk,
+            self.scale_candidates,
+            self.attn_waves,
         )
         return attn_w.linear_proj.apply(out, modality_ids)
 
@@ -356,14 +392,8 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             block.attention.num_modality,
         )
         attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens)
-        streams = magi2_v2_mhc_sinkhorn_mix_output_op(
-            streams,
-            attn_out,
-            h_post,
-            h_res,
-            self.mhc_sinkhorn_iters,
-            self.mhc_eps,
-        )
+        streams = self._mix(streams, attn_out, h_post, h_res)
+        del attn_in, attn_out
 
         mlp_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
             streams,
@@ -376,18 +406,16 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             block.num_modality,
             block.mlp.num_modality,
         )
-        if block.is_moe_layer:
-            mlp_out = self._infer_moe_mlp(block.mlp, mlp_in, modality_ids, pre_normed=True)
+        project = self._infer_moe_mlp if block.is_moe_layer else self._infer_dense_mlp
+        chunk = self.config.get("token_chunk_size")
+        if chunk and len(mlp_in) > chunk:
+            # Token-wise MLPs need no overlap. All SP ranks have the same padded length.
+            for rows, ids in zip(mlp_in.split(chunk), self._modality_chunks(modality_ids, chunk)):
+                rows.copy_(project(block.mlp, rows, ids, pre_normed=True))
+            mlp_out = mlp_in
         else:
-            mlp_out = self._infer_dense_mlp(block.mlp, mlp_in, modality_ids, pre_normed=True)
-        return magi2_v2_mhc_sinkhorn_mix_output_op(
-            streams,
-            mlp_out,
-            h_post,
-            h_res,
-            self.mhc_sinkhorn_iters,
-            self.mhc_eps,
-        )
+            mlp_out = project(block.mlp, mlp_in, modality_ids, pre_normed=True)
+        return self._mix(streams, mlp_out, h_post, h_res)
 
     @torch.no_grad()
     def infer_without_offload(self, block_weights: Magi2TransformerWeights, pre_infer_out: Magi2PreInferOut) -> torch.Tensor:

@@ -113,22 +113,24 @@ class Magi2PreInfer:
             audio_t=audio_t,
         )
         modality = seq.local_modality
-        rows = torch.zeros(x_local.shape[0], self.width, dtype=torch.float32, device=x_local.device)
+        rows = torch.zeros(x_local.shape[0], self.width, dtype=self.param_dtype, device=x_local.device)
 
-        v_rows = (modality == MAGI2_MODALITY_VIDEO).nonzero().flatten()
-        if v_rows.numel():
-            rows[v_rows] = weights.video_embedder.apply(x_local.index_select(0, v_rows)[:, : self.video_in_channels].float())
+        v_rows = seq.local_rows[MAGI2_MODALITY_VIDEO]
+        # Keep the FP32 projection local to each chunk. The residual stream is BF16.
+        chunk = self.config.get("token_chunk_size") or len(rows)
+        for idx in v_rows.split(chunk) if v_rows.numel() else ():
+            rows[idx] = weights.video_embedder.apply(x_local.index_select(0, idx)[:, : self.video_in_channels].float()).to(rows.dtype)
 
-        a_rows = (modality == MAGI2_MODALITY_AUDIO).nonzero().flatten()
+        a_rows = seq.local_rows[MAGI2_MODALITY_AUDIO]
         if a_rows.numel():
-            rows[a_rows] = weights.audio_embedder.apply(x_local.index_select(0, a_rows)[:, : self.audio_in_channels].float())
+            rows[a_rows] = weights.audio_embedder.apply(x_local.index_select(0, a_rows)[:, : self.audio_in_channels].float()).to(rows.dtype)
 
-        t_rows = (modality == MAGI2_MODALITY_TEXT).nonzero().flatten()
+        t_rows = seq.local_rows[MAGI2_MODALITY_TEXT]
         if t_rows.numel():
-            rows[t_rows] = weights.text_embedder.apply(seq.local_text.float())
+            rows[t_rows] = weights.text_embedder.apply(seq.local_text.float()).to(rows.dtype)
 
         rows[:, : time_features_local.shape[1]] = time_features_local.float()
-        streams = rows.to(self.param_dtype).reshape(rows.shape[0], self.arch.num_stream, self.arch.hidden_size)
+        streams = rows.reshape(rows.shape[0], self.arch.num_stream, self.arch.hidden_size)
         rope = self._rope(seq.local_coords)
         return Magi2PreInferOut(streams=streams, rope=rope, modality_ids=modality, used_tokens=seq.valid)
 

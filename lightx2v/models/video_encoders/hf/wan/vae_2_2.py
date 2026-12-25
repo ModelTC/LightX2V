@@ -779,7 +779,33 @@ class Decoder3d(nn.Module):
             CausalConv3d(out_dim, 12, 3, padding=1),
         )
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False, offload_cache=False):
+    def width_slices(self, width, rank, world):
+        """Compute valid-width tiles backwards from the output through each upsampling stage."""
+        edges = [width * i // world for i in range(world + 1)]
+        left, right = edges[rank : rank + 2]
+        scales = [block.avg_shortcut.factor_s if block.avg_shortcut is not None else 1 for block in self.upsamples]
+        halo = self.head[-1]._padding[0]
+        halos = []
+        for block, scale in reversed(list(zip(self.upsamples, scales))):
+            # Nearest upsampling is followed by a spatial convolution. The residual
+            # stack before it has causal 3D convolutions with symmetric spatial padding.
+            halo += sum(layer.padding[-1] for layer in block.modules() if isinstance(layer, nn.Conv2d))
+            halo = (halo + scale - 1) // scale
+            halo += sum(layer._padding[0] for layer in block.modules() if isinstance(layer, CausalConv3d))
+            halos.append(halo)
+
+        offset = 0
+        slices = []
+        for halo, scale in zip(reversed(halos), scales):
+            start = max(0, left - halo)
+            slices.append(slice(start - offset, right + halo - offset))
+            left, right, offset = left * scale, right * scale, start * scale
+            edges = [x * scale for x in edges]
+        slices.append(slice(left - offset, right - offset))
+        # Unpatchify expands each output column by two.
+        return slices, [2 * (end - start) for start, end in zip(edges, edges[1:])]
+
+    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False, offload_cache=False, width_slices=None):
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -809,7 +835,9 @@ class Decoder3d(nn.Module):
                 x = layer(x)
 
         ## upsamples
-        for layer in self.upsamples:
+        for i, layer in enumerate(self.upsamples):
+            if width_slices:
+                x = x[..., width_slices[i]].contiguous()
             if feat_cache is not None:
                 idx = feat_idx[0]
                 x = layer(x, feat_cache, feat_idx, first_chunk)
@@ -838,7 +866,7 @@ class Decoder3d(nn.Module):
                 feat_idx[0] += 1
             else:
                 x = layer(x)
-        return x
+        return x[..., width_slices[-1]] if width_slices else x
 
 
 def count_conv3d(model):
@@ -951,7 +979,7 @@ class WanVAE_(nn.Module):
         self.clear_cache()
         return out
 
-    def cached_decode_withflag(self, z, scale, is_first, is_last, offload_cache=False):
+    def cached_decode_withflag(self, z, scale, is_first, is_last, offload_cache=False, width_slices=None):
         if is_first:
             self.clear_cache()
         z = z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(1, self.z_dim, 1, 1, 1)
@@ -959,7 +987,11 @@ class WanVAE_(nn.Module):
         frames = []
         for index in range(x.shape[2]):
             self._conv_idx = [0]
-            frames.append(self.decoder(x[:, :, index : index + 1], feat_cache=self._feat_map, feat_idx=self._conv_idx, first_chunk=is_first and index == 0, offload_cache=offload_cache))
+            frames.append(
+                self.decoder(
+                    x[:, :, index : index + 1], feat_cache=self._feat_map, feat_idx=self._conv_idx, first_chunk=is_first and index == 0, offload_cache=offload_cache, width_slices=width_slices
+                )
+            )
         images = unpatchify(torch.cat(frames, dim=2), patch_size=2)
         if is_last:
             self.clear_cache()

@@ -252,9 +252,10 @@ class Magi2OfficialSequence:
         pad = self.total - self.valid
 
         modality_kinds = [MAGI2_MODALITY_VIDEO, MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT] + [m for m, _ in chunks] + [MAGI2_MODALITY_TEXT]
+        # Shapes are known on the host. Prepare row indices once for every denoising step.
         full_modality = torch.repeat_interleave(
-            torch.tensor(modality_kinds, dtype=torch.long, device=device),
-            torch.tensor(sizes + [pad], dtype=torch.long, device=device),
+            torch.tensor(modality_kinds, dtype=torch.long, device="cpu"),
+            torch.tensor(sizes + [pad], dtype=torch.long, device="cpu"),
         )
         pad_coords = to_4axis(get_coords((pad, 1, 1), (pad, 1, 1), device=device), torch.zeros(pad, device=device), zero_thw=True)
         full_coords = torch.cat(
@@ -291,7 +292,12 @@ class Magi2OfficialSequence:
         text_lo = int(is_text[: self.local_start].sum().item())
         text_hi = int(is_text[: self.local_end].sum().item())
 
-        self.local_modality = full_modality[self.local_start : self.local_end].contiguous()
+        from .kernels import cached_modality_runs
+
+        local_ids = full_modality[self.local_start : self.local_end]
+        self.local_modality = local_ids.to(device)
+        self.local_rows = {kind: (local_ids == kind).nonzero().flatten().to(device) for kind in set(modality_kinds)}
+        cached_modality_runs(self.local_modality, host_ids=local_ids)
         self.local_coords = full_coords[self.local_start : self.local_end].contiguous()
         self.local_static_x = full_static_x[self.local_start : self.local_end].contiguous()
         self.local_text = full_text[text_lo:text_hi].contiguous()
