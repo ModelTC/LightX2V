@@ -18,6 +18,7 @@
 
 - **操作系统**: Linux (Ubuntu 18.04+) 或 Windows 10/11
 - **Python**: 3.10 或更高版本
+- **PyTorch** 需要 2.11 及以上版本。独立 NVIDIA Triton 算子包需要 Triton 3.6 及以上版本。
 - **GPU**: 支持 CUDA 的 NVIDIA GPU；显存需求取决于模型与配置
 - **内存**: 需容纳所选模型及 CPU offload 缓冲区
 - **存储**: 至少 50GB 可用空间
@@ -205,21 +206,21 @@ conda activate lightx2v
    - **CUDA 版本**: 与您的 GPU 驱动匹配
    - **平台**: 选择 Windows 版本
 
-**示例（Python 3.12 + PyTorch 2.6 + CUDA 12.4）：**
+**示例（Python 3.12 + PyTorch 2.11 + CUDA 13.0）：**
 
 ```bat
 REM 下载并安装 PyTorch
-pip install torch-2.6.0+cu124-cp312-cp312-win_amd64.whl
+pip install torch-2.11.0+cu130-cp312-cp312-win_amd64.whl
 
 REM 安装配套包
-pip install torchvision==0.21.0 torchaudio==2.6.0
+pip install torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 ```
 
 **方法二：使用 pip 直接安装**
 
 ```bat
-REM CUDA 12.4 版本示例
-pip install torch==2.6.0+cu124 torchvision==0.21.0+cu124 torchaudio==2.6.0+cu124 --index-url https://download.pytorch.org/whl/cu124
+REM CUDA 13.0 版本示例
+pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 ```
 
 #### 步骤 4: 克隆项目并安装依赖
@@ -247,8 +248,8 @@ pip install flash-attn==2.7.2.post1
 - [Windows 专用版本 2](https://github.com/sdbds/SageAttention-for-windows/releases)
 
 ```bat
-REM 安装 SageAttention（请根据实际文件名调整）
-pip install sageattention-2.1.1+cu126torch2.6.0-cp312-cp312-win_amd64.whl
+REM 请在存放与当前 Python 和 PyTorch 版本匹配的 SageAttention wheel 的目录中执行。
+pip install --no-index --find-links . sageattention
 ```
 
 > ⚠️ **注意**: SageAttention 的 CUDA 版本可以不严格对齐，但 Python 和 PyTorch 版本必须匹配。
@@ -257,7 +258,7 @@ pip install sageattention-2.1.1+cu126torch2.6.0-cp312-cp312-win_amd64.whl
 
 **普通 FP8 和 INT8**
 
-如需试用 Windows 路径，先确认当前环境已安装兼容的 PyTorch 2.6+ 和 `triton-windows` 3.3+。由于 Windows 包的发行名与 Linux 不同，先检查导入，再从仓库根目录安装算子包。此路径尚未在 Windows 实机验证。
+如需试用 Windows 路径，先确认当前环境已安装兼容的 PyTorch 2.11+ 和 `triton-windows` 3.6+。由于 Windows 包的发行名与 Linux 不同，先检查导入，再从仓库根目录安装算子包。此路径尚未在 Windows 实机验证。
 
 ```bat
 python -c "import torch, triton; print(torch.__version__, triton.__version__)"

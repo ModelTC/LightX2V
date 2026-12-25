@@ -2,7 +2,7 @@ packaging
 ninja
 numpy
 scipy
-torch>=2.1
+torch>=2.11
 torchvision
 torchaudio
 torchao

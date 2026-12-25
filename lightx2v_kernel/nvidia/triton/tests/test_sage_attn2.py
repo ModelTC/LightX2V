@@ -6,8 +6,6 @@ import unittest
 from unittest import mock
 
 import torch
-import triton
-
 from lightx2v_kernel_nvidia_triton import sage_attn2
 from lightx2v_kernel_nvidia_triton.sage_attn2 import balance
 
@@ -31,10 +29,19 @@ class Sage2KernelTest(unittest.TestCase):
             self.assertFalse(sage_attn2.is_supported(q, kv, kv, None))
             self.assertFalse(sage_attn2.is_supported(q, kv, kv.float(), sinks))
             self.assertFalse(sage_attn2.is_supported(q[:, :4], kv, kv, sinks))
-            if triton.__version__.startswith("3.6."):
-                self.assertTrue(sage_attn2.is_supported(q, kv, kv, sinks))
+            self.assertTrue(sage_attn2.is_supported(q, kv, kv, sinks))
 
-    @unittest.skipUnless(triton.__version__.startswith("3.6."), "requires Gluon 3.6")
+    def test_gluon_tma_bindings(self):
+        from lightx2v_kernel_nvidia_triton.compat.gluon import tma_load, tma_store
+        from triton.experimental.gluon.language.nvidia.hopper import tma
+
+        if hasattr(tma, "async_load"):
+            self.assertIs(tma_load, tma.async_load)
+            self.assertIs(tma_store, tma.async_store)
+        else:
+            self.assertIs(tma_load, tma.async_copy_global_to_shared)
+            self.assertIs(tma_store, tma.async_copy_shared_to_global)
+
     def test_main_and_splitk_cover_each_row_once(self):
         from lightx2v_kernel_nvidia_triton.sage_attn2 import sm90
 

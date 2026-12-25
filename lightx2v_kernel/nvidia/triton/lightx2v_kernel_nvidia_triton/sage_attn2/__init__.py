@@ -2,7 +2,6 @@
 """Hopper SageAttention 2 with fused sinks, for BF16 8:1 grouped-query attention."""
 
 import torch
-import triton
 
 from ..hardware import get_device_info
 from .balance import WaveBalance
@@ -12,7 +11,7 @@ __all__ = ["WaveBalance", "is_supported", "sage_attn2_triton"]
 
 def is_supported(q, k, v, sinks):
     """Probe locally before the caller agrees on a backend across all SP ranks."""
-    if not q.is_cuda or get_device_info(q.device) != (90, 132) or not triton.__version__.startswith("3.6."):
+    if not q.is_cuda or get_device_info(q.device) != (90, 132):
         return False
     if not (
         q.shape[1:] == (8, 128)

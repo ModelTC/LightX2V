@@ -19,6 +19,8 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /path/t
 
 ## 8 × H100 (80 GB)
 
+The H100 Gluon MoE and `sage_attn2_triton` kernels require PyTorch 2.11+ and Triton 3.6+. Install the NVIDIA Triton package from this checkout for both BF16 and FP8.
+
 ### Config Presets
 
 | Preset | Precision | Attention | Offload | Defaults |

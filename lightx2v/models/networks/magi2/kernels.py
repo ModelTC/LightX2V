@@ -18,6 +18,7 @@ from lightx2v_platform.ops.mm import w8a8
 from . import sage2_dispatch
 
 try:
+    from lightx2v_kernel_nvidia_triton.compat.gluon import tma_load, tma_store
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
     from triton.experimental.gluon.language.nvidia.hopper import (
@@ -30,7 +31,7 @@ try:
     from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
     _HAS_GLUON = True
-except ImportError:
+except (ImportError, AttributeError):
     _HAS_GLUON = False
 
 try:
@@ -696,14 +697,14 @@ if _HAS_GLUON:
             mbarrier.wait(a_empty, (bi & 1) ^ 1)
             mbarrier.expect(a_ready, KT * a_desc.block_type.nbytes)
             for ki in gl.static_range(KT):
-                tma.async_copy_global_to_shared(a_desc, [pm * BM, ki * BK], a_ready, a_smem.index(ki))
+                tma_load(a_desc, [pm * BM, ki * BK], a_ready, a_smem.index(ki))
             e = gl.maximum(gl.load(blk_e_ptr + pm), 0)
             for pn in range(NT):
                 for ki in gl.static_range(KT):
                     s = it % S
                     mbarrier.wait(b_empty.index(s), ((it // S) & 1) ^ 1)
                     mbarrier.expect(b_ready.index(s), w_desc.block_type.nbytes)
-                    tma.async_copy_global_to_shared(
+                    tma_load(
                         w_desc,
                         [e * N2 + pn * BN, ki * BK],
                         b_ready.index(s),
@@ -793,7 +794,7 @@ if _HAS_GLUON:
                 tma.store_wait(0)
                 epi.store(hv)
                 fence_async_shared()
-                tma.async_copy_shared_to_global(h_desc, [pm * BM, pn * (BN // 2)], epi)
+                tma_store(h_desc, [pm * BM, pn * (BN // 2)], epi)
             mbarrier.arrive(a_empty)
             bi += 1
         tma.store_wait(0)

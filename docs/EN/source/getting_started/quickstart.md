@@ -18,6 +18,7 @@ Welcome to LightX2V! This guide will help you quickly set up the environment and
 
 - **Operating System**: Linux (Ubuntu 18.04+) or Windows 10/11
 - **Python**: 3.10 or higher
+- **PyTorch** 2.11 or later. The standalone NVIDIA Triton package requires Triton 3.6 or later.
 - **GPU**: NVIDIA GPU with CUDA support; required VRAM depends on the model and configuration
 - **Memory**: Enough host RAM for the selected model, including CPU offload buffers
 - **Storage**: At least 50GB available space
@@ -206,21 +207,21 @@ conda activate lightx2v
    - **CUDA Version**: Matches your GPU driver
    - **Platform**: Select Windows version
 
-**Example (Python 3.12 + PyTorch 2.6 + CUDA 12.4):**
+**Example (Python 3.12 + PyTorch 2.11 + CUDA 13.0):**
 
 ```bat
 REM Download and install PyTorch
-pip install torch-2.6.0+cu124-cp312-cp312-win_amd64.whl
+pip install torch-2.11.0+cu130-cp312-cp312-win_amd64.whl
 
 REM Install supporting packages
-pip install torchvision==0.21.0 torchaudio==2.6.0
+pip install torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 ```
 
 **Method 2: Direct Installation via pip**
 
 ```bat
-REM CUDA 12.4 version example
-pip install torch==2.6.0+cu124 torchvision==0.21.0+cu124 torchaudio==2.6.0+cu124 --index-url https://download.pytorch.org/whl/cu124
+REM CUDA 13.0 version example
+pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 ```
 
 #### Step 4: Clone Repository and Install Dependencies
@@ -248,8 +249,8 @@ pip install flash-attn==2.7.2.post1
 - [Windows Special Version 2](https://github.com/sdbds/SageAttention-for-windows/releases)
 
 ```bat
-REM Install SageAttention (please adjust according to actual filename)
-pip install sageattention-2.1.1+cu126torch2.6.0-cp312-cp312-win_amd64.whl
+REM Run this in the folder containing the SageAttention wheel for your Python and PyTorch versions.
+pip install --no-index --find-links . sageattention
 ```
 
 > ⚠️ **Note**: SageAttention's CUDA version doesn't need to be strictly aligned, but Python and PyTorch versions must match.
@@ -258,7 +259,7 @@ pip install sageattention-2.1.1+cu126torch2.6.0-cp312-cp312-win_amd64.whl
 
 **Standard FP8 and INT8**
 
-To try the Windows path, first install compatible builds of PyTorch 2.6+ and `triton-windows` 3.3+. The Windows Triton distribution has a different package name, so check the imports before installing the standalone package from the repository root. This path has not been verified on Windows.
+To try the Windows path, first install compatible builds of PyTorch 2.11+ and `triton-windows` 3.6+. The Windows Triton distribution has a different package name, so check the imports before installing the standalone package from the repository root. This path has not been verified on Windows.
 
 ```bat
 python -c "import torch, triton; print(torch.__version__, triton.__version__)"

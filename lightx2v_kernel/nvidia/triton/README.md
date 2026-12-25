@@ -1,6 +1,6 @@
 # NVIDIA Triton kernels
 
-Install from the repository root with PyTorch already installed.
+Install from the repository root with PyTorch 2.11 or later and Triton 3.6 or later.
 
 ```bash
 python -m pip install -e lightx2v_kernel/nvidia/triton
@@ -24,6 +24,7 @@ The top-level package exports the linear, quantization, scaled matrix multiplica
 
 | Path under `lightx2v_kernel_nvidia_triton/` | Responsibility |
 | --- | --- |
+| `compat/gluon.py` | Hopper TMA load and store bindings for SageAttention 2 and MAGI-2 MoE |
 | `hardware.py` | CUDA device capabilities and native FP8 validation |
 | `w8a8/api.py`, `w8a8/dispatch.py` | Public operations, layout checks, kernel selection and launch plans |
 | `w8a8/quant.py` | Shared per-row FP8 and INT8 quantization |
@@ -56,7 +57,7 @@ For short, aligned, bias-free FP8 projections on Hopper with Triton 3.6, raw-poi
 
 ## SM90 SageAttention 2
 
-`lightx2v_kernel_nvidia_triton.sage_attn2` provides long BF16 GQA with sink logits, INT8 QK, FP8 PV and a split-K tail. Only the SM90 path imports the experimental Triton 3.6 Gluon kernels. The model checks local support with `is_supported`, agrees on a backend across the sequence parallel group and optionally supplies a request-scoped `WaveBalance` to `sage_attn2_triton`. See [MAGI-2 configuration and fallback](../../../scripts/magi2/sage2_long.md).
+`lightx2v_kernel_nvidia_triton.sage_attn2` provides long BF16 GQA with sink logits, INT8 QK, FP8 PV and a split-K tail. The SM90 path and the MAGI-2 MoE up projection share Gluon TMA bindings tested with Triton 3.6–3.9. The model checks local support with `is_supported`, agrees on a backend across the sequence parallel group and optionally supplies a request-scoped `WaveBalance` to `sage_attn2_triton`. See [MAGI-2 configuration and fallback](../../../scripts/magi2/README.md).
 
 ## SM120 FP8
 

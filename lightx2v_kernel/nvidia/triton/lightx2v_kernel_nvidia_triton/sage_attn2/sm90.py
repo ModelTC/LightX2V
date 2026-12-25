@@ -14,11 +14,12 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.hopper import (
     mbarrier,
-    tma,
     warpgroup_mma,
 )
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor as GlTD
 from triton.tools.tensor_descriptor import TensorDescriptor as StdTD
+
+from ..compat.gluon import tma_load
 
 
 @triton.jit
@@ -268,18 +269,18 @@ def _gl_sage2_producer(
 
     for c in gl.static_range(3):
         mbarrier.expect(q_ready.index(c), q_desc.block_type.nbytes)
-        tma.async_copy_global_to_shared(q_desc, [q_row0 + c * 64, 0], q_ready.index(c), q_smem.index(c))
+        tma_load(q_desc, [q_row0 + c * 64, 0], q_ready.index(c), q_smem.index(c))
 
     for kb in range(num_k_blks):
         s = kb % S
         ph = ((kb // S) & 1) ^ 1
         mbarrier.wait(k_empty.index(s), ph)
         mbarrier.expect(k_ready.index(s), k_desc.block_type.nbytes)
-        tma.async_copy_global_to_shared(k_desc, [kb * BN, 0], k_ready.index(s), k_smem.index(s))
+        tma_load(k_desc, [kb * BN, 0], k_ready.index(s), k_smem.index(s))
 
         mbarrier.wait(v_empty.index(s), ph)
         mbarrier.expect(v_ready.index(s), v_desc.block_type.nbytes)
-        tma.async_copy_global_to_shared(v_desc, [0, kb * BN], v_ready.index(s), v_smem.index(s))
+        tma_load(v_desc, [0, kb * BN], v_ready.index(s), v_smem.index(s))
 
 
 @gluon.jit
