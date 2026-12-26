@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightx2v.common.ops.attn.utils.sla_util import sla_num_stages
+
 
 @triton.jit
 def _attn_fwd(
@@ -273,7 +275,7 @@ class _attention(torch.autograd.Function):
         lse = torch.empty(q.shape[:-1], device=q.device, dtype=torch.float32)
 
         grid = (M_BLOCKS, B * H)
-        _attn_fwd[grid](q, k, v, qk_scale, topk, lut, lse, o_s, L, M_BLOCKS, D, BLOCK_M, BLOCK_N, num_warps=4 if q.shape[-1] == 64 else 8, num_stages=3)
+        _attn_fwd[grid](q, k, v, qk_scale, topk, lut, lse, o_s, L, M_BLOCKS, D, BLOCK_M, BLOCK_N, num_warps=4 if q.shape[-1] == 64 else 8, num_stages=sla_num_stages(q.device, 3))
 
         ctx.save_for_backward(q, k, v, k_block_id, lut, lse, o_s)
         ctx.qk_scale = qk_scale
@@ -310,7 +312,7 @@ class _attention(torch.autograd.Function):
 
         grid = (M_BLOCKS, B * H)
         _attn_bwd_dq[grid](
-            q, k, v, lse, delta_s, do_s, dq, lut, ctx.qk_scale, ctx.topk, L, M_BLOCKS, D, BLOCK_M, BLOCK_N, num_warps=4 if q.shape[-1] == 64 else 8, num_stages=4 if q.shape[-1] == 64 else 5
+            q, k, v, lse, delta_s, do_s, dq, lut, ctx.qk_scale, ctx.topk, L, M_BLOCKS, D, BLOCK_M, BLOCK_N, num_warps=4 if q.shape[-1] == 64 else 8, num_stages=sla_num_stages(q.device, 4 if q.shape[-1] == 64 else 5)
         )
 
         grid = (N_BLOCKS, B * H)
@@ -333,7 +335,7 @@ class _attention(torch.autograd.Function):
             BLOCK_N,
             BLOCK_SLICE_FACTOR=BLOCK_M // 64,
             num_warps=4 if q.shape[-1] == 64 else 8,
-            num_stages=4 if q.shape[-1] == 64 else 5,
+            num_stages=sla_num_stages(q.device, 4 if q.shape[-1] == 64 else 5),
         )
 
         return dq, dk, dv, None, None, None, None, None, None
