@@ -5,7 +5,7 @@ description: Merge one or more LoRAs into floating-point weights offline. Check 
 
 # Merge LoRA adapters
 
-[中文](SKILL_ZH.md) · [Merge script](merge_lora.py)
+[Merge script](merge_lora.py)
 
 ## One adapter
 

@@ -1,0 +1,3 @@
+interface:
+  display_name: "LightX2V Weight Conversion"
+  short_description: "Map keys, merge LoRA, quantize, shard, or export dummy metadata"

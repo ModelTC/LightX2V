@@ -5,8 +5,6 @@ description: Integrate, review, and debug CPU block offload and multiprocess CPU
 
 # Integrating CPU Block Offload and Weight Sharing in LightX2V
 
-English | [简体中文](SKILL.md)
-
 ## Purpose and responsibilities
 
 Use the model's production inference path to implement CPU-resident weights, reusable GPU block buffers, and CPU weight sharing across processes. A complete integration must deliver runnable scripts and configurations in the model's existing shared-offload directory for both host and NUMA modes. Adding only a flag or a loading interface is insufficient.
@@ -17,9 +15,9 @@ The current common sharing backend requires Linux SysV shared memory and CUDA ho
 
 Read references according to the task:
 
-- Loading, operator binding, or inference scheduling: read the relevant sections of [implementation-patterns_en.md](references/implementation-patterns_en.md).
-- Reusing Wan, Qwen Image, MiniMax H3, or Hunyuan Image 3.0: read the model's section in [model-adapters_en.md](references/model-adapters_en.md), distinguishing existing restrictions from common constraints.
-- Selecting tests, validating memory savings, or investigating failures: read [validation-and-debugging_en.md](references/validation-and-debugging_en.md).
+- Loading, operator binding, or inference scheduling: read the relevant sections of [implementation-patterns.md](references/implementation-patterns.md).
+- Reusing Wan, Qwen Image, MiniMax H3, or Hunyuan Image 3.0: read the model's section in [model-adapters.md](references/model-adapters.md), distinguishing existing restrictions from common constraints.
+- Selecting tests, validating memory savings, or investigating failures: read [validation-and-debugging.md](references/validation-and-debugging.md).
 
 If the model lacks a native inference implementation, also consult [support-new-model](../support-new-model/SKILL.md). If the task includes compile or warmup, consult [support-model-compile](../support-model-compile/SKILL.md) or [support-model-warmup](../support-model-warmup/SKILL.md), respectively. Do not add those capabilities merely because offload is being introduced. Keep explanations, reviews, investigations, and tasks explicitly limited to private block offload within the user's scope; do not automatically expand them into a full sharing integration.
 
@@ -99,7 +97,7 @@ Use task-neutral script and shared-configuration filenames, preserving the model
 | MiniMax H3 | `scripts/minimax_h3/inference/shared_offload/` | `configs/minimax_h3/shared_offload/minimax_h3_block_shared_offload.json` |
 | Hunyuan Image 3 | `scripts/hunyuan_image3/offload/` | `configs/hunyuan_image3/offload/hunyuan_image3_block_shared.json` |
 
-See each directory's READMEs and [model examples](references/model-adapters_en.md) for script names and supported tasks. Defaults are H3 `t2av`, Qwen/Hunyuan `t2i`, and Wan `i2v`. Do not move existing files just to standardize the layout.
+See each directory's READMEs and [model examples](references/model-adapters.md) for script names and supported tasks. Defaults are H3 `t2av`, Qwen/Hunyuan `t2i`, and Wan `i2v`. Do not move existing files just to standardize the layout.
 
 The four current examples default to eight GPUs, explicitly setting `CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7` and `--nproc_per_node=8`. Hunyuan defaults to TP2 × SP2 × CFG2; the other three use SP8.
 
@@ -121,7 +119,7 @@ Scripts and configurations must also follow these constraints:
 
 ## 6. Validate and deliver
 
-Choose checks relevant to the change using [validation-and-debugging_en.md](references/validation-and-debugging_en.md). Validate schema, storage identity, and synchronization contracts first, then run the real host and NUMA entry points. Sharing and registration across ranks require corresponding runtime evidence; CPU mocks do not replace device validation.
+Choose checks relevant to the change using [validation-and-debugging.md](references/validation-and-debugging.md). Validate schema, storage identity, and synchronization contracts first, then run the real host and NUMA entry points. Sharing and registration across ranks require corresponding runtime evidence; CPU mocks do not replace device validation.
 
 A final delivery includes:
 

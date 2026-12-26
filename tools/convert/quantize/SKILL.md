@@ -5,7 +5,7 @@ description: Quantize native Wan2.1 and MiniMax-H3 DiT checkpoints to FP8 or INT
 
 # Quantize weights
 
-[中文](SKILL_ZH.md) · [Wan DiT](quantize_wan_dit.py) · [H3 DiT](quantize_minimax_h3_dit.py) · [H3 Video VAE](quantize_minimax_h3_vae.py) · [H3 Text](quantize_minimax_h3_text.py) · [Backend formats](references/backends.md) · [Model notes](references/models.md)
+[Wan DiT](quantize_wan_dit.py) · [H3 DiT](quantize_minimax_h3_dit.py) · [H3 Video VAE](quantize_minimax_h3_vae.py) · [H3 Text](quantize_minimax_h3_text.py) · [Backend formats](references/backends.md) · [Model notes](references/models.md)
 
 Run from the repository root. For DiT and video VAE, pass one unquantized safetensors file or a directory containing only its shards. Text requires an indexed directory. Choose a new output file outside the source directory. Scripts process one matrix at a time on CPU or `--device cuda:0` and keep the output in host memory.
 

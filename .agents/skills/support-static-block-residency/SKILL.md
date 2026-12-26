@@ -1,54 +1,52 @@
 ---
 name: support-static-block-residency
-description: 为 LightX2V 模型接入、审查和调试静态 block 常驻权重。用于独立测量计算与 H2D 耗时、直接估算常驻数量、生成配置、均匀分布常驻层，以及事件双缓冲、释放生命周期和 baseline 对比；按任务范围交付 CUDA/NPU 脚本与验证，不自动扩展到共享 CPU 权重或在线调参。
+description: Integrate, review, and debug static block residency in LightX2V. Use for standalone compute/H2D measurement, direct resident-count estimation, config generation, uniform placement, event-driven double buffering, cleanup, and baseline comparisons. Deliver CUDA/NPU launchers and validation within the requested scope without automatically adding shared CPU weights or runtime tuning.
 ---
 
-# LightX2V 静态 Block 常驻权重接入
+# LightX2V Static Block Residency Integration
 
-简体中文 | [English](SKILL_EN.md)
+## Purpose and scope
 
-## 目标与范围
+Reuse the model's production block computation. In a standalone tool, measure representative block compute time `c` and CPU-to-device transfer time `d`, directly estimate resident count `r`, and write it into an inference config. Inference distributes resident blocks uniformly and streams the remaining blocks through two device slots, aiming to reduce transfer waits with as little additional device memory as possible.
 
-复用模型的正式 block 计算路径，在独立工具中测量代表性 block 的计算时间 `c` 和 CPU 到设备的搬运时间 `d`，直接估算常驻数量 `r` 并写入推理配置。推理按配置均匀分布常驻层，其余层通过两个设备 slot 按需搬运，以尽量少的额外设备内存减少搬运等待。
+The current implementation targets DiT blocks. CPU master weights remain available for every block; selected blocks hold additional device weights for one denoising phase and release them afterward. Text encoders, VAEs, non-block weights, and activations do not automatically adopt this strategy. `r=0` means no additional resident blocks; device buffers are still needed for computation.
 
-当前实现针对 DiT blocks。所有 block 的 CPU 主权重仍保留；选中的层在一次去噪阶段持有额外设备权重，结束后释放。文本编码器、VAE、非 block 权重和激活不因此自动采用同一策略。`r=0` 表示没有额外常驻层，仍需要设备缓冲执行计算。
+Respect the requested scope: analysis requests receive a design; local fixes, explanations, and launcher changes address their respective parts. Complete integration covers estimation, configs, the inference call chain, launchers, and validation. Discover and reuse existing implementations without automatically adding shared weights, parallelism, compile support, model downloads, commits, or pushes.
 
-按用户范围工作：分析请求给方案；局部修复、解释或脚本修改只处理对应部分。完整接入包括估测、配置、推理调用链、启动入口和验证。默认发现与复用现有实现，不因使用本 skill 自动增加共享权重、并行、compile、模型下载或提交推送。
+## Read according to the task
 
-## 按任务读取
+- Changing estimation, config output, residency management, or scheduling: read [implementation patterns](references/implementation-patterns.md).
+- Reusing Wan or Qwen Image blocks, inputs, or launchers: read the relevant part of [model adapters](references/model-adapters.md).
+- Selecting tests, measuring performance, or diagnosing problems: read [validation and debugging](references/validation-and-debugging.md).
 
-- 修改估测、配置写入、常驻管理或调度：读 [公共实现](references/implementation-patterns.md)。
-- 参考 Wan 或 Qwen Image 的 block、输入与脚本：读 [模型案例](references/model-adapters.md) 的对应部分。
-- 选择测试、计时或排查故障：读 [验证与调试](references/validation-and-debugging.md)。
+If the model lacks reliable CPU block offload, consult the private-block, weight-binding, and lifetime sections of [support-cpu-block-offload](../support-cpu-block-offload/SKILL.md). Shared CPU weights and host/NUMA handling are separate tasks; do not inherit its complete shared-offload deliverables. Read [support-contiguous-block-offload](../support-contiguous-block-offload/SKILL.md) when the contiguous layout itself needs changes.
 
-模型尚无可靠的 CPU block offload 时，参考 [support-cpu-block-offload](../support-cpu-block-offload/SKILL.md) 的私有 block、权重绑定和生命周期部分；共享 CPU 权重及 host/NUMA 是独立任务，不继承其完整共享交付要求。需要修改连续布局本身时再读 [support-contiguous-block-offload](../support-contiguous-block-offload/SKILL.md)。
+Source links are relative to each Markdown file. Check current functions rather than relying on historical line numbers or old experiment conclusions.
 
-源码路径相对于各 Markdown 文件所在目录；按函数名核对当前实现，不依赖历史行号或旧实验结论。
+## Integration workflow
 
-## 接入流程
+1. Trace the user's launcher through effective config, runner, model, weights, infer, and manager. Record device, task, checkpoint, precision, operators, input size, CPU weight sources, and existing slots.
+2. Establish a working block-offload baseline and determine whether one representative layer reasonably estimates block size and computation. Analyze applicability first for heterogeneous layers, MoE, or substantially different execution paths; do not silently assume homogeneity.
+3. Extend the existing [estimator](../../../tools/estimate_offload_residency.py) with a model case: load one real block and construct synthetic inputs matching production dimensions, dtype, positional encoding, and state structure. Reuse common sampling and count calculation rather than adding a model-specific searcher.
+4. Generate a config containing `offload_resident_blocks` and a separate measurement report. Inference reads the config and reuses [ResidentBlocks](../../../lightx2v/common/offload/resident.py) and the [event-slot manager](../../../lightx2v/common/offload/event_manager.py), calling production `run_block()` through a model callback.
+5. Connect cleanup after denoising, warmup, and exceptional exits. Retain CPU sources so the next request can rebuild resident weights. Configurations that do not select the new path retain existing behavior.
+6. Deliver simple launchers, a zero-residency baseline, and bilingual instructions for the requested platforms. Run checks appropriate to the change and distinguish implementation status from measured coverage.
 
-1. 从用户脚本追踪有效配置、runner、model、weights、infer 和 manager。记录设备、任务、checkpoint、精度、算子、输入规模、CPU 权重源与现有 slots。
-2. 确认模型已有可运行的 block offload 基线，block 的大小与计算是否足以由一个代表性层估计。异构层、MoE 或明显不同的执行路径需先分析适用性，不静默套用同构假设。
-3. 在现有 [估测工具](../../../tools/estimate_offload_residency.py) 中补充模型 case：加载一个真实 block，构造匹配正式推理尺寸、dtype、位置编码与状态结构的模拟输入。复用公共采样和数量计算，不另建模型专用搜索器。
-4. 生成带 `offload_resident_blocks` 的配置与独立测量报告。推理读取配置，复用 [ResidentBlocks](../../../lightx2v/common/offload/resident.py) 和 [事件 slot manager](../../../lightx2v/common/offload/event_manager.py)，通过模型回调调用正式 `run_block()`。
-5. 接通去噪结束、warmup 与异常退出的释放路径；保留 CPU 源，使下一次请求可以重建常驻权重。未选择新路径的配置保持既有行为。
-6. 按目标平台交付简洁启动脚本、零常驻 baseline 和中英文说明，运行与改动相应的验证，分别报告实现状态与实测范围。
+## Essential constraints
 
-## 核心约束
+- Calculate `r` directly in the standalone tool. Inference does not enumerate candidates, calibrate overlap, search online, or adjust the count per step. Implementation validation does not become a search stage in the estimator.
+- Current sampling measures compute and transfer separately, using 3 warmups and 10 timed samples for each and taking the median. Use device events and exclude input resets from the compute interval. Loading and measurement time are distinct from denoising time.
+- The aggregate budget `(N-r)*d <= N*c` estimates a count; it does not guarantee that every transfer is hidden with finite double buffering. Zero residency is a valid result when `d <= c`.
+- Reuse `uniform_resident_indices()` and retain execution order. Rotate slots according to the actual streamed-block order, rather than substituting the logical layer index modulo the slot count.
+- Select the layout independently with `cpu_offload_block_contiguous`: `false` uses per-tensor storage and `true` uses contiguous block storage. Only booleans are accepted; the default is `false`. Match layout and precision between estimation and inference. Remeasure after changes to device, weights, input size, operators, or other measurement conditions.
+- Current `ResidentBlocks` relies on `WeightModule` weight leaves and device-transfer interfaces. Check these contracts before integration; do not assume it directly manages arbitrary native `nn.Module` objects.
+- Reuse resident weights across denoising steps and release them before VAE decoding instead of rebuilding them each step. See implementation patterns for synchronization, tensor lifetime, slot reuse, and exception recovery.
+- Current validation requires single-device eager execution, fixed weights and resolution, and `NoCaching`. Check source validation for shared-weight, parallel, dynamic-adaptation, and other compatibility boundaries. Preserve the user's task and precision; identify required extensions instead of silently removing settings to make a run succeed.
+- The tool does not clip `r` to available device memory. Two slots, non-block weights, activations, and other components also consume memory; the count estimate does not guarantee that inference fits.
 
-- `r` 在独立工具中直接计算；推理不做候选枚举、重叠校准、在线搜索或逐步调节。实现验证不回流成估测器的搜索环节。
-- 当前采样分别测量计算与搬运，各预热 3 次、正式采样 10 次、取中位数。沿用设备事件计时，输入重置不计入计算区间。模型加载与测量耗时不等同去噪耗时。
-- 总耗时预算 `(N-r)*d <= N*c` 给出估计数量，不保证有限双缓冲下每次搬运都完全隐藏。`d <= c` 时取零常驻是正常结果。
-- 常驻索引复用 `uniform_resident_indices()`；推理执行顺序保持不变。非驻留层的 slot 轮换按实际搬运顺序进行，不能简单用逻辑层号取模替代。
-- `cpu_offload_block_contiguous` 独立控制布局：`false` 使用逐 tensor 布局，`true` 使用 block 连续布局；仅接受布尔值，默认 `false`。估测与推理保持相同布局和精度；更换设备、权重、输入规模或算子等测量条件后重新估测。
-- 当前 `ResidentBlocks` 依赖 `WeightModule` 权重叶子和设备搬运接口。模型接入前检查这些契约，不假定它能直接管理任意原生 `nn.Module`。
-- 常驻权重跨去噪步骤复用，并在 VAE 解码前释放；不能每步重建。同步、tensor 存活、slot 复用和异常恢复要求见公共实现。
-- 当前校验要求单设备 eager、固定权重与分辨率、`NoCaching`；共享权重、并行、动态适配等兼容性以源码校验为准。保持用户指定的任务和精度，超出边界时说明需要的扩展，不静默删改配置制造成功。
-- 工具不按剩余显存自动裁减 `r`。显存还包含两个 slots、非 block 权重、激活及其他组件；数量估计不是显存可运行保证。
+## Launchers and configs
 
-## 启动入口与配置
-
-完整双平台接入沿用以下结构。已有模型使用现有目录与命名；任务限定单平台或局部修改时保持该范围。
+Use the following structure for complete dual-platform integration. Preserve existing model directories and names; honor requests limited to one platform or a local change.
 
 ```text
 scripts/<model>/inference/offload_residency/
@@ -65,26 +63,26 @@ configs/<model>/residency/
   baseline_npu.json
 ```
 
-基础配置纳入版本管理。baseline 使用 `cpu_offload=true`、`offload_granularity="block"`、`offload_resident_blocks=0`。配置中存在 `offload_resident_blocks` 即选择事件双缓冲路径，值为 0 时没有额外常驻层；省略该字段则保留旧路径，不再设置独立的事件开关。常驻脚本读取估测工具在 `save_results/` 生成的配置；报告和生成配置不作为固定硬件答案写回仓库示例。
+Version the base configs. The baseline uses `cpu_offload=true`, `offload_granularity="block"`, and `offload_resident_blocks=0`. The presence of `offload_resident_blocks` selects event-based double buffering, with no extra resident blocks when its value is 0. Omitting the field preserves the legacy path; no separate event switch is needed. Residency launchers consume configs generated under `save_results/`. Do not turn generated configs or reports into fixed hardware answers in repository examples.
 
-脚本顶部明确项目路径、模型路径和设备，沿用 `scripts/base/base.sh`，保留完整 Python 命令与结果路径。开发机绝对路径是可编辑示例，不是通用要求。不为模板增加多层环境变量包装器、自动卡数推导或重复的任务/布局脚本。
+Keep project path, model path, and device selection explicit at the top of each launcher. Use `scripts/base/base.sh` and retain full Python commands and output paths. Development-machine absolute paths are editable examples, not general requirements. Do not add layers of environment-variable wrappers, automatic device-count inference, or duplicate task/layout launchers just to standardize a template.
 
-启动脚本不添加 `set -e`、`export PROFILING_DEBUG_LEVEL=0` 或 `cd "${lightx2v_path}"`。配置、输入、输出和 `mkdir` 路径直接使用 `"${lightx2v_path}/..."`，让脚本保留调用时的工作目录。profiling 统一沿用 `base.sh`；需要调整时修改公共设置，baseline 与常驻使用相同级别。
+Omit `set -e`, `export PROFILING_DEBUG_LEVEL=0`, and `cd "${lightx2v_path}"` from launchers. Use `"${lightx2v_path}/..."` directly for config, input, output, and `mkdir` paths so launchers preserve the caller's working directory. Inherit profiling from `base.sh`; adjust the shared setting when needed and use the same level for baseline and resident runs.
 
-同一平台 baseline 与常驻策略保持 checkpoint、task、输入、seed、步数、dtype、算子、布局和其他组件 offload 设置一致。baseline 可单独运行；常驻推理先运行对应估测。生成配置中的 `r` 可手动调低，重新估测会覆盖修改。
+On each platform, match checkpoint, task, inputs, seed, steps, dtype, operators, layout, and other component offload settings between baseline and residency. The baseline runs independently; residency inference follows estimation for that platform. Users may manually lower `r` in the generated config; rerunning estimation overwrites that change.
 
-`README.md` 为英文，`README_CN.md` 为中文，添加双向语言链接。说明资产准备、修改位置、执行顺序、输出位置及计时口径；不把内部实现说明和历史实验报告堆入使用指南。
+Use English `README.md` and Chinese `README_CN.md` with reciprocal language links. Explain assets, editable settings, execution order, output locations, and timing scope. Keep implementation details and historical experiment reports out of the usage guide.
 
-## 验证与交付
+## Validation and delivery
 
-按 [验证与调试](references/validation-and-debugging.md) 选择覆盖本次变更的检查。对调度或生命周期改动，验证搬运次数、计算结果、连续执行、释放重建和异常路径；对文档修改检查内容与链接即可。
+Select checks that cover the change using [validation and debugging](references/validation-and-debugging.md). Scheduling or lifetime changes require transfer-count, numerical, repeated-execution, rebuild, and exception checks. Documentation changes need content and link checks.
 
-完整接入的交付说明包括：
+A complete integration report includes:
 
-1. 目标模型、组件、平台与任务范围，以及估测到推理的关键入口。
-2. 测量配置、`c`、`d`、`N`、`r`、实际常驻索引及非常驻层数。
-3. baseline/常驻脚本、基础/生成配置和中英文指南的位置。
-4. 正确性与生命周期证据；任务要求性能时再给首步、稳定去噪和内存对比。
-5. 未验证的平台、输入规模或组合及其原因。
+1. Model, component, platform, and task scope, with key estimation and inference entry points.
+2. Measurement conditions, `c`, `d`, `N`, `r`, actual resident indices, and streamed-block count.
+3. Locations of baseline/residency launchers, base/generated configs, and bilingual guides.
+4. Correctness and lifetime evidence; first-step, steady denoising, and memory comparisons when performance is requested.
+5. Unverified platforms, input sizes, or combinations, with reasons.
 
-硬件不足时完成可执行的交付和静态检查，明确设备验证尚未完成。配置可解析、`--help` 成功或 CUDA 结果不能替代 NPU 实测；小输入验证不等同默认目标规模通过。
+When hardware is unavailable, complete feasible implementation and static checks and identify missing device validation. Config parsing, a successful `--help`, or CUDA results do not replace NPU measurements. Small-input checks do not establish that the default target size works.

@@ -98,7 +98,7 @@ bash scripts/qwen_image_21/qwen_image_21_turbo_i2i.sh
 - 文本编码器 offload、VAE torch.compile。
 - Ulysses SP、FP8 通信、分组 head parallel、文本 TP 和 VAE 并行。
 
-使用[量化 Skill](../../tools/convert/quantize/SKILL_ZH.md)生成并验证独立脚本。读取 `transformer/`，用 `qwen-image-21-fp8-f16-accum` 量化 DiT 的 224 个投影。另从 `text_encoder/` 提取 QwenVL 语言层，量化为 FP8，推理时使用 `fp8-triton`。将 JSON 中的 `dit_quantized_ckpt` 和 `text_encoder_quantized_ckpt` 指向对应产物，在启动脚本中设置仓库路径、原始模型路径和 GPU 编号。
+使用[量化 Skill](../../tools/convert/quantize/SKILL.md)生成并验证独立脚本。读取 `transformer/`，用 `qwen-image-21-fp8-f16-accum` 量化 DiT 的 224 个投影。另从 `text_encoder/` 提取 QwenVL 语言层，量化为 FP8，推理时使用 `fp8-triton`。将 JSON 中的 `dit_quantized_ckpt` 和 `text_encoder_quantized_ckpt` 指向对应产物，在启动脚本中设置仓库路径、原始模型路径和 GPU 编号。
 
 ```bash
 # 单卡 1K：文生图 / 图生图

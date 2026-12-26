@@ -5,8 +5,6 @@ description: Implement, maintain, review, and validate built-in warmup for Light
 
 # Support LightX2V Warmup
 
-English | [简体中文](SKILL.md)
-
 ## Purpose and scope
 
 A review checks the call chain, state, and available evidence. Implementation includes functional validation for the affected path. Follow the requested number and scope of benchmark runs. Compare warmup and no-warmup runs when evaluating the benefit of warmup.
@@ -15,9 +13,9 @@ Reuse the production operator path. Start the first formal request after warmup 
 
 Scope changes to the runner and scheduler needed for the task. Keep production pipeline refactors and checkpoint or offload format changes in shared weight infrastructure such as `mm_weight.py` separate.
 
-If the task also requires compile, first establish eager warmup and state isolation. Then integrate compile with [support-model-compile](../support-model-compile/SKILL_EN.md), which owns the compilation and dispatch logic.
+If the task also requires compile, first establish eager warmup and state isolation. Then integrate compile with [support-model-compile](../support-model-compile/SKILL.md), which owns the compilation and dispatch logic.
 
-Set `"warmup": true` in the startup JSON selected by `--config_json`. The default is `false`. The Python API reads the setting before runner initialization in `create_generator(config_json=...)`. Run the original inference entry point so built-in warmup runs once at startup.
+Warmup defaults to `false`. For the CLI, set `"warmup": true` in the startup JSON selected by `--config_json`. For the Python API, set it in the startup configuration before constructing [`LightX2VPipeline(config)`](../../../lightx2v/pipeline.py). Run the original entry point to verify that warmup runs once during initialization.
 
 ## 1. Audit execution modes
 
@@ -47,7 +45,7 @@ Complete the matrix before implementation. Assess production inference and warmu
 - Implement or explicitly reject warmup for modes with an existing production path. Keep unsupported production modes out of the integration.
 - When `lazy_load` requires block or phase offload, treat it as part of that mode.
 
-See the [execution mode snapshot](references/implementation-patterns_en.md#execution-mode-snapshot) for Wan, Qwen-Image, and LTX2 evidence. Recheck the code after changes.
+See the [execution mode snapshot](references/implementation-patterns.md#execution-mode-snapshot) for Wan, Qwen-Image, and LTX2 evidence. Recheck the code after changes.
 
 ## 2. Derive warmup from the production request
 
@@ -90,7 +88,7 @@ Reuse the existing stage methods. Keep request saving, full request profiling, a
 Within supported modes, determine the complete shape signature. Include resolution, frame count, text and image tokens, dtype, strides and layout, CFG and MoE branches, stage count, parallelism, and loading lifecycle.
 
 - For a typical multi-resolution path, declare two representative shapes in `_WARMUP_SHAPES` near the start of the runner class. Prefer a smaller or square shape and a runnable production or non-square shape. Exercise the real DiT and decoder for each.
-- Choose the number of rounds from the production path. A fixed camera size or a specialized path that warms the configured request can use one round. Paths that cover the configured size alongside presets can append `config["size"]`, deduplicate, and index the final execution order.
+- Choose the number of rounds from the production path. A fixed camera size or a specialized path that warms the configured request can use one round. When warming both presets and the configured size, reuse [`RunnerLifecycleMixin.get_warmup_resolutions()`](../../../lightx2v/models/runners/lifecycle.py) to run the configured size last and only once.
 - When adding representative shapes with unknown feasibility, check that the production shape runs on the target device. If it runs out of memory, smaller shapes can cover height, width, and aspect ratio for functional or eager-kernel warmup. Record the remaining production-shape and compiled-graph gaps.
 - For OOM, distinguish live tensor allocations from allocator reserved memory. `empty_cache()` cannot free live tensors.
 - If presets leave mutually exclusive graphs uncovered, identify the gap and explain any extra representative inputs.
@@ -146,7 +144,7 @@ Fully consume any generator or iterator returned by the decoder. Feed the actual
 
 CPU model offload often returns the model to CPU on the final formal step. If warmup runs only the first step, call the existing `model.to_cpu()` in each shape's `finally` block. Restore all models that were loaded in a multibranch path.
 
-See [implementation patterns](references/implementation-patterns_en.md) for the skeleton and family-specific details.
+See [implementation patterns](references/implementation-patterns.md) for the skeleton and family-specific details.
 
 ## 5. Isolate state and memory
 
@@ -194,7 +192,7 @@ python -m py_compile <changed-python-files>
 git diff --check
 ```
 
-Find existing tests with `rg --files tests test_cases` and reuse warmup cases. For input changes, check one-line prompts, actual indices, distinct lengths, separate encodes, and indices after appending or deduplicating shapes. Verify token counts when a local tokenizer is available. Cover mode guards, stage ordering, iterator consumption, full-model offload, generator state, exception cleanup, and the `clear()` request boundary as relevant to the changes. For documentation-only work, validate the text and examples.
+Reuse existing warmup tests for the target runner and scheduler. For input changes, check one-line prompts, actual indices, distinct lengths, separate encodes, and indices after appending or deduplicating shapes. Verify token counts when a local tokenizer is available. Cover mode guards, stage ordering, iterator consumption, full-model offload, generator state, exception cleanup, and the `scheduler.clear()` request boundary as relevant to the changes. For documentation-only work, validate the text and examples.
 
 Test supported production modes. For functional acceptance, complete built-in warmup and one formal request in each target mode. Keep the original script, checkpoint, inputs, resolution, and save behavior. Run each case once when requested. Use multiple samples or controls when evaluating stability or the benefit of warmup. Label alternative configs or sizes as smoke tests and preserve evidence of the original failure.
 
@@ -214,6 +212,6 @@ Acceptance checks
 3. When lazy load is in scope, a formal request completes after warmup.
 4. Eager, no-warmup, other tasks, and formal saving keep their existing behavior.
 
-A single-run benchmark reports that run's timing. Use guard logs to locate recompiles and [cold-start boundaries and common pitfalls](references/implementation-patterns_en.md#cold-start-boundaries-and-common-pitfalls) to distinguish warmup gaps, CPU model transfers, per-step block or phase transfers and synchronization, lazy rebuilds, request-cache recomputation, and profiling bias.
+A single-run benchmark reports that run's timing. Use guard logs to locate recompiles and [cold-start boundaries and common pitfalls](references/implementation-patterns.md#cold-start-boundaries-and-common-pitfalls) to distinguish warmup gaps, CPU model transfers, per-step block or phase transfers and synchronization, lazy rebuilds, request-cache recomputation, and profiling bias.
 
 Deliver run instructions, configs, source changes, warmup rounds, representative steps, test results, and reproduction logs as appropriate. For performance comparisons, report one-time warmup, the first formal request, and measured steady-state throughput separately.

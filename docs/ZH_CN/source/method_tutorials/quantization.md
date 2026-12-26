@@ -61,7 +61,7 @@ hf download lightx2v/Encoders-Lightx2v \
 
 ### 方式二：自行量化模型
 
-通过[量化 Skill](https://github.com/ModelTC/lightx2v/blob/main/tools/convert/quantize/SKILL_ZH.md) 运行 Wan2.1 DiT、MiniMax-H3 DiT、视频 VAE 解码器和文本编码器的量化脚本，或为其他模型生成脚本。
+通过[量化 Skill](https://github.com/ModelTC/lightx2v/blob/main/tools/convert/quantize/SKILL.md) 运行 Wan2.1 DiT、MiniMax-H3 DiT、视频 VAE 解码器和文本编码器的量化脚本，或为其他模型生成脚本。
 
 ---
 
@@ -233,7 +233,7 @@ CLIP 量化模式（`clip_quant_scheme`）支持：`int8-triton`、`fp8-triton`�
 - [量化推理脚本](https://github.com/ModelTC/LightX2V/tree/main/scripts/quantization)
 
 ### 工具文档
-- [量化 Skill](https://github.com/ModelTC/lightx2v/blob/main/tools/convert/quantize/SKILL_ZH.md)
+- [量化 Skill](https://github.com/ModelTC/lightx2v/blob/main/tools/convert/quantize/SKILL.md)
 - [LightCompress 量化文档](https://github.com/ModelTC/llmc/blob/main/docs/zh_cn/source/backend/lightx2v.md)
 
 ### 模型仓库

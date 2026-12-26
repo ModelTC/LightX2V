@@ -12,11 +12,11 @@ EdenLive 根据代理录屏、目标首帧和文本提示生成视频。本文�
 hf download VAST-AI/EdenLive --local-dir ./models/EdenLive
 ```
 
-向使用[权重映射 Skill](../../tools/convert/map_keys/SKILL_ZH.md) 的助手提供 EdenLive 源代码路径，并交给它以下任务。
+向使用[权重映射 Skill](../../tools/convert/map_keys/SKILL.md) 的助手提供 EdenLive 源代码路径，并交给它以下任务。
 
 > 对照源推理代码、LightX2V EdenLive 加载器和权重布局，生成并运行独立脚本，将 `./models/EdenLive` 转到 `./models/EdenLive-x2v`。核对所选配置的 DiT、UMT5 和 CLIP，保留训练好的代理通道、DINO、VAE、分词器和配置，检查转换后的目录能否被加载。
 
-将下面的任务交给[量化 Skill](../../tools/convert/quantize/SKILL_ZH.md)。该配置需要 SM120 FP8-FP16 算子，Proxy 量化依赖 `comfy-kitchen`。
+将下面的任务交给[量化 Skill](../../tools/convert/quantize/SKILL.md)。该配置需要 SM120 FP8-FP16 算子，Proxy 量化依赖 `comfy-kitchen`。
 
 > 根据 RTX 5090 的 FP8 配置，在 `./models/EdenLive-x2v` 中读取 `dit-5b/diffusion_pytorch_model.safetensors`、`umt5/text_encoder/model.safetensors` 和 `vision-encoder/projection.safetensors`。生成并运行独立量化脚本。DiT 和 T5 使用 FP8-FP16 累加。Proxy 的 FP8 误差会在生成中放大，请使用分组 256 的 INT8 ConvRot。将三份权重写到配置指定的 `quantized/` 路径，复用已有权重前核对量化策略和缩放值。
 
