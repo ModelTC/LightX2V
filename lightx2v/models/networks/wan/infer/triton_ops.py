@@ -133,9 +133,9 @@ def fuse_scale_shift_kernel(
     output = torch.empty_like(x)
 
     # for wan2.2-ti2v-5b, scale and shift are [L, 1, C]
-    if scale.shape[1] == 1:
+    if scale.dim() == 3 and scale.shape[1] == 1:
         scale = scale.squeeze(1).unsqueeze(0)
-    if shift.shape[1] == 1:
+    if shift.dim() == 3 and shift.shape[1] == 1:
         shift = shift.squeeze(1).unsqueeze(0)
 
     if scale.dim() == 4:
@@ -149,8 +149,8 @@ def fuse_scale_shift_kernel(
         frame_seqlen = L // num_frames
 
         # Compact [B, F, C] without the singleton dim into [B*F, C]
-        scale_reshaped = scale.squeeze(2).reshape(-1, C).contiguous()
-        shift_reshaped = shift.squeeze(2).reshape(-1, C).contiguous()
+        scale_reshaped = scale.squeeze(2).expand(B, num_frames, C).reshape(-1, C).contiguous()
+        shift_reshaped = shift.squeeze(2).expand(B, num_frames, C).reshape(-1, C).contiguous()
 
         _fused_scale_shift_4d_kernel[grid](
             output_2d,
