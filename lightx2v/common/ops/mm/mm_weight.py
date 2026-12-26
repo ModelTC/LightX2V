@@ -15,10 +15,10 @@ from lightx2v.common.ops.mm.fp8_f16_accum import (
     validate_fp8_f16_accum_qmax,
 )
 from lightx2v.common.ops.utils import *
+from lightx2v.common.quantization import CONVROT_GROUP_SIZES, quantize_weight_per_channel
 from lightx2v.common.workload_stats import CoreOpStatistics
 from lightx2v.utils.envs import *
 from lightx2v.utils.global_paras import CALIB
-from lightx2v.utils.quant_utils import CONVROT_GROUP_SIZES, quantize_weight_per_channel
 from lightx2v.utils.registry_factory import MM_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.mm import w8a8

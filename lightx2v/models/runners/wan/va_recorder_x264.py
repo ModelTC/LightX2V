@@ -7,28 +7,25 @@ import torch
 from loguru import logger
 from scipy.signal import resample
 
+from lightx2v.models.runners.wan.va_recorder import StreamBufferMixin
 from lightx2v.utils.audio_io import float_to_pcm16
-from lightx2v.utils.va_recorder import trim_stream_buffer
 
 
-class X264VARecorder:
+class X264VARecorder(StreamBufferMixin):
     def __init__(
         self,
         whip_shared_path: str,
         livestream_url: str,
-        fps: float = 16.0,
-        sample_rate: int = 16000,
-        slice_frame: int = 1,
-        prev_frame: int = 1,
+        fps: float,
+        sample_rate: int,
+        slice_frame: int,
+        prev_frame: int,
     ):
         self.worker_thread = None
-        assert livestream_url.startswith("http"), "X264VARecorder only supports WHIP HTTP livestreams"
-        assert slice_frame >= prev_frame, "Slice frame must be at least the previous frame count"
+        self._init_stream_buffer(slice_frame, prev_frame)
         self.livestream_url = livestream_url
         self.fps = fps
         self.sample_rate = sample_rate
-        self.slice_frame = slice_frame
-        self.prev_frame = prev_frame
         self.width = self.height = None
         self.realtime = True
 
@@ -37,11 +34,6 @@ class X264VARecorder:
         self.whip_shared_handle = None
         self.target_sample_rate = 48000
         self.target_samples_per_frame = round(self.target_sample_rate / self.fps)
-        self.target_chunks_per_frame = self.target_samples_per_frame * 2
-
-        self.stream_buffer = []
-        self._condition = threading.Condition()
-        self._stopping = False
         self._aborted = threading.Event()
         self._error = None
 
@@ -54,7 +46,7 @@ class X264VARecorder:
                     self._condition.wait_for(lambda: self.stream_buffer or self._stopping)
                     if not self.stream_buffer:
                         break
-                    images, audios, _, _ = self.stream_buffer.pop(0)
+                    images, audios, _, _ = self.stream_buffer.popleft()
 
                 for image, audio in zip(images, audios):
                     if self._aborted.is_set():
@@ -108,7 +100,7 @@ class X264VARecorder:
         if not self.whip_shared_handle:
             raise RuntimeError("Failed to initialize WHIP stream")
 
-    def convert_data(self, audios, images):
+    def _prepare_stream(self, images, audios):
         samples = audios.float().cpu().numpy().reshape(-1)
         expected = len(images) * self.sample_rate / self.fps
         target = len(images) * self.target_samples_per_frame
@@ -123,9 +115,9 @@ class X264VARecorder:
         if len(resampled) < target:
             resampled = np.pad(resampled, (0, target - len(resampled)))
         mono = float_to_pcm16(torch.from_numpy(resampled)).numpy()
-        stereo_audios = np.repeat(mono, 2)
-        image_datas = (images * 255).clamp(0, 255).to(torch.uint8).cpu().contiguous().numpy()
-        return stereo_audios, image_datas
+        audio_frames = np.repeat(mono, 2).reshape(len(images), self.target_samples_per_frame * 2)
+        video_frames = (images * 255).clamp(0, 255).to(torch.uint8).cpu().contiguous().numpy()
+        return video_frames, audio_frames
 
     def start(self, width: int, height: int):
         self.set_video_size(width, height)
@@ -148,34 +140,6 @@ class X264VARecorder:
             raise
         self.worker_thread = thread
         self.width, self.height = width, height
-
-    def buffer_stream(self, images: torch.Tensor, audios: torch.Tensor, gen_video: torch.Tensor, valid_duration=1e9):
-        N, height, width, C = images.shape
-        assert N % self.slice_frame == 0, "Video frames must be divisible by slice_frame"
-        assert C == 3, "Input must be [N, H, W, C] with C=3"
-        audio_datas, image_datas = self.convert_data(audios, images)
-        audio_frames = audio_datas.reshape(N, self.target_chunks_per_frame)
-        valid_samples = round(valid_duration * self.sample_rate)
-
-        segments = []
-        for i in range(0, N, self.slice_frame):
-            end_frame = i + self.slice_frame
-            can_truncate = round(i * self.sample_rate / self.fps) >= valid_samples
-            gen = gen_video[:, :, (end_frame - self.prev_frame) : end_frame]
-            segments.append([image_datas[i:end_frame], audio_frames[i:end_frame], gen, can_truncate])
-
-        with self._condition:
-            self.set_video_size(width, height)
-            self.stream_buffer.extend(segments)
-            self._condition.notify()
-
-    def get_buffer_stream_size(self):
-        with self._condition:
-            return len(self.stream_buffer)
-
-    def truncate_stream_buffer(self, size: int):
-        with self._condition:
-            return trim_stream_buffer(self.stream_buffer, size)
 
     def stop(self, wait=True):
         with self._condition:

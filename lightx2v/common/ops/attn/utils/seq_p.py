@@ -1,7 +1,5 @@
 import torch
 
-from lightx2v.utils.quant_utils import dequant_fp8, quant_fp8
-
 try:
     from sageattn3_sparse import dequant_fp4 as dequant_fp4_sage3
     from sageattn3_sparse import quant_fp4 as quant_fp4_sage3
@@ -81,7 +79,9 @@ def pack_seq_p_tensor(tensor, quant_scheme):
     shape = tensor.shape
     hidden_dims = shape[-1]
     if quant_scheme == "fp8":
-        payload, scale = quant_fp8(tensor.reshape(-1, hidden_dims))
+        from lightx2v_platform.ops.mm.w8a8 import fp8_quantize
+
+        payload, scale = fp8_quantize(tensor.reshape(-1, hidden_dims))
         return payload.reshape(shape).contiguous(), scale.reshape(*shape[:-1], 1).contiguous()
 
     if hidden_dims % 16 != 0:
@@ -95,7 +95,7 @@ def unpack_seq_p_tensor(packed, output_dtype, hidden_dims):
     if scale is None:
         return payload
     if payload.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
-        return dequant_fp8(payload, scale, output_dtype)
+        return payload.to(output_dtype) * scale.to(output_dtype)
     output_shape = (*payload.shape[:-1], hidden_dims)
     return dequant_fp4_sage3(
         payload.reshape(1, 1, -1, hidden_dims // 2),

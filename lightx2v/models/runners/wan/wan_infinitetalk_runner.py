@@ -24,6 +24,7 @@ from lightx2v.models.input_encoders.hf.infinitetalk.audio_encoder import Infinit
 from lightx2v.models.networks.wan.infinitetalk_model import WanInfiniteTalkModel
 from lightx2v.models.runners.config import check_path_exists
 from lightx2v.models.runners.wan.input_info import WanAudioState
+from lightx2v.models.runners.wan.va_controller import VAController
 from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.infinitetalk.scheduler import InfiniteTalkScheduler
 from lightx2v.models.video_encoders.hf.wan.vae import WanVAE
@@ -33,7 +34,6 @@ from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE, seed_all
 from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.va_controller import VAController
 from lightx2v.utils.video_io import atomic_video_output, normalize_vae_frames_, resolve_video_output_path, write_muxed_mp4, write_rgb_video, x264_ffmpeg_args
 from lightx2v_platform.base.global_var import AI_DEVICE
 

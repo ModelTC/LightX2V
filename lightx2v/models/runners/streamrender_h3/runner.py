@@ -15,6 +15,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.minimax_h3.qwen3vl import MiniMaxH3Qwen3VLTextEncoder
 from lightx2v.models.networks.minimax_h3.streamrender.model import StreamRenderH3Model
+from lightx2v.models.runners.async_vae import AsyncVAEChunkDecoder
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.models.runners.h3.autoregressive_runner import H3AutoregressiveRunnerMixin
 from lightx2v.models.runners.streamrender_h3.output import StreamRenderVideoOutput
@@ -24,7 +25,6 @@ from lightx2v.models.video_encoders.hf.streamrender_h3 import (
     StreamRenderH3TAEEncoder,
     prepare_picture,
 )
-from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.envs import seed_all
 from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import no_sync_profiling
@@ -271,12 +271,11 @@ class StreamRenderH3Runner(H3AutoregressiveRunnerMixin, BaseRunner):
         audio_history = torch.empty((2, 32, 0), device=AI_DEVICE)
         output = StreamRenderVideoOutput(input_info.return_result_tensor if output_rank else False)
         async_decoder = (
-            AsyncVAEChunkDecoder.from_config(
+            AsyncVAEChunkDecoder(
                 self.config,
                 device=AI_DEVICE,
                 vae_decoder=self.video_decoder,
                 on_chunk=partial(self._publish_decoded, output),
-                dispatch_in_worker=True,
                 collect_outputs=False,
             )
             if output_rank

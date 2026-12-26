@@ -11,8 +11,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from lightx2v.common.checkpoint.quantized import H3_QUANTIZATION_PROFILE, fp8_checkpoint_metadata, quantize_fp8_weight  # noqa: E402
+from lightx2v.common.quantization import quantize_int8_convrot, quantize_weight_per_channel  # noqa: E402
 from lightx2v.models.networks.minimax_h3 import H3_PROJECTION_SUFFIXES  # noqa: E402
-from lightx2v.utils.quant_utils import quantize_int8_convrot, quantize_weight_per_channel  # noqa: E402
 
 DTYPES = {"fp8": torch.float8_e4m3fn, "fp8-f16-accum": torch.float8_e4m3fn, "int8": torch.int8}
 FP8_F16_METADATA = {"format": "pt", **fp8_checkpoint_metadata(H3_QUANTIZATION_PROFILE)}

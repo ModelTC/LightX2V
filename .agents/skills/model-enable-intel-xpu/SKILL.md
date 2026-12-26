@@ -332,7 +332,7 @@ torch.xpu.empty_cache()
 | `tools/convert/map_keys/SKILL_ZH.md` | Wan 键名转换与衍生模型脚本生成 |
 | `tools/convert/quantize/SKILL_ZH.md` | 运行 Wan2.1 量化示例或根据模型加载器和权重生成量化脚本 |
 | `tools/convert/merge_lora/merge_lora.py`、`tools/convert/shard/shard_weights.py` | 合并 LoRA 或按 Block 分片 |
-| `lightx2v/utils/quant_utils.py` | `quantize_weight_per_channel` 按输出通道量化 INT8 和 FP8 权重，返回 FP32 缩放值 |
+| `lightx2v/common/quantization.py` | `quantize_weight_per_channel` 按输出通道量化 INT8 和 FP8 权重，返回 FP32 缩放值 |
 | `lightx2v_platform/ops/mm/intel_xpu/mm_weight.py` | `MM_WEIGHT_REGISTER`；`MMWeightInt8IntelXpu`；`MMWeightFp8IntelXpu` |
 | `lightx2v_platform/ops/norm/intel_xpu/xpu_rms_norm.py` | `PLATFORM_RMS_WEIGHT_REGISTER`（合并进 `RMS_WEIGHT_REGISTER`）；`IntelXpuRMSWeight` |
 | `lightx2v_platform/ops/rope/intel_xpu/minimax_h3_rope.py` | `PLATFORM_ROPE_REGISTER`（合并进 `ROPE_REGISTER`）；`MiniMaxH3XpuRope` |

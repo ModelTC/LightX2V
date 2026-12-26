@@ -9,6 +9,7 @@ from loguru import logger
 
 from lightx2v.common.request import get_input_value
 from lightx2v.models.runners.config import align_num_frames
+from lightx2v.models.runners.wan.va_controller import VAController
 from lightx2v.shot_runner.shot_base import ClipConfig, ShotPipeline, load_clip_configs
 from lightx2v.shot_runner.utils import RS2V_SlidingWindowReader, merge_and_save_clips
 from lightx2v.utils.audio_io import load_audio_file
@@ -16,7 +17,6 @@ from lightx2v.utils.cli import build_cli_inputs
 from lightx2v.utils.envs import seed_all
 from lightx2v.utils.parallel import init_parallel, sync_rank_errors
 from lightx2v.utils.profiler import *
-from lightx2v.utils.va_controller import VAController
 from lightx2v.utils.video_io import normalize_vae_frames_
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 

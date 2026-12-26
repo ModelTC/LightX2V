@@ -17,13 +17,13 @@ from lightx2v.models.networks.minimax_h3.packing import unpack_audio_tokens, unp
 from lightx2v.models.networks.minimax_h3.taomate.base10.producer import TaoMateBase10Producer
 from lightx2v.models.networks.minimax_h3.taomate.model import TaoMateH3NativeModel
 from lightx2v.models.networks.minimax_h3.taomate.publication import TaoMateVideoPublication
+from lightx2v.models.runners.async_vae import AsyncVAEChunkDecoder
 from lightx2v.models.runners.h3.autoregressive_runner import H3AutoregressiveRunnerMixin
 from lightx2v.models.runners.minimax_h3.minimax_h3_runner import MiniMaxH3Runner
 from lightx2v.models.runners.request_args import set_input_value
 from lightx2v.models.schedulers.taomate_h3.geometry import request_plan
 from lightx2v.models.schedulers.taomate_h3.scheduler import TaoMateH3Scheduler
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3StreamingVideoDecoder
-from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -317,10 +317,9 @@ class TaoMateH3Runner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                 )
                 if getattr(self, "_streaming_video_output", None) is not None:
                     publication = TaoMateVideoPublication(native_frames, self.frames_per_request * self.request_count, self.record_video_chunk)
-                async_decoder = AsyncVAEChunkDecoder.from_config(
+                async_decoder = AsyncVAEChunkDecoder(
                     self.config,
                     device=AI_DEVICE,
-                    dispatch_in_worker=True,
                     on_chunk=publication,
                     collect_outputs=not self.streaming_video_only,
                 )

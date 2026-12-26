@@ -31,7 +31,7 @@ for s in sorted(glob.glob('MODEL_PATH/**/*.safetensors', recursive=True))[:2]:
 ### 对齐键名并选择量化范围
 
 1. **核对键名**。先确认源权重能否直接加载。标准 Wan2.1 DiT 可用 `tools/convert/map_keys/map_wan_dit_keys.py` 双向改名。衍生模型按 `tools/convert/map_keys/SKILL_ZH.md` 对照两边的推理代码与权重存储，按需生成独立转换脚本。
-2. **确定量化范围。** 按 `tools/convert/quantize/SKILL_ZH.md` 查看实际加载器与算子，在生成的模型脚本中明确选层和保留精度。复用 `lightx2v.utils.quant_utils.quantize_weight_per_channel` 量化 INT8 和 FP8 权重，按输出通道保存形状为 `(out_dim, 1)` 的 FP32 缩放值。
+2. **确定量化范围。** 按 `tools/convert/quantize/SKILL_ZH.md` 查看实际加载器与算子，在生成的模型脚本中明确选层和保留精度。复用 `lightx2v.common.quantization.quantize_weight_per_channel` 量化 INT8 和 FP8 权重，按输出通道保存形状为 `(out_dim, 1)` 的 FP32 缩放值。
 
 原生 Wan2.1 DiT 可以直接运行示例。FP8 使用 `--linear_type fp8`，需先安装 `qtorch`。
 

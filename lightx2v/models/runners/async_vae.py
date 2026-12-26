@@ -10,23 +10,26 @@ from loguru import logger
 
 
 class AsyncVAEChunkDecoder:
-    """Submit chunk VAE decodes on a side CUDA stream.
+    """Decode ordered VAE chunks, optionally overlapping the next chunk's denoising.
 
-    Mirrors LongLive ``streaming-async`` mode (``causal_diffusion_inference.py``):
-    after each chunk's diffusion on the default stream, decode is queued on a
-    dedicated ``vae_stream`` so the next chunk's denoising can overlap.
-
-    Requirements for real overlap (same as LongLive):
-      - VAE must stay resident on GPU for the AR loop (no per-chunk to_cuda/to_cpu).
-      - Decode must not call host-side ``cuda.synchronize()`` inside ``submit``.
-      - Caller should use ``no_sync_profiling`` when measuring with profilers on.
+    Both async modes use a dedicated CUDA stream. Dispatch selects which host
+    thread launches the decode kernels. Keep weights resident until finish().
     """
 
-    def __init__(self, enabled: bool, device: torch.device | str | None = None, on_chunk: Callable | None = None, dispatch_in_worker: bool = False, collect_outputs: bool = True) -> None:
-        self.enabled = bool(enabled) and torch.cuda.is_available()
-        self._device = torch.device(device) if device is not None else None
-        if self._device is not None and self._device.type != "cuda":
-            self.enabled = False
+    def __init__(
+        self,
+        config: dict[str, Any],
+        *,
+        device: torch.device | str,
+        vae_decoder: Any | None = None,
+        on_chunk: Callable | None = None,
+        dispatch_in_worker: bool = True,
+        collect_outputs: bool = True,
+    ) -> None:
+        self._device = torch.device(device)
+        self._use_cuda = self._device.type == "cuda" and torch.cuda.is_available()
+        requested = bool(config.get("async_vae_decode", False))
+        self.is_async = requested and self._use_cuda
         self._stream: torch.cuda.Stream | None = None
         self._prev_vae_done: torch.cuda.Event | None = None
         self._chunks: list[Any] = []
@@ -37,8 +40,7 @@ class AsyncVAEChunkDecoder:
         self._submit_wait_ms = 0.0
         self._finish_wait_ms = 0.0
         self._logged_decode_events = 0
-        self._vae_decoder: Any | None = None
-        self._saved_vae_cpu_offload = False
+        self._offloaded_vae = None
         self._on_chunk = on_chunk
         self._callback_executor = None
         self._callback_futures = []
@@ -47,88 +49,51 @@ class AsyncVAEChunkDecoder:
         self._decode_executor = None
         self._decode_futures = []
 
-        if bool(enabled) and not self.enabled:
+        if requested and not self.is_async:
             logger.warning("[AsyncVAEChunkDecoder] async VAE requested but CUDA is unavailable; falling back to sync decode.")
-
-    @classmethod
-    def from_config(
-        cls,
-        config: dict[str, Any],
-        device: torch.device | str | None = None,
-        vae_decoder: Any | None = None,
-        on_chunk: Callable | None = None,
-        dispatch_in_worker: bool = False,
-        collect_outputs: bool = True,
-    ) -> "AsyncVAEChunkDecoder":
-        decoder = cls(enabled=config.get("async_vae_decode", False), device=device, on_chunk=on_chunk, dispatch_in_worker=dispatch_in_worker, collect_outputs=collect_outputs)
         if vae_decoder is not None:
-            decoder.prepare_vae(vae_decoder)
-        return decoder
+            self.prepare_vae(vae_decoder)
 
     def prepare_vae(self, vae_decoder: Any) -> None:
         """Keep decoder weights on the GPU for this streaming decode session."""
-        self._vae_decoder = vae_decoder
-        if self.enabled:
+        if self.is_async:
             logger.info("[AsyncVAEChunkDecoder] async VAE decode enabled")
-            if hasattr(self._vae_decoder, "enable_async_decode"):
-                self._vae_decoder.enable_async_decode()
-        if not getattr(self._vae_decoder, "cpu_offload", False) or not torch.cuda.is_available() or (self._device is not None and self._device.type != "cuda"):
+            if hasattr(vae_decoder, "enable_async_decode"):
+                vae_decoder.enable_async_decode()
+        if not self._use_cuda or not getattr(vae_decoder, "cpu_offload", False):
             return
         logger.info("[AsyncVAEChunkDecoder] keeping offloaded VAE weights on GPU until the decode session finishes")
-        self._saved_vae_cpu_offload = True
-        self._vae_decoder.cpu_offload = False
+        self._offloaded_vae = vae_decoder
+        vae_decoder.cpu_offload = False
         try:
-            if hasattr(self._vae_decoder, "to_cuda"):
-                self._vae_decoder.to_cuda()
+            if hasattr(vae_decoder, "to_cuda"):
+                vae_decoder.to_cuda()
         except BaseException:
             self._restore_vae()
             raise
 
     def _restore_vae(self) -> None:
-        vae_decoder = self._vae_decoder
-        if vae_decoder is None or not self._saved_vae_cpu_offload:
+        vae_decoder = self._offloaded_vae
+        if vae_decoder is None:
             return
         vae_decoder.cpu_offload = True
         if hasattr(vae_decoder, "to_cpu"):
             vae_decoder.to_cpu()
-        self._saved_vae_cpu_offload = False
+        self._offloaded_vae = None
 
-    @property
-    def is_async(self) -> bool:
-        return self.enabled
-
-    def _resolve_device(self, args: tuple[Any, ...]) -> torch.device:
-        if self._device is not None:
-            return self._device
-        for arg in args:
-            if isinstance(arg, torch.Tensor) and arg.device.type == "cuda":
-                self._device = arg.device
-                return self._device
-        self._device = torch.device("cuda")
-        return self._device
-
-    def _ensure_stream(self, device: torch.device) -> torch.cuda.Stream:
-        if self._stream is None:
-            self._stream = torch.cuda.Stream(device=device)
-        return self._stream
-
-    def _sync_if_cuda(self, args: tuple[Any, ...]) -> None:
-        if not torch.cuda.is_available():
-            return
-        device = self._resolve_device(args)
-        if device.type != "cuda":
-            return
-        torch.cuda.synchronize(device)
+    def _sync_if_cuda(self) -> None:
+        if self._use_cuda:
+            torch.cuda.synchronize(self._device)
 
     def submit(self, decode_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         self._num_submitted += 1
-        if not self.enabled:
-            self._sync_if_cuda(args)
+        if not self.is_async:
+            self._sync_if_cuda()
             t0 = time.perf_counter()
             output = decode_fn(*args, **kwargs)
             if self._collect_outputs:
                 self._chunks.append(output)
-            self._sync_if_cuda(args)
+            self._sync_if_cuda()
             chunk_ms = (time.perf_counter() - t0) * 1000.0
             self._sync_decode_ms += chunk_ms
             logger.info(
@@ -141,15 +106,16 @@ class AsyncVAEChunkDecoder:
                 self._on_chunk(output, self._num_submitted - 1)
             return
 
-        device = self._resolve_device(args)
-        stream = self._ensure_stream(device)
-        # LongLive: diffusion_done.record() then vae_stream.wait_event(diffusion_done)
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device=self._device)
+        stream = self._stream
         diffusion_done = torch.cuda.Event()
-        diffusion_done.record(torch.cuda.current_stream(device))
+        diffusion_done.record(torch.cuda.current_stream(self._device))
+        for value in (*args, *kwargs.values()):
+            if isinstance(value, torch.Tensor) and value.is_cuda:
+                value.record_stream(stream)
+
         if self._dispatch_in_worker:
-            for value in list(args) + list(kwargs.values()):
-                if isinstance(value, torch.Tensor) and value.device.type == "cuda":
-                    value.record_stream(stream)
             if len(self._decode_futures) >= 2:
                 self._decode_futures.pop(0).result()
             if self._decode_executor is None:
@@ -157,9 +123,7 @@ class AsyncVAEChunkDecoder:
             self._decode_futures.append(self._decode_executor.submit(self._decode_chunk, decode_fn, args, kwargs, diffusion_done, self._num_submitted - 1))
             return
 
-        # LongLive waits for the previous chunk's VAE before queueing the next
-        # decode (stateful cached VAE). Measure exposed wait here; do not block
-        # the next segment's DiT — that overlap happens after submit() returns.
+        # Wait for the stateful VAE only when the next chunk is ready to decode.
         if self._prev_vae_done is not None:
             t0 = time.perf_counter()
             self._prev_vae_done.synchronize()
@@ -179,10 +143,7 @@ class AsyncVAEChunkDecoder:
             self._decode_events.append((decode_start, decode_end))
             self._prev_vae_done = torch.cuda.Event()
             self._prev_vae_done.record(stream)
-        for value in list(args) + list(kwargs.values()):
-            if isinstance(value, torch.Tensor) and value.device.type == "cuda":
-                value.record_stream(stream)
-        if isinstance(output, torch.Tensor) and output.device.type == "cuda":
+        if isinstance(output, torch.Tensor) and output.is_cuda:
             output.record_stream(stream)
         if self._on_chunk is not None:
             if self._callback_executor is None:
@@ -278,8 +239,6 @@ class AsyncVAEChunkDecoder:
                 raise cleanup_error
 
     def _log_new_async_chunks(self, exposed_wait_ms: float, wait_kind: str) -> None:
-        if not self.enabled:
-            return
         while self._logged_decode_events < len(self._decode_events):
             start, end = self._decode_events[self._logged_decode_events]
             decode_ms = start.elapsed_time(end)
@@ -303,12 +262,12 @@ class AsyncVAEChunkDecoder:
     def _log_timing(self) -> None:
         if self._num_submitted == 0:
             return
-        if not self.enabled:
+        if not self.is_async:
             logger.info(
                 "[AsyncVAEChunkDecoder] sync VAE decode: chunks={}, total={:.2f} ms, avg={:.2f} ms",
                 self._num_submitted,
                 self._sync_decode_ms,
-                self._sync_decode_ms / max(self._num_submitted, 1),
+                self._sync_decode_ms / self._num_submitted,
             )
             return
 

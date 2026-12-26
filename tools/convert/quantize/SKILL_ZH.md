@@ -61,5 +61,5 @@ python tools/convert/quantize/quantize_minimax_h3_text.py --source models/MiniMa
 > 请根据 EdenLive RTX 5090 配置和我的原生权重，生成并测试独立脚本，分别按对应后端量化 DiT、UMT5 和 ProxyDINO。
 
 1. 查看推理配置、组件加载器和算子。对照源权重文件头，按对应的[模型要点](references/models_zh.md)确认目标层和例外。Wan 的二维矩阵筛选规则在衍生模型上可能多选层。
-2. 参考 Wan 示例读写权重，复用[通用量化函数](../../../lightx2v/utils/quant_utils.py)生成独立脚本。INT8 ConvRot 使用 `weight, scale, group_size = quantize_int8_convrot(tensor)`。按[后端格式](references/backends_zh.md)保存缩放值、分组大小和元数据。NVFP4 打包**只生成中间权重**。
+2. 参考 Wan 示例读写权重，复用[通用量化函数](../../../lightx2v/common/quantization.py)生成独立脚本。INT8 ConvRot 使用 `weight, scale, group_size = quantize_int8_convrot(tensor)`。按[后端格式](references/backends_zh.md)保存缩放值、分组大小和元数据。NVFP4 打包**只生成中间权重**。
 3. 核对选层覆盖、缩放值是否有限、其他张量是否保持原值。仅当目标加载器需要时重建索引。尽量用对应校验器和目标加载器验证。交付运行命令、产物、推理配置和验证范围，区分小样本测试与实际模型测试。

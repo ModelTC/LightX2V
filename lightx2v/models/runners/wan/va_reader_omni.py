@@ -14,7 +14,7 @@ import zmq
 from loguru import logger
 from scipy.signal import resample
 
-from lightx2v.utils.va_reader import broadcast_audio_data, pcm_to_float
+from lightx2v.models.runners.wan.va_reader import broadcast_audio_data, pcm_to_float
 
 
 class AudioInfo:
@@ -73,22 +73,29 @@ class ByteBuffer:
 
 
 class ChatAdapter:
-    def __init__(
-        self,
-        omni_work_dir: str,
-        whep_url: str,
-        session_id: str,
-        account: str,
-        config_files: list[str],
-        config_schema_path: str,
-        seg_duration: float,
-        model_runner,
-    ):
+    def __init__(self, whep_url: str, seg_duration: float, model_runner):
         self.chatter_proc = None
         self.recv_thread = None
         self.context = None
-        assert os.path.exists(omni_work_dir), f"OMNI work directory {omni_work_dir} does not exist"
-        self.omni_work_dir = omni_work_dir
+        self.omni_work_dir = os.environ["OMNI_WORK_DIR"]
+        session_id = os.getenv("OMNI_SESSION_ID")
+        account = os.getenv("OMNI_ACCOUNT")
+        config_files = os.getenv("OMNI_CONFIG_FILES", "").split(",")
+        config_schema_path = os.environ["OMNI_CONFIG_SCHEMA_PATH"]
+        assert os.path.exists(self.omni_work_dir), f"OMNI work directory {self.omni_work_dir} does not exist"
+        assert session_id and account, "OMNI_SESSION_ID and OMNI_ACCOUNT are required"
+
+        request = model_runner.input_info
+        override_config = {}
+        voice_type = request.audio_path.get("huoshan_tts_voice_type")
+        if voice_type is not None:
+            override_config["TTS"] = {"default_voice_info": {"voice_type": voice_type, "provider": "huoshan_stream_tts"}}
+        system_prompt = request.stream_config.get("system_prompt")
+        if system_prompt:
+            override_config["model"] = {"system_prompt": system_prompt}
+        with open(config_schema_path) as f:
+            jsonschema.validate(instance=override_config, schema=json.load(f))
+
         self.context = zmq.Context()
         self.w2f_socket = self.context.socket(zmq.PULL)
         self.w2f_url = ChatAdapter.select_and_bind(self.w2f_socket)
@@ -110,20 +117,9 @@ class ChatAdapter:
             self.f2w_url,
             "--config-files",
             *config_files,
+            "--override-config",
+            json.dumps(override_config),
         ]
-        override_config = {}
-        if model_runner is not None:
-            request = model_runner.input_info
-            voice_type = request.audio_path.get("huoshan_tts_voice_type")
-            if voice_type is not None:
-                override_config["TTS"] = {"default_voice_info": {"voice_type": voice_type, "provider": "huoshan_stream_tts"}}
-            system_prompt = request.stream_config.get("system_prompt")
-            if system_prompt:
-                override_config["model"] = {"system_prompt": system_prompt}
-        with open(config_schema_path, "r") as f:
-            schema = json.load(f)
-        jsonschema.validate(instance=override_config, schema=schema)
-        self.chat_server_cmd.extend(["--override-config", json.dumps(override_config)])
         self.seg_duration = seg_duration
         self.reset_prev = False
         self.status = "blank"
@@ -283,63 +279,38 @@ class OmniVAReader:
         rank: int,
         world_size: int,
         stream_url: str,
-        segment_duration: float = 5.0625,
-        sample_rate: int = 16000,
-        audio_channels: int = 1,
-        prev_duration: float = 0.3125,
-        target_rank: int = 0,
-        model_runner=None,
+        sample_rate: int,
+        target_rank: int,
+        model_runner,
+        segment_duration: float,
+        prev_duration: float,
     ):
+        self._init_stream(rank, world_size, stream_url, sample_rate, target_rank, model_runner)
+        self.segment_duration = segment_duration
+        self.prev_duration = prev_duration
+        self.all_seg_sample_count = int(segment_duration * sample_rate)
+        self.prev_seg_sample_count = int(prev_duration * sample_rate)
+        self.prev_seg_chunk = None
+        self.audio_tensor = torch.zeros(self.all_seg_sample_count * 2, dtype=torch.uint8, device="cuda")
+        logger.info(f"Audio duration per chunk: {self.segment_duration}s, sample rate: {self.sample_rate}Hz")
+
+    def _init_stream(self, rank, world_size, stream_url, sample_rate, target_rank, model_runner):
         self.chat_adapter = None
         self.rank = rank
         self.world_size = world_size
+        self.target_rank = target_rank
         self.stream_url = stream_url
-        self.segment_duration = segment_duration
         self.sample_rate = sample_rate
-
-        self.audio_channels = audio_channels
-        self.prev_duration = prev_duration
-        self.all_seg_sample_count = int(self.segment_duration * self.sample_rate)
-        self.prev_seg_sample_count = int(self.prev_duration * self.sample_rate)
-        self.prev_seg_chunk = None
-
-        self.target_rank = target_rank % self.world_size
-        self.size_tensor = torch.empty(1, dtype=torch.int32, device="cuda")
-        self.valid_duration_tensor = torch.tensor([0], dtype=torch.float32).to(device="cuda")
-        self.immediate_switch_tensor = torch.tensor([0], dtype=torch.int32).to(device="cuda")
-        self.audio_tensor = torch.zeros(self.all_seg_sample_count * 2, dtype=torch.uint8, device="cuda")
         self.model_runner = model_runner
-
-        assert self.audio_channels == 1, "Only mono audio is supported for OmniVAReader"
-        logger.info(f"VAReader initialized for stream: {self.stream_url} target_rank: {self.target_rank}")
-        logger.info(f"Audio duration per chunk: {self.segment_duration}s, sample rate: {self.sample_rate}Hz")
-
-    def init_omni_env(self):
-        self.omni_work_dir = os.getenv("OMNI_WORK_DIR", "/path/of/seko_chatter/")
-        self.session_id = os.getenv("OMNI_SESSION_ID", "")
-        self.account = os.getenv("OMNI_ACCOUNT", "")
-        self.config_files = os.getenv("OMNI_CONFIG_FILES", "").split(",")
-        self.config_schema_path = os.getenv("OMNI_CONFIG_SCHEMA_PATH", None)
-        assert os.path.exists(self.omni_work_dir), f"OMNI work directory {self.omni_work_dir} does not exist"
-        assert self.session_id and self.account, "OMNI_SESSION_ID and OMNI_ACCOUNT are required"
-        logger.info(
-            f"OMNI work directory: {self.omni_work_dir}, session_id: {self.session_id}, account: {self.account}, config_files: {self.config_files}, config_schema_path: {self.config_schema_path}"
-        )
+        self.size_tensor = torch.empty(1, dtype=torch.int32, device="cuda")
+        self.valid_duration_tensor = torch.zeros(1, dtype=torch.float32, device="cuda")
+        self.immediate_switch_tensor = torch.zeros(1, dtype=torch.int32, device="cuda")
+        logger.info(f"OmniVAReader initialized for stream: {self.stream_url} target_rank: {self.target_rank}")
 
     def start(self):
         if self.rank == self.target_rank:
-            self.init_omni_env()
             assert self.stream_url.startswith("http"), "Only HTTP stream is supported for OmniVAReader"
-            self.chat_adapter = ChatAdapter(
-                omni_work_dir=self.omni_work_dir,
-                whep_url=self.stream_url,
-                session_id=self.session_id,
-                account=self.account,
-                config_files=self.config_files,
-                config_schema_path=self.config_schema_path,
-                seg_duration=self.segment_duration,
-                model_runner=self.model_runner,
-            )
+            self.chat_adapter = ChatAdapter(self.stream_url, self.segment_duration, self.model_runner)
             self.chat_adapter.start()
             logger.info(f"OmniVAReader {self.rank}/{self.world_size} started successfully")
 
@@ -402,24 +373,9 @@ class OmniVAReader:
             fetch_duration -= self.prev_duration
         return fetch_duration
 
-    def change_segment_duration(self, segment_duration):
-        if segment_duration is None or self.segment_duration == segment_duration:
-            return
-        if self.rank == self.target_rank:
-            logger.warning(f"segment duration changed: {self.segment_duration} -> {segment_duration}")
-        self.segment_duration = segment_duration
-        self.all_seg_sample_count = int(self.segment_duration * self.sample_rate)
-        self.audio_tensor = torch.zeros(self.all_seg_sample_count * 2, dtype=torch.uint8, device="cuda")
-        if self.chat_adapter is not None:
-            self.chat_adapter.seg_duration = self.segment_duration
-
-    def get_audio_segment(self, fetch_duration: float = None, prev_duration: float = None):
+    def get_audio_segment(self):
         audio_data = None
         valid_duration = 0
-        if prev_duration is not None and self.prev_duration != prev_duration:
-            raise ValueError(f"prev_duration {prev_duration} != {self.prev_duration}")
-        self.change_segment_duration(fetch_duration)
-
         if self.rank == self.target_rank:
             try:
                 fetch_duration = self.get_fetch_duration()
@@ -504,74 +460,25 @@ class SekoAROmniVAReader(OmniVAReader):
         rank: int,
         world_size: int,
         stream_url: str,
+        sample_rate: int,
+        target_rank: int,
         model_runner,
         video_fps: float,
-        sample_rate: int = 16000,
-        audio_channels: int = 1,
-        target_rank: int = 0,
     ):
-        self.chat_adapter = None
-        self.rank = rank
-        self.world_size = world_size
-        self.stream_url = stream_url
-        self.sample_rate = sample_rate
-
-        self.audio_channels = audio_channels
+        self._init_stream(rank, world_size, stream_url, sample_rate, target_rank, model_runner)
         config = model_runner.config
         self.latent_per_chunk = config["ar_config"]["num_frame_per_chunk"]
         self.audio_window_secs = config.get("audio_window", 1.0)
         self.look_ahead_secs = config.get("look_ahead", 0.0)
         self.video_fps = video_fps
 
-        self.target_rank = target_rank % self.world_size
-        self.size_tensor = torch.empty(1, dtype=torch.int32, device="cuda")
-        self.valid_duration_tensor = torch.tensor([0], dtype=torch.float32).to(device="cuda")
-        self.immediate_switch_tensor = torch.tensor([0], dtype=torch.int32).to(device="cuda")
-
-        self.model_runner = model_runner
-
-        assert self.audio_channels == 1, "Only mono audio is supported for OmniVAReader"
-        self.initAR()
-        logger.info(f"VAReader initialized for stream: {self.stream_url} target_rank: {self.target_rank}")
-
-    def initAR(self):
-        # ref: https://github.com/ModelTC/LightX2V/blob/main/lightx2v/models/input_encoders/hf/seko_audio/audio_adapter.py#L267-L280
-        # 假定 frame_per_latent = 4（每个latent包含4个frame）
-        # 左边界帧索引：[0, 1, 5,  9, 13, 17, ...]
-        # 右边界帧索引：[1, 5, 9, 13, 17, 21, ...]
-        # 中心时间戳（秒）：[(0+1)/2/fps, (1+5)/2/fps, (5+9)/2/fps, ...]，除第一个外，其余为(latent_idx*4-1)/fps
-        # 上边界时间戳（秒）:[1/fps, 5/fps, 9/fps, ...]+look_ahead_secs，即(latent_idx*4+1)/fps + look_ahead_secs
-        # 每一个 latent 对应的音频时间范围（假定每个chunk包含3个latent，即每3个latent取一次音频）：
-        #    [0.5/fps - audio_window_secs/2, 0.5/fps + audio_window_secs/2] 上界应小于 1/fps + look_ahead_secs
-        #    [3/fps - audio_window_secs/2, 3/fps + audio_window_secs/2]     上界应小于 5/fps + look_ahead_secs
-        # 取 [7/fps - audio_window_secs/2, 7/fps + audio_window_secs/2]     上界应小于 9/fps + look_ahead_secs
-        #    [11/fps - audio_window_secs/2, 11/fps + audio_window_secs/2]   上界应小于 13/fps + look_ahead_secs
-        #    [15/fps - audio_window_secs/2, 15/fps + audio_window_secs/2]   上界应小于 17/fps + look_ahead_secs
-        # 取 [19/fps - audio_window_secs/2, 19/fps + audio_window_secs/2]   上界应小于 21/fps + look_ahead_secs
-        #    [23/fps - audio_window_secs/2, 23/fps + audio_window_secs/2]   上界应小于 25/fps + look_ahead_secs
-        #    ...
-        # 每次取音频应当取 chunk 对应所有 latents 的音频块范围上界的最大值，每次按chunk取的音频段为：
-        #    [0, 9/fps + look_ahead_secs]
-        #    [9/fps + look_ahead_secs, 21/fps + look_ahead_secs]
-        #    [21/fps + look_ahead_secs, 33/fps + look_ahead_secs]
-        #    ...
-        # 需要根据这个恢复每个chunk内各个latent对应的音频段，用于audio encode 计算
-        # 这些音频对应的输出音频段应当按照中心坐标对齐：
-        #    [-3/fps, 9/fps],
-        #    [9/fps, 21/fps],
-        #    [21/fps, 33/fps],
-        #    ...
-        #  [后面-12/fps, (latent_per_chunk - 1 ) * 4 + 1  + chunk_idx * letent_per_chunk * 4]
-
-        # 第一次取 9/fps + look_ahead_secs 秒的音频
+        # The first latent covers one frame, subsequent latents cover four.
+        # Fetch look-ahead once. Playback stays aligned to full chunks, with three leading frames of silence.
         self.segment_duration = ((self.latent_per_chunk - 1) * 4 + 1) / self.video_fps + self.look_ahead_secs
-        # 后续每次取 12/fps 秒的音频
         self.other_fetch_duration = self.latent_per_chunk * 4 / self.video_fps
         self._reset_audio_history()
 
-        # 当前chunk的原音频，每个chunk合成的视频长度固定，对应音频长度为: 12/fps
         self.origin_audio_tensor = torch.zeros(int(self.sample_rate * self.other_fetch_duration) * 2, dtype=torch.uint8, device="cuda")
-        # 当前chunk内各个latent对应的音频段，用于audio encode 计算
         self.latent_audio_tensor = torch.zeros(self.latent_per_chunk * int(self.sample_rate * self.audio_window_secs) * 2, dtype=torch.uint8, device="cuda")
 
     def _reset_audio_history(self):
