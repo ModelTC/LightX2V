@@ -95,6 +95,13 @@ class MiniMaxH3AttentionWeights(WeightModule):
         attention_cls = ATTN_WEIGHT_REGISTER[attn_type]
         if attn_type == "dynamic_sparse_attn":
             calculate = attention_cls(config.get("dynamic_sparse_attn_setting", {}))
+        elif attn_type == "aiter_attn_fp8":
+            if config.get("seq_parallel", False):
+                raise ValueError("MiniMax-H3 aiter_attn_fp8 does not support sequence parallelism")
+            settings = config.get("aiter_attn_fp8_setting", {})
+            if not isinstance(settings, dict) or settings.keys() - {"bf16_blocks"}:
+                raise ValueError("aiter_attn_fp8_setting must be an object with only the optional bf16_blocks key")
+            calculate = attention_cls(num_layers=int(config.get("num_layers", 50)), **settings)
         elif attn_type == "torch_sdpa_mps":
             calculate = attention_cls(query_chunk_size=config.get("mps_sdpa_query_chunk_size", 0))
         else:
