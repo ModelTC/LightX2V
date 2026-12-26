@@ -1,99 +1,115 @@
-// Specialized C500 atlas padding. Input is continuous CHW FP32, 1024^2, mask bool.
-// Four 64-lane waves per block. Each row of the launch is one contiguous wave.
+// Fixed-size FP32 texture padding and packing for the C500.
 #include <mc_runtime.h>
 #include <mc_common.h>
-using U=unsigned char;
-constexpr int W=1024, N=W*W;
+#include <stdint.h>
 
-template<bool Exchange> __device__ inline float line(float acc,const float* p,int l) {
-    float x=p[0],a,b;
-    if(Exchange){
-        a=__shfl_up_sync(~0ULL,x,1,64);
-        b=__shfl_down_sync(~0ULL,x,1,64);
-        if(l==0) a=p[-1];
-        if(l==63) b=p[1];
-    }else{a=p[-1];b=p[1];}
-    return ((acc+a)+x)+b;
-}
+namespace {
+constexpr int kSize = 1024;
+constexpr int kPixels = kSize * kSize;
+constexpr int kWaveSize = 64;
+constexpr int kRows = 4;
+constexpr int kThreads = kWaveSize * kRows;
 
-template<bool Exchange> __global__ void patch(const float *src,const U *mask,float *avg,U *next) {
-    int x=blockIdx.x*64+threadIdx.x,y=blockIdx.y*4+threadIdx.y,p=y*W+x;
-    int hits=0;
+__global__ void patch(const float* image, const uint8_t* mask, float* means, uint8_t* next) {
+    const int x = blockIdx.x * kWaveSize + threadIdx.x;
+    const int y = blockIdx.y * kRows + threadIdx.y;
+    const int pixel = y * kSize + x;
+    int hits = 0;
     #pragma unroll
-    for(int j=-1;j<=1;j++){
+    for (int dy = -1; dy <= 1; ++dy) {
         #pragma unroll
-        for(int i=-1;i<=1;i++)
-            if(unsigned(x+i)<W && unsigned(y+j)<W) hits+=mask[p+j*W+i];
-    }
-    next[p]=hits>0;
-    // Unfold has no padding. It has (W-2)^2 centers.
-    // All lanes take part in shuffles for the interior rows; outer columns
-    // can safely read the preceding or following row except at the corners.
-    if(!y || y==W-1) return;
-    int center=(!x || x==W-1) ? (p+(!x?1:-1)) : p;
-    if(Exchange) center=p;
-    #pragma unroll
-    for(int c=0;c<3;c++){
-        const float *q=src+center+c*N;
-        float t=0;
-        if(Exchange && (blockIdx.x==0 || blockIdx.x==15)){
-            if(x && x!=W-1){
-                t=line<false>(0,q-W,0);t=line<false>(t,q,0);t=line<false>(t,q+W,0);
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (unsigned(x + dx) < kSize && unsigned(y + dy) < kSize) {
+                hits += mask[pixel + dy * kSize + dx];
             }
-        }else{
-            t=line<Exchange>(0,q-W,threadIdx.x);
-            t=line<Exchange>(t,q,threadIdx.x);
-            t=line<Exchange>(t,q+W,threadIdx.x);
         }
-        if(x && x!=W-1) avg[p+c*N]=t/float(hits?hits:1);
     }
-}
-__global__ void scatter(const float* src,const U* mask,const float* avg,const U* next,float* dst){
-    int x=blockIdx.x*64+threadIdx.x,y=blockIdx.y*4+threadIdx.y,p=y*W+x;
-    if(mask[p] || !next[p]){
-        #pragma unroll
-        for(int c=0;c<3;c++) dst[p+c*N]=src[p+c*N];
+    next[pixel] = hits > 0;
+
+    // Only full 3x3 windows contribute to the fold.
+    if (x == 0 || x == kSize - 1 || y == 0 || y == kSize - 1) {
         return;
     }
-    int count=0;
-    float a=0,b=0,c=0;
-    // Fold visits contributing centers in ascending raster order.
     #pragma unroll
-    for(int j=-1;j<=1;j++){
+    for (int channel = 0; channel < 3; ++channel) {
+        const int offset = pixel + channel * kPixels;
+        float sum = 0;
         #pragma unroll
-        for(int i=-1;i<=1;i++){
-            int h=p+j*W+i;
-            if(unsigned(x+i)<W && unsigned(y+j)<W) count+=next[h];
-            if(unsigned(x+i-1)<W-2 && unsigned(y+j-1)<W-2){
-                a+=avg[h];b+=avg[h+N];c+=avg[h+2*N];
+        for (int dy = -1; dy <= 1; ++dy) {
+            const float* row = image + offset + dy * kSize;
+            sum = ((sum + row[-1]) + row[0]) + row[1];
+        }
+        means[offset] = sum / float(hits ? hits : 1);
+    }
+}
+
+__global__ void scatter(const float* image, const uint8_t* mask, const float* means, const uint8_t* next, float* result) {
+    const int x = blockIdx.x * kWaveSize + threadIdx.x;
+    const int y = blockIdx.y * kRows + threadIdx.y;
+    const int pixel = y * kSize + x;
+    if (mask[pixel] || !next[pixel]) {
+        #pragma unroll
+        for (int channel = 0; channel < 3; ++channel) {
+            const int offset = pixel + channel * kPixels;
+            result[offset] = image[offset];
+        }
+        return;
+    }
+
+    // Preserve the FP32 accumulation order of the original fold.
+    int count = 0;
+    float rgb[3] = {};
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int neighbor = pixel + dy * kSize + dx;
+            if (unsigned(x + dx) < kSize && unsigned(y + dy) < kSize) {
+                count += next[neighbor];
+            }
+            if (unsigned(x + dx - 1) < kSize - 2 && unsigned(y + dy - 1) < kSize - 2) {
+                #pragma unroll
+                for (int channel = 0; channel < 3; ++channel) {
+                    rgb[channel] += means[neighbor + channel * kPixels];
+                }
             }
         }
     }
-    dst[p]=a/count;dst[p+N]=b/count;dst[p+2*N]=c/count;
-}
-__global__ void pack(const float* rgb,const float* noise,U* out,bool bump){
-    int p=blockIdx.x*256+threadIdx.x;
-    float d=noise[p];
-    if(bump && !(rgb[p]==0.5f && rgb[p+N]==0.5f && rgb[p+2*N]==1.f))d=0;
     #pragma unroll
-    for(int c=0;c<3;c++){
-        float v=rgb[p+c*N]*256.f+d;
-        out[p*3+c]=(U)(v<0?0:(v>=255?255:(int)v));
+    for (int channel = 0; channel < 3; ++channel) {
+        result[pixel + channel * kPixels] = rgb[channel] / count;
     }
 }
-extern "C" int atlas(const float* src,const U* mask,float* avg,float* a,float* b,U* m,U* n,int steps,int exchange,mcStream_t st){
-    dim3 grid(16,256),block(64,4);
-    for(int k=0;k<steps;k++){
-        U *next=(k&1)?n:m;
-        float *dst=(k&1)?b:a;
-        if(exchange) patch<true><<<grid,block,0,st>>>(src,mask,avg,next);
-        else patch<false><<<grid,block,0,st>>>(src,mask,avg,next);
-        scatter<<<grid,block,0,st>>>(src,mask,avg,next,dst);
-        src=dst;mask=next;
+
+__global__ void pack(const float* rgb, const float* noise, uint8_t* out, bool normal) {
+    const int pixel = blockIdx.x * kThreads + threadIdx.x;
+    float dither = noise[pixel];
+    if (normal && !(rgb[pixel] == 0.5f && rgb[pixel + kPixels] == 0.5f && rgb[pixel + 2 * kPixels] == 1.f)) {
+        dither = 0;
+    }
+    #pragma unroll
+    for (int channel = 0; channel < 3; ++channel) {
+        const float value = rgb[pixel + channel * kPixels] * 256.f + dither;
+        out[pixel * 3 + channel] = static_cast<uint8_t>(value < 0 ? 0 : (value > 255 ? 255 : value));
+    }
+}
+}  // namespace
+
+extern "C" int atlas(const float* image, const uint8_t* mask, float* means, float* a, float* b,
+                     uint8_t* m, uint8_t* n, int steps, int /*reserved*/, mcStream_t stream) {
+    dim3 grid(kSize / kWaveSize, kSize / kRows), block(kWaveSize, kRows);
+    for (int step = 0; step < steps; ++step) {
+        uint8_t* next = (step & 1) ? n : m;
+        float* result = (step & 1) ? b : a;
+        patch<<<grid, block, 0, stream>>>(image, mask, means, next);
+        scatter<<<grid, block, 0, stream>>>(image, mask, means, next, result);
+        image = result;
+        mask = next;
     }
     return int(mcGetLastError());
 }
-extern "C" int quant(const float* rgb,const float* noise,U* out,int bump,mcStream_t st){
-    pack<<<4096,256,0,st>>>(rgb,noise,out,bump);
+
+extern "C" int quant(const float* rgb, const float* noise, uint8_t* out, int normal, mcStream_t stream) {
+    pack<<<kPixels / kThreads, kThreads, 0, stream>>>(rgb, noise, out, normal);
     return int(mcGetLastError());
 }
