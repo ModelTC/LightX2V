@@ -1,7 +1,7 @@
 # Adapted from Stability AI Stable Fast 3D; see LICENSE.md and THIRD_PARTY_LICENSES.txt.
 from __future__ import annotations
 
-from typing import Any, List, Tuple
+from typing import Any
 
 import numpy as np
 import torch
@@ -57,7 +57,7 @@ def get_scene_codes(weights, batch, infer_fn) -> Float[Tensor, "B 3 C H W"]:
     input_image_tokens: Float[Tensor, "B Nv Cit Nit"] = dinov2_image(weights.image_tokenizer.weights, rearrange(batch["rgb_cond"], "B Nv H W C -> B Nv C H W"), camera_embeds)
     input_image_tokens = rearrange(input_image_tokens, "B Nv C Nt -> B (Nv Nt) C", Nv=n_input_views)
     tokens: Float[Tensor, "B Ct Nt"] = embed_triplane(weights.tokenizer, batch_size)
-    tokens = infer_fn(dict(hidden_states=tokens, encoder_hidden_states=input_image_tokens))
+    tokens = infer_fn({"hidden_states": tokens, "encoder_hidden_states": input_image_tokens})
     direct_codes = detokenize_triplane(weights.tokenizer, tokens)
     scene_codes = infer_upsample(weights.post_processor, direct_codes)
     return scene_codes
@@ -70,17 +70,36 @@ def prepare_image(weights, image):
     return (mask_cond, rgb_cond)
 
 
-def _bake_texture(values, mask):
+def _bake_texture(values, mask, pack=None, normal=False, metax_bake=None):
     texture = values.new_zeros((*mask.shape, 3))
     texture[mask] = values.reshape(-1, 3)
-    padded = dilate_fill(texture.permute(2, 0, 1)[None].contiguous(), mask[None, None], iterations=mask.shape[0] // 150)
+    image = texture.permute(2, 0, 1)[None].contiguous()
+    if metax_bake is not None:
+        return metax_bake(image, mask[None, None].contiguous(), normal)
+    padded = dilate_fill(image, mask[None, None], iterations=mask.shape[0] // 150)
+    if pack is not None:
+        return pack(padded.squeeze(0), normal)
     return convert_data(padded.squeeze(0).permute(1, 2, 0).contiguous())
 
 
-def generate_mesh(weights, batch, bake_resolution: int, infer_fn) -> Tuple[List[trimesh.Trimesh], dict[str, Any]]:
+def generate_mesh(weights, batch, bake_resolution: int, infer_fn) -> tuple[list[trimesh.Trimesh], dict[str, Any]]:
     batch["rgb_cond"] = resize_condition(batch["rgb_cond"], weights.cfg.cond_image_size)
     batch["mask_cond"] = resize_condition(batch["mask_cond"], weights.cfg.cond_image_size)
-    scene_codes = get_scene_codes(weights, batch, infer_fn)
+    fast = getattr(weights, "mlu_fast", None)
+    if fast is not None and fast.scene:
+        scene_codes = fast.scene_codes(get_scene_codes, weights, batch, infer_fn)
+    else:
+        scene_codes = get_scene_codes(weights, batch, infer_fn)
+    metax_bake = getattr(weights, "metax_bake", None) if bake_resolution == 1024 else None
+    pack = None
+    noise_state = None
+    if fast is not None and fast.pack and bake_resolution == 1024:
+        pack = fast.pack
+        if fast.overlap and scene_codes.shape[0] == 1:
+            from lightx2v_platform.ops.sf3d_fast.pack import prepare_noise
+
+            noise_state = np.random.get_state()
+            pack = prepare_noise(scene_codes.device)
     global_dict = infer_image_estimator(weights.image_estimator, batch["rgb_cond"] * batch["mask_cond"])
     with torch.autocast(device_type=scene_codes.device.type, enabled=False):
         scene_codes = scene_codes.float()
@@ -88,8 +107,13 @@ def generate_mesh(weights, batch, bake_resolution: int, infer_fn) -> Tuple[List[
         rets = []
         for i, mesh in enumerate(meshes):
             if mesh.v_pos.shape[0] == 0:
+                # An empty mesh never consumes texture dither in the reference path.
+                if noise_state is not None:
+                    np.random.set_state(noise_state)
                 rets.append(trimesh.Trimesh())
                 continue
+            if fast is not None:
+                mesh.mlu_fast = fast
             mesh.unwrap_uv()
             bake = TextureBake(weights.baker, mesh, bake_resolution)
             bake_mask = bake.mask
@@ -104,11 +128,17 @@ def generate_mesh(weights, batch, bake_resolution: int, infer_fn) -> Tuple[List[
             normal_tangent = torch.bmm(tangent_matrix.transpose(1, 2), normal.unsqueeze(-1)).squeeze(-1)
             bump = (normal_tangent * 0.5 + 0.5).clamp(0, 1)
 
-            basecolor_tex = Image.fromarray(float32_to_uint8_np(_bake_texture(decoded["features"], bake_mask))).convert("RGB")
+            if pack is not None or metax_bake is not None:
+                base = _bake_texture(decoded["features"], bake_mask, pack, metax_bake=metax_bake)
+                detail = _bake_texture(bump, bake_mask, pack, normal=True, metax_bake=metax_bake)
+            else:
+                base = float32_to_uint8_np(_bake_texture(decoded["features"], bake_mask))
+                bump_np = _bake_texture(bump, bake_mask)
+                dither_mask = np.all(bump_np == (0.5, 0.5, 1.0), axis=-1, keepdims=True).astype(np.float32)
+                detail = float32_to_uint8_np(bump_np, dither_mask=dither_mask)
+            basecolor_tex = Image.fromarray(base).convert("RGB")
             basecolor_tex.format = "JPEG"
-            bump_np = _bake_texture(bump, bake_mask)
-            dither_mask = np.all(bump_np == (0.5, 0.5, 1.0), axis=-1, keepdims=True).astype(np.float32)
-            bump_tex = Image.fromarray(float32_to_uint8_np(bump_np, dither_mask=dither_mask)).convert("RGB")
+            bump_tex = Image.fromarray(detail).convert("RGB")
             bump_tex.format = "JPEG"
             metallic = global_dict["decoder_metallic"][i].item()
             roughness = global_dict["decoder_roughness"][i].item()

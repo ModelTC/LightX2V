@@ -82,6 +82,7 @@ class Mesh:
     @torch.no_grad()
     def unwrap_uv(self, island_padding: float = 0.02) -> None:
         normals = self._compute_vertex_normal()
+        fast = getattr(self, "mlu_fast", None)
         uv, indices = Unwrapper()(self.v_pos.to(UV_DEVICE), normals.to(UV_DEVICE), self.t_pos_idx.to(UV_DEVICE), island_padding)
 
         # Duplicate seam vertices so each vertex has one UV coordinate.
@@ -96,8 +97,26 @@ class Mesh:
         self.v_pos = individual_vertices
         self.t_pos_idx = individual_faces
         self.v_tex = uv_flat
+        if fast is not None and fast.corners:
+            # After seam expansion every corner has a unique index. No reduction is needed.
+            self.v_nrm, self.v_tng = _corner_frame(self.v_pos, self.v_tex)
+            return
         self.v_nrm = self._compute_vertex_normal()
         self.v_tng = self._compute_vertex_tangent()
+
+
+def _corner_frame(vertices, uvs):
+    v0, v1, v2 = vertices.view(-1, 3, 3).unbind(1)
+    t0, t1, t2 = uvs.view(-1, 3, 2).unbind(1)
+    p, q = v1 - v0, v2 - v0
+    a, b = t1 - t0, t2 - t0
+    normal = torch.cross(p, q, dim=-1)
+    default = normal.new_tensor([0.0, 0.0, 1.0])
+    normal = F.normalize(torch.where(dot(normal, normal) > 1e-20, normal, default), dim=1)
+    denominator = (a[:, :1] * b[:, 1:2] - a[:, 1:2] * b[:, :1]).clip(1e-6)
+    tangent = F.normalize((p * b[:, 1:2] - q * a[:, 1:2]) / denominator, dim=1)
+    tangent = F.normalize(tangent - dot(tangent, normal) * normal, dim=1)
+    return tuple(t[:, None, :].expand(-1, 3, -1).reshape(-1, 3) for t in (normal, tangent))
 
 
 class TextureBake:
@@ -106,7 +125,13 @@ class TextureBake:
     def __init__(self, baker, mesh, resolution):
         self.baker = baker
         self.faces = mesh.t_pos_idx.to(BAKER_DEVICE)
-        self.raster = baker.rasterize(mesh.v_tex.to(BAKER_DEVICE), self.faces, resolution)
+        fast = getattr(mesh, "mlu_fast", None)
+        if fast is not None and fast.raster and resolution == 1024:
+            from lightx2v_platform.ops.sf3d_fast.host.geometry import raster
+
+            self.raster = raster(mesh.v_tex.to(BAKER_DEVICE), self.faces, resolution)
+        else:
+            self.raster = baker.rasterize(mesh.v_tex.to(BAKER_DEVICE), self.faces, resolution)
         self.mask = baker.get_mask(self.raster).to(mesh.v_pos.device)
 
     def interpolate(self, attributes):

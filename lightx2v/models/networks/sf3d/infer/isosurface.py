@@ -1,5 +1,7 @@
 import torch
 
+from lightx2v_platform.ops.sf3d import MLU_FAST
+
 from .mesh import Mesh
 
 
@@ -13,7 +15,12 @@ def extract_surface(weights, pos_nx3, sdf_n, tet_fx4):
 
         # find all vertices
         all_edges = tet_fx4[valid_tets][:, weights.base_tet_edges].reshape(-1, 2)
-        all_edges = all_edges.sort(dim=1).values[:, None]
+        if MLU_FAST and all_edges.device.type == "mlu":
+            # Each edge has two integer endpoints. Avoid a radix sort for each pair.
+            a, b = all_edges.unbind(-1)
+            all_edges = torch.stack((torch.minimum(a, b), torch.maximum(a, b)), dim=-1)[:, None]
+        else:
+            all_edges = all_edges.sort(dim=1).values[:, None]
         unique_edges, idx_map = torch.unique(all_edges, dim=0, return_inverse=True)
 
         unique_edges = unique_edges.long()

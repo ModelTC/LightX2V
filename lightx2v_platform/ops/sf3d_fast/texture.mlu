@@ -1,0 +1,42 @@
+#include <bang.h>
+#include <cnrt.h>
+#include <stdint.h>
+
+constexpr int TILE=8192;
+
+// Input is the planar output of the original FP32 UV dilation.
+// The dither has already been drawn by the original NumPy generator.
+__mlu_entry__ void pack_texture(const float* rgb, const float* noise,
+                               uint8_t* out, int pixels, int is_normal) {
+    __nram__ float x[3*TILE], d[TILE], a[TILE], b[TILE];
+    __nram__ uint8_t planar[3*TILE], packed[3*TILE];
+    for (int off=taskId*TILE;off<pixels;off+=taskDim*TILE) {
+        __memcpy(x,rgb+off,TILE*4,GDRAM2NRAM,TILE*4,pixels*4,2);
+        __memcpy(d,noise+off,TILE*4,GDRAM2NRAM);
+        if (is_normal) {
+            __bang_eq_scalar(a,x,0.5f,TILE);
+            __bang_eq_scalar(b,x+TILE,0.5f,TILE);
+            __bang_mul(a,a,b,TILE);
+            __bang_eq_scalar(b,x+2*TILE,1.f,TILE);
+            __bang_mul(a,a,b,TILE);
+            __bang_mul(d,d,a,TILE);
+        }
+        __bang_mul_scalar(x,x,256.f,3*TILE);
+        for (int channel=0;channel<3;++channel) {
+            __bang_add(x+channel*TILE,x+channel*TILE,d,TILE);
+        }
+        __bang_maximum_scalar(x,x,0.f,3*TILE);
+        __bang_minimum_scalar(x,x,255.f,3*TILE);
+        __bang_float2uint8_tz(planar,x,3*TILE,0);
+        __bang_transpose(packed,planar,3,TILE);
+        __memcpy(out+3*off,packed,3*TILE,NRAM2GDRAM);
+    }
+}
+
+extern "C" int sf_pack(const float* rgb,const float* noise,uint8_t* out,
+                       int pixels,int is_normal,cnrtQueue_t stream) {
+    if (pixels!=1024*1024) return -1;
+    cnrtDim3_t grid={32,1,1};
+    pack_texture<<<grid,cnrtFuncTypeBlock,stream>>>(rgb,noise,out,pixels,is_normal);
+    return (int)cnrtGetLastError();
+}

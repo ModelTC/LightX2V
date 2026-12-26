@@ -79,7 +79,22 @@ MACA_VISIBLE_DEVICES=0 bash scripts/platforms/metax/run_sf3d.sh
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_sf3d.sh
 ```
 
-昇腾用户可以在启动脚本或导入 LightX2V 前设置 `LIGHTX2V_SF3D_ASCEND_FAST=1`。该选项直接保留每个三角形角点的 UV，用 FP32 池化计算纹理扩边，按指定分辨率生成颜色和法线两张贴图。不设置时沿用原路径。
+在导入 LightX2V 前设置开关。可选扩展需在推理所用源码目录内编译。缺少对应动态库时，该步骤沿用原实现。
+
+- **昇腾 910B2C** 自动保留逐角点 UV，使用 FP32 池化和有序累加完成纹理扩边。`LIGHTX2V_SF3D_ASCEND_FAST=0` 关闭两项优化，其他昇腾型号可设为 1 手动启用。
+- **寒武纪 MLU590** 自动启用固定输入的 MLUGraph、边和角点几何优化。1024² 贴图可选主机光栅化和 BANG C 打包。每个推理实例串行处理请求。`SF3D_MLU_FAST=0` 恢复此前的 MLU 路径。也可以分别将 `SF3D_MLU_GRAPH`、`SF3D_MLU_CORNERS`、`SF3D_MLU_RASTER`、`SF3D_MLU_PACK` 或 `SF3D_MLU_OVERLAP` 设为 0 关闭对应步骤。
+- **沐曦 C500** 在 64 线程波前、默认确定性设置、前景比例 0.85 和 1024² 贴图下，使用 MACA 扩展执行六轮 FP32 扩边和纹理打包。`SF3D_METAX_PACK=0` 关闭该路径。
+
+启动推理前只需运行对应平台的编译命令。
+
+```bash
+# MLU590 (G++/OpenMP and cncc)
+SF3D_NATIVE=/tmp/sf3d-geometry-build bash lightx2v_platform/ops/sf3d_fast/host/build.sh
+bash lightx2v_platform/ops/sf3d_fast/build.sh
+
+# MetaX C500 (mxcc)
+MACA_PATH=/opt/maca bash lightx2v_platform/ops/sf3d_metax/build.sh
+```
 
 使用 Python API 时，在导入 LightX2V 前将 `PLATFORM` 设为 `cambricon_mlu`、`metax_cuda` 或 `ascend_npu`。昇腾推理期间关闭卷积和矩阵乘法的 HF32，结束后恢复原设置。
 

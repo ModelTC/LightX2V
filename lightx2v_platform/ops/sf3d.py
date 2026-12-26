@@ -11,7 +11,15 @@ from lightx2v_platform.base.global_var import PLATFORM
 # MetaX uses CUDA tensors but the texture baker is built without CUDA kernels.
 UV_DEVICE = "cpu" if PLATFORM in ("cambricon_mlu", "ascend_npu") else None
 BAKER_DEVICE = "cpu" if PLATFORM == "metax_cuda" else UV_DEVICE
-ASCEND_FAST = PLATFORM == "ascend_npu" and os.getenv("LIGHTX2V_SF3D_ASCEND_FAST") == "1"
+MLU_FAST = False
+if PLATFORM == "cambricon_mlu":
+    setting = os.getenv("SF3D_MLU_FAST")
+    MLU_FAST = setting == "1" if setting is not None else "MLU590" in torch.mlu.get_device_name(0)
+
+ASCEND_FAST = False
+if PLATFORM == "ascend_npu":
+    setting = os.getenv("LIGHTX2V_SF3D_ASCEND_FAST")
+    ASCEND_FAST = setting == "1" if setting is not None else torch.npu.get_device_name().replace(" ", "") == "Ascend910B2C"
 
 
 class _PerCornerUnwrapper(_Unwrapper):

@@ -5,6 +5,8 @@ import torchvision.transforms.functional as torchvision_F
 from PIL import Image
 from sf3d.utils import get_1d_bounds
 
+from lightx2v_platform.ops.sf3d import MLU_FAST
+
 
 def create_intrinsic_from_fov_deg(fov_deg: float, cond_height: int, cond_width: int):
     intrinsic = get_intrinsic_from_fov(
@@ -71,4 +73,7 @@ def get_intrinsic_from_fov(fov, H, W):
 
 def resize_condition(image, size):
     """Resize a batched channel-last tensor and add its single camera view."""
+    if MLU_FAST and image.device.type == "mlu" and image.shape[1:3] == (size, size):
+        # Avoid antialiased resize's CPU fallback when the input already fits.
+        return image[:, None]
     return torch.nn.functional.interpolate(image.permute(0, 3, 1, 2), (size, size), mode="bilinear", align_corners=False, antialias=True).permute(0, 2, 3, 1)[:, None]

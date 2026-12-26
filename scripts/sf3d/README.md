@@ -79,7 +79,22 @@ MACA_VISIBLE_DEVICES=0 bash scripts/platforms/metax/run_sf3d.sh
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_sf3d.sh
 ```
 
-On Ascend, set `LIGHTX2V_SF3D_ASCEND_FAST=1` before launch or before importing LightX2V to keep per-corner UVs and use FP32 pooling for texture padding. The default path remains available by leaving the variable unset. Both paths generate both textures at the requested resolution.
+Set the following options before importing LightX2V. Build optional libraries next to the Python modules in the checkout used for inference. Missing libraries leave the corresponding original operation in place.
+
+- **Ascend 910B2C** automatically keeps UVs in face-corner order and uses ordered FP32 pooling and accumulation for texture padding. Set `LIGHTX2V_SF3D_ASCEND_FAST=0` to disable both or `=1` to opt in on another Ascend device.
+- **MLU590** enables MLUGraph for fixed inputs, edge and corner geometry optimizations, and optional 1024² host rasterization and BANG C packing. Use one serial request per runner. Set `SF3D_MLU_FAST=0` to restore the previous MLU path. Set any of `SF3D_MLU_GRAPH`, `SF3D_MLU_CORNERS`, `SF3D_MLU_RASTER`, `SF3D_MLU_PACK` or `SF3D_MLU_OVERLAP` to 0 to disable that component.
+- **MetaX C500** with 64-lane waves uses the MACA library for six FP32 padding iterations and texture packing with the default deterministic settings, foreground ratio 0.85 and 1024² textures. Set `SF3D_METAX_PACK=0` to disable it.
+
+Run only the commands for your platform before launching inference.
+
+```bash
+# MLU590 (G++/OpenMP and cncc)
+SF3D_NATIVE=/tmp/sf3d-geometry-build bash lightx2v_platform/ops/sf3d_fast/host/build.sh
+bash lightx2v_platform/ops/sf3d_fast/build.sh
+
+# MetaX C500 (mxcc)
+MACA_PATH=/opt/maca bash lightx2v_platform/ops/sf3d_metax/build.sh
+```
 
 For the Python API, set `PLATFORM` to `cambricon_mlu`, `metax_cuda` or `ascend_npu` before importing LightX2V. Ascend inference temporarily disables HF32 for convolutions and matrix multiplication and restores both settings on exit.
 

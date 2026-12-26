@@ -66,7 +66,8 @@ class MLUBackground:
         previous = torch.backends.cnnl.allow_tf32
         try:
             torch.backends.cnnl.allow_tf32 = False
-            outputs = self.net(image)
+            fast = getattr(self, "mlu_fast", None)
+            outputs = fast.mask(self.net, image) if fast is not None and fast.background else self.net(image)
         finally:
             torch.backends.cnnl.allow_tf32 = previous
         return [output.cpu().numpy() for output in outputs]
