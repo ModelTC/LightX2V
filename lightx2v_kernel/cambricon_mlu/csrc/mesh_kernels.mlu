@@ -43,15 +43,25 @@ __mlu_global__ void expand_edges_kernel(
     const int F,
     Edge *edges
 ) {
-    for (int tid = taskId; tid < F; tid += taskDim) {
-
-    int base = tid * 3;
-    int3 f = faces[tid];
-
-    // expand edges
-    edges[base + 0] = {(uint32_t)max(f.x, f.y), (uint32_t)min(f.x, f.y)};
-    edges[base + 1] = {(uint32_t)max(f.y, f.z), (uint32_t)min(f.y, f.z)};
-    edges[base + 2] = {(uint32_t)max(f.z, f.x), (uint32_t)min(f.z, f.x)};
+    // Deinterleave the face triplets once in NRAM. The 64-bit key is
+    // stored as two words (max, min) in the same order as the scalar path.
+    constexpr int tile = 2048;
+    __nram__ int input[3 * tile], axis[3 * tile], hi[tile], lo[tile], output[6 * tile];
+    for (int start = taskId * tile; start < F; start += taskDim * tile) {
+        const int rows = min(tile, F - start);
+        const int aligned = (rows + 63) / 64 * 64;
+        __memcpy(input, faces + start, rows * sizeof(int3), GDRAM2NRAM);
+        for (int j = 0; j < 3; ++j) {
+            __memcpy(axis + j * tile, input + j, 4, NRAM2NRAM, 4, 12, rows - 1);
+        }
+        for (int j = 0; j < 3; ++j) {
+            int *a = axis + j * tile, *b = axis + ((j + 1) % 3) * tile;
+            __bang_maxequal(hi, a, b, aligned);
+            __bang_minequal(lo, a, b, aligned);
+            __memcpy(output + 2 * j, hi, 4, NRAM2NRAM, 24, 4, rows - 1);
+            __memcpy(output + 2 * j + 1, lo, 4, NRAM2NRAM, 24, 4, rows - 1);
+        }
+        __memcpy(edges + 3 * start, output, 3 * rows * sizeof(Edge), NRAM2GDRAM);
     }
 }
 

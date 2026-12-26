@@ -24,21 +24,23 @@ def _indices(mask):
     return mask.nonzero().flatten().to(torch.int32)
 
 
-def _adjacency(edges, vertex_count, boundaries=None):
+def _boundary_graph(edges, incidence, boundaries, vertex_count):
     counts = torch.zeros(vertex_count, dtype=torch.int32, device=edges.device)
-    n = len(edges) if boundaries is None else len(boundaries)
-    if boundaries is None:
-        _run(1, edges, counts, n=n)
-    else:
-        _run(4, edges, boundaries, counts, n=n)
+    n = len(boundaries)
+    _run(4, edges, boundaries, counts, n=n)
     offsets = _offsets(counts)
     adjacency = counts.new_empty(2 * n)
     counts.zero_()
-    if boundaries is None:
-        _run(2, edges, adjacency, offsets, counts, n=n)
-    else:
-        _run(5, edges, boundaries, adjacency, offsets, counts, n=n)
-    return adjacency, offsets, counts
+    _run(5, edges, boundaries, adjacency, offsets, counts, n=n)
+
+    # Each incident triangle contributes two edges at a vertex. Without
+    # incidence > 2 the boundary degree is even, so only degree 2 can pair.
+    # Exclude both endpoints of overfull edges without building the full CSR.
+    overfull = _indices(incidence > 2)
+    if len(overfull):
+        endpoints = edges.view(torch.int32).reshape(-1, 2).index_select(0, overfull)
+        counts.index_fill_(0, endpoints.flatten().long(), 0)
+    return adjacency, offsets, _indices(counts == 2)
 
 
 def _components(adjacency, count):
@@ -94,13 +96,7 @@ def fill_mesh_holes(vertices, faces, max_hole_perimeter=3e-2):
     boundaries = _indices(incidence == 1)
     if not len(boundaries):
         return vertices, faces
-    vertex_boundary = torch.zeros(len(vertices), device=faces.device, dtype=torch.uint8)
-    _run(3, edges, boundaries, incidence, vertex_boundary, n=len(boundaries))
-    vedges, vedge_offsets, _ = _adjacency(edges, len(vertices))
-    vbound, vbound_offsets, _ = _adjacency(edges, len(vertices), boundaries)
-    manifold = torch.empty_like(vertex_boundary)
-    _run(6, vedges, vedge_offsets, incidence, manifold, n=len(vertices))
-    manifold_vertices = _indices((manifold != 0) & (vertex_boundary != 0))
+    vbound, vbound_offsets, manifold_vertices = _boundary_graph(edges, incidence, boundaries, len(vertices))
     pairs = boundaries.new_empty((len(manifold_vertices), 2))
     _run(7, manifold_vertices, vbound, vbound_offsets, pairs, n=len(pairs))
     components = _components(pairs, len(boundaries))
