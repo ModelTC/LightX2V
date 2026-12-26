@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import COMMON
-from lightx2v.utils.request_spec import Argument, RequestSpec
+from lightx2v.models.runners.request_args import COMMON, Argument, RequestSpec
 
 OUTPUT_EXTENSIONS = {"pil": ".png", "np": ".npy", "pt": ".pt", "latent": ".pt"}
 TEXT = {name: Argument(type=str | list[str], help="One prompt or a JSON array of prompts.") for name in ("prompt", "prompt_2", "negative_prompt", "negative_prompt_2")}

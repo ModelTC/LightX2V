@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from lightx2v.utils.registry_factory import CONV2D_WEIGHT_REGISTER, EMBEDDING_WEIGHT_REGISTER, LN_WEIGHT_REGISTER
-from lightx2v.utils.utils import load_safetensors_from_path
+from lightx2v.common.checkpoint.weights import load_weights
 
 from .operators import Linear
 
@@ -26,7 +26,7 @@ def load_tensors(directory, *, device, dtype=None, variant=None):
             return {k: v.to(device=device, dtype=dtype) for k, v in torch.load(bins[0], map_location="cpu", weights_only=True).items()}
     result = {}
     for path in files:
-        tensors = load_safetensors_from_path(str(path))
+        tensors = load_weights(path)
         for k, v in tensors.items():
             if k in result:
                 raise ValueError(f"Duplicate checkpoint key: {k}")

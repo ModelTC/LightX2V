@@ -39,7 +39,7 @@ def load_config(deployment_config):
         },
         deployment_config,
     )
-    unsupported = [key for key in UNSUPPORTED_FEATURES if config.get(key)]
+    unsupported = [key for key in UNSUPPORTED_FEATURES if config.get(key, False)]
     if unsupported:
         raise NotImplementedError(f"Unsupported SDXL features: {', '.join(unsupported)}")
     for key, value in SUPPORTED_SETTINGS.items():
