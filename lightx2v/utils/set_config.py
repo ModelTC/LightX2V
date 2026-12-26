@@ -6,9 +6,8 @@ import os
 from loguru import logger
 
 from lightx2v.models.runners.registry import RUNNER_MODULES, get_model_config_loader
-from lightx2v.utils.image_io import validate_save_image_method
+from lightx2v.models.runners.request_args import get_request_default_arguments, validate_request_defaults
 from lightx2v.utils.lockable_dict import LockableDict
-from lightx2v.utils.request_defaults import get_request_default_arguments, validate_request_defaults
 
 
 def build_startup_config(config_data, *, configure_runtime=True):
@@ -38,6 +37,8 @@ def build_startup_config(config_data, *, configure_runtime=True):
 
 
 def merge_config(model_config, deployment_config):
+    from lightx2v.utils.image_io import validate_save_image_method
+
     context = model_config | deployment_config
     arguments = get_request_default_arguments(context) if context.get("model_cls") in RUNNER_MODULES else {}
     defaults = validate_request_defaults(deployment_config, arguments=arguments)

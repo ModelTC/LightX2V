@@ -5,6 +5,7 @@ from functools import partial
 import torch
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.edenlive.proxy_dino import ProxyDINO
 from lightx2v.models.input_encoders.hf.edenlive.recording import RecordingReader, frame_prompts, prepare_cover, prepare_recording
 from lightx2v.models.networks.wan.edenlive_model import EdenLiveARModel, EdenLiveModel
@@ -16,7 +17,6 @@ from lightx2v.models.schedulers.wan.edenlive.scheduler import EdenLiveARSchedule
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

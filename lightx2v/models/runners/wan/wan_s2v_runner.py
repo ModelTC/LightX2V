@@ -1,6 +1,7 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 import gc
 import os
+import subprocess
 
 import numpy as np
 import torch
@@ -16,9 +17,10 @@ from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.s2v.s2v_scheduler import WanS2VScheduler
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_video
+from lightx2v.utils.video_io import atomic_video_output, save_to_video, write_muxed_mp4
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 try:
@@ -73,13 +75,13 @@ class WanS2VRunner(WanRunner):
 
     def _vae_encode(self, video):
         video = video.to(device=AI_DEVICE, dtype=self.vae_encoder.dtype)
-        with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+        with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
             return self.vae_encoder.encode(video)
 
     def _vae_encode_pose_cond(self, video):
         """Align Wan2.2 load_pose_cond: bf16 pixels in, fp32 VAE autocast, float latent out."""
         video = video.to(device=AI_DEVICE, dtype=self.param_dtype)
-        with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+        with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
             latents = [self.vae_encoder.model.encode(u.unsqueeze(0), self.vae_encoder.scale).float().squeeze(0) for u in video]
         return torch.stack(latents)
 
@@ -242,7 +244,7 @@ class WanS2VRunner(WanRunner):
             if offload:
                 self.vae_encoder.to_cuda()
 
-            with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+            with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
                 ref_latents = self.vae_encoder.encode(inputs["ref_pixel_values"]).unsqueeze(0)
                 motion_latents = self.vae_encoder.encode(inputs["motion_latents"]).unsqueeze(0)
             if offload:
@@ -326,7 +328,7 @@ class WanS2VRunner(WanRunner):
                     with ProfilingContext4DebugL1("Run VAE Encoder (motion update)"):
                         if offload:
                             self.vae_encoder.to_cuda()
-                        with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+                        with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
                             motion_latents = self.vae_encoder.encode(videos_last_frames).unsqueeze(0)
                         if offload:
                             self.vae_encoder.to_cpu()
@@ -350,7 +352,11 @@ class WanS2VRunner(WanRunner):
         if self.input_info.save_result_path is not None and is_main_process():
             out_path = self.input_info.save_result_path
             save_to_video(self.gen_video_final, out_path, fps=self.config["fps"], method="ffmpeg")
-            mux_audio_from_video(self.input_info.audio_path, out_path, select_default_audio=True)
+            try:
+                with atomic_video_output(out_path) as temporary:
+                    write_muxed_mp4(out_path, self.input_info.audio_path, temporary, audio_map=None)
+            except subprocess.CalledProcessError as exc:
+                logger.warning("Failed to add driving audio, keeping silent video: {}", exc.stderr.decode(errors="replace"))
             logger.info(f"Video saved to {out_path}")
         return {"video": None}
 

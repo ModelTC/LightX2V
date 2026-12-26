@@ -6,8 +6,6 @@ from __future__ import annotations
 import os
 import time
 from contextlib import suppress
-from fractions import Fraction
-from pathlib import Path
 
 import av
 import torch
@@ -17,7 +15,6 @@ from loguru import logger
 
 from lightx2v.models.audio_encoders.hf.magi2 import load_magi2_audio_vae
 from lightx2v.models.input_encoders.hf.magi2 import Magi2Qwen35Encoder, ensure_figure_phrase
-from lightx2v.models.networks.magi2 import Magi2PreviewModel, Magi2RefinerModel
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.packing import (
     AUDIO_LATENT_DIM,
@@ -29,13 +26,16 @@ from lightx2v.models.networks.magi2.packing import (
     build_layout,
     build_timesteps,
 )
+from lightx2v.models.networks.magi2.preview_model import Magi2PreviewModel
+from lightx2v.models.networks.magi2.refiner_model import Magi2RefinerModel
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.models.runners.magi2.config import MAGI2_NEGATIVE_PROMPT
 from lightx2v.models.schedulers.magi2 import Magi2Scheduler, apply_guidance
 from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2_turbo_vae
-from lightx2v.utils.ltx2_media_io import Audio, _prepare_audio_stream, _write_audio
+from lightx2v.utils.audio_io import Audio
+from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, atomic_video_output, write_video_chunks
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -54,45 +54,20 @@ def _save_av_mp4(
     audio_waveform: torch.Tensor | None,
     audio_sample_rate: int,
     output_path: str,
-    video_codec_options: dict[str, str] | None = None,
+    video_codec_options: dict[str, str] | None,
 ) -> None:
     """Encode `(F, H, W, 3)` uint8 frames + optional stereo waveform cleanly to H.264/AAC MP4."""
-    frames_np = frames_thwc.cpu().numpy() if isinstance(frames_thwc, torch.Tensor) else frames_thwc
-    num_frames, height, width, _ = frames_np.shape
+    _, height, width, _ = frames_thwc.shape
     if height % 2 or width % 2:
         raise ValueError(f"H.264 requires even dimensions, got {width}x{height}")
 
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    fps_frac = Fraction(25, 2) if abs(fps - 12.5) < 1e-3 else Fraction(int(round(fps)), 1)
-
-    container = av.open(output_path, mode="w")
-    success = False
-    try:
-        options = dict(DEFAULT_X264_OPTIONS if video_codec_options is None else video_codec_options)
-        stream = container.add_stream("libx264", rate=fps_frac)
-        stream.width = width
-        stream.height = height
-        stream.pix_fmt = "yuv420p"
-        stream.options = options
+    with atomic_video_output(output_path) as temporary, av.open(temporary, mode="w") as container:
+        options = DEFAULT_X264_OPTIONS if video_codec_options is None else video_codec_options
+        stream = add_x264_stream(container, fps, width, height, options)
         stream.codec_context.thread_count = min(16, os.cpu_count() or 8)
         stream.codec_context.thread_type = "FRAME"
-
-        audio_stream = _prepare_audio_stream(container, audio_sample_rate) if audio_waveform is not None else None
-
-        for i in range(num_frames):
-            frame = av.VideoFrame.from_ndarray(frames_np[i], format="rgb24")
-            for packet in stream.encode(frame):
-                container.mux(packet)
-        for packet in stream.encode():
-            container.mux(packet)
-
-        if audio_stream is not None and audio_waveform is not None:
-            _write_audio(container, audio_stream, Audio(waveform=audio_waveform.float().cpu(), sampling_rate=audio_sample_rate))
-        success = True
-    finally:
-        container.close()
-        if not success:
-            Path(output_path).unlink(missing_ok=True)
+        audio = Audio(audio_waveform, audio_sample_rate) if audio_waveform is not None else None
+        write_video_chunks(container, stream, (frames_thwc,), audio)
 
 
 def _load_pil_images(image_path) -> list[Image.Image]:
@@ -123,8 +98,7 @@ class Magi2Runner(BaseRunner):
         super().__init__(config)
         torch.set_float32_matmul_precision("high")
         self.device = torch.device(AI_DEVICE, int(torch_device_module.current_device()))
-        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
-        self.global_rank = dist.get_rank() if dist.is_initialized() else 0
+        self.global_rank, self.world_size = get_rank_and_world_size()
         self.is_main_process = self.global_rank == 0
 
         self.sp_group: dist.ProcessGroup | None = None
@@ -613,7 +587,7 @@ class Magi2Runner(BaseRunner):
                         "video": frames_thwc,
                         "audio": audio_waveform,
                         "fps": fps,
-                        "sampling_rate": int(self.config.get("audio_sampling_rate", 44100)),
+                        "sampling_rate": self.audio_vae.sample_rate,
                     }
                 return {"video": None, "audio": None}
 
@@ -624,7 +598,7 @@ class Magi2Runner(BaseRunner):
                     frames_thwc=frames_thwc,
                     fps=fps,
                     audio_waveform=audio_waveform,
-                    audio_sample_rate=int(self.config.get("audio_sampling_rate", 44100)),
+                    audio_sample_rate=self.audio_vae.sample_rate,
                     output_path=out_path,
                     video_codec_options=self.config.get("video_codec_options"),
                 )

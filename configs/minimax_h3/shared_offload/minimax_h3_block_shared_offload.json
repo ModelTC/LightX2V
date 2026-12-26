@@ -14,7 +14,7 @@
   "video_vae_offload_granularity": "block",
   "vae_decode_parallel": true,
   "attn_type": "sage_attn2",
-  "rms_type": "sgl-kernel",
+  "rms_type": "rmsnorm-triton",
   "rope_type": "minimax_h3_triton_rope",
   "feature_caching": "NoCaching",
   "video_flow_shift": 12,

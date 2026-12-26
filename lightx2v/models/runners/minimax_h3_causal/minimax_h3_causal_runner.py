@@ -8,6 +8,7 @@ from PIL import Image
 from loguru import logger
 
 from lightx2v.common.offload.module_adapter import temporary_device_weights
+from lightx2v.common.request import get_input_value
 from lightx2v.models.audio_encoders.hf.minimax_h3_causal.driving import MiniMaxH3DrivingAudio
 from lightx2v.models.audio_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3StreamingAudioDecoder
 from lightx2v.models.audio_encoders.hf.minimax_h3_causal.vae_graph import MiniMaxH3AudioDecoderGraph
@@ -22,10 +23,9 @@ from lightx2v.models.runners.minimax_h3_causal.reference_cache import MiniMaxH3R
 from lightx2v.models.schedulers.minimax_h3_causal.clean_scheduler import MiniMaxH3CleanScheduler
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3StreamingVideoDecoder
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.vae_graph import MiniMaxH3VideoDecoderGraph
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -374,7 +374,7 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                 return None, None
             finally:
                 # Drain all request streams before ExitStack releases decoder tensors.
-                torch.cuda.synchronize()
+                getattr(torch, AI_DEVICE).synchronize()
 
     def run_vae_decoder(self, video, audio_rows):
         # Local work was drained by run_segment; rendezvous before saving.

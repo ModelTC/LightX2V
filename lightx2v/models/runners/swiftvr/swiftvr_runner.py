@@ -1,5 +1,6 @@
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from collections import deque
@@ -18,6 +19,7 @@ from decord import VideoReader
 from loguru import logger
 from safetensors import safe_open
 
+from lightx2v.common.request import SRState
 from lightx2v.models.networks.swiftvr import (
     RestorationAutoencoder,
     SwiftVRModel,
@@ -29,10 +31,10 @@ from lightx2v.models.networks.swiftvr import (
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
-from lightx2v.utils.input_info import SRState
+from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video
+from lightx2v.utils.video_io import atomic_video_output, mux_audio_from_video, write_muxed_mp4
 
 
 @RUNNER_REGISTER("swiftvr")
@@ -50,7 +52,7 @@ class SwiftVRRunner(DefaultRunner):
         self.chunk_p_size = parallel.get("chunk_p_size", 1)
         if any(parallel.get(name, 1) != 1 for name in ("seq_p_size", "cfg_p_size", "tensor_p_size")):
             raise ValueError("SwiftVR supports chunk parallelism only.")
-        world_size = dist.get_world_size() if dist.is_initialized() else 1
+        rank, world_size = get_rank_and_world_size()
         if self.chunk_p_size != world_size:
             raise ValueError(f"SwiftVR requires parallel.chunk_p_size ({self.chunk_p_size}) to match world_size ({world_size}).")
         if config.get("cpu_offload", False):
@@ -60,7 +62,7 @@ class SwiftVRRunner(DefaultRunner):
         normalize_swiftvr_config(config)
         super().__init__(config)
         self.chunk_p_group = dist.group.WORLD if self.chunk_p_size > 1 else None
-        self.is_main_process = is_main_process()
+        self.is_main_process = rank == 0
         self.copy_stream = torch.cuda.Stream(device=self.init_device) if self.init_device.type == "cuda" else None
 
     def init_modules(self):
@@ -299,15 +301,11 @@ class SwiftVRRunner(DefaultRunner):
                 segment, rank = divmod(index, self.chunk_p_size)
                 file.write(f"file '{rank:03d}-{segment:08d}.mp4'\n")
 
-        result = mux_audio_from_video(
-            source_path,
-            manifest,
-            output_path=output_path,
-            prefer_copy=self.config.get("audio_mux_prefer_copy", True),
-            trim_to_shortest=False,
-        )
-        if result is None:
-            raise RuntimeError("SwiftVR failed to assemble the output video.")
+        try:
+            with atomic_video_output(output_path) as temporary:
+                write_muxed_mp4(manifest, source_path, temporary, audio_map="1:a?", prefer_copy=self.config.get("audio_mux_prefer_copy", True), trim_to_shortest=False)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"SwiftVR failed to assemble the output video: {exc.stderr.decode(errors='replace')}") from exc
 
     @ProfilingContext4DebugL1(
         "RUN pipeline",

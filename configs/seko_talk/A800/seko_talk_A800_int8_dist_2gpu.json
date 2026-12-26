@@ -12,11 +12,11 @@
     "cpu_offload": false,
     "use_31_block": true,
     "dit_quantized": true,
-    "dit_quant_scheme": "int8-vllm",
+    "dit_quant_scheme": "int8-triton",
     "adapter_quantized": true,
-    "adapter_quant_scheme": "int8-vllm",
+    "adapter_quant_scheme": "int8-triton",
     "t5_quantized": true,
-    "t5_quant_scheme": "int8-vllm",
+    "t5_quant_scheme": "int8-triton",
     "parallel": {
         "seq_p_size": 2,
         "seq_p_attn_type": "ulysses"

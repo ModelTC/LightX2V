@@ -13,11 +13,9 @@ def _load_platform_plugins(platform):
     Device class into ``PLATFORM_DEVICE_REGISTER`` and may return a second
     callable that loads ops after device initialization.
 
-    This runs before ``init_ai_device`` (so a plugin-provided device is visible
-    to the lookup) and before ``lightx2v_platform.ops`` is imported, i.e. before
-    ``lightx2v.utils.registry_factory`` snapshots the selected platform's
-    registries via ``merge()``. That ordering is what makes plugin
-    registrations reach the framework-facing registries.
+    Plugins must register devices before ``init_ai_device`` looks them up.
+    They must register ops before ``lightx2v.utils.registry_factory`` takes
+    its snapshot of the selected platform's registries.
 
     A plugin for the selected platform is required to load successfully. An
     unrelated optional plugin may fail without preventing device setup.

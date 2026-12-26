@@ -5,9 +5,6 @@ from __future__ import annotations
 
 import os
 
-import torch.distributed as dist
-
-from lightx2v.models.networks.magi2.loader import load_magi2_resized_meta, resolve_preview_arch_config
 from lightx2v.utils.set_config import merge_config
 
 MAGI2_NEGATIVE_PROMPT = (
@@ -40,6 +37,10 @@ def _require_dir_or_file(path: str, label: str) -> str:
 
 
 def load_config(deployment_config: dict) -> dict:
+    import torch.distributed as dist
+
+    from lightx2v.models.networks.magi2.loader import load_magi2_resized_meta, resolve_preview_arch_config
+
     model_path = deployment_config.get("model_path")
     if not model_path:
         raise ValueError("MAGI-2 requires model_path pointing to sand-ai/MAGI-2-preview")
@@ -57,7 +58,6 @@ def load_config(deployment_config: dict) -> dict:
         "preview_flow_shift": 7.0,
         "refiner_flow_shift": 5.0,
         "refiner_renoise_index": 220,
-        "audio_sampling_rate": 44100,
         "enable_cfg": True,
         "use_compile": True,
         "warmup": True,

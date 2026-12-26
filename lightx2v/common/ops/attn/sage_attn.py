@@ -8,7 +8,7 @@ try:
 except ImportError:
     magi_register_custom_op = None
 
-from lightx2v.utils import workload_stats
+from lightx2v.common import workload_stats
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 
 from .template import AttnWeightTemplate

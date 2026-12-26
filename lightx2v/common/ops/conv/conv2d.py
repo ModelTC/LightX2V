@@ -3,7 +3,7 @@ from abc import ABCMeta, abstractmethod
 import torch
 
 from lightx2v.common.ops.compute_stats import convolution_flops
-from lightx2v.utils.core_op_stats import CoreOpStatistics
+from lightx2v.common.workload_stats import CoreOpStatistics
 from lightx2v.utils.registry_factory import CONV2D_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from collections import defaultdict
 from pathlib import Path
 
@@ -72,8 +73,8 @@ class QwenImage21SharedBlockAdapter:
             raise ValueError("Qwen-Image-2.1 shared CPU weights currently require DTYPE=BF16")
         scheme = self.config.get("dit_quant_scheme", "Default")
         if self.quantized:
-            if scheme not in ("fp8-sgl", "fp8-f16-accum") or not self.config.get("dit_quantized_ckpt"):
-                raise ValueError("Qwen-Image-2.1 shared FP8 weights require fp8-sgl or fp8-f16-accum and dit_quantized_ckpt")
+            if scheme not in ("fp8-triton", "fp8-f16-accum") or not self.config.get("dit_quantized_ckpt"):
+                raise ValueError("Qwen-Image-2.1 shared FP8 weights require fp8-triton or fp8-f16-accum and dit_quantized_ckpt")
         elif scheme != "Default":
             raise ValueError("dit_quant_scheme requires dit_quantized=true")
 
@@ -96,8 +97,7 @@ class QwenImage21SharedBlockAdapter:
         return {f"transformer_blocks.{index}.{name}": shape for index in range(self.config["num_layers"]) for name, shape in shapes.items()}
 
     def _load_dtype(self, name, source_dtype):
-        tensor = torch.empty((), dtype=source_dtype, device="meta")
-        return self.model._checkpoint_dtype(name, tensor, self.unified_dtype, self.sensitive_layer, self.quantized) or source_dtype
+        return self.model._checkpoint_dtype(name, source_dtype, self.unified_dtype, self.sensitive_layer, self.quantized)
 
     def _inspect_checkpoint(self, root):
         files = sorted(root.glob("*.safetensors")) if root.is_dir() else [root]
@@ -115,8 +115,7 @@ class QwenImage21SharedBlockAdapter:
                     raise ValueError(f"Duplicate checkpoint tensor: {name}")
                 dtype = _DTYPES[spec["dtype"]]
                 shape = tuple(spec["shape"])
-                source = torch.empty(shape, dtype=dtype, device="meta")
-                if source.numel() * source.element_size() != spec["data_offsets"][1] - spec["data_offsets"][0]:
+                if math.prod(shape) * dtype.itemsize != spec["data_offsets"][1] - spec["data_offsets"][0]:
                     raise ValueError(f"Invalid checkpoint tensor byte extent: {name}")
                 entries[name] = (path, shape, dtype)
                 indexed[name] = path.name
@@ -124,7 +123,7 @@ class QwenImage21SharedBlockAdapter:
                     continue
                 if shape != expected[name]:
                     raise ValueError(f"Qwen-Image-2.1 block shape mismatch: {name}: {shape}, expected {expected[name]}")
-                is_fp8_weight = self.quantized and name.endswith(".weight") and source.ndim == 2
+                is_fp8_weight = self.quantized and name.endswith(".weight") and len(shape) == 2
                 if (dtype == torch.float8_e4m3fn) != is_fp8_weight:
                     raise ValueError(f"Unexpected Qwen-Image-2.1 block dtype: {name}: {dtype}")
                 # Match the ordinary loader's cast before MM post_process.

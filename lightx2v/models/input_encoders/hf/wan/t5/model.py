@@ -28,15 +28,12 @@ from lightx2v.models.input_encoders.hf.q_linear import (  # noqa E402
     MusaQuantLinearFp8,  # noqa E402
     Q8FQuantLinearFp8,  # noqa E402
     Q8FQuantLinearInt8,  # noqa E402
-    SglQuantLinearFp8,  # noqa E402
+    QuantLinearFp8,  # noqa E402
     TorchaoQuantLinearInt8,  # noqa E402
     TorchaoQuantLinearFp8,  # noqa E402
-    VllmQuantLinearInt8,  # noqa E402,
-    VllmQuantLinearFp8,  # noqa E402
-    TritonQuantLinearInt8,  # noqa E402,
-    TritonQuantLinearFp8,  # noqa E402
+    QuantLinearInt8,  # noqa E402,
 )
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, T5_QUANTIZATION_PROFILE, validate_checkpoint  # noqa E402
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, T5_QUANTIZATION_PROFILE, validate_fp8_checkpoint  # noqa E402
 from lightx2v_platform.ops.mm.cambricon_mlu.q_linear import MluQuantLinearInt8  # noqa E402
 from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearInt8  # noqa E402
 
@@ -48,7 +45,7 @@ from lightx2v.utils.registry_factory import (  # noqa E402
     MM_WEIGHT_REGISTER,  # noqa E402
     RMS_WEIGHT_REGISTER,  # noqa E402
 )
-from lightx2v.utils.utils import load_weights  # noqa E402
+from lightx2v.common.checkpoint.weights import load_weights  # noqa E402
 from lightx2v_platform.base.global_var import AI_DEVICE  # noqa E402
 
 __all__ = [
@@ -75,7 +72,7 @@ class T5BlockOffloadManager(EventSlotWeightAsyncStreamManager):
 
 
 class T5OffloadBlocksWeights(WeightModule):
-    def __init__(self, block_nums, mm_type, num_slots, lazy_load=False, lazy_load_path=None, rms_norm_type="sgl-kernel", resident_indices=()):
+    def __init__(self, block_nums, mm_type, num_slots, lazy_load=False, lazy_load_path=None, rms_norm_type="rmsnorm-triton", resident_indices=()):
         super().__init__()
         self.block_nums = block_nums
         # Reusable slots all have the same layout. Load their shapes from block 0.
@@ -90,7 +87,7 @@ class T5OffloadBlocksWeights(WeightModule):
 
 
 class T5OffloadSelfAttention(WeightModule):
-    def __init__(self, block_index, mm_type, block_prefix="blocks", create_cuda_buffer=False, create_cpu_buffer=False, lazy_load=False, lazy_load_path=None, rms_norm_type="sgl-kernel"):
+    def __init__(self, block_index, mm_type, block_prefix="blocks", create_cuda_buffer=False, create_cpu_buffer=False, lazy_load=False, lazy_load_path=None, rms_norm_type="rmsnorm-triton"):
         super().__init__()
         self.block_index = block_index
         if mm_type is None:
@@ -231,19 +228,14 @@ def t5_linear_layers(quantized, quant_scheme, dtype, tp_group):
         from lightx2v_platform.ops.mm.intel_xpu.q_linear import IntelXpuQuantLinearFp8 as linear_cls
     else:
         quant_layers = {
-            "int8": VllmQuantLinearInt8,
-            "int8-vllm": VllmQuantLinearInt8,
-            "fp8": SglQuantLinearFp8,
-            "fp8-sgl": SglQuantLinearFp8,
+            "int8-triton": QuantLinearInt8,
+            "fp8-triton": QuantLinearFp8,
             "fp8-f16-accum": F16AccumQuantLinearFp8,
             "fp8-musa": MusaQuantLinearFp8,
-            "fp8-vllm": VllmQuantLinearFp8,
             "int8-torchao": TorchaoQuantLinearInt8,
             "fp8-torchao": TorchaoQuantLinearFp8,
             "int8-q8f": Q8FQuantLinearInt8,
             "fp8-q8f": Q8FQuantLinearFp8,
-            "int8-triton": TritonQuantLinearInt8,
-            "fp8-triton": TritonQuantLinearFp8,
             "int8-tmo": MluQuantLinearInt8,
             "int8-iluvatar": IluvatarQuantLinearInt8,
         }
@@ -476,7 +468,7 @@ class T5Encoder(nn.Module):
         quant_scheme=None,
         lazy_load=False,
         lazy_load_path=None,
-        rms_norm_type="sgl-kernel",
+        rms_norm_type="rmsnorm-triton",
         tp_group=None,
         resident_blocks=0,
         release_resident_after_infer=False,
@@ -522,9 +514,8 @@ class T5Encoder(nn.Module):
 
         if cpu_offload:
             self.offload_manager = T5BlockOffloadManager(offload_granularity="block")
-            mm_type = {"fp8": "fp8-sgl", "int8": "int8-vllm"}.get(quant_scheme, quant_scheme)
             self.blocks_weights = T5OffloadBlocksWeights(
-                num_layers, mm_type, self.offload_manager.slot_count, lazy_load, lazy_load_path, rms_norm_type=rms_norm_type, resident_indices=self.resident_indices
+                num_layers, quant_scheme, self.offload_manager.slot_count, lazy_load, lazy_load_path, rms_norm_type=rms_norm_type, resident_indices=self.resident_indices
             )
             self.offload_manager.init_cuda_buffer(self.blocks_weights.offload_block_buffers, None)
             if lazy_load:
@@ -882,7 +873,7 @@ class T5EncoderModel:
         lazy_load=False,
         load_from_rank0=False,
         dummy_model=False,
-        rms_norm_type="sgl-kernel",
+        rms_norm_type="rmsnorm-triton",
         tp_group=None,
         cpu_weight_store=None,
         resident_blocks=0,
@@ -899,7 +890,7 @@ class T5EncoderModel:
         if dummy_model and cpu_offload and (t5_quantized or lazy_load):
             raise ValueError("T5 dummy_model with CPU offload requires t5_quantized=false and t5_lazy_load=false")
         if t5_quantized and quant_scheme == "fp8-f16-accum" and not dummy_model:
-            validate_checkpoint(self.checkpoint_path, profile=T5_QUANTIZATION_PROFILE)
+            validate_fp8_checkpoint(self.checkpoint_path, profile=T5_QUANTIZATION_PROFILE)
 
         # sync cpu offload
         self.cpu_offload = cpu_offload

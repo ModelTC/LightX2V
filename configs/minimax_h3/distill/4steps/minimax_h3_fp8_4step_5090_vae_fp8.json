@@ -15,7 +15,7 @@
   },
   "vae_sensitive_layer_dtype": "fp32",
   "attn_type": "sage_attn2",
-  "rms_type": "sgl-kernel",
+  "rms_type": "rmsnorm-triton",
   "rope_type": "torch_real_rope",
   "feature_caching": "NoCaching",
   "use_compile": true,
@@ -29,11 +29,11 @@
   "scheduler_type": "euler",
   "vae_spatial_scale_factor": 16,
   "dit_quantized": true,
-  "dit_quant_scheme": "fp8-sgl",
+  "dit_quant_scheme": "fp8-triton",
   "dit_quantized_ckpt": "/path/to/minimax_h3_fp8.safetensors",
   "video_vae_quantized": true,
-  "video_vae_quant_scheme": "fp8-sgl",
-  "video_vae_quantized_ckpt": "/path/to/minimax_h3_video_vae_fp8_sgl_bias_fp16.safetensors",
+  "video_vae_quant_scheme": "fp8-triton",
+  "video_vae_quantized_ckpt": "/path/to/minimax_h3_video_vae_fp8_bias_fp16.safetensors",
   "lora_configs": [
     {
       "path": "/path/to/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",

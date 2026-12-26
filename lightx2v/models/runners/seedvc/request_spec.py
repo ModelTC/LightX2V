@@ -1,7 +1,6 @@
 """Prepared audio conditions shared by CLI and HTTP."""
 
-from lightx2v.models.runners.request_args import COMMON
-from lightx2v.utils.request_spec import Argument, RequestSpec
+from lightx2v.models.runners.request_args import COMMON, Argument, RequestSpec
 
 SPECS = {
     "seedvc": RequestSpec(

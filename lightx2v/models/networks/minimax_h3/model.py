@@ -1,5 +1,4 @@
 import gc
-import glob
 import math
 import os
 
@@ -9,6 +8,7 @@ from loguru import logger
 from safetensors import safe_open
 from safetensors.torch import load_file
 
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, H3_QUANTIZATION_PROFILE, WEIGHT_QMAX, quantized_checkpoint_dtype, validate_fp8_checkpoint
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_accum_gemm, fp8_f16_accum_mm_unavailable_reason
 from lightx2v.models.networks.minimax_h3.adaln_cache import load_persistent_adaln_cache, validate_adaln_cache_config
 from lightx2v.models.networks.minimax_h3.adaln_cache_guide import get_adaln_cache_guide
@@ -27,8 +27,7 @@ from lightx2v.models.networks.minimax_h3.weights import (
     MiniMaxH3TransformerWeights,
 )
 from lightx2v.models.networks.minimax_h3.weights.tensor_parallel import unwrap_tp_linear
-from lightx2v.utils.envs import GET_DTYPE, GET_LORA_DTYPE
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, H3_QUANTIZATION_PROFILE, WEIGHT_QMAX, validate_checkpoint
+from lightx2v.utils.envs import GET_DTYPE, GET_LORA_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 H3_CHANNEL_QUANT_SCHEMES = {
@@ -36,16 +35,12 @@ H3_CHANNEL_QUANT_SCHEMES = {
     "fp8-f16-accum",
     "fp8-f32-accum",
     "fp8-musa",
-    "fp8-sgl",
     "fp8-torchao",
     "fp8-triton",
-    "fp8-vllm",
     "fp8-intel-xpu",
     "int8-q8f",
-    "int8-sgl",
     "int8-torchao",
     "int8-triton",
-    "int8-vllm",
     "int8-intel-xpu",
     "int8-convrot",
     "int8-metal",
@@ -56,6 +51,7 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
     """LightX2V-native MiniMax-H3 joint audio/video transformer."""
 
     quant_schemes = H3_CHANNEL_QUANT_SCHEMES
+    _loads_tp_shards = True
     pre_weight_class = MiniMaxH3PreWeights
     transformer_weight_class = MiniMaxH3TransformerWeights
     post_weight_class = MiniMaxH3PostWeights
@@ -110,19 +106,19 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
             if not config.get("dit_quantized_ckpt"):
                 raise ValueError("MiniMax-H3 quantized inference requires dit_quantized_ckpt")
             if quant_scheme in ("fp8-f16-accum", "fp8-f32-accum"):
-                validate_checkpoint(config["dit_quantized_ckpt"], profile=H3_QUANTIZATION_PROFILE)
+                validate_fp8_checkpoint(config["dit_quantized_ckpt"], profile=H3_QUANTIZATION_PROFILE)
                 if quant_scheme == "fp8-f32-accum":
                     fp8_accum_gemm(torch.float32)
-                fallback_reason = fp8_f16_accum_mm_unavailable_reason()
-                if fallback_reason is not None:
-                    logger.warning("MiniMax-H3 DiT FP8-F16 accumulation requested but {}; falling back to FP8-SGL", fallback_reason)
                 else:
-                    logger.info(
-                        "MiniMax-H3 DiT {} enabled for Q/K/V, attention output, and FFN projections (weight qmax={}, activation qmax={})",
-                        quant_scheme,
-                        WEIGHT_QMAX,
-                        ACTIVATION_QMAX,
-                    )
+                    reason = fp8_f16_accum_mm_unavailable_reason()
+                    if reason is not None:
+                        raise RuntimeError(f"MiniMax-H3 DiT {quant_scheme} is unavailable: {reason}")
+                logger.info(
+                    "MiniMax-H3 DiT {} enabled for Q/K/V, attention output, and FFN projections (weight qmax={}, activation qmax={})",
+                    quant_scheme,
+                    WEIGHT_QMAX,
+                    ACTIVATION_QMAX,
+                )
         elif config.get("dit_quant_scheme", "Default") != "Default":
             raise ValueError("MiniMax-H3 dit_quant_scheme requires a dit_quantized_ckpt")
         if config.get("cpu_offload", False) and config.get("offload_granularity", "model") not in {"model", "block"}:
@@ -411,58 +407,33 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
             text_refiner_tensor_parallel=self.config.get("text_refiner_tensor_parallel", True),
         )
 
-    def _should_load_weights(self):
-        # Each TP rank reads its own slices.  This is also correct for TP+SP,
-        # where the same TP coordinate is replicated in every SP lane.
-        if self.use_tp:
-            return True
-        return super()._should_load_weights()
-
-    def _load_weights_from_rank0(self, weight_dict, is_weight_loader):
-        if self.use_tp:
-            if not is_weight_loader:
-                raise RuntimeError("MiniMax-H3 TP expects every rank to load its local checkpoint shards")
-            return weight_dict
-        return super()._load_weights_from_rank0(weight_dict, is_weight_loader)
-
     def _load_dummy_ckpt(self, unified_dtype, sensitive_layer):
         weight_dict = super()._load_dummy_ckpt(unified_dtype, sensitive_layer)
         if not self.use_tp:
             return weight_dict
         return {key: self._select_tensor_parallel_shard(key, tensor) for key, tensor in weight_dict.items()}
 
+    def _attach_stored_weights(self, store, checkpoint_path):
+        from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
+        from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
+        from lightx2v.models.networks.minimax_h3.shared_block_weights import dit_store_layout
+
+        layout = dit_store_layout(
+            self.config.get("use_fused_qkv", False),
+            contiguous=self.config.get("cpu_offload_block_contiguous", False),
+            quant_scheme=self.config.get("dit_quant_scheme", "Default"),
+        )
+        checkpoint = attach_checkpoint(store, checkpoint_path, None, register_cuda=True, layout=layout.name)
+        self._record_checkpoint_metadata(checkpoint.tensors)
+        weights = {name: tensor for name, tensor in checkpoint.tensors.items() if not any(part in name for part in self.remove_keys)}
+        return PinnedWeightViewMap(shared=weights, owner=checkpoint)
+
     def _load_ckpt(self, unified_dtype, sensitive_layer):
         if store := self.config.get("cpu_weight_store"):
-            from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
-            from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
-            from lightx2v.models.networks.minimax_h3.shared_block_weights import dit_store_layout
-
-            layout = dit_store_layout(
-                self.config.get("use_fused_qkv", False),
-                contiguous=self.config.get("cpu_offload_block_contiguous", False),
-            )
-            checkpoint = attach_checkpoint(store, self.model_path, None, register_cuda=True, layout=layout.name)
-            self._record_checkpoint_metadata(checkpoint.tensors)
-            weights = {name: tensor for name, tensor in checkpoint.tensors.items() if not any(part in name for part in self.remove_keys)}
-            return PinnedWeightViewMap(shared=weights, owner=checkpoint)
-
-        # BaseTransformerModel forces rank-0 TP loading through CPU. H3 shards
-        # locally instead, so retain the runner-selected CPU/GPU target.
-        if not self.use_tp:
-            return super()._load_ckpt(unified_dtype, sensitive_layer)
-        load_device = self._checkpoint_load_device()
-        logger.info(
-            "MiniMax-H3 rank {} (TP rank {}) loading TP checkpoint shards on {}",
-            dist.get_rank() if dist.is_initialized() else 0,
-            self.tp_rank,
-            load_device,
-        )
-        use_tp = self.use_tp
-        self.use_tp = False
-        try:
-            return super()._load_ckpt(unified_dtype, sensitive_layer)
-        finally:
-            self.use_tp = use_tp
+            return self._attach_stored_weights(store, self.model_path)
+        if self.use_tp:
+            logger.info("MiniMax-H3 rank {} (TP rank {}) loading TP checkpoint shards on {}", dist.get_rank(), self.tp_rank, self._checkpoint_load_device())
+        return super()._load_ckpt(unified_dtype, sensitive_layer)
 
     @staticmethod
     def _fp8_f16_checkpoint_tensor(key, tensor, sensitive_layer):
@@ -475,37 +446,33 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
         return tensor.to(torch.bfloat16)
 
     def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
-        if store := self.config.get("cpu_weight_store"):
-            from lightx2v.common.offload.cpu_weight_store import attach_checkpoint
-            from lightx2v.common.offload.shared_weight_map import PinnedWeightViewMap
-            from lightx2v.models.networks.minimax_h3.shared_block_weights import dit_store_layout
-
-            layout = dit_store_layout(
-                self.config.get("use_fused_qkv", False),
-                contiguous=self.config.get("cpu_offload_block_contiguous", False),
-                quant_scheme=self.config.get("dit_quant_scheme", "Default"),
-            )
-            checkpoint_path = self.config.get("dit_quantized_ckpt") or self.model_path
-            checkpoint = attach_checkpoint(store, checkpoint_path, None, register_cuda=True, layout=layout.name)
-            self._record_checkpoint_metadata(checkpoint.tensors)
-            weights = {name: tensor for name, tensor in checkpoint.tensors.items() if not any(part in name for part in self.remove_keys)}
-            return PinnedWeightViewMap(shared=weights, owner=checkpoint)
-        fp8_f16_profile = self.config.get("dit_quant_scheme") in ("fp8-f16-accum", "fp8-f32-accum")
-        if not self.use_tp and not fp8_f16_profile:
-            return super()._load_quant_ckpt(unified_dtype, sensitive_layer)
         checkpoint_path = self.config["dit_quantized_ckpt"]
-        files = sorted(glob.glob(os.path.join(checkpoint_path, "*.safetensors"))) if os.path.isdir(checkpoint_path) else [checkpoint_path]
-        remove_keys = self.remove_keys if hasattr(self, "remove_keys") else []
+        if store := self.config.get("cpu_weight_store"):
+            return self._attach_stored_weights(store, checkpoint_path)
+
+        scheme = self.config.get("dit_quant_scheme")
+        fp8_f16_profile = scheme in ("fp8-f16-accum", "fp8-f32-accum")
+        infer_dtype = GET_DTYPE()
+        sensitive_dtype = infer_dtype if unified_dtype else GET_SENSITIVE_DTYPE()
+        load_device = "cpu" if self._uses_rank0_loading() else self._checkpoint_load_device()
         weight_dict = {}
-        load_device = self._checkpoint_load_device()
-        logger.info(f"MiniMax-H3 rank {dist.get_rank() if dist.is_initialized() else 0} loading TP checkpoint shards on {load_device}")
-        for file_path in files:
+        for file_path in sorted(self._checkpoint_files(checkpoint_path)):
+            logger.info("Loading MiniMax-H3 weights from {} on {}", file_path, load_device)
             with safe_open(file_path, framework="pt", device="cpu") as source:
                 self._record_checkpoint_metadata(source)
                 for key in source.keys():
-                    if any(remove_key in key for remove_key in remove_keys):
+                    if any(remove_key in key for remove_key in self.remove_keys):
                         continue
-                    tensor = self._select_tensor_parallel_shard(key, source.get_tensor(key)).to(device=load_device)
+                    tensor = source.get_tensor(key)
+                    if self.use_tp:
+                        tensor = self._select_tensor_parallel_shard(key, tensor)
+                    elif not fp8_f16_profile:
+                        dtype = quantized_checkpoint_dtype(key, tensor.dtype, infer_dtype, sensitive_dtype, sensitive_layer, scheme=scheme)
+                        # ForceFp32 cannot recover projection precision lost during loading.
+                        if tensor.dtype == torch.float32 and key.split(".", 1)[0] in sensitive_layer:
+                            dtype = torch.float32
+                        tensor = tensor.to(dtype)
+                    tensor = tensor.to(device=load_device)
                     weight_dict[key] = self._fp8_f16_checkpoint_tensor(key, tensor, sensitive_layer) if fp8_f16_profile else tensor
         self._validate_checkpoint_devices(weight_dict, load_device)
         return weight_dict
@@ -544,7 +511,7 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
             raise ValueError(f"MiniMax-H3 expects a .pt or .safetensors checkpoint; got {file_path}")
         self._record_checkpoint_metadata(source)
         preserve_keys = getattr(self, "preserved_keys", None)
-        load_device = self._checkpoint_load_device()
+        load_device = "cpu" if self._uses_rank0_loading() else self._checkpoint_load_device()
         # Reading a full tensor directly on the accelerator and then slicing it
         # can retain the full checkpoint storage behind a small TP view. Shard
         # on CPU first so accelerator memory contains only this rank's weights.

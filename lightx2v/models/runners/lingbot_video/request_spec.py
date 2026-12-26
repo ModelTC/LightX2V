@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import COMMON, IMAGE, PROMPT, VIDEO
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import COMMON, IMAGE, PROMPT, VIDEO, Argument, MultiTaskSpec
 
 SPECS = {
     "lingbot_video": MultiTaskSpec(

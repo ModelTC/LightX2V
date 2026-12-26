@@ -10,7 +10,7 @@ final norm, and LM head are never loaded.
 
 Only the Hugging Face tokenizer and pixel processor are reused. By default,
 model tensors are streamed directly from the official sharded ``text_encoder``
-checkpoint. An optional FP8-SGL or GGUF checkpoint can replace the language Linear
+checkpoint. An optional FP8 or GGUF checkpoint can replace the language Linear
 weights while config, tokenizer, and vision tensors keep using the original
 model directory.
 """
@@ -29,6 +29,7 @@ import torch.nn.functional as F
 from loguru import logger
 from safetensors import safe_open
 
+from lightx2v.common.checkpoint.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt, shard_gguf_columns
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
 from lightx2v.common.offload.cpu_weight_store import open_cpu_shard
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
@@ -50,7 +51,6 @@ from lightx2v.models.networks.minimax_h3.packing_ref2av import (
 )
 from lightx2v.models.networks.minimax_h3.weights.tensor_parallel import MiniMaxH3TensorParallelLinear, unwrap_tp_linear
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, load_gguf_sd_ckpt, shard_gguf_columns
 from lightx2v.utils.registry_factory import (
     ATTN_WEIGHT_REGISTER,
     EMBEDDING_WEIGHT_REGISTER,

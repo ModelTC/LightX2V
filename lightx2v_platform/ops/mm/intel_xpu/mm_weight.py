@@ -5,7 +5,7 @@ from functools import cache
 import torch
 
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v_platform.ops.mm.template import MMWeightQuantTemplate
+from lightx2v_platform.ops.mm.template import MMWeightPerChannelQuantTemplate, MMWeightQuantTemplate
 from lightx2v_platform.ops.utils.intel_xpu import tp_all_reduce_sum_
 from lightx2v_platform.registry_factory import PLATFORM_MM_WEIGHT_REGISTER
 
@@ -23,7 +23,7 @@ def _get_intel_tensor_parallel_class():
     class IntelTensorParallelWeight(MM_WEIGHT_REGISTER["TensorParallel"]):
         def apply(self, input_tensor):
             output = self._mm.apply(input_tensor)
-            if self.split_dim == "row" and self.reduce_output and self.tp_size > 1 and self.tp_group is not None:
+            if self._needs_row_reduction:
                 tp_all_reduce_sum_(output, self.tp_group, self.tp_size)
                 if self._row_split_bias is not None:
                     output = output + self._row_split_bias
@@ -93,8 +93,10 @@ class MMWeightInt8IntelXpu(MMWeightQuantTemplate):
 
 
 @PLATFORM_MM_WEIGHT_REGISTER("fp8-intel-xpu")
-class MMWeightFp8IntelXpu(MMWeightQuantTemplate):
+class MMWeightFp8IntelXpu(MMWeightPerChannelQuantTemplate):
     """Per-output-channel FP8 linear backed by the Intel XPU extension."""
+
+    checkpoint_dtype = torch.float8_e4m3fn
 
     def __init__(
         self,

@@ -9,6 +9,7 @@ from loguru import logger
 
 from lightx2v.models.networks.minimax_h3.infer.offload import MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
+from lightx2v.utils.parallel import is_main_process
 
 
 class MiniMaxH3TransformerInferMagCaching(MiniMaxH3TransformerInfer):
@@ -118,7 +119,7 @@ class MiniMaxH3TransformerInferMagCaching(MiniMaxH3TransformerInfer):
     def clear(self):
         try:
             if self.enable_magcache_calibration and len(self.norm_ratio) == self.scheduler.infer_steps:
-                if not dist.is_initialized() or dist.get_rank() == 0:
+                if is_main_process():
                     output_dir = Path(self.config.get("magcache_calibration_dir", ".")).expanduser()
                     output_dir.mkdir(parents=True, exist_ok=True)
                     for name, values in (("mag_ratio", self.norm_ratio), ("mag_std", self.norm_std), ("cos_dis", self.cos_dis)):

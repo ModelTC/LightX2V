@@ -137,6 +137,8 @@ We recommend the [Docker environment](https://lightx2v-en.readthedocs.io/en/late
 ```bash
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
+# NVIDIA Triton kernels for FP8/INT8 and RMSNorm
+pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 <details>
@@ -148,12 +150,15 @@ Run these commands in a prepared Python environment. The service example uses sc
 
 ```bash
 pip install -v git+https://github.com/ModelTC/LightX2V.git
+# NVIDIA Triton kernels for FP8/INT8 and RMSNorm
+pip install "git+https://github.com/ModelTC/LightX2V.git#subdirectory=lightx2v_kernel/nvidia/triton"
 ```
 
 #### Installation from Source (Repository Root)
 
 ```bash
 uv pip install -v . # or: pip install -v .
+uv pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 See the [environment setup guide](https://lightx2v-en.readthedocs.io/en/latest/getting_started/quickstart.html#step-4-install-attention-operators) for attention and quantization kernel installation.
@@ -236,11 +241,12 @@ LightX2V supports image, video, and world models and provides quantized weights,
 
 <details>
 <summary><strong>🎨 Image Generation &amp; Editing</strong><br><br>
-<a href="scripts/moss_image/README.md">MOSS-Image</a> · <a href="scripts/minimax_h3_image/README.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README.md">Z-Image</a> · <a href="scripts/longcat/README.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
+<a href="scripts/ideogram46/README.md">Ideogram 4.6 dev</a> · <a href="scripts/moss_image/README.md">MOSS-Image</a> · <a href="scripts/minimax_h3_image/README.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README.md">Z-Image</a> · <a href="scripts/longcat/README.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
 </summary>
 
 | Models / Variants and Weights | Guides / Scripts |
 | --- | --- |
+| [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) (text-to-image and single or multiple reference image editing) | [Guide](scripts/ideogram46/README.md) |
 | [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) / [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) (text-to-image) | [Guide](scripts/moss_image/README.md) |
 | [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) (text-to-image and reference-image generation/editing) | [Guide](scripts/minimax_h3_image/README.md) |
 | [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) / [Qwen-Image-2512](https://huggingface.co/Qwen/Qwen-Image-2512) | [Guide](scripts/qwen_image/README.md) |
@@ -342,7 +348,7 @@ Available optimizations depend on the model, hardware, and selected configuratio
 | Resource-Constrained and Low-Latency Deployment | [Low-Resource Deployment](https://lightx2v-en.readthedocs.io/en/latest/deploy_guides/for_low_resource.html) · [Low-Latency Deployment](https://lightx2v-en.readthedocs.io/en/latest/deploy_guides/for_low_latency.html) |
 | Model Quantization & LoRA Deployment | [Quantization](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/quantization.html) · [LoRA Deployment](https://lightx2v-en.readthedocs.io/en/latest/deploy_guides/lora_deploy.html) |
 | Inference Performance Optimization | [Weight Offloading](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/offload.html) · [Feature Caching](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/cache.html) · [Attention Kernels](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/attention.html) · [Parallel Inference](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/parallel.html) · [Variable-Resolution Inference](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/changing_resolution.html) · [Step Distillation](https://lightx2v-en.readthedocs.io/en/latest/method_tutorials/step_distill.html) |
-| Wan2.1 NVFP4 4-Step Inference | [I2V Example](scripts/wan/inference/distill/wan_i2v_nvfp4.py) · [T2V Example](scripts/wan/inference/distill/wan_t2v_nvfp4.py) · [Quantization Kernel Installation](lightx2v_kernel/nvidia/README.md) |
+| Wan2.1 NVFP4 4-Step Inference | [I2V Example](scripts/wan/inference/distill/wan_i2v_nvfp4.py) · [T2V Example](scripts/wan/inference/distill/wan_t2v_nvfp4.py) · [Quantization Kernel Installation](lightx2v_kernel/nvidia/cuda/README.md) |
 | Code Examples & Development References | [Python API](docs/EN/source/getting_started/python_api.md) · [scripts](scripts) |
 
 ## 🤝 Acknowledgments

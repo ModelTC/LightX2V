@@ -137,6 +137,8 @@ pre-commit run --all-files
 ```bash
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
+# NVIDIA Triton 算子，供 FP8、INT8 和 RMSNorm 使用
+pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 <details>
@@ -148,12 +150,15 @@ cd LightX2V
 
 ```bash
 pip install -v git+https://github.com/ModelTC/LightX2V.git
+# NVIDIA Triton 算子，供 FP8、INT8 和 RMSNorm 使用
+pip install "git+https://github.com/ModelTC/LightX2V.git#subdirectory=lightx2v_kernel/nvidia/triton"
 ```
 
 #### 从源码安装（仓库根目录）
 
 ```bash
 uv pip install -v . # 或：pip install -v .
+uv pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 注意力与量化算子安装见 [环境准备指南](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/getting_started/quickstart.html#id9)。
@@ -236,11 +241,12 @@ LightX2V 支持多种图像、视频与世界模型，并提供量化权重、�
 
 <details>
 <summary><strong>🎨 图像生成与编辑</strong><br><br>
-<a href="scripts/moss_image/README_zh.md">MOSS-Image</a> · <a href="scripts/minimax_h3_image/README_zh.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README_zh.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README_zh.md">Z-Image</a> · <a href="scripts/longcat/README_zh.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
+<a href="scripts/ideogram46/README_zh.md">Ideogram 4.6 dev</a> · <a href="scripts/moss_image/README_zh.md">MOSS-Image</a> · <a href="scripts/minimax_h3_image/README_zh.md">MiniMax-H3-Image</a> · <a href="scripts/qwen_image/README_zh.md">Qwen-Image</a> · <a href="scripts/flux2">FLUX.2</a> · <a href="scripts/hunyuan_image3">HunyuanImage</a> · <a href="scripts/z_image/README_zh.md">Z-Image</a> · <a href="scripts/longcat/README_zh.md">LongCat-Image</a> · <a href="scripts/bagel/README.md">BAGEL</a> · <a href="scripts/hidream_o1_image">HiDream</a> · <a href="scripts/ernie_image">ERNIE-Image</a> · <a href="scripts/neopp/README.md">SenseNova-U1</a>
 </summary>
 
 | 模型 / 变体与权重 | 使用指南 / 脚本 |
 | --- | --- |
+| [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev)（文生图和单图／多图编辑） | [使用指南](scripts/ideogram46/README_zh.md) |
 | [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) / [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT)（文生图） | [使用指南](scripts/moss_image/README_zh.md) |
 | [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)（文生图、参考图生成与编辑） | [使用指南](scripts/minimax_h3_image/README_zh.md) |
 | [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) / [Qwen-Image-2512](https://huggingface.co/Qwen/Qwen-Image-2512) | [使用指南](scripts/qwen_image/README_zh.md) |
@@ -342,7 +348,7 @@ LightX2V 支持多种图像、视频与世界模型，并提供量化权重、�
 | 低资源与低延迟部署 | [低资源部署](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/deploy_guides/for_low_resource.html) · [低延迟部署](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/deploy_guides/for_low_latency.html) |
 | 模型量化与 LoRA 部署 | [模型量化](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/quantization.html) · [LoRA 部署](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/deploy_guides/lora_deploy.html) |
 | 推理性能优化 | [权重卸载](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/offload.html) · [特征缓存](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/cache.html) · [注意力算子](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/attention.html) · [并行推理](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/parallel.html) · [变分辨率推理](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/changing_resolution.html) · [步数蒸馏](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/method_tutorials/step_distill.html) |
-| Wan2.1 NVFP4 四步推理 | [I2V 示例](scripts/wan/inference/distill/wan_i2v_nvfp4.py) · [T2V 示例](scripts/wan/inference/distill/wan_t2v_nvfp4.py) · [量化算子安装](lightx2v_kernel/nvidia/README.md) |
+| Wan2.1 NVFP4 四步推理 | [I2V 示例](scripts/wan/inference/distill/wan_i2v_nvfp4.py) · [T2V 示例](scripts/wan/inference/distill/wan_t2v_nvfp4.py) · [量化算子安装](lightx2v_kernel/nvidia/cuda/README.md) |
 | 代码示例与开发参考 | [Python API](docs/ZH_CN/source/getting_started/python_api.md) · [scripts](scripts) |
 
 ## 🤝 致谢

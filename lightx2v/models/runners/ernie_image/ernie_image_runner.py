@@ -5,6 +5,7 @@ import os
 import torch
 from loguru import logger
 
+from lightx2v.common.request import ImageState, get_input_value
 from lightx2v.models.input_encoders.hf.ernie_image.mistral3_model import ErnieImageTextEncoder
 from lightx2v.models.networks.ernie_image.model import ErnieImageTransformerModel
 from lightx2v.models.runners.default_runner import DefaultRunner
@@ -12,11 +13,9 @@ from lightx2v.models.schedulers.ernie_image.scheduler import ErnieImageScheduler
 from lightx2v.models.video_encoders.hf.ernie_image.vae import ErnieImageVAE
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.image_io import resolve_image_output_path
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)

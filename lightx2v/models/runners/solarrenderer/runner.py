@@ -3,7 +3,6 @@
 import gc
 import math
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -13,6 +12,7 @@ import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.minimax_h3 import MiniMaxH3Qwen3VLTextEncoder
 from lightx2v.models.networks.minimax_h3.packing import FRAMES_PER_CHUNK, LATENTS_PER_CHUNK, video_latent_num_frames
 from lightx2v.models.networks.minimax_h3.packing_ref2av import MiniMaxH3PreparedReference, decode_reference_video
@@ -20,40 +20,35 @@ from lightx2v.models.networks.minimax_h3.solarrenderer.model import SolarModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.solarrenderer.scheduler import SolarScheduler
 from lightx2v.models.video_encoders.hf.minimax_h3 import MiniMaxH3VideoVAE
+from lightx2v.utils.parallel import get_rank_and_world_size, is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.utils.video_io import resize_rgb_frames
 
 # Released SolarRenderer tools/omni_preencode.py represents a still as a video.
 SOLAR_STILL_REFERENCE_FRAMES = 13
 
 
-def main_rank():
-    return not dist.is_initialized() or dist.get_rank() == 0
-
-
 def fit_frames(frames, height, width):
     source_height, source_width = frames.shape[1:3]
-    if (source_height, source_width) == (height, width):
-        return np.ascontiguousarray(frames)
     if source_width / source_height > width / height:
-        crop_width = round(source_height * width / height)
+        crop_width = max(1, round(source_height * width / height))
         offset = (source_width - crop_width) // 2
         frames = frames[:, :, offset : offset + crop_width]
     else:
-        crop_height = round(source_width * height / width)
+        crop_height = max(1, round(source_width * height / width))
         offset = (source_height - crop_height) // 2
         frames = frames[:, offset : offset + crop_height]
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        return np.stack(list(pool.map(lambda frame: np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS)), frames)))
+    return resize_rgb_frames(frames, height, width, workers=16)
 
 
 def broadcast_tensor(value):
     if not dist.is_initialized():
         return value
-    metadata = [(tuple(value.shape), value.dtype) if main_rank() else None]
+    source = dist.get_rank() == 0
+    metadata = [(tuple(value.shape), value.dtype) if source else None]
     dist.broadcast_object_list(metadata, src=0)
-    if not main_rank():
+    if not source:
         value = torch.empty(metadata[0][0], dtype=metadata[0][1], device="cuda")
     dist.broadcast(value, src=0)
     return value
@@ -76,16 +71,16 @@ class SolarRendererRunner(DefaultRunner):
         self.scheduler = SolarScheduler(self.config)
 
     def load_model(self):
-        if main_rank():
+        rank, world_size = get_rank_and_world_size()
+        if rank == 0:
             logger.info("Loading native SolarRenderer {} transformer (attention={})", self.config["model_variant"], self.config["attn_type"])
         self.model = SolarModel(self.config["model_path"], self.config, self.init_device)
         self.vae_encode_streaming = self.config.get("vae_encode_streaming", False)
-        world_size = dist.get_world_size() if dist.is_initialized() else 1
         decode_parallel = bool(self.config.get("vae_decode_parallel", False) and world_size > 1)
         self.vae_encode_parallel = bool(self.config.get("vae_encode_parallel", False) and world_size > 1)
-        if main_rank():
+        if rank == 0:
             self.text_encoder = MiniMaxH3Qwen3VLTextEncoder(self.config)
-        if main_rank() or decode_parallel or self.vae_encode_parallel:
+        if rank == 0 or decode_parallel or self.vae_encode_parallel:
             self.video_vae = MiniMaxH3VideoVAE.from_pretrained(
                 self.config["model_path"],
                 device="cuda",
@@ -98,15 +93,15 @@ class SolarRendererRunner(DefaultRunner):
             )
         if decode_parallel:
             self.video_vae.enable_decode_parallel(group=self.model.seq_p_group)
-            if main_rank():
-                logger.info("Solar VAE tile decode parallel enabled over {} ranks", dist.get_world_size())
-        elif self.config.get("vae_decode_parallel", False) and main_rank():
+            if rank == 0:
+                logger.info("Solar VAE tile decode parallel enabled over {} ranks", world_size)
+        elif self.config.get("vae_decode_parallel", False) and rank == 0:
             logger.info("Solar VAE tile decode parallel disabled for single-rank inference")
         if self.vae_encode_parallel:
             self.video_vae.enable_encode_parallel()
-            if main_rank():
+            if rank == 0:
                 logger.info("Solar VAE tile encode parallel enabled over {} ranks", world_size)
-        elif self.config.get("vae_encode_parallel", False) and main_rank():
+        elif self.config.get("vae_encode_parallel", False) and rank == 0:
             logger.info("Solar VAE tile encode parallel disabled for single-rank inference")
 
     def create_input_info(self, data):
@@ -128,7 +123,7 @@ class SolarRendererRunner(DefaultRunner):
         torch.cuda.synchronize()
         seconds = time.perf_counter() - start
         self.metrics[stage] = self.metrics.get(stage, 0.0) + seconds
-        if main_rank() and not stage.startswith("chunk_"):
+        if is_main_process() and not stage.startswith("chunk_"):
             logger.info("Solar {} cost: {:.6f} s", stage, seconds)
 
     def _references(self, dummy=False):
@@ -161,7 +156,7 @@ class SolarRendererRunner(DefaultRunner):
             # Transfer and broadcast compact FHWC pixels before GPU normalization.
             return torch.from_numpy(frames).cuda()
 
-        count = [len(references) if main_rank() else 0]
+        count = [len(references) if is_main_process() else 0]
         if self.vae_encode_parallel:
             dist.broadcast_object_list(count, src=0)
         observations = []
@@ -179,8 +174,9 @@ class SolarRendererRunner(DefaultRunner):
         return observations
 
     def run_input_encoder(self, *, dummy=False):
+        main_process = is_main_process()
         references = self._on_main(lambda: self._references(dummy))
-        if self.vae_encode_streaming and main_rank():
+        if self.vae_encode_streaming and main_process:
             self.structure_frames = references[0].frames
         expected = (1, 24, video_latent_num_frames(self.input_info.num_frames), self.input_info.size[0] // 16, self.input_info.size[1] // 16)
 
@@ -191,11 +187,11 @@ class SolarRendererRunner(DefaultRunner):
         encoded = self._on_main(encode_text)
         observations = self._encode_observations(references, expected) if self.vae_encode_parallel else self._on_main(lambda: self._encode_observations(references, expected))
         if dist.is_initialized():
-            encoded = {key: broadcast_tensor(encoded[key] if main_rank() else None) for key in ("prompt_embeds", "text_token_tags")}
+            encoded = {key: broadcast_tensor(encoded[key] if main_process else None) for key in ("prompt_embeds", "text_token_tags")}
             if not self.vae_encode_parallel:
-                count = [len(observations) if main_rank() else 0]
+                count = [len(observations) if main_process else 0]
                 dist.broadcast_object_list(count, src=0)
-                observations = [broadcast_tensor(observations[i] if main_rank() else None) for i in range(count[0])]
+                observations = [broadcast_tensor(observations[i] if main_process else None) for i in range(count[0])]
         if tuple(observations[0].shape) != expected:
             raise ValueError(f"Structure encoder produced {tuple(observations[0].shape)}, expected {expected}")
         return {"text_encoder_output": encoded, "observations": observations}
@@ -215,7 +211,7 @@ class SolarRendererRunner(DefaultRunner):
             padding = FRAMES_PER_CHUNK - pixels.shape[2]
             if padding:
                 pixels = torch.cat((pixels, pixels[:, :, -1:].expand(-1, -1, padding, -1, -1)), dim=2)
-            noise = posterior_noise[:, :, latent_start:latent_end] if main_rank() else None
+            noise = posterior_noise[:, :, latent_start:latent_end] if is_main_process() else None
             # Encode one complete clip without the whole-video trailing token drop.
             return self.video_vae.encode_condition(pixels, video=False, return_cpu=False, posterior_noise=noise).bfloat16().contiguous()
 
@@ -249,7 +245,7 @@ class SolarRendererRunner(DefaultRunner):
     def denoise(self, *, warmup=False):
         height, width = self.input_info.size
         self.scheduler.prepare(self.input_info.seed, self.input_info.num_frames, height, width, self.inputs["text_encoder_output"]["text_token_tags"], self.inputs["observations"])
-        posterior_noise = self.video_vae.sample_condition_noise(self.scheduler.shape, self.video_vae.sensitive_layer_dtype) if self.vae_encode_streaming and main_rank() else None
+        posterior_noise = self.video_vae.sample_condition_noise(self.scheduler.shape, self.video_vae.sensitive_layer_dtype) if self.vae_encode_streaming and is_main_process() else None
         self._activate_transformer()
         began = time.perf_counter()
         encode_seconds_before = self.metrics.get("vae_encoder", 0.0)
@@ -279,7 +275,7 @@ class SolarRendererRunner(DefaultRunner):
                         self.model.infer(self.inputs)
                 torch.cuda.synchronize()
                 chunk_times.append(time.perf_counter() - start)
-                if main_rank():
+                if is_main_process():
                     logger.info("Solar chunk {}/{} completed in {:.3f} s", chunk + 1, chunks, chunk_times[-1])
             self.metrics["chunks_seconds"] = chunk_times
             self.metrics["dit_seconds"] = time.perf_counter() - began - (self.metrics.get("vae_encoder", 0.0) - encode_seconds_before)
@@ -299,7 +295,7 @@ class SolarRendererRunner(DefaultRunner):
     @staticmethod
     def _on_main(operation):
         result = error = None
-        if main_rank():
+        if is_main_process():
             try:
                 result = operation()
             except Exception as exc:
@@ -314,7 +310,7 @@ class SolarRendererRunner(DefaultRunner):
         return result
 
     def save_video(self, video):
-        if not main_rank():
+        if not is_main_process():
             return {"video": None}
         if self.input_info.return_result_tensor:
             return {"video": video.permute(0, 2, 1, 3, 4).contiguous().cpu()}
@@ -353,6 +349,7 @@ class SolarRendererRunner(DefaultRunner):
                 measurements = torch.tensor([elapsed, peak], device="cuda", dtype=torch.float64)
                 dist.all_reduce(measurements, op=dist.ReduceOp.MAX)
                 elapsed, peak = measurements.tolist()
+            rank, world_size = get_rank_and_world_size()
             self.metrics.update(
                 pipeline_seconds=elapsed,
                 peak_device_bytes=int(peak),
@@ -361,10 +358,10 @@ class SolarRendererRunner(DefaultRunner):
                 attn_type=self.config["attn_type"],
                 frames=input_info.num_frames,
                 size=input_info.size,
-                world_size=dist.get_world_size() if dist.is_initialized() else 1,
+                world_size=world_size,
             )
             self.last_metrics = dict(self.metrics)
-            if main_rank():
+            if rank == 0:
                 logger.info("Solar complete: {:.3f} s, {:.3f} generated FPS, peak {:.2f} GiB", elapsed, input_info.num_frames / elapsed, peak / 2**30)
             return result
         finally:
@@ -379,7 +376,7 @@ class SolarRendererRunner(DefaultRunner):
         if not request.get("prompt"):
             request["prompt"] = self._WARMUP_PROMPTS[0]
         start = time.perf_counter()
-        if main_rank():
+        if is_main_process():
             logger.info("Solar startup warmup begins (one full configured request, including clean commits)")
         with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
             try:
@@ -391,7 +388,7 @@ class SolarRendererRunner(DefaultRunner):
             finally:
                 self.end_run()
         self.warmup_seconds = time.perf_counter() - start
-        if main_rank():
+        if is_main_process():
             logger.info("Solar Warmup cost: {:.3f} s", self.warmup_seconds)
 
     def end_run(self):

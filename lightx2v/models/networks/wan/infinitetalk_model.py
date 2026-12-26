@@ -5,6 +5,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from loguru import logger
 
+from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.models.networks.wan.infer.infinitetalk.pre_infer import WanInfiniteTalkPreInfer
 from lightx2v.models.networks.wan.infer.infinitetalk.transformer_infer import WanInfiniteTalkTransformerInfer
 from lightx2v.models.networks.wan.infer.post_infer import WanPostInfer
@@ -12,7 +13,6 @@ from lightx2v.models.networks.wan.model import WanModel
 from lightx2v.models.networks.wan.weights.infinitetalk.pre_weights import WanInfiniteTalkPreWeights
 from lightx2v.models.networks.wan.weights.infinitetalk.transformer_weights import WanInfiniteTalkTransformerWeights
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
-from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -36,9 +36,7 @@ class WanInfiniteTalkModel(WanModel):
         self.transformer_infer_class = WanInfiniteTalkTransformerInfer
 
     def _load_adapter_ckpt(self, adapter_model_path=None, *, to_cpu=False):
-        adapter_model_path = adapter_model_path or self.config.get("adapter_model_path", None)
-        if adapter_model_path is None:
-            raise ValueError("InfiniteTalk requires adapter_model_path to point to the single/multi adapter checkpoint.")
+        adapter_model_path = adapter_model_path or self.config["adapter_model_path"]
         logger.info(f"Loading InfiniteTalk adapter weights from {adapter_model_path}")
 
         sensitive_layer = set(self.sensitive_layer)

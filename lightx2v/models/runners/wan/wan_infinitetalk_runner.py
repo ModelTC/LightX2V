@@ -19,21 +19,22 @@ import torchvision.transforms.functional as TF
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.infinitetalk.audio_encoder import InfiniteTalkAudioEncoder
 from lightx2v.models.networks.wan.infinitetalk_model import WanInfiniteTalkModel
+from lightx2v.models.runners.config import check_path_exists
 from lightx2v.models.runners.wan.input_info import WanAudioState
 from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.infinitetalk.scheduler import InfiniteTalkScheduler
 from lightx2v.models.video_encoders.hf.wan.vae import WanVAE
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.audio_io import load_audio_file
-from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE, seed_all
+from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import get_rank_and_world_size, is_main_process, wan_vae_to_comfy
 from lightx2v.utils.va_controller import VAController
-from lightx2v.utils.video_io import atomic_video_output, resolve_video_output_path, write_muxed_mp4, write_rgb_video, x264_ffmpeg_args
+from lightx2v.utils.video_io import atomic_video_output, normalize_vae_frames_, resolve_video_output_path, write_muxed_mp4, write_rgb_video, x264_ffmpeg_args
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -104,29 +105,6 @@ def _is_video(path):
     return os.path.splitext(path)[1].lower() in VID_EXTENSIONS
 
 
-@contextmanager
-def _sync_segment_errors():
-    """Propagate local decode and recording failures before the next collective or file publication."""
-    _, world_size = get_rank_and_world_size()
-    if world_size == 1:
-        yield
-        return
-
-    errors = [None] * world_size
-    error = None
-    try:
-        yield
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
-        raise
-    finally:
-        dist.all_gather_object(errors, error)
-
-    for rank, detail in enumerate(errors):
-        if detail is not None:
-            raise RuntimeError(f"InfiniteTalk failed on rank {rank}: {detail}")
-
-
 @RUNNER_REGISTER("infinitetalk")
 class InfiniteTalkRunner(WanRunner):
     input_info_state = WanAudioState
@@ -140,6 +118,9 @@ class InfiniteTalkRunner(WanRunner):
     _WARMUP_STEP_COUNT = 2
 
     def __init__(self, config):
+        if not config.get("adapter_model_path"):
+            raise ValueError("InfiniteTalk requires adapter_model_path in config.")
+        check_path_exists(config["adapter_model_path"])
         super().__init__(config)
         assert self.config["task"] == "s2v", "InfiniteTalk runner expects task=s2v"
         self.audio_sample_rate = int(self.config.get("audio_sample_rate", 16000))
@@ -445,7 +426,7 @@ class InfiniteTalkRunner(WanRunner):
         os.makedirs(audio_dir, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="infinitetalk-", dir=audio_dir) as directory:
             raw_audio_path = os.path.join(directory, "audio.wav")
-            cmd = [ffmpeg.get_ffmpeg_exe(), "-y", "-i", str(filename), "-vn", "-acodec", "pcm_s16le", "-ar", str(self.audio_sample_rate), "-ac", "2", raw_audio_path]
+            cmd = [ffmpeg.get_ffmpeg_exe(), "-y", "-i", filename, "-vn", "-acodec", "pcm_s16le", "-ar", str(self.audio_sample_rate), "-ac", "2", raw_audio_path]
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return self._load_audio_array(raw_audio_path)
 
@@ -1009,8 +990,9 @@ class InfiniteTalkRunner(WanRunner):
         self.full_audio_embs = list(self.inputs["full_audio_embs"])
         self.human_num = int(self.inputs["human_num"])
         self.expected_frames = self._resolve_expected_frames()
-        self.seed = self.scheduler.seed_everything(self.input_info.seed)
-        logger.info(f"InfiniteTalk seed: {self.seed}")
+        # Conditioning can consume randomness before the first segment.
+        seed_all(self.input_info.seed)
+        logger.info(f"InfiniteTalk seed: {self.input_info.seed}")
         logger.info(f"InfiniteTalk expected_frames: {self.expected_frames}, fps: {self.target_fps}, duration: {self.expected_frames / self.target_fps:.3f}s")
 
         self.cond_image = self._prepare_cond_image(0)
@@ -1044,9 +1026,8 @@ class InfiniteTalkRunner(WanRunner):
         latent_h, latent_w = vae_encoder_out.shape[-2:]
         cur_motion_frames_latent_num = int(1 + (self.current_motion_frames_num - 1) // 4)
 
-        if not self.is_first_segment and segment_idx == self.reuse_prefix_segments:
-            latent_motion_frames = self.load_cached_motion_latent(segment_idx - 1)
-        else:
+        reuse_motion = not self.is_first_segment and segment_idx == self.reuse_prefix_segments
+        if not reuse_motion:
             if self.is_first_segment:
                 latent_motion_input = self.cond_image
             else:
@@ -1055,13 +1036,16 @@ class InfiniteTalkRunner(WanRunner):
                 latent_motion_input = self.cond_frame
             with ProfilingContext4DebugL2("Run motion VAE Encoder"):
                 latent_motion_frames = self.vae_encoder.encode(latent_motion_input.to(GET_DTYPE()))
-            if not self.is_first_segment:
-                self.save_motion_latent(segment_idx - 1, latent_motion_frames)
 
-        ref_target_masks = self._build_ref_target_masks(self.human_num, latent_h, latent_w)
+        with sync_rank_errors("InfiniteTalk segment preparation"):
+            if reuse_motion:
+                latent_motion_frames = self.load_cached_motion_latent(segment_idx - 1)
+            elif not self.is_first_segment:
+                self.save_motion_latent(segment_idx - 1, latent_motion_frames)
+            ref_target_masks = self._build_ref_target_masks(self.human_num, latent_h, latent_w)
+
         latent_shape = (16, (self.frame_num - 1) // 4 + 1, latent_h, latent_w)
         self.scheduler.prepare(
-            seed=self.seed,
             latent_shape=latent_shape,
             latent_motion_frames=latent_motion_frames,
             is_first_clip=self.is_first_segment,
@@ -1092,7 +1076,7 @@ class InfiniteTalkRunner(WanRunner):
 
         # In-place normalization must leave the next segment's motion frames unchanged.
         video = videos.to(torch.float32, copy=True)
-        frames = wan_vae_to_comfy(video)
+        frames = normalize_vae_frames_(video)
         self.va_controller.pub_livestream(frames, torch.from_numpy(audio), video, valid_duration=frame_count / self.target_fps)
 
     @ProfilingContext4DebugL1(
@@ -1169,11 +1153,11 @@ class InfiniteTalkRunner(WanRunner):
 
     @ProfilingContext4DebugL1("Process after vae decoder")
     def _collect_video_frames(self):
-        return wan_vae_to_comfy(torch.cat(self.gen_video_list, dim=2).float())
+        return normalize_vae_frames_(torch.cat(self.gen_video_list, dim=2).float())
 
     def _record_segments(self, video_path):
         # Only one rank initializes the recorder, before the first segment's collectives.
-        with _sync_segment_errors():
+        with sync_rank_errors("InfiniteTalk"):
             input_info = self.input_info
             if video_path is not None:
                 self.input_info = replace(input_info, save_result_path=str(video_path))
@@ -1182,21 +1166,15 @@ class InfiniteTalkRunner(WanRunner):
             finally:
                 self.input_info = input_info
 
-        with _sync_segment_errors():
+        with sync_rank_errors("InfiniteTalk"):
             self.va_controller = controller
-            local_recorder = controller.recorder if video_path is not None else None
+            success = False
             try:
                 self._run_segments()
+                success = True
             finally:
-                # clear() waits for FFmpeg and releases the recorder's process handle.
-                process = local_recorder.ffmpeg_process if local_recorder is not None else None
-                controller.clear()
                 self.va_controller = None
-
-            if local_recorder is not None:
-                returncode = process.returncode if process is not None else None
-                if returncode != 0:
-                    raise RuntimeError(f"InfiniteTalk recording failed (FFmpeg exit code: {returncode})")
+                controller.clear(success=success)
 
     def _run_segments(self):
         start_segment = self.reuse_prefix_segments
@@ -1214,7 +1192,7 @@ class InfiniteTalkRunner(WanRunner):
                 self.check_stop()
                 # The last recorded segment is checked together with recorder shutdown.
                 last_recorded_segment = self.stream_save_video and segment_idx == self.video_segment_num - 1
-                with nullcontext() if last_recorded_segment else _sync_segment_errors():
+                with nullcontext() if last_recorded_segment else sync_rank_errors("InfiniteTalk"):
                     self.end_run_segment(segment_idx, latents)
 
     def _mux_audio(self, video_path, output_path):

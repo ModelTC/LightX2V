@@ -11,7 +11,7 @@
   "vae_cpu_offload": false,
   "vae_decode_parallel": true,
   "attn_type": "sage_attn2",
-  "rms_type": "sgl-kernel",
+  "rms_type": "rmsnorm-triton",
   "rope_type": "minimax_h3_triton_rope",
   "feature_caching": "NoCaching",
   "video_flow_shift": 6.0,
@@ -19,7 +19,7 @@
   "scheduler_type": "euler",
   "vae_spatial_scale_factor": 16,
   "dit_quantized": true,
-  "dit_quant_scheme": "fp8-sgl",
+  "dit_quant_scheme": "fp8-triton",
   "dit_quantized_ckpt": "/path/to/minimax_h3_fp8.safetensors",
   "lora_configs": [
     {

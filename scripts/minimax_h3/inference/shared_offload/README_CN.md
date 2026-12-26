@@ -20,7 +20,7 @@ cd /path/to/LightX2V
 bash scripts/minimax_h3/inference/shared_offload/run_minimax_h3_block_shared_offload.sh
 ```
 
-基础任务需要模型目录中的 `transformer/`、`text_encoder/`、`tokenizer/`、`processor/`、`vae/` 和 `audio_vae/`；专用 Ref2AV 权重还需要 `transformer_ref/`。默认使用原始 BF16 权重、SageAttention2、SGL 和 Triton 算子。
+基础任务需要模型目录中的 `transformer/`、`text_encoder/`、`tokenizer/`、`processor/`、`vae/` 和 `audio_vae/`；专用 Ref2AV 权重还需要 `transformer_ref/`。默认使用原始 BF16 权重、SageAttention2 和 Triton 算子。
 
 ## 准备 AdaLN cache
 

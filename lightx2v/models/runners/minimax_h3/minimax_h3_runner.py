@@ -8,12 +8,14 @@ import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import AudioVideoState, get_input_value
 from lightx2v.models.audio_encoders.hf.minimax_h3 import MiniMaxH3AudioVAE
 from lightx2v.models.input_encoders.hf.minimax_h3 import MiniMaxH3MpsQwen3VLTextEncoder, MiniMaxH3Qwen3VLTextEncoder
 from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.lora import MiniMaxH3LoraAdapter
 from lightx2v.models.networks.minimax_h3.model import MiniMaxH3Model
 from lightx2v.models.networks.minimax_h3.packing import (
+    FPS,
     FRAMES_PER_CHUNK,
     TEXT_TAG,
     align_num_frames,
@@ -43,18 +45,16 @@ from lightx2v.models.networks.minimax_h3.packing_ref2av import (
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.minimax_h3 import MiniMaxH3Scheduler
 from lightx2v.models.schedulers.minimax_h3.resampling import validate_draft_steps, validate_resample_start_step
-from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
 from lightx2v.models.video_encoders.hf.minimax_h3 import MiniMaxH3VideoVAE
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.video_writer import MiniMaxH3StreamingVideoWriter
 from lightx2v.server.metrics import monitor_cli
+from lightx2v.utils.audio_io import Audio
 from lightx2v.utils.envs import DTYPE_MAP, GET_RECORDER_MODE
 from lightx2v.utils.image_io import load_rgb_image
-from lightx2v.utils.input_info import AudioVideoState
+from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, resize_resampling_frames
-from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, resize_rgb_frames
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -319,15 +319,14 @@ class MiniMaxH3Runner(DefaultRunner):
         )
         self._vae_decode_tile_shapes = self.config.get("vae_decode_tile_shape", {})
         self._validate_vae_decode_tile_shapes(self._vae_decode_tile_shapes, video_vae)
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
         if self.config.get("vae_encode_parallel", False):
-            world_size = dist.get_world_size() if dist.is_initialized() else 1
             if world_size > 1:
                 video_vae.enable_encode_parallel()
                 logger.info(f"MiniMax-H3 spatiotemporal-tile VAE encode parallel enabled over {world_size} ranks")
             else:
                 logger.info("MiniMax-H3 VAE encode parallel disabled for single-rank inference")
         if self.config.get("vae_decode_parallel", False):
-            world_size = dist.get_world_size() if dist.is_initialized() else 1
             if world_size > 1:
                 tile_batch_size = self.config.get("vae_decode_tile_batch_size", 1)
                 video_vae.enable_decode_parallel(tile_batch_size=tile_batch_size)
@@ -415,7 +414,7 @@ class MiniMaxH3Runner(DefaultRunner):
             raise ValueError(f"reference_image_resize_mode must be one of {REFERENCE_IMAGE_RESIZE_MODES}, got {resize_mode!r}")
 
         references = []
-        max_duration = self.request_num_frames / 24.0
+        max_duration = self.request_num_frames / FPS
         for entry, kind in zip(entries, kinds):
             if kind == "image":
                 image = load_rgb_image(entry["image"])
@@ -439,7 +438,7 @@ class MiniMaxH3Runner(DefaultRunner):
                         )
                 else:
                     frames = np.asarray(video)
-                    fps = float(entry.get("fps", 24.0))
+                    fps = FPS
                 frames = prepare_reference_frames(resample_reference_frames(frames, float(entry.get("fps", fps))), self.request_num_frames)
                 reference = MiniMaxH3PreparedReference("video", has_audio=soundtrack is not None, frames=frames)
                 if soundtrack is not None:
@@ -457,7 +456,7 @@ class MiniMaxH3Runner(DefaultRunner):
             waveform, sample_rate = torch.as_tensor(value), self.audio_vae.sampling_rate
         if waveform.ndim == 3:
             waveform = waveform.squeeze(0)
-        waveform = prepare_reference_waveform(waveform, int(sample_rate), self.audio_vae.sampling_rate, self.request_num_frames / 24.0)
+        waveform = prepare_reference_waveform(waveform, int(sample_rate), self.audio_vae.sampling_rate, self.request_num_frames / FPS)
         return MiniMaxH3PreparedReference("audio", has_audio=True, waveform=waveform)
 
     def _ensure_vae_loaded(self):
@@ -501,6 +500,43 @@ class MiniMaxH3Runner(DefaultRunner):
         value = getattr(self.input_info, key, None)
         return get_input_value(self.config, key, default) if value is None else value
 
+    def _read_resampling_source(self, source):
+        height, width = self.request_height, self.request_width
+        with sync_rank_errors("MiniMax-H3 source video preparation"):
+            frames, fps, soundtrack = decode_reference_video(source)
+            if not math.isfinite(fps) or abs(fps - FPS) > 1e-4:
+                raise ValueError(f"Source video must have {FPS} fps; got {fps}. Convert it explicitly before regeneration")
+            if len(frames) != self.request_num_frames:
+                raise ValueError(f"Source video has {len(frames)} frames; request has {self.request_num_frames}. Regeneration preserves duration and does not trim or pad video")
+            if soundtrack is None:
+                raise ValueError("Source video has no soundtrack. MiniMax-H3 regeneration requires a source video with audio")
+
+            source_size = frames.shape[1:3]
+            workers = self.config.get("resample_resize_workers", 4)
+            world_size = dist.get_world_size() if self.config.get("resample_resize_parallel", True) and dist.is_initialized() else 1
+            if world_size == 1 or source_size == (height, width):
+                return resize_rgb_frames(frames, height, width, workers=workers), soundtrack, source_size
+
+            # Gather equally sized uint8 slices before CPU normalization.
+            chunk_size = (len(frames) + world_size - 1) // world_size
+            start = dist.get_rank() * chunk_size
+            frames = frames[start : start + chunk_size]
+            count = len(frames)
+            if count:
+                frames = resize_rgb_frames(frames, height, width, workers=workers)
+            device = "cpu" if dist.get_backend() == "gloo" else AI_DEVICE
+            if count == chunk_size:
+                local = torch.from_numpy(frames).to(device)
+            else:
+                local = torch.zeros((chunk_size, height, width, 3), dtype=torch.uint8, device=device)
+                if count:
+                    local[:count].copy_(torch.from_numpy(frames))
+            del frames
+            gathered = torch.empty((chunk_size * world_size, height, width, 3), dtype=torch.uint8, device=device)
+
+        dist.all_gather_into_tensor(gathered, local)
+        return gathered[: self.request_num_frames].cpu().numpy(), soundtrack, source_size
+
     def _prepare_resampling_source(self):
         """Resize source RGB to the target canvas, then encode clean AV.
 
@@ -509,34 +545,14 @@ class MiniMaxH3Runner(DefaultRunner):
         """
         self.source_video_latents = None
         self.source_audio_latents = None
-        resample_source_video = self._resample_option("resample_source_video")
+        source = self._resample_option("resample_source_video")
         draft_steps = validate_draft_steps(getattr(self.input_info, "draft_steps", None), self.scheduler.infer_steps)
-        if draft_steps is not None and resample_source_video:
+        if draft_steps is not None and source:
             raise ValueError("MiniMax-H3 draft_steps cannot be combined with resample_source_video")
-        if not resample_source_video:
+        if not source:
             return
         validate_resample_start_step(self._resample_option("resample_start_step", 1), self.scheduler.infer_steps)
-        validate_t2av_geometry(self.request_num_frames, self.request_height, self.request_width)
-        source = os.fspath(resample_source_video)
-        if not os.path.isfile(source):
-            raise ValueError(f"MiniMax-H3 regeneration source is not a local file: {source}")
-        frames, fps, soundtrack = decode_reference_video(source)
-        if not math.isfinite(fps) or abs(fps - 24.0) > 1e-4:
-            raise ValueError(f"Source video must have 24 fps; got {fps}. Convert it explicitly before regeneration")
-        if frames.shape[0] != self.request_num_frames:
-            raise ValueError(f"Source video has {frames.shape[0]} frames; request has {self.request_num_frames}. Regeneration preserves duration and does not trim or pad video")
-        if soundtrack is None:
-            raise ValueError("Source video has no soundtrack. MiniMax-H3 regeneration requires a source video with audio")
-        source_height, source_width = frames.shape[1:3]
-        if (source_height, source_width) != (self.request_height, self.request_width):
-            frames = resize_resampling_frames(
-                frames,
-                self.request_height,
-                self.request_width,
-                workers=self.config.get("resample_resize_workers", 4),
-                parallel=self.config.get("resample_resize_parallel", True),
-                device=AI_DEVICE,
-            )
+        frames, soundtrack, (source_height, source_width) = self._read_resampling_source(source)
         self._ensure_vae_loaded()
         pixels = torch.from_numpy(frames).permute(3, 0, 1, 2)[None].float().div_(255.0)
         self.source_video_latents = self.video_vae.encode_condition(pixels, video=True).float()
@@ -545,9 +561,9 @@ class MiniMaxH3Runner(DefaultRunner):
         # only codec padding / the final fractional hop. No temporal resize.
         num_samples = audio_latent_num_frames(self.request_num_frames) * self.audio_vae.hop_length
         waveform, sample_rate = soundtrack
-        waveform = prepare_reference_waveform(waveform, sample_rate, self.audio_vae.sampling_rate, self.request_num_frames / 24.0 + 0.1)
+        waveform = prepare_reference_waveform(waveform, sample_rate, self.audio_vae.sampling_rate, self.request_num_frames / FPS + 0.1)
         missing = num_samples - waveform.shape[-1]
-        if missing > self.audio_vae.sampling_rate / 24:
+        if missing > self.audio_vae.sampling_rate / FPS:
             raise ValueError("Source audio is more than one video frame shorter than the requested clip; refusing an implicit duration change")
         waveform = torch.nn.functional.pad(waveform, (0, max(0, missing)))[:, :num_samples].contiguous()
         self.source_audio_latents = self.audio_vae.encode(waveform).float()
@@ -709,7 +725,7 @@ class MiniMaxH3Runner(DefaultRunner):
             self.video_writer = MiniMaxH3StreamingVideoWriter(
                 output_path,
                 self.request_num_frames,
-                int(self.config.get("fps", 24)),
+                int(self.config.get("fps", FPS)),
                 audio_sampling_rate=self.audio_vae.sampling_rate,
                 pinned_memory=self.config.get("vae_rgb_pinned_memory", AI_DEVICE == "cuda"),
                 video_codec_options=self.config.get("video_codec_options", DEFAULT_X264_OPTIONS),

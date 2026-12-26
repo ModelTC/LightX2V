@@ -4,11 +4,11 @@ import time
 from contextlib import contextmanager
 
 import torch
-import torch.distributed as dist
 from loguru import logger
 
 from lightx2v.models.runners.lifecycle import RunnerLifecycleMixin
 from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.streaming_video import StreamingVideoWriter, video_chunk_to_uint8
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -41,7 +41,7 @@ class AutoregressiveRunnerMixin(RunnerLifecycleMixin):
         self._streaming_video_output = None
         if local_output:
             fps = getattr(input_info, "output_fps", None) or self.config.get("fps", 16)
-            if not dist.is_initialized() or dist.get_rank() == 0:
+            if is_main_process():
                 self._streaming_video_output = StreamingVideoWriter(output_path, fps)
             # The shared sink owns local publication. Model-specific final
             # save functions must not overwrite the incrementally encoded file.
