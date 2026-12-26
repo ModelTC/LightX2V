@@ -2,9 +2,26 @@ import torch
 import triton
 import triton.language as tl
 
+from lightx2v.common.ops.attn.utils.triton_attn_config import (
+    supports_tensor_descriptor,
+    triton_attn_launch_config,
+)
+
 
 @torch.compiler.assume_constant_result
 def _forward_launch_options(device, dim, block_m, block_n):
+    if torch.device(device).type != "cuda":
+        # Non-CUDA backends (Intel XPU and others) select from the shared
+        # device-aware heuristic instead of querying CUDA capabilities.
+        launch = triton_attn_launch_config(
+            device,
+            head_dim=dim,
+            block_m=block_m,
+            block_n=block_n,
+            cuda_num_warps=4,
+            cuda_num_stages=3,
+        )
+        return launch.num_warps, launch.num_stages
     if dim >= 128 and torch.cuda.get_device_capability(device) == (12, 0):
         if dim == 128 and block_m == block_n == 128:
             return 8, 2
@@ -88,6 +105,96 @@ def _attn_fwd(
 
     o_s = o_s / l_i[:, None]
     tl.store(OS_ptrs, o_s.to(OS.type.element_ty), mask=offs_m[:, None] < LQ)
+
+    m_i += tl.math.log2(l_i)
+    tl.store(LSE_ptrs, m_i, mask=offs_m < LQ)
+
+
+@triton.jit
+def _attn_fwd_desc(
+    Q,
+    K,
+    V,
+    qk_scale: tl.constexpr,
+    topk: tl.constexpr,
+    LUT,
+    LSE,
+    OS,
+    H: tl.constexpr,
+    LQ: tl.constexpr,
+    LK: tl.constexpr,
+    M_BLOCKS: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """SLA-AR forward (B, L, H, D) using tensor-descriptor 2D block IO.
+
+    Same math and LUT contract as ``_attn_fwd``; Q/K/V/OS are addressed per
+    (batch, head) through rank-2 descriptors with a head-strided row pitch.
+    """
+    idx_m = tl.program_id(0).to(tl.int64)
+    idx_bh = tl.program_id(1).to(tl.int64)
+
+    idx_b = idx_bh // H
+    idx_h = idx_bh % H
+
+    HD: tl.constexpr = H * D
+    q_offset = idx_b * LQ * HD + idx_h * D
+    kv_offset = idx_b * LK * HD + idx_h * D
+    lut_offset = (idx_bh * M_BLOCKS + idx_m) * topk
+    lse_offset = idx_bh * LQ
+
+    q_desc = tl.make_tensor_descriptor(
+        Q + q_offset, shape=[LQ, D], strides=[HD, 1], block_shape=[BLOCK_M, D]
+    )
+    k_desc = tl.make_tensor_descriptor(
+        K + kv_offset, shape=[LK, D], strides=[HD, 1], block_shape=[BLOCK_N, D]
+    )
+    v_desc = tl.make_tensor_descriptor(
+        V + kv_offset, shape=[LK, D], strides=[HD, 1], block_shape=[BLOCK_N, D]
+    )
+    o_desc = tl.make_tensor_descriptor(
+        OS + q_offset, shape=[LQ, D], strides=[HD, 1], block_shape=[BLOCK_M, D]
+    )
+
+    offs_m = idx_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    rm = (idx_m * BLOCK_M).to(tl.int32)
+    LUT_ptr = LUT + lut_offset
+    LSE_ptrs = LSE + lse_offset + offs_m
+
+    m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    o_s = tl.zeros([BLOCK_M, D], dtype=tl.float32)
+
+    q = tl.load_tensor_descriptor(q_desc, [rm, 0])
+    for block_idx in tl.range(topk):
+        idx_n = tl.load(LUT_ptr + block_idx).to(tl.int64)
+        rn = (idx_n * BLOCK_N).to(tl.int32)
+
+        k = tl.load_tensor_descriptor(k_desc, [rn, 0])
+        qk = tl.dot(q, tl.trans(k)) * (qk_scale * 1.4426950408889634)
+        if idx_n * BLOCK_N + BLOCK_N > LK:
+            cols = rn + offs_n
+            qk = tl.where(cols[None, :] < LK, qk, float("-inf"))
+
+        v = tl.load_tensor_descriptor(v_desc, [rn, 0])
+        local_m = tl.max(qk, 1)
+        new_m = tl.maximum(m_i, local_m)
+        qk = qk - new_m[:, None]
+
+        p = tl.math.exp2(qk)
+        l_ij = tl.sum(p, 1)
+        alpha = tl.math.exp2(m_i - new_m)
+        o_s = o_s * alpha[:, None]
+        o_s += tl.dot(p.to(v.dtype), v)
+
+        l_i = l_i * alpha + l_ij
+        m_i = new_m
+
+    o_s = o_s / l_i[:, None]
+    tl.store_tensor_descriptor(o_desc, [rm, 0], o_s.to(OS.type.element_ty))
 
     m_i += tl.math.log2(l_i)
     tl.store(LSE_ptrs, m_i, mask=offs_m < LQ)
@@ -321,7 +428,15 @@ class _attention_ar(torch.autograd.Function):
         # memory, while SM120 permits 99 KiB. Eight warps and two stages fit
         # this budget and improve occupancy without changing the arithmetic.
         num_warps, num_stages = _forward_launch_options(q.device, D, BLOCK_M, BLOCK_N)
-        _attn_fwd[grid](q, k, v, qk_scale, topk, lut, lse, o_s, H, LQ, LK, M_BLOCKS, D, BLOCK_M, BLOCK_N, num_warps=num_warps, num_stages=num_stages)
+        if (
+            supports_tensor_descriptor(q)
+            and supports_tensor_descriptor(k)
+            and supports_tensor_descriptor(v)
+        ):
+            fwd_kernel = _attn_fwd_desc
+        else:
+            fwd_kernel = _attn_fwd
+        fwd_kernel[grid](q, k, v, qk_scale, topk, lut, lse, o_s, H, LQ, LK, M_BLOCKS, D, BLOCK_M, BLOCK_N, num_warps=num_warps, num_stages=num_stages)
 
         ctx.save_for_backward(q, k, v, k_block_id, lut, lse, o_s)
         ctx.qk_scale = qk_scale
@@ -361,6 +476,14 @@ class _attention_ar(torch.autograd.Function):
             BLOCK_M,
         )
 
+        bwd_launch = triton_attn_launch_config(
+            q.device,
+            head_dim=D,
+            block_m=BLOCK_M,
+            block_n=BLOCK_N,
+            cuda_num_warps=4 if D == 64 else 8,
+            cuda_num_stages=4 if D == 64 else 5,
+        )
         grid = (M_BLOCKS, B * H)
         _attn_bwd_dq[grid](
             q,
@@ -380,8 +503,8 @@ class _attention_ar(torch.autograd.Function):
             D,
             BLOCK_M,
             BLOCK_N,
-            num_warps=4 if q.shape[-1] == 64 else 8,
-            num_stages=4 if q.shape[-1] == 64 else 5,
+            num_warps=bwd_launch.num_warps,
+            num_stages=bwd_launch.num_stages,
         )
 
         grid = (N_BLOCKS, B * H)
@@ -405,8 +528,8 @@ class _attention_ar(torch.autograd.Function):
             BLOCK_M,
             BLOCK_N,
             BLOCK_SLICE_FACTOR=BLOCK_M // 64,
-            num_warps=4 if q.shape[-1] == 64 else 8,
-            num_stages=4 if q.shape[-1] == 64 else 5,
+            num_warps=bwd_launch.num_warps,
+            num_stages=bwd_launch.num_stages,
         )
 
         return dq, dk, dv, None, None, None, None, None, None
