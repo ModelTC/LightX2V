@@ -109,12 +109,6 @@ device=ascend_npu
 CONFIG_JSON=configs/hymotion/hymotion_graph.json bash scripts/platforms/$device/run_hymotion.sh --num_frames 120
 ```
 
-首次满足条件时预热并建图。后续逐步更新输入及联合注意力掩码。交错旋转使用 FP32 计算并返回 BF16。CFG 和 Euler 积分保留在图外。请使用单流串行推理、权重常驻模式，不能同时启用编译、CPU 卸载或并行。其他输入形状或切换执行流时使用原始实现。
-
-按上表设置 `PLATFORM` 并指定一张可见卡，可对照原版与图重放在两条不同提示词下的 20 帧和 360 帧动作张量。以昇腾为例可执行以下命令。
-
-```bash
-PLATFORM=ascend_npu ASCEND_RT_VISIBLE_DEVICES=0 DTYPE=BF16 python -m scripts.hymotion.check_graph
-```
+首次满足条件时预热并建图。后续逐步更新输入及联合注意力掩码。交错旋转使用 FP32 计算并返回 BF16。CFG 和 Euler 积分保留在图外。请使用单流串行推理、权重常驻模式，不能同时启用编译、CPU 卸载或并行。输入形状或精度变化、切换执行流时，使用普通推理。
 
 [Tencent-Hunyuan/HY-Motion-1.0](https://github.com/Tencent-Hunyuan/HY-Motion-1.0) · [模型许可证](../../lightx2v/models/networks/hymotion/LICENSE.txt)
