@@ -1,5 +1,6 @@
 # Modified for LightX2V inference from Tencent HY-Motion-1.0; see LICENSE.txt.
 
+import torch
 from torch import nn
 
 from .bricks import ACTIVATIONS
@@ -29,7 +30,9 @@ class FinalLayer(nn.Module):
 class TimestepEmbeddingEncoder(nn.Module):
     def __init__(self, embedding_dim: int, feat_dim: int, act_type: str = "silu", time_factor: float = 1.0) -> None:
         super().__init__()
-        self.embedding_dim = embedding_dim
+        half = embedding_dim // 2
+        frequencies = torch.exp(-torch.log(torch.tensor(10000.0)) * torch.arange(half, dtype=torch.float32) / half)
+        self.register_buffer("frequencies", frequencies, persistent=False)
         self.feat_dim = feat_dim
         self.time_factor = time_factor
         blocks = [nn.Linear(embedding_dim, self.feat_dim), ACTIVATIONS[act_type](), nn.Linear(self.feat_dim, self.feat_dim)]

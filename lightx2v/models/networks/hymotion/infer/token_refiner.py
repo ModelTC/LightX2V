@@ -43,8 +43,8 @@ def refine_tokens(weights, x: Tensor, c: Tensor, mask: Tensor) -> Tensor:
     return x
 
 
-def refine_text(weights, x: Tensor, t: Tensor, mask: Tensor, freqs=None) -> Tensor:
-    timestep_aware_representations = timestep_embedding(weights.timestep_encoder, t, freqs)
+def refine_text(weights, x: Tensor, t: Tensor, mask: Tensor) -> Tensor:
+    timestep_aware_representations = timestep_embedding(weights.timestep_encoder, t)
     mask_float = mask.float().unsqueeze(-1)
     denom = mask_float.sum(dim=1).clamp_min(1e-06)
     context_aware_representations = (x * mask_float).sum(dim=1) / denom

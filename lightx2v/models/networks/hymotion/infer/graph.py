@@ -7,7 +7,7 @@ from loguru import logger
 
 from lightx2v_platform.ops.rope.hymotion import HYMotionRoPE
 
-from .encoders import final_layer, timestep_frequencies
+from .encoders import final_layer
 
 
 class HYMotionGraph:
@@ -32,7 +32,6 @@ class HYMotionGraph:
         self.original = original
         self.fast = copy(original)
         self.fast.apply_rope = HYMotionRoPE(platform, rotary)
-        self.fast.time_freqs = tuple(timestep_frequencies(enc.embedding_dim).to(self.device) for enc in (weights.timestep_encoder, weights.text_refiner.timestep_encoder))
         self.graph = None
 
     def _capture(self, fn, args):
