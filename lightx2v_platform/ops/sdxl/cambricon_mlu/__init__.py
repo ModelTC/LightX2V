@@ -11,7 +11,7 @@ from lightx2v_platform.ops.norm.norm_template import LayerNormWeightTemplate
 from lightx2v_platform.registry_factory import PLATFORM_ATTN_WEIGHT_REGISTER, PLATFORM_LAYERNORM_WEIGHT_REGISTER
 
 from .. import SDXLOps, UNetState
-from .cfg import merge
+from .cfg_merge import merge
 
 
 @PLATFORM_LAYERNORM_WEIGHT_REGISTER("sdxl_mlu_packed")
