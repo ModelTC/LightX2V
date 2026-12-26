@@ -11,10 +11,10 @@ class LightX2VPipeline:
     """Load a model from a config dictionary and reuse it across requests."""
 
     def __init__(self, config):
+        from lightx2v.models.runners.config import validate_config_paths
         from lightx2v.models.runners.runner_factory import build_runner
         from lightx2v.utils.config_logging import print_config
         from lightx2v.utils.parallel import init_parallel
-        from lightx2v.utils.utils import validate_config_paths
         from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
         self.runner = None

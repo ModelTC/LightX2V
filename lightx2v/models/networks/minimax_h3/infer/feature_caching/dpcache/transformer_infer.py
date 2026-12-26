@@ -10,6 +10,7 @@ from loguru import logger
 
 from lightx2v.models.networks.minimax_h3.infer.offload import MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
+from lightx2v.utils.parallel import is_main_process
 
 from .core import calc_cost_matrix_v2, taylor_formula
 from .schedule import select_steps
@@ -128,21 +129,21 @@ class MiniMaxH3TransformerInferDPCaching(MiniMaxH3TransformerInfer):
         logger.info("H3 DPCache step {}: {}", step, action)
         if step == self.steps - 1:
             if self.calibrating:
-                self._save_cost()
+                self._save_cost(pre_infer_out)
             self._reset()
         return output
 
     def _record(self, output, pre):
-        # Use identical coordinates at every step. Exclude replicated SP prefix
-        # on nonzero ranks; reduce sampled L1 costs, never gather full features.
+        # Sample the same valid coordinates at every step.
         state = pre.sequence_parallel_state
-        start = state.aux_length if state is not None and dist.get_rank(self.seq_p_group) != 0 else 0
-        flat = output[start:].reshape(-1)
+        if state is not None:
+            output = output[: state.local_valid_len]
+        flat = output.reshape(-1)
         if self.sample_indices is None:
             self.sample_indices = sample_indices(flat.numel(), self.samples, flat.device)
-        self.history.append([flat[self.sample_indices].float().clone(), self.scheduler.step_index])
+        self.history.append([flat.index_select(0, self.sample_indices).float(), self.scheduler.step_index])
 
-    def _save_cost(self):
+    def _save_cost(self, pre):
         # Upstream smoothed sentinel, with deterministic mean rather than its
         # negligible 1e-8 random perturbation (does not consume the user's RNG).
         sentinel = torch.stack([entry[0] for entry in self.history[-(self.order + 1) :]]).mean(0)
@@ -157,11 +158,13 @@ class MiniMaxH3TransformerInferDPCaching(MiniMaxH3TransformerInfer):
             "model_config": {"clip_fp16": False},
         }
         cost = calc_cost_matrix_v2(cache)[0]
-        if self.config.get("seq_parallel", False):
+        if pre.sequence_parallel_state is not None:
+            shard_length = pre.hidden_states.shape[0]
+            active_ranks = (pre.sequence_parallel_state.valid_seq_len + shard_length - 1) // shard_length
             tensor = torch.from_numpy(cost).to(sentinel.device)
             dist.all_reduce(tensor, group=self.seq_p_group)
-            cost = (tensor / dist.get_world_size(self.seq_p_group)).cpu().numpy()
-        if not dist.is_initialized() or dist.get_rank() == 0:
+            cost = (tensor / active_ranks).cpu().numpy()
+        if is_main_process():
             self.cost_path.parent.mkdir(parents=True, exist_ok=True)
             with self.cost_path.open("wb") as target:
                 np.savez(target, cost=cost, signature=json.dumps(self.signature, sort_keys=True))

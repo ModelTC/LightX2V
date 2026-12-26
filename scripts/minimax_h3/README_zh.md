@@ -18,9 +18,166 @@
 
 启动时须指定 `--model-variant`：`fl2av` 支持表中前四种任务，`ref2av` 支持参考任务。请求通过 `task` 选择任务，基础分支切换任务无需重新加载。两个分支可共用推理 JSON，LoRA 和量化权重须与分支匹配。
 
+## 视频编辑
+
+选择要保留的场景，然后使用对应的 `--model_cls` 和同名 JSON。四个入口都接受一段驱动视频和一张或多张参考图，任务为 `ref2av`。
+
+| 模型与配置 | 编辑效果 | 示例脚本 |
+| --- | --- | --- |
+| [`minimax_h3_animate`](../../configs/minimax_h3/minimax_h3_animate.json) | 动作迁移。保留参考图中的人物和场景，跟随视频里的动作、节奏和互动。 | [动作迁移](run_minimax_h3_animate.sh) |
+| [`minimax_h3_replace`](../../configs/minimax_h3/minimax_h3_replace.json) | 人物替换。用参考图中的人物替换视频中的指定角色，保留视频的场景、运镜和表演。 | [人物替换](run_minimax_h3_replace.sh) |
+| [`minimax_h3_subject_replace`](../../configs/minimax_h3/minimax_h3_subject_replace.json) | **主体替换** 保留原片镜头，同时替换指定商品、衣服、配饰、人物或背景。 | [主体替换](run_minimax_h3_subject_replace.sh) |
+| [`minimax_h3_remake`](../../configs/minimax_h3/minimax_h3_remake.json) | **创意复刻** 用新素材重新设计画面和动作，参考原片的运镜、转场和节奏。 | [创意复刻](run_minimax_h3_remake.sh) |
+
+### 准备共用权重
+
+四个入口默认使用 FL2VA + Ref2VA 混合底模、Pika Flex 1.0（强度 1.0）和 Character Swap v1.5（强度 0.5），用 LCM 推理 6 步。保留原生 H3 的 `transformer_ref` 权重分片和索引。在仓库根目录执行一次以下命令，合并 LoRA 并生成共用的 AdaLN 缓存。
+
+```bash
+export H3_MODEL_PATH=/path/to/MiniMax-H3
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+
+hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
+  --local-dir "$H3_MODEL_PATH/editing"
+hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH"
+hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
+  --local-dir "$H3_MODEL_PATH/loras"
+
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" \
+  --config_json configs/minimax_h3/minimax_h3_animate.json
+```
+
+### 离线推理
+
+以下示例运行时保留参考图的场景。要保留视频场景并替换人物，将 `model` 改为 `minimax_h3_replace`。
+
+```bash
+model=minimax_h3_animate
+python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "configs/minimax_h3/$model.json" \
+  --video_path driving.mp4 --image_path character.png --save_result_path "$model.mp4"
+```
+
+也可以沿用上面设置的 `H3_MODEL_PATH`，通过脚本传入相同的编辑参数。
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_animate.sh --video_path driving.mp4 --image_path character.png --save_result_path animate.mp4
+bash scripts/minimax_h3/run_minimax_h3_replace.sh --video_path driving.mp4 --image_path character.png --save_result_path replace.mp4
+```
+
+默认按 24 fps 处理整段视频，保留原声，种子为 42。输出按驱动视频的宽高比选择 768p 画布，宽高对齐到 32 的倍数。可用 `--size 768 1344` 指定高、宽，或用 `--num_frames 240` 只处理前 10 秒。
+
+剩余超过 141 帧时，每段处理 124 帧，向前推进 119 帧。下一段复用上一段末尾 5 帧对应的两个视频 latent。拼接时裁掉重复帧和尾段补帧。
+
+多人场景可传 `--image_path first.png second.png`，在 `--prompt` 里用 `<Picture 1>` 和 `<Picture 2>` 指明角色。默认每段共用同一条提示词。要按段描述动作，可按顺序传入每段的完整提示词，例如 240 帧用 `--window_prompts "$(cat 01.txt)" "$(cat 02.txt)"`。参见[提示词编写指南](../../.agents/skills/h3-video-edit/SKILL.md)。
+
+### 多图对应与分段编辑
+
+按输入顺序为每张图传一个 `--reference_roles`。同一主体的多张图使用完全相同的名称，按首次出现的顺序分配 `<Subject N>`。下面前两张图是同一只手袋的两个角度，所以第三张墨镜图对应 `<Subject 2>`。多人场景请写清每件衣服或配饰属于谁。
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_subject_replace.sh \
+  --video_path street.mp4 --image_path front.png side.png shades.png \
+  --reference_roles 'the green handbag' 'the green handbag' 'the cream sunglasses' \
+  --prompt 'Keep the woman and street. She lifts <Subject 1> and adjusts <Subject 2>.' \
+  --save_result_path street-edit.mp4
+
+bash scripts/minimax_h3/run_minimax_h3_remake.sh \
+  --video_path beverage.mp4 --image_path can.png fruit.png studio.png \
+  --reference_roles 'a pink soda can' 'fresh lychees' 'a pink studio' \
+  --prompt 'In <Subject 3>, orbit <Subject 1> with <Subject 2>. Push into a drop, then pull out to the can landing on a glossy plinth.' \
+  --save_result_path campaign.mp4
+```
+
+- **主体替换**默认用全尺寸引导。整片替换时可以用 `--guide_scale` 调整引导画面的宽高比例，取值大于 0 且不超过 1。使用 `--edit_range 48 120` 时，保留全尺寸引导，只编辑第 48 到 119 帧。区间外直接使用缩放后的原片画面，整段都在区间外时跳过去噪。
+- **创意复刻**保留每一帧的时间位置，引导画面的宽高各缩至目标的约一半并对齐到 32 像素，减少原片细节的影响。输出分辨率保持不变。若原商品反复出现，可试 `--guide_scale 0.25`，默认值为 0.5，取值大于 0 且不超过 1。用提示词写清新场景、运镜、转场和动作。
+- 两个入口都支持最多 9 张图。短指令会按 [H3 官方六段格式](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md)补全，并在各段沿用相同的图片对应关系。可用 `--window_prompts` 为每段传一条指令。若自行传完整提示词，每段以 `subject_definitions:` 开头并省略 `--reference_roles`。
+
+### 按段传入完整提示词
+
+用 [H3 视频编辑 skill](../../.agents/skills/h3-video-edit/SKILL.md) 先确认每张图的角色和首帧状态。[双人换装示例](../../.agents/skills/h3-video-edit/references/prompt-patterns.md) 给出了两段英文提示词。把两段分别存成 `01.txt` 和 `02.txt`，按人物、服装和场景的顺序传图。示例是 24 fps、150 帧的竖片。前一段覆盖第 0–123 帧，后一段从第 119 帧接续。每个文件作为单独的参数传入。
+
+```bash
+bash scripts/minimax_h3/run_minimax_h3_subject_replace.sh \
+  --video_path driving.mp4 --image_path left.png right.png red.png blue.png rooftop.png \
+  --window_prompts "$(cat 01.txt)" "$(cat 02.txt)" \
+  --size 1344 768 --seed 42 --save_result_path swap.mp4
+```
+
+上例使用默认混合底模和全尺寸引导。已有原版 Ref 合并权重和配套 AdaLN 缓存时，可在本地复制预设，将 `hybrid_checkpoint` 设为 `transformer_ref`，将 `dit_original_ckpt` 指向合并权重，`adaln_cache_dir` 指向对应缓存。保留实际合并时的 `premerged_loras`。
+
+下面是双人换装实测参数，原版 Ref 配合 Pika Flex 1.0、Character Swap 0.5 和 6 步 LCM。显式设置 `--guide_scale 0.625` 后，引导画面按 32 像素对齐为 832 × 480，输出为 1344 × 768。若要保留快速切镜中的商品细节，先用全尺寸引导检查每次切换。
+
+```bash
+model=minimax_h3_subject_replace
+python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json ref-edit.json \
+  --video_path driving.mp4 --image_path left.png right.png red.png blue.png rooftop.png \
+  --window_prompts "$(cat 01.txt)" "$(cat 02.txt)" \
+  --size 1344 768 --seed 42 --guide_scale 0.625 --save_result_path ref-swap.mp4
+```
+
+### Singularity V3 BF16
+
+保留 MiniMax-H3 原目录及 `transformer_ref` 的权重分片和索引。转换工具读取其布局，将 [V3 完整版 BF16 权重](https://huggingface.co/DataifyResearch/Minimax-h3_Singularity_V3) 转成原生格式并用 V3 生成 AdaLN 缓存。下载和每份转换产物各占约 62 GiB，可将 `dit_original_ckpt` 设为其他磁盘上的绝对路径。
+
+**普通 Ref2AV** 直接下载 V3，使用[不合并 LoRA 的 29 步配置](../../configs/minimax_h3/minimax_h3_singularity_v3.json)。
+
+```bash
+hf download DataifyResearch/Minimax-h3_Singularity_V3 Minimax-h3_Singularity_ref2va_v3_bf16.safetensors \
+  --local-dir "$H3_MODEL_PATH/editing"
+config=configs/minimax_h3/minimax_h3_singularity_v3.json
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$config"
+python -m lightx2v.infer --model_cls minimax_h3 --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "$config" \
+  --image_path product.png --prompt 'A slow orbit around the product in <Picture 1>.' \
+  --save_result_path product.mp4
+```
+
+**六步编辑**只需下载 V3 和上文的两份 LoRA。从四个编辑配置中选一个，下面示例沿用 Pika 1.0 和 Swap 0.5。四个入口可以共用同一配方的转换产物，更换配方时请使用不同的输出文件名。
+
+```bash
+export model=minimax_h3_subject_replace
+python - <<'PYTHON'
+import json, os
+from pathlib import Path
+folder = Path("configs/minimax_h3")
+config = json.loads((folder / (os.environ["model"] + ".json")).read_text())
+config["hybrid_checkpoint"] = "editing/Minimax-h3_Singularity_ref2va_v3_bf16.safetensors"
+config["dit_original_ckpt"] = "editing/singularity_v3_pika6_swap05_bf16.safetensors"
+Path("edit-v3.json").write_text(json.dumps(config, indent=2))
+PYTHON
+python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json edit-v3.json
+python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json edit-v3.json \
+  --video_path ad.mp4 --image_path product.png --reference_roles 'the bottle on the table' \
+  --save_result_path edit-v3.mp4
+```
+
+### HTTP 服务
+
+在准备好权重的终端中启动服务。以下示例运行人物替换。
+
+```bash
+model=minimax_h3_replace
+python -m lightx2v.server --model_cls "$model" --model-variant ref2av --task ref2av \
+  --model_path "$H3_MODEL_PATH" --config_json "configs/minimax_h3/$model.json" \
+  --host 127.0.0.1 --port 8000
+```
+
+在另一个终端提交服务端可访问的路径。`image_path`、`video_path` 和可选的 `window_prompts` 均为数组。
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/tasks/video/ -H 'Content-Type: application/json' \
+  -d '{"video_path":["/data/driving.mp4"],"image_path":["/data/character.png"],"save_result_path":"replace.mp4"}'
+```
+
+用 `GET /v1/tasks/{task_id}/status` 查看进度，完成后通过 `GET /v1/tasks/{task_id}/result` 下载 MP4。
+
 ## AdaLN 缓存
 
-AdaLN 缓存会预先保存推理中可复用的计算结果，减少重复计算。**示例配置已启用缓存，首次推理或启动服务前需先生成；已有匹配缓存可跳过。**
+上面的四个编辑入口共用准备命令生成的 AdaLN 缓存。普通 `minimax_h3` 推理和服务可按以下步骤生成缓存。已有匹配缓存时可跳过。
 
 1. **确认缓存配置。** 推理 JSON 中保留以下字段（示例配置已包含）：
 
@@ -62,7 +219,7 @@ bash scripts/minimax_h3/run_minimax_h3_fl2av.sh
 bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 ```
 
-基础配置使用 SageAttention2 和 SGL；注意力、量化和并行配置须与设备及已安装算子匹配。
+单卡 BF16 基础配置使用 SageAttention2 和 Triton。下表中的 29 步 BF16 多卡配置为 DiT 和 VAE 解码启用 FlashAttention 3。SP4 将 VAE 常驻显卡，TP2 和 TP2 × SP2 将 VAE 卸载到 CPU。使用 CUDA IPC 时，同一序列并行组内的 GPU 须位于同一台机器并支持彼此直接访问显存。
 
 通过 `--config_json` 选择配置，下表列出 `configs/minimax_h3/` 中的代表配置。单卡使用对应任务脚本；SP、TP 和混合并行参考 `run_minimax_h3_t2av_parallel.sh`，其他任务同步设置分支、任务及输入。
 
@@ -71,9 +228,9 @@ bash scripts/minimax_h3/run_minimax_h3_ref2av.sh
 | `minimax_h3.json` | 单 GPU BF16 |
 | `minimax_h3_compile.json` | 编译并在启动时预热 |
 | `minimax_h3_block_offload.json` | 单 GPU BF16，分块卸载 |
-| `minimax_h3_sp.json` | SP4 |
+| `minimax_h3_sp.json` | SP4，使用 CUDA IPC |
 | `minimax_h3_tp.json` | TP2 |
-| `minimax_h3_tp_sp.json` | TP2 × SP2 |
+| `minimax_h3_tp_sp.json` | TP2 × SP2，使用 CUDA IPC |
 | `fp8/minimax_h3.json` | 单 GPU DiT FP8 |
 | `distill/4steps/minimax_h3_bf16_4step.json` | 单 GPU BF16，四步 LoRA |
 | `distill/4steps/minimax_h3_fp8_4step.json` | SP4，FP8 + 四步 LoRA |
@@ -303,6 +460,6 @@ python scripts/minimax_h3/server/post_ref2av.py
 ## 请求参数与启动配置
 
 - **启动与请求**：启动时设置模型路径、分支、权重／LoRA、算子、卸载、并行、编译和预热；通过 Python、CLI 或 POST 传入 `prompt`、媒体路径、`seed` 和输出路径。
-- **输出规格**：JSON 的 `request_defaults` 子字典提供 `num_frames`、`size` 的默认值，请求可覆盖。`size` 为 `[高度, 宽度]`，宽高须为 32 的倍数。帧数向上对齐到 `17*n+5`（如 125 → 141），对齐后须在 22–362 帧之间。输出为 MP4，包含 24 FPS 视频和 32 kHz 立体声音频。
+- **输出规格**：JSON 的 `request_defaults` 子字典提供 `num_frames`、`size` 的默认值，请求可覆盖。`size` 为 `[高度, 宽度]`，宽高须为 32 的倍数。普通 `minimax_h3` 生成的帧数向上对齐到 `17*n+5`（如 125 → 141），对齐后须在 22–362 帧之间。输出为 MP4，包含 24 FPS 视频和 32 kHz 立体声音频。
 - **随机种子**：`seed` 省略或传 `null` 时使用 42；可指定包含 0 在内的非负整数。
 - **结果保存**：CLI 不指定输出路径时跳过保存。服务的 `save_result_path` 建议使用 `./minimax_h3_t2av.mp4` 等相对路径，按服务输出目录解析；省略或传 `null` 时跳过保存，已保存的结果可下载。

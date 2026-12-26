@@ -92,7 +92,7 @@ class WanAnimateFuserBlock(WeightModule):
 
         self.add_module(
             "q_norm",
-            RMS_WEIGHT_REGISTER["sgl-kernel"](
+            RMS_WEIGHT_REGISTER["rmsnorm-triton"](
                 f"{block_prefix}.{block_index}.q_norm.weight",
                 create_cuda_buffer,
                 create_cpu_buffer,
@@ -104,7 +104,7 @@ class WanAnimateFuserBlock(WeightModule):
 
         self.add_module(
             "k_norm",
-            RMS_WEIGHT_REGISTER["sgl-kernel"](
+            RMS_WEIGHT_REGISTER["rmsnorm-triton"](
                 f"{block_prefix}.{block_index}.k_norm.weight",
                 create_cuda_buffer,
                 create_cpu_buffer,

@@ -1,11 +1,17 @@
-from typing import Annotated, Literal, Optional, Union
+import secrets
+import string
+from typing import Annotated, ClassVar, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.runners.registry import get_model_spec
-from lightx2v.utils.request_spec import create_request_model
+from lightx2v.models.runners.request_args import create_request_model
 
-from ..utils.generate_task_id import generate_task_id
+
+def generate_task_id():
+    alphabet = string.ascii_uppercase + string.digits
+    return "-".join("".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(5))
 
 
 def hide_request_defaults(schema, *, keep_defaults=()):
@@ -48,6 +54,7 @@ class TaskRequest(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid", json_schema_extra=lambda schema: hide_request_defaults(schema))
+    default_save_result_path: ClassVar[str | None] = None
 
     _required_output: str | None = PrivateAttr(default=None)
     _prefer_memory_result: bool = PrivateAttr(default=False)
@@ -81,6 +88,7 @@ def build_task_request(config):
             base=TaskRequest,
             **fields,
         )
+        model.default_save_result_path = get_input_value(config, "save_result_path", None)
         models.append(model)
     if len(models) == 1:
         return models[0]

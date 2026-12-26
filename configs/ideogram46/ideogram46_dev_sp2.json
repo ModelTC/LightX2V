@@ -1,0 +1,14 @@
+{
+  "infer_steps": 12,
+  "mu": 1.25,
+  "std": 2.25,
+  "alpha": 0.25,
+  "num_frames": 1,
+  "attn_type": "torch_sdpa",
+  "feature_caching": "NoCaching",
+  "use_compile": true,
+  "warmup": true,
+  "parallel": {
+    "seq_p_size": 2
+  }
+}

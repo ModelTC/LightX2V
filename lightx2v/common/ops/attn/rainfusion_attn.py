@@ -3,7 +3,7 @@ import math
 import torch
 from einops import rearrange
 
-from lightx2v.utils import workload_stats
+from lightx2v.common import workload_stats
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER, SPARSE_OPERATOR_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 

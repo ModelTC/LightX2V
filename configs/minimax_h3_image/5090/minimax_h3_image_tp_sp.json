@@ -17,12 +17,12 @@
   "vae_use_compile": true,
   "warmup": true,
   "vae_attn_type": "torch_sdpa",
+  "vae_spatial_scale_factor": 16,
   "attn_type": "sage_attn2",
   "rms_type": "torch_native",
   "rope_type": "torch_real_rope",
   "rope_compute_dtype": "bf16",
   "feature_caching": "NoCaching",
-  "vae_spatial_scale_factor": 16,
   "parallel": {
     "tensor_p_size": 4,
     "seq_p_size": 1,

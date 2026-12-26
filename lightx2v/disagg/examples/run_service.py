@@ -4,8 +4,8 @@ import logging
 
 from loguru import logger
 
+from lightx2v.utils.envs import seed_all
 from lightx2v.utils.set_config import build_startup_config
-from lightx2v.utils.utils import seed_all
 
 logging.basicConfig(level=logging.INFO)
 

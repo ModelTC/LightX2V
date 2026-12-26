@@ -1,0 +1,47 @@
+inherits: data/diffusionart_geneval
+backend: sdxl
+algorithm: diffusionart
+model_path: lightx2v_rl/models/stable-diffusion-xl-base-1.0
+reward:
+  placement: colocate
+  unifiedreward_weight: 0.0
+  hps_weight: 0.0
+  pickscore_weight: 1.0
+  pickscore_endpoint: http://127.0.0.1:8791
+  timeout_seconds: 300
+  max_concurrent_samples: 4
+  pickscore_scale: 26.0
+sampling:
+  steps: 10
+  prompts_per_rollout: 64
+  samples_per_prompt: 18
+  microbatch: 9
+  guidance_scale: 1.0
+  height: 512
+  width: 512
+training:
+  max_updates: 1000
+  rollouts: 1000
+  microbatch: 9
+  precision: fp16
+  allow_tf32: true
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  betas: [0.9, 0.999]
+  epsilon: 0.00000001
+  grad_clip: 1.0
+  seed: 42
+  lora_rank: 32
+  lora_alpha: 64
+  reference_noise: 0.8
+  kl_threshold: 0.00001
+  guidance_gain: 1.0
+  checkpoint_every: 200
+  output_dir: lightx2v_rl/outputs/sdxl_diffusionart_pickscore
+evaluation:
+  every_updates: 50
+  guidance_scale: 1.0
+  sampling_steps: 40
+  batch_size: 4
+  seed: 42
+  num_visualizations: 32

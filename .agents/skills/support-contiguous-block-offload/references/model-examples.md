@@ -10,7 +10,7 @@
 
 推理沿用 [offload TransformerInfer](../../../../lightx2v/models/networks/wan/infer/offload/transformer_infer.py)，加载、布局和传输由公共层处理。旧的 Wan 专用 `models/networks/wan/weights/block_layout.py` 已由公共 loader 替代，不按旧 IDE 标签或历史路径恢复它。
 
-- [CUDA contiguous 配置](../../../../configs/wan/layout/contiguous.json)：当前示例用 LightX2V FP8-vLLM 权重及 CUDA attention，T5/CLIP 也有各自量化配置。
+- [CUDA contiguous 配置](../../../../configs/wan/layout/contiguous.json)：当前示例用 LightX2V FP8 权重及 CUDA attention，T5/CLIP 也有各自量化配置。
 - [NPU contiguous 配置](../../../../configs/wan/layout/contiguous_npu.json)：原始浮点权重路径，显式 NPU 算子和组件 offload。
 - [T5 权重实现](../../../../lightx2v/models/input_encoders/hf/wan/t5/model.py) 接收 `rms_norm_type`；其选择从 runner 的 `t5_rms_norm_type` 传入，默认保持 CUDA 原行为。参见 [WanRunner](../../../../lightx2v/models/runners/wan/wan_runner.py)，其他调用者也需保持参数一致。
 - [CUDA 入口](../../../../scripts/wan/inference/offload_layout/run_contiguous.sh) 与 [NPU 入口](../../../../scripts/wan/inference/offload_layout/run_contiguous_npu.sh) 各有 baseline 对应脚本，使用前核对路径、环境和实际输出名。

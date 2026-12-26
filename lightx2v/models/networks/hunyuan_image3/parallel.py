@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterator, Mapping
 
@@ -56,7 +56,6 @@ class HunyuanImage3ParallelContext:
         self.denoise_seq_size = int(denoise_seq_size)
         self._phase_states = dict(phase_states)
         self._phase = self._validate_phase(initial_phase)
-        self.ar_custom_all_reduce = None
 
     @staticmethod
     def _validate_phase(name: str) -> str:
@@ -146,29 +145,13 @@ class HunyuanImage3ParallelContext:
             self.activate_phase(previous)
 
     def tensor_parallel_all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
-        """SUM across active TP, using custom all-reduce only during AR."""
+        """SUM across the active TP group in either execution phase."""
 
         if self.active_tp_size <= 1:
             return tensor
 
-        reducer = self.ar_custom_all_reduce
-        if self.phase == "ar" and reducer is not None:
-            return reducer.all_reduce(tensor, is_decode=tensor.numel() == tensor.shape[-1])
-
         dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=self.active_tp_group)
         return tensor
-
-    def custom_all_reduce_capture(self):
-        reducer = self.ar_custom_all_reduce
-        if reducer is None:
-            return nullcontext()
-        return reducer.capture()
-
-    def close(self) -> None:
-        reducer = self.ar_custom_all_reduce
-        if reducer is not None:
-            reducer.close()
-            self.ar_custom_all_reduce = None
 
     @property
     def _active(self) -> _PhaseParallelState:
@@ -282,11 +265,6 @@ def build_hunyuan_image3_parallel_context(config) -> HunyuanImage3ParallelContex
         raise RuntimeError(f"Invalid HunyuanImage3 AR logical TP mapping: {physical_to_logical}.")
     logical_gather_order = tuple(sorted(range(world_size), key=physical_to_logical.__getitem__))
 
-    ar_metadata_group = None
-    if config.get("enable_ar_custom_all_reduce", False):
-        # vLLM exchanges CUDA IPC metadata over Gloo.
-        ar_metadata_group = dist.new_group(ranks=list(range(world_size)), backend="gloo")
-
     phase_states = {
         "ar": _PhaseParallelState(
             tp_group=dist.group.WORLD,
@@ -322,18 +300,6 @@ def build_hunyuan_image3_parallel_context(config) -> HunyuanImage3ParallelContex
         denoise_seq_size=denoise_seq_size,
         phase_states=phase_states,
     )
-    if ar_metadata_group is not None:
-        from lightx2v.models.networks.hunyuan_image3.custom_all_reduce import HunyuanImage3CustomAllReduce
-
-        reducer = HunyuanImage3CustomAllReduce(
-            metadata_group=ar_metadata_group,
-            fallback_group=dist.group.WORLD,
-            config=config,
-            device=torch.device(AI_DEVICE, torch.cuda.current_device()),
-            phase_getter=lambda: context.phase,
-        )
-        context.ar_custom_all_reduce = reducer
-        reducer.initialize()
     return context
 
 

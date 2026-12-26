@@ -1,7 +1,7 @@
 from loguru import logger
 
 from lightx2v.common.magi_custom_op_mode import set_magi_custom_op_mode, use_magi_custom_ops  # noqa: F401
-from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.common.request import get_input_value
 
 
 def get_qwen_image_size(config, size, aspect_ratio=None):

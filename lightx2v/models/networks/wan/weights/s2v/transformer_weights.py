@@ -14,11 +14,11 @@ class WanS2VAudioInjectPhase(WeightModule):
         self.add_module("attn_norm", LN_WEIGHT_REGISTER[layer_norm_type](eps=1e-6))
         self.add_module(
             "norm_q",
-            RMS_WEIGHT_REGISTER["sgl-kernel"](f"{prefix}.norm_q.weight"),
+            RMS_WEIGHT_REGISTER["rmsnorm-triton"](f"{prefix}.norm_q.weight"),
         )
         self.add_module(
             "norm_k",
-            RMS_WEIGHT_REGISTER["sgl-kernel"](f"{prefix}.norm_k.weight"),
+            RMS_WEIGHT_REGISTER["rmsnorm-triton"](f"{prefix}.norm_k.weight"),
         )
         self.add_module(
             "q",

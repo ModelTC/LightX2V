@@ -5,11 +5,12 @@ from tempfile import TemporaryDirectory
 import cv2
 import numpy as np
 import torch
-import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, QWEN_IMAGE_21_QUANTIZATION_PROFILE, validate_fp8_checkpoint
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason, validate_fp8_f16_accum_qmax
+from lightx2v.common.request import ImageState
 from lightx2v.models.input_encoders.hf.qwen_image_21.qwen3vl import QwenImage21TextEncoder
 from lightx2v.models.networks.qwen_image_21.infer.offload.transformer_infer import QwenImage21OffloadTransformerInfer
 from lightx2v.models.networks.qwen_image_21.infer.pre_infer import build_token_layout
@@ -19,9 +20,8 @@ from lightx2v.models.networks.qwen_image_21.model import QwenImage21TransformerM
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.qwen_image_21.scheduler import QwenImage21Scheduler
 from lightx2v.models.video_encoders.hf.qwen_image_21.vae import QwenImage21VAE
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, QWEN_IMAGE_21_QUANTIZATION_PROFILE, validate_checkpoint
 from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -84,9 +84,9 @@ class QwenImage21Runner(DefaultRunner):
             if parallel.get("seq_p_quant_scheme") not in (None, "fp8", "fp4"):
                 raise ValueError("qwen_image_21 seq_p_quant_scheme supports only fp8 and fp4")
         if config.get("dit_quantized"):
-            if config.get("dit_quant_scheme") not in ("fp8-sgl", "fp8-f16-accum", "fp8-rocm", "int8-rocm", "int8-metal", "mxfp8-npu"):
-                raise ValueError("qwen_image_21 DiT quantization supports fp8-sgl, fp8-f16-accum, fp8-rocm, int8-rocm, int8-metal and mxfp8-npu")
-            # fp8-rocm / int8-rocm / mxfp8-npu quantize BF16 weights on load, no prequantized checkpoint.
+            if config.get("dit_quant_scheme") not in ("fp8-triton", "fp8-f16-accum", "fp8-rocm", "int8-triton", "int8-rocm", "int8-metal", "mxfp8-npu"):
+                raise ValueError("qwen_image_21 DiT quantization supports fp8-triton, fp8-f16-accum, fp8-rocm, int8-triton, int8-rocm, int8-metal and mxfp8-npu")
+            # fp8-rocm / int8-rocm / mxfp8-npu can quantize BF16 weights on load.
             # int8-metal loads prequantized weights from model_path/transformer by default.
             if config["dit_quant_scheme"] not in ("fp8-rocm", "int8-rocm", "int8-metal", "mxfp8-npu") and not config.get("dit_quantized_ckpt"):
                 raise ValueError("qwen_image_21 quantization requires dit_quantized_ckpt")
@@ -191,7 +191,7 @@ class QwenImage21Runner(DefaultRunner):
             reason = fp8_f16_accum_mm_unavailable_reason()
             if reason is not None:
                 raise RuntimeError(f"qwen_image_21 fp8-f16-accum is unavailable: {reason}")
-            validate_checkpoint(self.config["dit_quantized_ckpt"], profile=QWEN_IMAGE_21_QUANTIZATION_PROFILE)
+            validate_fp8_checkpoint(self.config["dit_quantized_ckpt"], profile=QWEN_IMAGE_21_QUANTIZATION_PROFILE)
         lora_kwargs = {}
         if self.config.get("lora_mode", "merge") == "separate":
             lora = self.config["lora_configs"][0]
@@ -332,7 +332,7 @@ class QwenImage21Runner(DefaultRunner):
 
     def process_images_after_vae_decoder(self, value):
         input_info = self.input_info
-        if input_info.save_result_path and not input_info.return_result_tensor and dist.is_initialized() and dist.get_rank() != 0:
+        if input_info.save_result_path and not input_info.return_result_tensor and not is_main_process():
             return {"images": None}
         if not input_info.return_result_tensor:
             if input_info.save_result_path:

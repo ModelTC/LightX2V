@@ -28,7 +28,7 @@ class Flux2PreInferModuleOutput:
     image_rotary_positions: Optional[torch.Tensor] = None
 
     input_image_latents: Optional[torch.Tensor] = None
-    output_seq_len: Optional[int] = None
+    valid_image_seq_len: Optional[int] = None  # Includes reference images, excludes SP padding.
 
 
 # Backward-compatible alias

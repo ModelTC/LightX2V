@@ -7,20 +7,21 @@ import torch.distributed as dist
 from loguru import logger
 from safetensors import safe_open
 
-from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.minimax_h3.adaln_cache import validate_adaln_cache_config
+from lightx2v.models.networks.minimax_h3.base_model import MiniMaxH3BaseModel
 from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import MiniMaxH3OffloadTransformerInfer, validate_minimax_h3_residency_config
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
-from lightx2v.models.networks.minimax_h3.parallel import gather_packed_sequence, shard_full_packed_sequence, split_tensor_parallel_weight
+from lightx2v.models.networks.minimax_h3.parallel import split_tensor_parallel_weight
 from lightx2v.models.networks.minimax_h3.weights.transformer_weights import MiniMaxH3TransformerWeights
 from lightx2v.models.networks.minimax_h3_image.checkpoint import convert_pdd_heads, convert_transformer_tensor
 from lightx2v.models.networks.minimax_h3_image.infer import MiniMaxH3ImagePostInfer, MiniMaxH3ImagePreInfer
 from lightx2v.models.networks.minimax_h3_image.weights import MiniMaxH3ImagePostWeights, MiniMaxH3ImagePreWeights
 from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
-class MiniMaxH3ImageModel(BaseTransformerModel):
+class MiniMaxH3ImageModel(MiniMaxH3BaseModel):
     pre_weight_class = MiniMaxH3ImagePreWeights
     transformer_weight_class = MiniMaxH3TransformerWeights
     post_weight_class = MiniMaxH3ImagePostWeights
@@ -91,18 +92,7 @@ class MiniMaxH3ImageModel(BaseTransformerModel):
                 raise ValueError("MiniMax-H3-Image Ulysses attention heads must be divisible by tensor_p_size * seq_p_size")
 
     def _load_ckpt(self, unified_dtype, sensitive_layer):
-        self._checkpoint_load_error = None
-        try:
-            return self._read_checkpoint()
-        except Exception as error:
-            if not (dist.is_initialized() and dist.get_world_size() > 1 and self.config.get("device_mesh") is not None and self.config.get("load_from_rank0", False)):
-                raise
-            self._checkpoint_load_error = error
-            return {}
-
-    def _read_checkpoint(self):
-        distributed_load = self.config.get("device_mesh") is not None and self.config.get("load_from_rank0", False)
-        load_device = "cpu" if distributed_load else str(self.device)
+        load_device = "cpu" if self._uses_rank0_loading() else str(self.device)
         checkpoint_path = Path(self.model_path)
         paths = sorted(checkpoint_path.glob("*.safetensors")) if checkpoint_path.is_dir() else [checkpoint_path]
         if not paths:
@@ -131,69 +121,51 @@ class MiniMaxH3ImageModel(BaseTransformerModel):
     def _split_checkpoint_tensor(self, name, tensor, rank):
         return split_tensor_parallel_weight(name, tensor, self.tp_size, rank, text_refiner_tensor_parallel=self.config.get("text_refiner_tensor_parallel", True))
 
+    def _split_weights_for_broadcast(self, weight_dict):
+        # Compute shard shapes on CPU. Keep full tensors for the per-peer splits below.
+        metadata = []
+        for name, tensor in weight_dict.items():
+            local = self._split_checkpoint_tensor(name, tensor, 0)
+            metadata.append((name, tuple(local.shape), local.dtype, local.shape != tensor.shape))
+        return weight_dict, metadata
+
     def _load_weights_from_rank0(self, weight_dict, is_weight_loader):
-        # Convert on CPU before splitting the logical Q/K/V and SwiGLU segments.
-        # Transfer one tensor shard at a time; no rank holds a full GPU checkpoint.
-        rank = dist.get_rank()
-        metadata = None
-        load_error = getattr(self, "_checkpoint_load_error", None)
-        if is_weight_loader and load_error is None:
-            try:
-                metadata = []
-                for name, tensor in weight_dict.items():
-                    local = self._split_checkpoint_tensor(name, tensor, 0)
-                    metadata.append((name, tuple(local.shape), local.dtype, local.shape != tensor.shape))
-            except Exception as error:
-                load_error = error
-        status = [None if load_error is None else f"{type(load_error).__name__}: {load_error}"]
-        dist.broadcast_object_list(status, src=0)
-        if status[0] is not None:
-            raise RuntimeError(f"MiniMax-H3-Image rank 0 checkpoint initialization failed: {status[0]}") from load_error
-        coordinates = [None] * dist.get_world_size()
-        dist.all_gather_object(coordinates, self.tp_rank)
-        objects = [metadata]
-        dist.broadcast_object_list(objects, src=0)
-        target_device = torch.device(self.device)
+        weight_dict, metadata = self._prepare_tp_broadcast(weight_dict, is_weight_loader)
+        world_size = dist.get_world_size()
         communication_device = torch.device("cpu") if dist.get_backend() == "gloo" else torch.device(AI_DEVICE)
-        local_weights = {}
-        for name, shape, dtype, sharded in objects[0]:
+        with sync_rank_errors("MiniMax-H3-Image weight allocation"):
+            local_weights = {name: torch.empty(shape, dtype=dtype, device=self.device) for name, shape, dtype, _ in metadata}
+            staging = None
+            if self.device.type != communication_device.type:
+                # CPU offload with NCCL or accelerator weights with Gloo need one transfer buffer.
+                nbytes = max((weight.nbytes for weight in local_weights.values()), default=0)
+                staging = torch.empty(nbytes, dtype=torch.uint8, device=communication_device)
+
+        for name, _, _, sharded in metadata:
+            target = local_weights[name]
+            buffer = target if staging is None else staging[: target.nbytes].view(target.dtype).view_as(target)
+            if is_weight_loader:
+                tensor = weight_dict.pop(name)
+                if sharded:
+                    # TP is the last mesh dimension. Send peers' shards before storing our own.
+                    for peer in range(1, world_size):
+                        buffer.copy_(self._split_checkpoint_tensor(name, tensor, peer % self.tp_size), non_blocking=True)
+                        dist.send(buffer, dst=peer)
+                    tensor = self._split_checkpoint_tensor(name, tensor, self.tp_rank)
+                target.copy_(tensor, non_blocking=True)
+                if not sharded and staging is not None:
+                    buffer.copy_(tensor, non_blocking=True)
+                del tensor
+
             if sharded:
-                if rank == 0:
-                    tensor = weight_dict.pop(name)
-                    local_weights[name] = self._split_checkpoint_tensor(name, tensor, coordinates[0]).to(device=target_device, copy=True)
-                    for peer in range(1, len(coordinates)):
-                        shard = self._split_checkpoint_tensor(name, tensor, coordinates[peer]).to(device=communication_device)
-                        dist.send(shard, dst=peer)
-                        del shard
-                else:
-                    tensor = torch.empty(shape, dtype=dtype, device=communication_device)
-                    dist.recv(tensor, src=0)
-                    local_weights[name] = tensor.to(device=target_device)
+                if not is_weight_loader:
+                    dist.recv(buffer, src=0)
             else:
-                tensor = weight_dict.pop(name).to(device=communication_device) if rank == 0 else torch.empty(shape, dtype=dtype, device=communication_device)
-                dist.broadcast(tensor, src=0)
-                local_weights[name] = tensor.to(device=target_device)
-        logger.info("MiniMax-H3-Image rank {} loaded TP shard {}/{} from rank 0", rank, self.tp_rank, self.tp_size)
+                dist.broadcast(buffer, src=0)
+            if staging is not None and not is_weight_loader:
+                target.copy_(buffer)
+        logger.info("MiniMax-H3-Image rank {} loaded TP shard {}/{} from rank 0", dist.get_rank(), self.tp_rank, self.tp_size)
         return local_weights
-
-    @torch.no_grad()
-    def _infer_cond_uncond(self, inputs, infer_condition=True):
-        if not infer_condition:
-            raise ValueError("MiniMax-H3-Image has no unconditional branch")
-        prompt_embeds = inputs["text_encoder_output"]["prompt_embeds"]
-        pre = self.pre_infer.infer(self.pre_weight, prompt_embeds)
-        if self.seq_p_group is not None:
-            pre = self._seq_parallel_pre_process(pre)
-        hidden_states = self.transformer_infer.infer(self.transformer_weights, pre)
-        if self.seq_p_group is not None:
-            hidden_states = self._seq_parallel_post_process(hidden_states, pre)
-        return self.post_infer.infer(self.post_weight, hidden_states, pre)
-
-    def _seq_parallel_pre_process(self, pre_infer_out):
-        return shard_full_packed_sequence(pre_infer_out, self.seq_p_group)
-
-    def _seq_parallel_post_process(self, output, pre_infer_out):
-        return gather_packed_sequence(output, pre_infer_out, self.seq_p_group)
 
     def to_cpu(self):
         if not self.block_offload:

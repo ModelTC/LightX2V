@@ -1,4 +1,4 @@
-"""Task-aware UnifiedReward-Edit inference through its official vLLM API."""
+"""Task-aware UnifiedReward-Edit inference through the local chat completions API."""
 
 import asyncio
 import base64

@@ -23,7 +23,8 @@ class HubertInfer:
         hidden = hidden.squeeze(0).transpose(0, 1)
         if weights.projection_norm is not None:
             hidden = weights.projection_norm.apply(hidden)
-        hidden = weights.projection.apply(hidden)
+        # Positional convolution and block residuals use the checkpoint's FP32 scale.
+        hidden = weights.projection.apply(hidden).float()
         positions = weights.position_conv.apply(hidden.t().unsqueeze(0))
         if self.config["num_conv_pos_embeddings"] % 2 == 0:
             positions = positions[..., :-1]

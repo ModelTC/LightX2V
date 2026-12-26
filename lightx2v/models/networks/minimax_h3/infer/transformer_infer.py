@@ -1,15 +1,16 @@
-from functools import cache
+from functools import cache, partial
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from loguru import logger
 
+from lightx2v.common.ops.indexed_modulation import indexed_affine
 from lightx2v.common.ops.mm.lora_consumer import ProjectionParts, base_projection, gated_residual_consumer, project_parts, swiglu_consumer
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.minimax_h3.adaln_cache import load_persistent_adaln_cache
-from lightx2v.models.networks.minimax_h3.infer import fused_qkv  # noqa: F401 - registers the Triton backend
-from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.models.networks.minimax_h3.infer import fused_qkv
+from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.registry_factory import QKV_NORM_ROPE_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -31,16 +32,14 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
     def __init__(self, config):
         self.config = config
         self.hidden_size = int(config.get("hidden_size", 5376))
-        self.global_num_heads = int(config.get("num_attention_heads", 56))
+        global_num_heads = int(config.get("num_attention_heads", 56))
         if config.get("tensor_parallel", False):
             self.tp_group = config["device_mesh"].get_group(mesh_dim="tensor_p")
             self.tp_size = dist.get_world_size(self.tp_group)
-            self.tp_rank = dist.get_rank(self.tp_group)
         else:
             self.tp_group = None
             self.tp_size = 1
-            self.tp_rank = 0
-        self.num_heads = self.global_num_heads // self.tp_size
+        self.num_heads = global_num_heads // self.tp_size
         self.head_dim = int(config.get("attention_head_dim", 128))
         self.infer_dtype = GET_DTYPE()
         self.use_lora_consumer = config.get("lora_mode", "merge") == "consumer"
@@ -50,22 +49,33 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         if self.qkv_norm_rope_type not in QKV_NORM_ROPE_REGISTER:
             raise ValueError(f"Unsupported qkv_norm_rope_type: {self.qkv_norm_rope_type}")
         self.qkv_norm_rope = QKV_NORM_ROPE_REGISTER[self.qkv_norm_rope_type]()
+        cuda_triton = AI_DEVICE == "cuda" and torch.version.cuda is not None and fused_qkv.triton is not None
+        cuda_bf16 = cuda_triton and self.infer_dtype == GET_SENSITIVE_DTYPE() == torch.bfloat16
+        if cuda_bf16 and not self.use_lora_consumer and self.hidden_size == 5376 and config.get("rms_type", "torch_native") == "rmsnorm-triton":
+            from lightx2v.models.networks.minimax_h3.infer.fused_adaln import fused_adaln
+
+            self._adaln = fused_adaln
         if config.get("seq_parallel", False):
             self.seq_p_group = config["device_mesh"].get_group(mesh_dim="seq_p")
-            parallel = config.get("parallel", {})
-            self.seq_p_prepost_backend = parallel.get("seq_p_prepost_backend", "torch")
-            self.seq_p_a2a_backend = parallel.get("seq_p_a2a_backend", "torch")
-            self.seq_p_quant_scheme = parallel.get("seq_p_quant_scheme")
-            if self.seq_p_quant_scheme is not None and self.seq_p_quant_scheme not in ("fp8", "fp4"):
-                raise ValueError(f"Unknown seq_p_quant_scheme={self.seq_p_quant_scheme!r}; expected None, 'fp8', or 'fp4'.")
-            self.seq_p_tensor_fusion = parallel.get("seq_p_tensor_fusion", False)
-            self.seq_p_head_parallel = parallel.get("seq_p_head_parallel", False)
+            parallel = config["parallel"]
+            quant_scheme = parallel.get("seq_p_quant_scheme")
+            if quant_scheme not in (None, "fp8", "fp4"):
+                raise ValueError(f"Unknown seq_p_quant_scheme={quant_scheme!r}")
+            self.ulysses_kwargs = dict(
+                prepost_backend=parallel.get("seq_p_prepost_backend", "torch"),
+                a2a_backend=parallel.get("seq_p_a2a_backend", "torch"),
+                quant_scheme=quant_scheme,
+                tensor_fusion=parallel.get("seq_p_tensor_fusion", False),
+                head_parallel=parallel.get("seq_p_head_parallel", False),
+                head_parallel_group_size=parallel.get("seq_p_head_parallel_group_size"),
+            )
+            use_ipc = self.ulysses_kwargs["a2a_backend"] == "cuda_ipc"
+            self.fuse_ipc_qkv = use_ipc and cuda_bf16 and self.use_fused_qkv_norm_rope and self.qkv_norm_rope_type == "triton" and config.get("rope_compute_dtype", "fp32") == "bf16"
         else:
             self.seq_p_group = None
         self.infer_func = self.infer_without_offload
         self.use_adaln_cache = bool(config.get("use_adaln_cache", False))
         self._current_adaln_tables = None
-        self._adaln_cache_hit = False
         if self.use_adaln_cache:
             self._adaln_cache, self._norm_out_cache = load_persistent_adaln_cache(config, AI_DEVICE)
         self.init_compile(config)
@@ -79,34 +89,27 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
 
     def project_qkv(self, weights, hidden_states):
         """Project QKV before normalization and sequence exchange."""
-        if self.use_fused_qkv and weights.has_fused_qkv:
-            return weights.project_fused_qkv(hidden_states)
         if self.use_fused_qkv:
+            if weights.has_fused_qkv:
+                return weights.project_fused_qkv(hidden_states)
             _warn_fused_qkv_fallback_once()
         return weights.to_q.apply(hidden_states), weights.to_k.apply(hidden_states), weights.to_v.apply(hidden_states)
 
     def _prepare_qkv(self, weights, hidden_states, rotary_emb):
         """Project QKV and return Q/K with normalization and RoPE applied."""
-        q, k, v = self.project_qkv(weights, hidden_states)
+        return self._apply_qk_norm_rope(weights, rotary_emb, *self.project_qkv(weights, hidden_states))
+
+    def _apply_qk_norm_rope(self, weights, rotary_emb, q, k, v):
         if self.use_fused_qkv_norm_rope and rotary_emb is not None:
-            fused = self.qkv_norm_rope.apply(
-                q,
-                k,
-                v,
-                weights.norm_q,
-                weights.norm_k,
-                weights.rope,
-                rotary_emb,
-            )
-            # None means the norm/RoPE contract is unsupported or no usable
-            # fused backend exists; continue through the ordinary path.
+            fused = self.qkv_norm_rope.apply(q, k, v, weights.norm_q, weights.norm_k, weights.rope, rotary_emb)
             if fused is not None:
                 return fused
             _warn_qkv_norm_rope_fallback_once(self.qkv_norm_rope_type)
 
-        q = weights.norm_q.apply(q.unflatten(-1, (self.num_heads, self.head_dim)))
-        k = weights.norm_k.apply(k.unflatten(-1, (self.num_heads, self.head_dim)))
-        v = v.unflatten(-1, (self.num_heads, self.head_dim))
+        shape = (q.shape[0], self.num_heads, self.head_dim)
+        q = weights.norm_q.apply(q.view(shape))
+        k = weights.norm_k.apply(k.view(shape))
+        v = v.view(shape)
 
         if rotary_emb is not None:
             q, k = weights.rope.apply(
@@ -117,50 +120,47 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
             )
         return q, k, v
 
+    def _parallel_attention(self, weights, pre_infer_out, q, k, v):
+        rotary_emb = pre_infer_out.rotary_emb
+        if self.fuse_ipc_qkv and rotary_emb is not None:
+            shape = (self.num_heads, self.head_dim)
+            q, k, v = q.unflatten(-1, shape), k.unflatten(-1, shape), v.unflatten(-1, shape)
+            transform = partial(fused_qkv.pack_ulysses_qkv, weights, rotary_emb)
+        else:
+            q, k, v = self._apply_qk_norm_rope(weights, rotary_emb, q, k, v)
+            transform = None
+        out, _ = weights.calculate_parallel.apply(
+            q=q,
+            k=k,
+            v=v,
+            qkv_transform=transform,
+            attention_module=weights.calculate,
+            seq_p_group=self.seq_p_group,
+            valid_seq_len=pre_infer_out.sequence_parallel_state.valid_seq_len,
+            attention_kwargs=dict(causal=False, scheduler=self.scheduler, block_idx=self.block_idx),
+            **self.ulysses_kwargs,
+        )
+        return out
+
     def _attention(self, weights, hidden_states, pre_infer_out, base_out=None):
-        q, k, v = self._prepare_qkv(weights, hidden_states, pre_infer_out.rotary_emb)
-        sp_state = pre_infer_out.sequence_parallel_state
-        attention_kwargs = {
-            "causal": False,
-            "scheduler": self.scheduler,
-            "block_idx": self.block_idx,
-        }
-        if sp_state is None:
+        if pre_infer_out.sequence_parallel_state is None:
+            q, k, v = self._prepare_qkv(weights, hidden_states, pre_infer_out.rotary_emb)
             seq_len = q.shape[0]
-            cu_seqlens = torch.tensor((0, seq_len), dtype=torch.int32, device=q.device)
             out = weights.calculate.apply(
                 q=q,
                 k=k,
                 v=v,
-                cu_seqlens_q=cu_seqlens,
-                cu_seqlens_kv=cu_seqlens,
+                cu_seqlens_q=pre_infer_out.cu_seqlens,
+                cu_seqlens_kv=pre_infer_out.cu_seqlens,
                 max_seqlen_q=seq_len,
                 max_seqlen_kv=seq_len,
-                **attention_kwargs,
+                causal=False,
+                scheduler=self.scheduler,
+                block_idx=self.block_idx,
             )
         else:
-            aux_length = sp_state.aux_length
-            parallel_kwargs = {} if sp_state.valid_seq_len is None else {"valid_seq_len": sp_state.valid_seq_len}
-            out, aux_out = weights.calculate_parallel.apply(
-                q=q[aux_length:].contiguous(),
-                k=k[aux_length:].contiguous(),
-                v=v[aux_length:].contiguous(),
-                aux_q=q[:aux_length].contiguous() if aux_length else None,
-                aux_k=k[:aux_length].contiguous() if aux_length else None,
-                aux_v=v[:aux_length].contiguous() if aux_length else None,
-                attention_module=weights.calculate,
-                seq_p_group=self.seq_p_group,
-                prepost_backend=self.seq_p_prepost_backend,
-                a2a_backend=self.seq_p_a2a_backend,
-                quant_scheme=self.seq_p_quant_scheme,
-                tensor_fusion=self.seq_p_tensor_fusion,
-                head_parallel=self.seq_p_head_parallel,
-                aux_first=True,
-                attention_kwargs=attention_kwargs,
-                **parallel_kwargs,
-            )
-            if aux_out is not None:
-                out = torch.cat((aux_out, out), dim=0)
+            q, k, v = self.project_qkv(weights, hidden_states)
+            out = self._parallel_attention(weights, pre_infer_out, q, k, v)
         out = out.to(self.infer_dtype)
         return project_parts(weights.to_out, out, base_out) if self.use_lora_consumer else weights.to_out.apply(out)
 
@@ -178,9 +178,12 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
 
     @staticmethod
     def _modulated_norm(norm, hidden_states, shift, scale, indices):
-        normed = norm.apply(hidden_states)
-        normed = normed * (1.0 + scale.index_select(0, indices))
-        return normed + shift.index_select(0, indices)
+        return indexed_affine(norm.apply(hidden_states), scale, shift, indices, modulate=True)
+
+    def _adaln(self, norm, hidden_states, shift, scale, indices, branch=None, gate=None):
+        if branch is not None:
+            hidden_states = gated_residual_consumer(branch, hidden_states, gate, indices)
+        return hidden_states, self._modulated_norm(norm, hidden_states, shift, scale, indices)
 
     def infer_block(self, weights, hidden_states, pre_infer_out, modulation=None, base_projections=None):
         # Keep the Python cache lookup outside the compiled block.
@@ -189,16 +192,11 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation.chunk(6, dim=-1)
         indices = pre_infer_out.adaln_indices
 
-        residual = hidden_states
-        normed = self._modulated_norm(weights.norm1, hidden_states, shift_msa, scale_msa, indices)
+        hidden_states, normed = self._adaln(weights.norm1, hidden_states, shift_msa, scale_msa, indices)
         attention = self._attention(weights.attn, normed, pre_infer_out, base_projections[0]) if self.use_lora_consumer else self._attention(weights.attn, normed, pre_infer_out)
-        hidden_states = gated_residual_consumer(attention, residual, gate_msa, indices) if self.use_lora_consumer else residual + gate_msa.index_select(0, indices) * attention
-
-        residual = hidden_states
-        normed = self._modulated_norm(weights.norm2, hidden_states, shift_mlp, scale_mlp, indices)
+        hidden_states, normed = self._adaln(weights.norm2, hidden_states, shift_mlp, scale_mlp, indices, attention, gate_msa)
         feed_forward = self._ff(weights.ff, normed, *base_projections[1:]) if self.use_lora_consumer else self._ff(weights.ff, normed)
-        hidden_states = gated_residual_consumer(feed_forward, residual, gate_mlp, indices) if self.use_lora_consumer else residual + gate_mlp.index_select(0, indices) * feed_forward
-        return hidden_states
+        return gated_residual_consumer(feed_forward, hidden_states, gate_mlp, indices)
 
     def _compute_adaln_table(self, weights, pre_infer_out):
         # ADALN CACHE SYNC: This projection is reproduced by the offline builder.
@@ -213,32 +211,32 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         return modulation.view(-1, 6 * self.hidden_size)
 
     def _clear_adaln_cache(self):
-        # Online mode has no reusable cache; it only creates a temporary table
-        # for the current block invocation in _compute_adaln_table().
         self._current_adaln_tables = None
-        self._adaln_cache_hit = False
 
     def _prepare_adaln_cache(self, pre_infer_out):
         current_timesteps = tuple(self.scheduler.unique_timesteps_cpu.tolist())
         cached_tables = self._adaln_cache.get(current_timesteps)
         norm_out_modulation = self._norm_out_cache.get(current_timesteps)
-        if cached_tables is not None and norm_out_modulation is not None:
-            self._current_adaln_tables = cached_tables
-            pre_infer_out.norm_out_modulation = norm_out_modulation
-            self._adaln_cache_hit = True
-        else:
+        if cached_tables is None or norm_out_modulation is None:
+            self._clear_adaln_cache()
+            pre_infer_out.norm_out_modulation = None
             raise KeyError(f"Persistent MiniMax-H3 AdaLN cache has no entry for timesteps {current_timesteps}")
+        self._current_adaln_tables = cached_tables
+        pre_infer_out.norm_out_modulation = norm_out_modulation
 
     def _get_cached_adaln(self, block_index):
-        if self._adaln_cache_hit:
-            return self._current_adaln_tables[block_index]
-        raise RuntimeError("Persistent MiniMax-H3 AdaLN cache was not prepared")
+        if self._current_adaln_tables is None:
+            raise RuntimeError("Persistent MiniMax-H3 AdaLN cache was not prepared")
+        return self._current_adaln_tables[block_index]
 
     def run_block(self, block_idx, block, hidden_states, pre_infer_out):
         adaln_table = self._get_cached_adaln(block_idx) if self.use_adaln_cache else None
         # Keep Python views outside Dynamo; refresh after offload/switching so
         # each view shares the current tensors without mutating the LoRA branch.
-        base_projections = tuple(base_projection(module) for module in (block.attn.to_out, block.ff.in_proj, block.ff.out_proj)) if self.use_lora_consumer else None
+        base_projections = None
+        if self.use_lora_consumer:
+            projections = (block.attn.to_out, block.ff.in_proj, block.ff.out_proj)
+            base_projections = tuple(base_projection(module) if module.has_lora_branch else None for module in projections)
         return super().run_block(block_idx, block, hidden_states, pre_infer_out, adaln_table, base_projections)
 
     def infer_without_offload(self, blocks, hidden_states, pre_infer_out):

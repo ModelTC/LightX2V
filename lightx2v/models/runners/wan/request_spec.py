@@ -1,5 +1,14 @@
-from lightx2v.models.runners.request_args import COMMON, PROMPT, VIDEO, VIDEO_OUTPUT, without
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec, RequestSpec
+from lightx2v.models.runners.request_args import COMMON, PROMPT, VIDEO, VIDEO_OUTPUT, Argument, MultiTaskSpec, RequestSpec, without
+
+FIXED_FRAME_ATTENTION_TYPES = frozenset({"svg_attn", "radial_attn", "nbhd_attn", "nbhd_attn_flashinfer", "general_sparse_attn"})
+
+
+def has_fixed_num_frames(config):
+    return config.get("self_attn_1_type") in FIXED_FRAME_ATTENTION_TYPES
+
+
+WAN_NUM_FRAMES = Argument(type=int, fixed_when=has_fixed_num_frames, help="Requested output frame count. Model-specific length constraints apply.")
+WAN_VIDEO = dict(VIDEO, num_frames=WAN_NUM_FRAMES)
 
 REPLACEMENT = {
     "mask_path": Argument(input_info_default="", help="Input mask path."),
@@ -40,7 +49,7 @@ POLICY_CONTEXT = dict(
 EDEN_LIVE = RequestSpec(
     {
         "v2v": dict(
-            VIDEO,
+            WAN_VIDEO,
             image_path=Argument(input_info_default="", help="Input image path."),
             video_path=Argument(input_info_default="", help="Input video path."),
         )
@@ -64,7 +73,7 @@ WAN_AUDIO = RequestSpec(
             COMMON | PROMPT,
             audio_path=Argument(input_info_default="", help="Driving audio path."),
             image_path=Argument(input_info_default="", help="Input image path."),
-            num_frames=Argument(type=int, help="Requested output frame count. Model-specific length constraints apply."),
+            num_frames=WAN_NUM_FRAMES,
             video_duration=Argument(type=float, help="Requested output duration in seconds for audio-driven video generation."),
             resize_mode=Argument(input_info_default="adaptive", help="seko_talk s2v/rs2v image and mask resize mode; defaults to the startup config."),
             fixed_area=Argument(help="seko_talk area/min-side resize tier: 480p, 720p, or 1080p; defaults to the startup config."),
@@ -75,15 +84,24 @@ WAN_AUDIO = RequestSpec(
     context=dict(VIDEO, video_path=Argument(input_info_default=""), pose_video_path=Argument(input_info_default="")),
 )
 
+
+class Wan22MoeSpec(RequestSpec):
+    def get_arguments(self, config, task):
+        args = super().get_arguments(config, task)
+        if task in ("i2v", "flf2v") and config.get("distill_method") == "dmd2":
+            args["sample_shift"] = Argument(type=float, cli=False, server=False, gt=0)
+        return args
+
+
 WAN = RequestSpec(
     {
-        "t2v": VIDEO,
+        "t2v": WAN_VIDEO,
         "i2v": dict(
-            VIDEO,
+            WAN_VIDEO,
             image_path=Argument(input_info_default="", help="Input image path."),
         ),
         "flf2v": dict(
-            VIDEO,
+            WAN_VIDEO,
             image_path=Argument(input_info_default="", help="Input image path."),
             last_frame_path=Argument(input_info_default="", help="Last-frame image path."),
         ),
@@ -105,7 +123,7 @@ WAN_SF = RequestSpec({"t2v": without(WAN.tasks["t2v"], "num_frames")}, context=V
 WAN_VACE = RequestSpec(
     {
         "vace": dict(
-            VIDEO,
+            WAN_VIDEO,
             mask_path=Argument(help="Input mask path."),
             ref_image_paths=Argument(input_info_default=[], type=list[str], help="Reference image paths."),
             video_path=Argument(help="Input video path."),
@@ -130,7 +148,7 @@ SPECS = {
                 COMMON | PROMPT,
                 audio_path=Argument(input_info_default=[], type=list[str], help="Driving audio paths, or a directory containing audio and speaker metadata."),
                 image_path=Argument(input_info_default="", help="Input image path."),
-                num_frames=Argument(type=int, help="Requested output frame count. Model-specific length constraints apply."),
+                num_frames=WAN_NUM_FRAMES,
                 video_duration=Argument(type=float, help="Requested output duration in seconds for audio-driven video generation."),
                 video_path=Argument(input_info_default="", help="Input video path."),
             )
@@ -151,7 +169,7 @@ SPECS = {
     "matrix_game4": RequestSpec(
         {
             "v2v": dict(
-                VIDEO,
+                WAN_VIDEO,
                 video_path=Argument(input_info_default="", help="Input video path."),
                 image_path=Argument(input_info_default="", help="Input image path."),
             )
@@ -159,7 +177,15 @@ SPECS = {
     ),
     "realtimewam": FAST_WAM,
     "seko_talk": WAN_AUDIO,
-    "seko_talk_ar": RequestSpec({"rs2v": without(WAN_AUDIO.tasks["rs2v"], "num_frames", "resize_mode", "fixed_area")}, context=WAN_AUDIO.get_input_arguments({}, "rs2v")),
+    "seko_talk_ar": RequestSpec(
+        {
+            "rs2v": dict(
+                without(WAN_AUDIO.tasks["rs2v"], "num_frames", "resize_mode", "fixed_area"),
+                prompt=Argument(input_info_default="", fixed_when=lambda config: config.get("prompt_travel"), help="Text prompt."),
+            )
+        },
+        context=WAN_AUDIO.get_input_arguments({}, "rs2v"),
+    ),
     "tbdub": RequestSpec(
         {
             "v2v": dict(
@@ -179,10 +205,11 @@ SPECS = {
         {
             "animate": dict(
                 COMMON | PROMPT,
+                video_path=Argument(input_info_default="", help="Original driving video path for audio muxing."),
                 face_video_path=Argument(input_info_default="", help="Face input path."),
                 pose_video_path=Argument(input_info_default="", help="Pose driving video path."),
                 ref_image_paths=Argument(input_info_default=[], type=list[str], help="Reference image paths."),
-                num_frames=Argument(type=int, help="Requested output frame count. Model-specific length constraints apply."),
+                num_frames=WAN_NUM_FRAMES,
             )
         },
         context=VIDEO | REPLACEMENT,
@@ -190,7 +217,7 @@ SPECS = {
     "wan2.2_animate2_distilled": RequestSpec(
         {
             "animate": dict(
-                VIDEO,
+                WAN_VIDEO,
                 image_path=Argument(input_info_default="", help="Input image path."),
                 ref_video_prompt=Argument(input_info_default="人物动作的参考视频", help="Reference/driving-video prompt for Wan-Animate-2."),
                 pose_video_path=Argument(input_info_default="", help="Pose driving video path."),
@@ -200,7 +227,7 @@ SPECS = {
         },
         context=VIDEO | REPLACEMENT,
     ),
-    "wan2.2_moe": WAN,
+    "wan2.2_moe": Wan22MoeSpec(WAN.tasks),
     "wan2.2_moe_vace": WAN_VACE,
     "wan2.2_s2v": RequestSpec(
         {

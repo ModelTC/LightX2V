@@ -26,7 +26,7 @@ from lightx2v.models.runners.depth_anything3.output import (
 )
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.streaming_video import StreamingVideoWriter
-from lightx2v.utils.utils import mux_audio_from_video
+from lightx2v.utils.video_io import mux_audio_from_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

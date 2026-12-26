@@ -32,9 +32,9 @@ Key-naming: hard-coded to match the HY-WorldMirror-2.0 checkpoint layout
 from __future__ import annotations
 
 import torch
+from loguru import logger
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
-from lightx2v.utils.global_paras import CALIB
 from lightx2v.utils.registry_factory import (
     CONV2D_WEIGHT_REGISTER,
     LN_WEIGHT_REGISTER,
@@ -239,18 +239,7 @@ class WorldMirrorTransformerWeights(WeightModule):
         self.config = config
         self.depth = depth
         self.cam_trunk_depth = cam_trunk_depth
-        # run_calib forces every MM leaf to a calibration scheme so a
-        # forward-pass sweep fills ``CALIB["absmax"]`` with per-layer input
-        # absmax. Inference accuracy is intentionally identical to Default
-        # (Calib variants do standard fp32 mm and only piggyback on the
-        # forward to record stats), so the collected scales correspond to
-        # the reference numerical path.
-        #
-        # Default is ``CalibMax`` (running-max absmax) because the fp8
-        # activation quantizer benefits from a no-clip scale — WorldMirror
-        # has occasional high-magnitude attention outliers that EMA would
-        # smooth past. The legacy ``Calib`` scheme (EMA, designed for
-        # NVFP4) is still reachable via ``run_calib_mode="ema"``.
+        # A running maximum preserves activation outliers that EMA would smooth out.
         run_calib = bool(config.get("run_calib", False)) if hasattr(config, "get") else False
         calib_mode = config.get("run_calib_mode", "max") if hasattr(config, "get") else "max"
         if run_calib:
@@ -435,7 +424,7 @@ class WorldMirrorTransformerWeights(WeightModule):
         if not auto_quant:
             super().load(weight_dict)
             return
-        for _, leaf in self._walk_leaves():
+        for _, leaf in self.named_weight_leaves():
             load_func = getattr(leaf, "load_func", None)
             if load_func is None or getattr(leaf, "weight_scale_name", None) is None:
                 leaf.load(weight_dict)
@@ -462,38 +451,23 @@ class WorldMirrorTransformerWeights(WeightModule):
             if hasattr(leaf, "post_process"):
                 leaf.post_process()
 
-    # ------------------------------------------------------------------
-    # Calibration export: after running inference under ``run_calib=True``
-    # (which swaps every MM leaf to the ``Calib`` scheme), the global
-    # ``CALIB["absmax"]`` dict carries the per-weight-name absmax for
-    # activations. Convert each entry to an fp8-pertensor ``input_scale =
-    # absmax / 448`` and save to a safetensors so subsequent runs can load
-    # it and feed it into the quantized load path.
-    # ------------------------------------------------------------------
-    def export_calibration(self, path: str, fp8_e4m3_max: float = 448.0):
-        """Write per-layer input_scale safetensors for the WM leaves.
-
-        Called after one or more inference runs performed with
-        ``run_calib=True``. The resulting file contains keys of the form
-        ``<weight_name stripped of .weight>.input_scale`` holding a 1-dim
-        fp32 tensor equal to ``absmax_input / 448`` (the fp8 e4m3 max).
-
-        Returns the number of scale entries written.
-        """
+    def export_calibration(self, path: str, fp8_e4m3_max: float = 448.0) -> int:
+        """Save FP32 input scales accumulated across scenes by this model."""
         from safetensors.torch import save_file
 
-        out: dict[str, torch.Tensor] = {}
-        for _, leaf in self._walk_leaves():
-            wn = getattr(leaf, "weight_name", None)
-            if wn is None:
-                continue
-            absmax = CALIB.get("absmax", {}).get(wn)
+        out = {}
+        values = []
+        for _, leaf in self.named_weight_leaves():
+            absmax = getattr(leaf, "running_absmax", None)
             if absmax is None:
                 continue
-            scale = (absmax.float() / fp8_e4m3_max).to(torch.float32).reshape(1)
-            scale_key = wn.removesuffix(".weight") + ".input_scale"
-            out[scale_key] = scale.clone()
+            key = leaf.weight_name.removesuffix(".weight") + ".input_scale"
+            out[key] = (absmax.float() / fp8_e4m3_max).reshape(1)
+            values.append(float(absmax))
+        if not out:
+            raise ValueError("No WorldMirror calibration samples to export")
         save_file(out, path)
+        logger.info(f"[calib] absmax stats: n={len(values)} min={min(values):.3e} max={max(values):.3e} mean={sum(values) / len(values):.3e}")
         return len(out)
 
     # ------------------------------------------------------------------
@@ -509,9 +483,7 @@ class WorldMirrorTransformerWeights(WeightModule):
         latter also needs re-pinning because ``torch.empty(..., pin_memory=
         True).to(dtype)`` would drop the pin_memory flag.
         """
-        import torch
-
-        for _, leaf in self._walk_leaves():
+        for _, leaf in self.named_weight_leaves():
             is_force_fp32 = leaf.__class__.__name__ in (
                 "MMWeightForceFp32",
                 "Conv2dWeightForceFp32",
@@ -566,23 +538,9 @@ class WorldMirrorTransformerWeights(WeightModule):
         here would just blow their weights away.
         """
         block_swap_prefixes = ("frame_blocks.", "global_blocks.", "cam_refine_blocks.")
-        for leaf_name, leaf in self._walk_leaves():
+        for leaf_name, leaf in self.named_weight_leaves():
             if not leaf_name.startswith(block_swap_prefixes):
                 continue
             for attr in ("weight", "bias", "weight_scale", "input_scale"):
                 if not hasattr(leaf, attr):
                     setattr(leaf, attr, None)
-
-    def _walk_leaves(self, prefix: str = ""):
-        """Yield (name, leaf) for every MM/LN leaf in the tree."""
-
-        def _recurse(mod, pfx):
-            for name, sub in mod._modules.items():
-                if sub is None:
-                    continue
-                if isinstance(sub, (WeightModule, WeightModuleList)):
-                    yield from _recurse(sub, pfx + name + ".")
-                else:
-                    yield pfx + name, sub
-
-        yield from _recurse(self, prefix)

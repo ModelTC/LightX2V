@@ -39,6 +39,25 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/edenlive/run_5090.sh
 
 `run_5090.sh` selects the FP8 profile. To run BF16, set `CONFIG_PATH` to the BF16 JSON in the same command. Update the model, quantized checkpoint and LightTAE paths stored in a copied JSON when moving to another machine. Both configurations use Sage, warmup, DiT compile/CUDA Graph, streaming LightTAE and top-level asynchronous decode; `vae_use_compile` controls decoder compilation independently. KV offload is disabled.
 
+## SOL attention, dynamic NVFP4 and LightVAE
+
+Select `wan22_5b_ar_sol_nvfp4_lightvae_5090.json` from the realtime configs with `CONFIG_PATH`. Set its checkpoint paths, including `lightvae_path` for a compatible Wan2.2 decoder. The T5 and Proxy checkpoints are the same as in the FP8 profile above. To prepare the DiT checkpoint from the converted model, run the following command.
+
+```bash
+python tools/convert/converter.py --source "$MODEL_PATH/dit-5b/diffusion_pytorch_model.safetensors" \
+  --output "$MODEL_PATH/quantized" --output_name dit-5b-nvfp4-dynamic \
+  --model_type wan_dit --quantized --linear_type nvfp4 \
+  --ignore-keys none --non_linear_dtype torch.bfloat16 --single_file --device cuda
+```
+
+The preset uses the standard `nvfp4` linear with `nvfp4_dynamic_activation_scale: true` to compute the global activation scale per input. Existing EdenLive dynamic checkpoints can be reused directly.
+
+The SM120 SOL kernel needs separate query and KV lengths for ring attention. For the pinned Sana backend, apply `scripts/edenlive/sol_sm120_rectangular.patch` with `patch -p1` at the sparse backend root containing `sol_attn/`. The preset selects strict SOL dispatch and requires a LightVAE decoder with `optimize_inference`.
+
+In `ar_config`, `merge_commit_graph` captures the final KV-only layer with the preceding commit layers when DiT CUDA Graphs are enabled and KV is device-resident. With asynchronous VAE decoding, `overlap_vae_commit` can start decoding before the commit on subsequent chunks. The first chunk completes its conditioned-frame update before decoding. Both options default to false.
+
+In an 81-frame RTX 5090 check, repeated requests with the same seed and rectangular SOL attention produced different latents starting at the second chunk, including with both scheduling options disabled. With SageAttention2, the chunk latents and decoded output matched across the scheduling configurations.
+
 ## RTX 5090 results
 
 Complete official cryo-crossing case: 717 published frames, 1280×704 at 24 FPS, seven timed prompts, four denoising steps, three latent frames per chunk, window 18 and sink 6. Each row uses one formal request after excluded warmup.

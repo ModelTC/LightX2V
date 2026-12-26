@@ -19,9 +19,9 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-sys.path.append(str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.convert.quant.edenlive_proxy_fp8_f16_accum import EdenLiveProxyFP8F16AccumQuantization  # noqa: E402
+from lightx2v.common.checkpoint.quantized import EDENLIVE_PROXY_QUANTIZATION_PROFILE, fp8_checkpoint_metadata, quantize_fp8_weight  # noqa: E402
 
 PREFIX = "model.module.encoder."
 LINEAR_PATTERN = re.compile(r"^(?:backbone\.layer\.\d+\.(?:attention\.[qkvo]_proj|mlp\.(?:up_proj|down_proj))|patch_projection)\.weight$")
@@ -90,15 +90,15 @@ def convert_proxy_dino(source, output, device="cpu", group_size=256, overwrite=F
     """Save an independent checkpoint for the selected native linear backend."""
     if quant_scheme not in ("int8-convrot", "fp8-f16-accum"):
         raise ValueError(f"Unsupported ProxyDINO quant_scheme: {quant_scheme!r}")
-    policy = EdenLiveProxyFP8F16AccumQuantization() if quant_scheme == "fp8-f16-accum" else None
-    if policy is None:
+    use_fp8 = quant_scheme == "fp8-f16-accum"
+    if not use_fp8:
+        if group_size not in (16, 64, 256):
+            raise ValueError("group_size must be 16, 64, or 256")
         from comfy_kitchen.tensor.int8 import TensorWiseINT8Layout
 
     source = Path(source).resolve()
     output = Path(output).resolve()
     report_path = Path(report_path).resolve() if report_path else output.with_suffix(".report.json")
-    if policy is None and group_size not in (16, 64, 256):
-        raise ValueError("group_size must be 16, 64, or 256")
     if source == output or source == report_path or output == report_path:
         raise ValueError("Source, checkpoint output and report paths must be distinct")
     if not source.is_file():
@@ -120,13 +120,13 @@ def convert_proxy_dino(source, output, device="cpu", group_size=256, overwrite=F
             if name not in linear_names:
                 converted[name] = original.to(torch.bfloat16).contiguous() if name in linear_biases else original.contiguous()
                 continue
-            if original.ndim != 2 or original.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64) or (policy is None and original.shape[1] % group_size):
+            if original.ndim != 2 or original.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64) or (not use_fp8 and original.shape[1] % group_size):
                 raise ValueError(f"Invalid ProxyDINO {quant_scheme} linear {name}: shape={tuple(original.shape)}, dtype={original.dtype}")
             effective = original.to(device=device, dtype=torch.bfloat16).contiguous()
             if not torch.isfinite(effective).all():
                 raise ValueError(f"Nonfinite values in ProxyDINO linear {name}")
-            if policy is not None:
-                quantized, scale, _ = policy.quantize_weight(name, effective)
+            if use_fp8:
+                quantized, scale = quantize_fp8_weight(effective)
                 reconstructed = quantized.float() * scale
             else:
                 quantized, params = TensorWiseINT8Layout.quantize(
@@ -161,7 +161,7 @@ def convert_proxy_dino(source, output, device="cpu", group_size=256, overwrite=F
             stem = name.removesuffix(".weight")
             converted[name] = quantized.cpu().contiguous()
             converted[stem + ".weight_scale"] = scale.cpu().reshape(original.shape[0], 1).contiguous()
-            if policy is None:
+            if not use_fp8:
                 converted[stem + ".convrot_groupsize"] = torch.tensor(group_size, dtype=torch.int32)
             print(f"Converted {name} {tuple(original.shape)} relative_rmse={error['relative_rmse']:.6f}", flush=True)
     elements = sum(error["elements"] for error in errors)
@@ -180,17 +180,12 @@ def convert_proxy_dino(source, output, device="cpu", group_size=256, overwrite=F
         other_tensors="original_dtype_and_contents",
         stochastic_rounding="0",
     )
-    if policy is not None:
-        policy.validate()
-        metadata.update(policy.metadata)
-    else:
-        metadata["group_size"] = str(group_size)
     report = {
         "source": str(source),
         "source_sha256": source_sha256,
         "output": str(output),
         "scheme": quant_scheme,
-        "group_size": group_size if policy is None else None,
+        "group_size": None if use_fp8 else group_size,
         "device": str(device),
         "linear_count": len(errors),
         "source_tensor_count": len(names),
@@ -201,8 +196,12 @@ def convert_proxy_dino(source, output, device="cpu", group_size=256, overwrite=F
         "max_absolute_error": max(error["max_absolute_error"] for error in errors),
         "linears": errors,
     }
-    if policy is not None:
-        report.update(policy.metadata)
+    if use_fp8:
+        fp8_metadata = fp8_checkpoint_metadata(EDENLIVE_PROXY_QUANTIZATION_PROFILE)
+        metadata.update(fp8_metadata)
+        report.update(fp8_metadata)
+    else:
+        metadata["group_size"] = str(group_size)
     _atomic_checkpoint(converted, output, metadata, overwrite)
     _atomic_json(report, report_path, overwrite)
     print(f"Saved {output} ({len(errors)} {quant_scheme} linears); report: {report_path}", flush=True)
