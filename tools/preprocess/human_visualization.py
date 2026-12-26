@@ -116,6 +116,8 @@ def draw_handpose_new(canvas, keypoints, stickwidth_type="v2", hand_score_th=0.6
         stickwidth = max(int(min(H, W) / 200), 1)
     elif stickwidth_type == "v2":
         stickwidth = max(max(int(min(H, W) / 200) - 1, 1) // 2, 1)
+    else:
+        raise ValueError(f"Unsupported stickwidth_type: {stickwidth_type!r}")
 
     edges = [
         [0, 1],
@@ -827,7 +829,7 @@ def draw_aapose_new(img, kp2ds, threshold=0.6, data_to_json=None, idx=-1, kp2ds_
     elif stickwidth_type == "v2":
         stickwidth = max(int(min(H, W) / 200) - 1, 1)
     else:
-        raise
+        raise ValueError(f"Unsupported stickwidth_type: {stickwidth_type!r}")
 
     for _idx, ((k1_index, k2_index), color) in enumerate(zip(limbSeq, colors)):
         keypoint1 = kp2ds_body[k1_index - 1]
