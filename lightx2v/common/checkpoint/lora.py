@@ -170,8 +170,6 @@ class LoRALoader:
                 lora_diff = lora_weights[diff_key].to(param.device, param.dtype if lora_dtype is None else lora_dtype)
                 if lora_diff.shape != param.shape:
                     raise ValueError(f"Expected shape {param.shape}, got {lora_diff.shape}")
-                if alpha is not None:
-                    lora_diff = lora_diff * alpha
                 param.data.copy_(param.data + lora_diff * strength)
                 applied_count += 1
             except Exception as e:
