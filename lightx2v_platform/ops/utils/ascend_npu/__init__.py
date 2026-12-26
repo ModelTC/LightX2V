@@ -1,1 +1,0 @@
-"""Ascend model-specific operators."""

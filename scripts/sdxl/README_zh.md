@@ -22,15 +22,17 @@
 
 在 MLU590 上，安装提供 Flash Attention 和门控 GELU 的配套 `torch_mlu_ops` 后，1024 × 1024、进入 UNet 的批量为 2、文本长度为 77 的输入默认启用融合算子、channels-last 卷积和使用 FP32 参数的混合精度 LayerNorm。其他形状使用原有 UNet。两条路径均在单次请求内复用文本 K/V，并以压缩级别 1 和 RLE 无损保存 PNG。预排布权重会占用额外显存，融合算子可能改变输出像素。初始化模型前设置 `LIGHTX2V_SDXL_MLU_OPTIMIZE=0` 可恢复原有算子、显存占用和 PNG 编码方式。
 
-MLU590 单图 CFG 在省略负提示词且模型使用零条件时默认启用 `SDXL_MLU_CFG=tensor`，仅计算正向交叉注意力，保留负向输出偏置。这可能改变像素，设置 `SDXL_MLU_CFG=off` 可恢复之前的 MLU 路径。可用 `bash lightx2v_platform/ops/utils/cambricon_mlu/sdxl_cfg/build.sh` 构建可选的 BANG C 内核，再设置 `SDXL_MLU_CFG=bang`，缺少动态库时回退到张量实现。低分辨率特征复用是近似方法，默认 `SDXL_MLU_COARSE=off`。仅在上述零条件、1024 × 1024、标准 30 步调度下可选择 `six` 或 `ten` 复用六步或十步。
+MLU590 单图 CFG 在省略负提示词且模型使用零条件时默认启用 `SDXL_MLU_CFG=tensor`，仅计算正向交叉注意力，保留负向输出偏置。这可能改变像素，设置 `SDXL_MLU_CFG=off` 可恢复之前的 MLU 路径。可用 `bash lightx2v_platform/ops/sdxl/cambricon_mlu/build.sh` 构建可选的 BANG C 内核，再设置 `SDXL_MLU_CFG=bang`，缺少动态库时回退到张量实现。低分辨率特征复用是近似方法，默认 `SDXL_MLU_COARSE=off`。仅在上述零条件、1024 × 1024、标准 30 步调度下可选择 `six` 或 `ten` 复用六步或十步。
 
-沐曦 C500 可使用 MACA 编译器运行 `bash lightx2v_platform/ops/utils/metax_cuda/sdxl/build.sh`，随后在加载模型前设置 `LIGHTX2V_SDXL_METAX_OPTIMIZE=1`。该开关默认关闭。它为批量 2、1024 × 1024、77 个文本 token 的 BF16 UNet 启用 Wave64 GEGLU、残差与 FP32 LayerNorm 融合、文本 K/V 复用及单步图回放。首次捕获时校验回放输出，其他形状沿用原路径。每个实例只支持在固定设备和流上串行推理，变更权重或流后请重建实例。
+沐曦 C500 可使用 MACA 编译器运行 `bash lightx2v_platform/ops/sdxl/metax_cuda/build.sh`，随后在加载模型前设置 `LIGHTX2V_SDXL_METAX_OPTIMIZE=1`。该开关默认关闭。它为批量 2、1024 × 1024、77 个文本 token 的 BF16 UNet 启用 Wave64 GEGLU、残差与 FP32 LayerNorm 融合、文本 K/V 复用及单步图回放。其他形状沿用原路径。每个实例只支持在固定设备和流上串行推理，变更权重或流后请重建实例。
 
 昇腾环境需先加载 CANN 的 `set_env.sh`。生成期间临时关闭卷积和矩阵乘法的 HF32，退出时恢复原设置。两项 UNet 优化默认关闭。设置 `LIGHTX2V_SDXL_ASCEND_BSH_ATTN=1` 可为头维度为 64 的 BF16 输入启用 BSH 融合注意力。设置 `LIGHTX2V_SDXL_ASCEND_MIXED_LN=1` 可为形状为 `[2, 1024, 1280]` 的连续 BF16 输入启用混合精度 LayerNorm，要求参数为 FP32 且 epsilon 为 `1e-5`。其余输入沿用默认计算路径。
 
 在 Ascend 910B2C 上，启用 BSH 后，单图 1024 × 1024、CFG 开启、77 个文本 token 且模型以零向量填充省略的负提示词时，UNet 默认在一次请求内复用 K/V。它保留双行批量的文本投影，仅计算正向分支的交叉注意力，并把输出偏置加回负向分支。前馈层先按输出通道拆分权重，使 GEGLU 的两个输入连续，保留 GELU 后的 BF16 舍入。启用混合 LayerNorm 时，正向分支也可使用连续的 `[1, 1024, 1280]` 输入。显式负提示词（包括空字符串）、外部文本向量及其他形状沿用原路径。设置 `LIGHTX2V_SDXL_ASCEND_ZERO_CFG=0` 可单独关闭这组优化。
 
 ## 推理
+
+启动脚本默认使用 [sdxl.json](../../configs/sdxl/sdxl.json)。直接运行 `python -m lightx2v.infer` 时请指定 `--config_json configs/sdxl/sdxl.json`。
 
 ```bash
 MODEL_PATH=/path/to/stable-diffusion-xl-base-1.0 \

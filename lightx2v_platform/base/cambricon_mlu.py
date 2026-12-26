@@ -36,11 +36,3 @@ class MluDevice:
     def init_parallel_env():
         MluDevice.init_device_env()
         dist.init_process_group(backend="cncl")
-
-    @staticmethod
-    def sdxl_unet_ops():
-        if os.getenv("LIGHTX2V_SDXL_MLU_OPTIMIZE", "1") == "0" or not torch.mlu.get_device_name().startswith("MLU590"):
-            return None
-        from lightx2v_platform.ops.utils.cambricon_mlu.sdxl import SDXLUNetOps
-
-        return SDXLUNetOps if SDXLUNetOps.available() else None

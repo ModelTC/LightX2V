@@ -5,8 +5,8 @@ from pathlib import Path
 
 import torch
 
-from lightx2v.utils.registry_factory import CONV2D_WEIGHT_REGISTER, EMBEDDING_WEIGHT_REGISTER, LN_WEIGHT_REGISTER
 from lightx2v.common.checkpoint.weights import load_weights
+from lightx2v.utils.registry_factory import CONV2D_WEIGHT_REGISTER, EMBEDDING_WEIGHT_REGISTER, LN_WEIGHT_REGISTER
 
 from .operators import Linear
 
