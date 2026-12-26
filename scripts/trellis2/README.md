@@ -2,13 +2,15 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-Generate a mesh and PBR material voxels from one RGB/RGBA image. Run generation through the command line or HTTP service, and save geometry, material voxels, or a textured 3D asset.
+TRELLIS.2 removes the background from a single RGB or RGBA image and encodes the foreground. It samples a sparse structure, shape and texture in sequence, then decodes them into a mesh and PBR material voxels.
 
-Supported modes are `512`, `1024`, `1024_cascade` and `1536_cascade`. Run the following commands from the LightX2V repository root.
+Run the CLI or start the HTTP service from the LightX2V repository root.
 
 ## Environment and weights
 
-Install the [LightX2V environment](../../docs/EN/source/getting_started/quickstart.md) for your device, then install this repository with `pip install -e .`. Use the matching PyTorch/torchvision and vendor runtime: CUDA for NVIDIA, Neuware/torch_mlu for MLU, MACA for MetaX, or CANN/torch_npu for Ascend.
+### Install dependencies
+
+Follow the [LightX2V installation guide](../../docs/EN/source/getting_started/quickstart.md) and install the repository with `python -m pip install -e .`. Use a BF16-capable device and compatible PyTorch and torchvision builds.
 
 All platforms use the TRELLIS.2 Python modules. Clone the source once and set `PYTHONPATH` in each shell that runs inference or starts the HTTP server.
 
@@ -19,17 +21,18 @@ export TRELLIS2_ROOT="$(cd ../TRELLIS.2 && pwd)"
 export PYTHONPATH="${TRELLIS2_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 ```
 
-NVIDIA requires FlashAttention 2, FlexGEMM and CuMesh. Textured GLB export additionally requires O-Voxel and nvdiffrast. Install these extensions in the same Python environment, using the CUDA compiler matching PyTorch:
+**NVIDIA** requires FlashAttention 2, FlexGEMM and CuMesh. Build them with the CUDA toolkit matching PyTorch.
 
 ```bash
-pip install ninja
-git -C "$TRELLIS2_ROOT" submodule update --init --recursive
-(cd "$TRELLIS2_ROOT" && bash setup.sh --flash-attn --flexgemm --cumesh --o-voxel --nvdiffrast)
+python -m pip install ninja
+(cd "$TRELLIS2_ROOT" && bash setup.sh --flash-attn --flexgemm --cumesh)
 ```
 
-MLU mesh hole filling requires the package in [lightx2v_kernel/cambricon_mlu](../../lightx2v_kernel/cambricon_mlu/README.md). Textured GLB baking requires the CUDA export extensions; all platforms can save complete geometry/PBR voxels as NPZ and geometry as PLY.
+**MLU** requires the [mesh hole-filling extension](../../lightx2v_kernel/cambricon_mlu/README.md).
 
-Download the released model components once. Inference reads local files and does not download weights:
+### Download weights
+
+The runner loads both 512 and 1024 checkpoints at startup. Download all four components even for a 512 run.
 
 ```bash
 hf download microsoft/TRELLIS.2-4B --local-dir weights/trellis2 \
@@ -43,65 +46,138 @@ hf download camenduru/dinov3-vitl16-pretrain-lvd1689m --local-dir weights/trelli
 hf download ZhengPeng7/BiRefNet --local-dir weights/trellis2/rembg
 ```
 
-The DINOv3 download above is a community copy. Observe each component's model license and retain BiRefNet's Python files alongside its weights. The Transformers loader uses that model code.
+The DINOv3 download is a community copy. Follow each component's license. Transformers runs the BiRefNet model code, so use a trusted source and keep the Python files alongside the weights.
 
-The weight root contains `pipeline.json`, `ckpts/`, `base/ckpts/`, `dinov3/` and `rembg/`. Each checkpoint prefix in `ckpts/` needs both its JSON and safetensors file. `pipeline.json` defines the model component paths, sampling defaults and latent normalization; the checkpoint JSON files describe each component's architecture.
+`MODEL_PATH` defaults to `weights/trellis2`, which contains `pipeline.json`, `ckpts/`, `base/ckpts/`, `dinov3/` and `rembg/`. Keep the JSON and safetensors files for each checkpoint together. To use separate directories, pass `--base_model_path`, `--dino_model_path` or `--rembg_model_path` at CLI or server startup.
 
-For separately stored components, pass `--base_model_path`, `--dino_model_path` or `--rembg_model_path` at CLI/server startup. These resource paths are not request fields.
+## Basic inference
 
-## Run inference
+### Generate a mesh and material voxels
+
+Set `INPUT_PATH` to one image. The following examples reuse this path. Set `SEED` to change the seed (default `42`).
 
 ```bash
-export MODEL_PATH="$PWD/weights/trellis2"
 export INPUT_PATH="/path/to/object.png"
-export SAVE_RESULT_PATH="$PWD/save_results/trellis2/result.glb"
-CUDA_VISIBLE_DEVICES=0 bash scripts/trellis2/run_trellis2.sh --pipeline_type 512
+SAVE_RESULT_PATH="$PWD/save_results/trellis2/result.npz" \
+  bash scripts/trellis2/run_trellis2.sh --pipeline_type 512
 ```
 
-Select `1024`, `1024_cascade` or `1536_cascade` with the same argument. If omitted, the mode follows `pipeline.json`, normally `1024_cascade`. Cascades sample a 512 shape, predict subdivision coordinates, then sample the high-resolution shape and texture. For `1536_cascade`, `--max_num_tokens` sets the target sparse-coordinate count. The final resolution is reduced in 128-pixel increments until the count is below the target or the resolution reaches 1024; the count may still exceed the target at 1024. The actual resolution is included in NPZ output.
+The example writes `save_results/trellis2/result.npz` on all supported platforms. Set the output suffix explicitly. If `SAVE_RESULT_PATH` is unset, the NVIDIA launcher defaults to GLB and requires the export extensions below. The other launchers default to NPZ.
 
-| Platform | Launcher | Visibility variable |
-| --- | --- | --- |
-| NVIDIA | `scripts/trellis2/run_trellis2.sh` | `CUDA_VISIBLE_DEVICES` |
-| MLU | `scripts/platforms/mlu/run_trellis2.sh` | `MLU_VISIBLE_DEVICES` |
-| MetaX | `scripts/platforms/metax/run_trellis2.sh` | `MACA_VISIBLE_DEVICES` |
-| Ascend | `scripts/platforms/ascend_npu/run_trellis2.sh` | `ASCEND_RT_VISIBLE_DEVICES` |
+### Platform launchers
 
-MLU, MetaX and Ascend launchers save NPZ by default; the NVIDIA launcher defaults to textured GLB. Use `SEED` to change the request seed (default 42). A visible BF16-capable device is required; decoder precision follows the released checkpoint.
+For another device, use the corresponding script and device variable below. For HTTP, set `PLATFORM` and the device variable before starting the server.
 
-Additional request controls:
+| Platform | Runtime | CLI script | `PLATFORM` | Device visibility |
+| --- | --- | --- | --- | --- |
+| NVIDIA | CUDA | [`scripts/trellis2/run_trellis2.sh`](../../scripts/trellis2/run_trellis2.sh) | `cuda` | `CUDA_VISIBLE_DEVICES` |
+| MLU | Neuware + `torch_mlu` | [`scripts/platforms/mlu/run_trellis2.sh`](../../scripts/platforms/mlu/run_trellis2.sh) | `cambricon_mlu` | `MLU_VISIBLE_DEVICES` |
+| MetaX | MACA | [`scripts/platforms/metax/run_trellis2.sh`](../../scripts/platforms/metax/run_trellis2.sh) | `metax_cuda` | `MACA_VISIBLE_DEVICES` |
+| Ascend | CANN + `torch_npu` | [`scripts/platforms/ascend_npu/run_trellis2.sh`](../../scripts/platforms/ascend_npu/run_trellis2.sh) | `ascend_npu` | `ASCEND_RT_VISIBLE_DEVICES` |
 
-| Argument | Default | Meaning |
-| --- | --- | --- |
-| `--max_num_tokens` | `49152` | Sparse-coordinate target used to reduce the resolution of `1536_cascade`; resolution stops decreasing at 1024 |
-| `--preprocess_image` / `--no-preprocess_image` | Enabled | Background removal and foreground crop |
-| `--sparse_structure_sampler_params` | `{}` | Sparse-structure sampler overrides |
-| `--shape_slat_sampler_params` | `{}` | Shape sampler overrides, applied to both cascade passes |
-| `--tex_slat_sampler_params` | `{}` | Texture sampler overrides |
-| `--decimation_target` | `1000000` | GLB target triangle count |
-| `--texture_size` | `2048` | GLB texture-atlas resolution |
-| `--remesh` / `--no-remesh` | Disabled | Rebuild mesh topology before texture baking |
+## Generation modes and export
 
-Sampler overrides use JSON, for example `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'`. Omitted values follow `pipeline.json`. With preprocessing disabled, prepare an appropriately cropped input. The image feature encoder converts its input to RGB and ignores alpha. `decimation_target`, `texture_size` and `remesh` affect GLB export only.
+### Choose a resolution
 
-## Optional acceleration for 512 inference
+| `--pipeline_type` | Shape generation |
+| --- | --- |
+| `512` | Generate directly at 512 |
+| `1024` | Generate directly at 1024 |
+| `1024_cascade` | Refine a 512 shape at 1024 |
+| `1536_cascade` | Refine a 512 shape at up to 1536, adjusting the resolution based on the coordinate count |
 
-Ascend, MLU and MetaX enable request-local acceleration for `pipeline_type="512"` by default. Compatible BF16 SDPA samplers cache image keys and values separately for each condition. The shape and texture decoders reuse sparse neighborhoods when coordinates match. Pass `--no-trellis2_optimize` when launching CLI inference or the HTTP server to disable both optimizations.
+If omitted, `--pipeline_type` follows `pipeline.json` (typically `1024_cascade`). For high-resolution generation, choose one of these commands.
+
+```bash
+SAVE_RESULT_PATH="$PWD/save_results/trellis2/1024.npz" \
+  bash scripts/trellis2/run_trellis2.sh --pipeline_type 1024
+
+SAVE_RESULT_PATH="$PWD/save_results/trellis2/1024_cascade.npz" \
+  bash scripts/trellis2/run_trellis2.sh --pipeline_type 1024_cascade
+
+SAVE_RESULT_PATH="$PWD/save_results/trellis2/1536_cascade.npz" \
+  bash scripts/trellis2/run_trellis2.sh --pipeline_type 1536_cascade --max_num_tokens 49152
+```
+
+In `1536_cascade`, the resolution drops in steps of 128 until the sparse coordinate count falls below `--max_num_tokens` (default `49152`) or the resolution reaches 1024. At 1024 the count can still exceed the target. Read `resolution` from the NPZ to check the actual size.
+
+### Save geometry as PLY
+
+Use PLY for vertices and triangle faces without baked textures.
+
+```bash
+SAVE_RESULT_PATH="$PWD/save_results/trellis2/mesh.ply" \
+  bash scripts/trellis2/run_trellis2.sh --pipeline_type 512
+```
+
+### Export a textured GLB on NVIDIA
+
+Install O-Voxel and nvdiffrast once in the inference environment. The exporter simplifies the mesh, unwraps UVs and bakes PBR textures.
+
+```bash
+git -C "$TRELLIS2_ROOT" submodule update --init --recursive
+(cd "$TRELLIS2_ROOT" && bash setup.sh --o-voxel --nvdiffrast)
+
+SAVE_RESULT_PATH="$PWD/save_results/trellis2/result.glb" \
+  bash scripts/trellis2/run_trellis2.sh --pipeline_type 512 \
+  --decimation_target 1000000 --texture_size 2048
+```
+
+`--decimation_target` sets the target triangle count and `--texture_size` sets the texture resolution. Add `--remesh` to rebuild the mesh topology before baking. These options only affect GLB export. Simplification and baking can yield different GLB files even with the same seed. Use NPZ to keep the original geometry and material voxels.
+
+## HTTP service
+
+Start the server in one terminal. `HOST` and `PORT` default to `0.0.0.0` and `8000`.
+
+```bash
+MODEL_PATH="$PWD/weights/trellis2" CUDA_VISIBLE_DEVICES=0 bash scripts/trellis2/server/start_server.sh
+```
+
+In another terminal, submit a path the server can read. The output path is relative to the server's output directory.
+
+```bash
+python scripts/trellis2/server/post_reconstruction.py \
+  --url http://localhost:8000 --image_path /path/on/server/object.png --pipeline_type 512 \
+  --save_result_path trellis2/result.npz --seed 42
+```
+
+Copy the `task_id` returned by `POST /v1/tasks/`. Check the status and run the download command once it is `completed`.
+
+```bash
+TASK_ID="your-task-id"
+curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/status"
+curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o result.npz
+```
+
+## Advanced features
+
+### Preprocessing and sampling
+
+Background removal and cropping are enabled by default. Use `--no-preprocess_image` for an already cropped image. The encoder converts it to RGB and ignores alpha when preprocessing is disabled.
+
+Pass sampler settings as JSON with `--sparse_structure_sampler_params`, `--shape_slat_sampler_params` or `--tex_slat_sampler_params`. For example, append `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'` to set shape sampling for both cascade passes. Other settings follow `pipeline.json`.
+
+### Acceleration for 512 inference
+
+Ascend, MLU and MetaX enable sampler and decoder optimizations by default in `512` mode. To disable them, pass `--no-trellis2_optimize` when launching inference or starting the server.
 
 Ascend needs no additional build. MLU590 and MetaX C500 can optionally use native kernels. Run only the command for your device from the repository root. Without the corresponding shared library these operations use PyTorch. MLU mesh hole filling still requires the extension listed above.
 
 - MLU590 neighbor lookup with Neuware `cncc` on PATH — `bash lightx2v_kernel/cambricon_mlu/trellis2/build.sh`
 - MetaX C500 attention preparation with `MACA_PATH` (default `/opt/maca`) — `bash lightx2v_kernel/metax_cuda/trellis2/build.sh`
 
-## Outputs
+## Read the NPZ output
 
-- `.glb`: mesh cleaning, decimation, UV unwrapping and PBR texture baking with O-Voxel. Requires the NVIDIA export extensions.
-- `.npz`: full, unfiltered geometry and PBR attribute voxels, with their coordinate metadata.
-- `.ply`: mesh geometry without texture baking.
+The arrays below describe a mesh with `V` vertices, `F` triangles and `N` material voxels. To check a cascade run, replace `result.npz` with the corresponding filename, such as `1536_cascade.npz`.
 
-Mesh simplification and texture baking can produce different GLB meshes or files across runs, even with the same generation seed. Use NPZ to retain the full geometry and material voxels before simplification and baking.
+```python
+import numpy as np
 
-NPZ fields and in-memory CPU tensors:
+with np.load("save_results/trellis2/result.npz") as result:
+    print("Resolution:", result["resolution"].item())
+    print("Mesh:", result["vertices"].shape, result["faces"].shape)
+    print("PBR voxels:", result["texture_coords"].shape, result["texture_attrs"].shape)
+```
 
 | Field | Shape | Meaning |
 | --- | --- | --- |
@@ -114,22 +190,3 @@ NPZ fields and in-memory CPU tensors:
 | `origin` | `[3]` | Voxel origin, `[-0.5,-0.5,-0.5]` |
 | `voxel_shape` | `[5]` | Batch, attribute channels and three spatial extents |
 | `pbr_layout` | `[4,2]` | Half-open channel ranges for RGB, metallic, roughness and alpha |
-
-## HTTP service
-
-Start the HTTP service:
-
-```bash
-MODEL_PATH="$PWD/weights/trellis2" CUDA_VISIBLE_DEVICES=0 \
-  bash scripts/trellis2/server/start_server.sh
-```
-
-Submit a server-local image from another terminal:
-
-```bash
-python scripts/trellis2/server/post_reconstruction.py \
-  --url http://localhost:8000 --image_path /path/on/server/object.png \
-  --pipeline_type 1024_cascade --save_result_path trellis2/result.glb --seed 42
-```
-
-Use `POST /v1/tasks/` to submit, `GET /v1/tasks/{task_id}/status` to poll, and `GET /v1/tasks/{task_id}/result` to download the NPZ, PLY or GLB file. Relative output paths are managed by the server. Set `HOST`/`PORT` for the startup script; set `PLATFORM` and the visibility variable for another device.
