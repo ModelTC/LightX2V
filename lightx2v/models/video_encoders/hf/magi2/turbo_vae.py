@@ -594,7 +594,10 @@ class Magi2TurboVAE(nn.Module):
             frames = frames[:num_sample_frames]
             needed = frames.numel()
             if self._pinned_host_buf is None or self._pinned_host_buf.numel() < needed:
-                self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=True)
+                try:
+                    self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=True)
+                except RuntimeError:
+                    self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu")
             host_frames = self._pinned_host_buf[:needed].view(frames.shape)
             host_frames.copy_(frames, non_blocking=False)
             return host_frames

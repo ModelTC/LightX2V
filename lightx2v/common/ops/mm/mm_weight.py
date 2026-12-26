@@ -12,6 +12,7 @@ from lightx2v.common.ops.mm.fp8_f16_accum import (
     validate_fp8_f16_accum_qmax,
 )
 from lightx2v.common.ops.utils import *
+from lightx2v.common.ops.utils import copy_weight_h2d
 from lightx2v.utils.core_op_stats import CoreOpStatistics
 from lightx2v.utils.envs import *
 from lightx2v.utils.ggml_tensor import GGMLTensor
@@ -1269,13 +1270,13 @@ class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
             self.weight = None
             return
 
-        self.weight = self.weight_cuda_buffer.copy_(destination[weight_name], non_blocking=True)
-        self.weight_scale = self.weight_scale_cuda_buffer.copy_(destination[weight_scale_name], non_blocking=True)
-        self.input_global_scale = self.input_global_scale_cuda_buffer.copy_(destination[input_global_scale_name], non_blocking=True)
-        self.alpha = self.alpha_cuda_buffer.copy_(destination[alpha_name], non_blocking=True)
+        self.weight = copy_weight_h2d(self.weight_cuda_buffer, destination[weight_name])
+        self.weight_scale = copy_weight_h2d(self.weight_scale_cuda_buffer, destination[weight_scale_name])
+        self.input_global_scale = copy_weight_h2d(self.input_global_scale_cuda_buffer, destination[input_global_scale_name])
+        self.alpha = copy_weight_h2d(self.alpha_cuda_buffer, destination[alpha_name])
         if self.bias_name is not None:
             bias_name = resolve_block_name(self.bias_name, block_index, adapter_block_index, self.is_post_adapter)
-            self.bias = self.bias_cuda_buffer.copy_(destination[bias_name], non_blocking=True)
+            self.bias = copy_weight_h2d(self.bias_cuda_buffer, destination[bias_name])
         else:
             self.bias = None
 
@@ -1699,6 +1700,49 @@ class MMWeightWint8ConvRot(MMWeightQuantTemplate):
         )
         if self.has_lora_branch:
             output_tensor = self.add_lora(output_tensor, input_tensor)
+        return output_tensor
+
+
+@MM_WEIGHT_REGISTER("fp8-mate")
+class MMWeightWfp8block128Afp8group128Mate(MMWeightQuantTemplate):
+    """Blockwise W8A8 FP8 linear (128x128 weight, 1x128 dynamic activation) backed by MATE DeepGEMM."""
+
+    def __init__(
+        self,
+        weight_name,
+        bias_name,
+        create_cuda_buffer=False,
+        create_cpu_buffer=False,
+        lazy_load=False,
+        lazy_load_file=None,
+        is_post_adapter=False,
+        lora_prefix="diffusion_model.blocks",
+        lora_path="",
+    ):
+        super().__init__(
+            weight_name,
+            bias_name,
+            create_cuda_buffer,
+            create_cpu_buffer,
+            lazy_load,
+            lazy_load_file,
+            is_post_adapter,
+            lora_prefix,
+            lora_path,
+        )
+        self.weight_need_transpose = False
+        self.scale_force_fp32 = True
+        self.load_func = self.load_quantized
+
+    def apply(self, input_tensor):
+        from lightx2v.models.networks.magi2.kernels import fp8_mate_linear
+
+        output_tensor = fp8_mate_linear(input_tensor, self._get_actual_weight(), self.weight_scale)
+        bias = self._get_actual_bias()
+        if bias is not None:
+            output_tensor.add_(bias)
+        if self.has_lora_branch:
+            return self.add_lora(output_tensor, input_tensor)
         return output_tensor
 
 

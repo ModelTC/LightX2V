@@ -181,6 +181,8 @@ class Magi2JointQwen35Encoder:
         pin_cpu_weights: bool = True,
         load_workers: int = 4,
         quant_scheme: str | None = None,
+        pin_memory: bool = True,
+        host_group: dist.ProcessGroup | None = None,
     ) -> None:
         import transformers
 
@@ -193,7 +195,9 @@ class Magi2JointQwen35Encoder:
         self.device = device
         self.param_dtype = param_dtype
         self.cpu_offload = bool(cpu_offload)
-        self.pin_cpu_weights = pin_cpu_weights
+        self.pin_cpu_weights = bool(pin_cpu_weights and pin_memory)
+        self.pin_memory = self.pin_cpu_weights
+        self.host_group = host_group
         self.is_distributed = dist.is_initialized() and dist.get_world_size() > 1
         self.is_src_rank = (not dist.is_initialized()) or dist.get_rank() == 0
 
@@ -268,8 +272,13 @@ class Magi2JointQwen35Encoder:
             # Slot copies must retain the FP8 weights and the corresponding FP32 scales.
             dtype = torch.float32 if k.endswith(".weight_scale") else self.param_dtype
             t = t.to(device=target_device, dtype=torch.float8_e4m3fn if k in fp8_weights else dtype)
-            if self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers."):
-                t = t.pin_memory()
+            if self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers.") and t.device.type == "cpu":
+                try:
+                    t = t.pin_memory()
+                except RuntimeError:
+                    logger.warning("[magi2] Qwen pin_memory failed; keeping remaining encoder layers pageable")
+                    self.pin_cpu_weights = False
+                    self.pin_memory = False
             state[k] = t
 
         model.load_state_dict(state, strict=True, assign=True)
@@ -535,7 +544,7 @@ class Magi2JointQwen35Encoder:
                 meta = [None, tuple(tensor.shape), tensor.dtype]
         else:
             meta = [None, None, None]
-        dist.broadcast_object_list(meta, src=0)
+        dist.broadcast_object_list(meta, src=0, group=self.host_group)
         err_msg, shape, dtype = meta
         if err_msg is not None:
             if error is not None:

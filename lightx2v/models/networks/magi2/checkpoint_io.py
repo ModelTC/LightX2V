@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import re
+import threading
 import time
 from collections import defaultdict
 from collections.abc import MutableMapping
@@ -13,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from typing import Any, Iterator
 
+import safetensors.torch
 import torch
 import torch.distributed as dist
 from loguru import logger
@@ -98,13 +101,32 @@ class _UnpinnedCPUWeightMap(SharedWeightViewMap, MutableMapping):
 
     def __init__(self, data: dict[str, torch.Tensor]) -> None:
         self._data = data
+        # consume_weight() calls take() before is_shared() (arguments evaluate left to right), so the
+        # sharedness of a consumed key must survive the pop; otherwise every consumed CPU tensor reads
+        # as private and the loader pins a fresh copy of it.
+        self._taken_shared: dict[str, bool] = {}
 
     def is_shared(self, key: str) -> bool:
-        return key in self._data and self._data[key].device.type == "cpu"
+        if key in self._data:
+            return self._data[key].device.type == "cpu"
+        return self._taken_shared.get(key, False)
 
     def take(self, key: str) -> torch.Tensor:
-        # consume_weight checks is_shared after take. Keep the view until this unit is loaded.
-        return self._data[key]
+        tensor = self._data.pop(key)
+        self._taken_shared[key] = tensor.device.type == "cpu"
+        return tensor
+
+    def pop(self, key: str, *default) -> torch.Tensor:
+        return self._data.pop(key, *default)
+
+    def get(self, key: str, default=None):
+        return self._data.get(key, default)
+
+    def keys(self):
+        return self._data.keys()
+
+    def items(self):
+        return self._data.items()
 
     def __getitem__(self, key: str) -> torch.Tensor:
         return self._data[key]
@@ -123,6 +145,10 @@ class _UnpinnedCPUWeightMap(SharedWeightViewMap, MutableMapping):
 
     def __contains__(self, key: object) -> bool:
         return key in self._data
+
+    def clear(self) -> None:
+        self._data.clear()
+        self._taken_shared.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -144,17 +170,43 @@ def read_weight_map(checkpoint_dir: str) -> dict[str, str]:
         return {name: single_path for name in handle.keys()}
 
 
+_CHECKPOINT_SHAPES_CACHE: dict[tuple[str, float], dict[str, tuple[int, ...]]] = {}
+
+
+def _read_safetensors_header_shapes(path: str) -> dict[str, tuple[int, ...]]:
+    """Read only the JSON header prefix of a safetensors file without mmapping the payload."""
+    import struct
+
+    with open(path, "rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(header_len))
+    return {k: tuple(v["shape"]) for k, v in header.items() if k != "__metadata__" and isinstance(v, dict) and "shape" in v}
+
+
 def checkpoint_shapes(checkpoint_dir: str) -> dict[str, tuple[int, ...]]:
-    """Read tensor shapes from safetensors headers without loading tensor payloads."""
-    by_file: dict[str, list[str]] = defaultdict(list)
-    for name, path in read_weight_map(checkpoint_dir).items():
-        by_file[path].append(name)
+    """Read tensor shapes from safetensors headers without mmapping tensor payloads (cached per dir mtime)."""
+    abs_dir = os.path.abspath(checkpoint_dir)
+    index_path = os.path.join(abs_dir, _INDEX_NAME)
+    sentinel = index_path if os.path.exists(index_path) else os.path.join(abs_dir, _SINGLE_NAME)
+    try:
+        mtime = os.path.getmtime(sentinel)
+    except OSError:
+        mtime = 0.0
+    cache_key = (abs_dir, mtime)
+    cached = _CHECKPOINT_SHAPES_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
+    files = sorted(set(read_weight_map(checkpoint_dir).values()))
     shapes: dict[str, tuple[int, ...]] = {}
-    for path, names in by_file.items():
-        with safe_open(path, framework="pt") as handle:
-            for name in names:
-                shapes[name] = tuple(handle.get_slice(name).get_shape())
-    return shapes
+    if len(files) == 1:
+        shapes.update(_read_safetensors_header_shapes(files[0]))
+    else:
+        with ThreadPoolExecutor(max_workers=min(16, len(files))) as pool:
+            for part in pool.map(_read_safetensors_header_shapes, files):
+                shapes.update(part)
+    _CHECKPOINT_SHAPES_CACHE[cache_key] = shapes
+    return dict(shapes)
 
 
 def _as_tuple(value: Any) -> Any:
@@ -551,6 +603,181 @@ def _read_rows(handle, name: str, *, row_range: tuple[int, int] | None) -> torch
     return view[start:end]
 
 
+_MUSART = None
+
+
+def _load_musart():
+    global _MUSART
+    if _MUSART is None:
+        import ctypes
+
+        _MUSART = ctypes.CDLL("libmusart.so")
+    return _MUSART
+
+
+def _musa_host_register(ptr: int, nbytes: int) -> bool:
+    """Page-lock host memory in place via the public MUSA runtime; False where unavailable."""
+    try:
+        import ctypes
+
+        lib = _load_musart()
+        err = lib.musaHostRegister(ctypes.c_void_p(ptr), ctypes.c_size_t(nbytes), 0)
+        if err != 0:
+            lib.musaGetLastError()
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _musa_host_unregister(ptr: int) -> None:
+    """Release a prior ``musaHostRegister`` lock before unmapping the backing pages."""
+    if not ptr:
+        return
+    try:
+        import ctypes
+
+        lib = _load_musart()
+        err = lib.musaHostUnregister(ctypes.c_void_p(ptr))
+        if err != 0:
+            lib.musaGetLastError()
+    except OSError:
+        pass
+
+
+class _PinnedAnonymousMmap(mmap.mmap):
+    """Anonymous mmap that unregisters its MUSA page lock when the last tensor view is freed."""
+
+    _registered_ptr: int = 0
+
+    def __del__(self) -> None:
+        ptr = self._registered_ptr
+        if ptr:
+            self._registered_ptr = 0
+            _musa_host_unregister(ptr)
+
+
+def _parallel_copy_(dst: torch.Tensor, src: torch.Tensor, pool: ThreadPoolExecutor | None = None) -> None:
+    """Copy `src` into `dst`, splitting dim 0 across `pool` for large CPU tensors under OMP_NUM_THREADS=1."""
+    if pool is None or dst.device.type != "cpu" or dst.dim() < 1 or dst.shape[0] < 4 or dst.numel() * dst.element_size() < (32 << 20):
+        dst.copy_(src)
+        return
+    workers = min(getattr(pool, "_max_workers", 4), dst.shape[0])
+    if workers <= 1:
+        dst.copy_(src)
+        return
+    step = (dst.shape[0] + workers - 1) // workers
+    ranges = [(s, min(s + step, dst.shape[0])) for s in range(0, dst.shape[0], step)]
+
+    def _copy_slice(r: tuple[int, int]) -> None:
+        s, e = r
+        dst[s:e].copy_(src[s:e])
+
+    list(pool.map(_copy_slice, ranges))
+
+
+def _pinned_exact(tensor: torch.Tensor, *, pool: ThreadPoolExecutor | None = None) -> torch.Tensor:
+    """An exact-size page-locked copy of a CPU tensor.
+
+    ``torch.empty(pin_memory=True)`` draws from the pinned host cache, which rounds blocks up to
+    powers of two: on a ~900 GiB bf16 checkpoint that rounding alone wastes ~80 GiB. Here the
+    buffer is an anonymous mmap of exactly the tensor's bytes (whole pages), page-locked in place
+    and unregistered automatically when the tensor storage is reclaimed.
+    """
+    nbytes = tensor.numel() * tensor.element_size()
+    if nbytes == 0:
+        return tensor
+    m = _PinnedAnonymousMmap(-1, nbytes, flags=mmap.MAP_PRIVATE)
+    flat = torch.frombuffer(m, dtype=torch.uint8)
+    ptr = flat.data_ptr()
+    if not _musa_host_register(ptr, nbytes):
+        del flat, m
+        try:
+            out = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+        except RuntimeError:
+            # Driver pinned-total ceiling (~750 GiB on this node): keep the tensor pageable;
+            # the H2D path bounces it through a reusable buffer with a blocking copy.
+            logger.warning(f"[magi2] pinned ceiling hit; keeping a {nbytes / 2**30:.2f} GiB tensor pageable")
+            out = torch.empty(tensor.shape, dtype=tensor.dtype)
+        _parallel_copy_(out, tensor, pool)
+        return out
+    m._registered_ptr = ptr
+    out = flat.view(tensor.dtype).view(tensor.shape)
+    _parallel_copy_(out, tensor, pool)
+    out._magi2_pin_mapping = m  # keep the mapping (and its lock) alive with the tensor
+    return out
+
+
+def _pinned_exact_interleave_expert(tensor: torch.Tensor, *, dtype: torch.dtype, pool: ThreadPoolExecutor | None = None) -> torch.Tensor:
+    """Fuse expert w13 gate/up interleaving directly into an exact-size page-locked buffer (one pass, zero intermediate copy)."""
+    le, two_inter, d = tensor.shape
+    inter = two_inter // 2
+    src_view = tensor.view(le, 2, inter, d).transpose(1, 2)
+    nbytes = tensor.numel() * torch.empty((), dtype=dtype).element_size()
+    if nbytes == 0:
+        return tensor.to(dtype=dtype)
+    m = _PinnedAnonymousMmap(-1, nbytes, flags=mmap.MAP_PRIVATE)
+    flat = torch.frombuffer(m, dtype=torch.uint8)
+    ptr = flat.data_ptr()
+    if not _musa_host_register(ptr, nbytes):
+        del flat, m
+        try:
+            out = torch.empty((le, two_inter, d), dtype=dtype, pin_memory=True)
+        except RuntimeError:
+            logger.warning(f"[magi2] pinned ceiling hit; keeping a {nbytes / 2**30:.2f} GiB tensor pageable")
+            out = torch.empty((le, two_inter, d), dtype=dtype)
+        _parallel_copy_(out.view(le, inter, 2, d), src_view, pool)
+        return out
+    m._registered_ptr = ptr
+    out = flat.view(dtype).view(le, two_inter, d)
+    _parallel_copy_(out.view(le, inter, 2, d), src_view, pool)
+    out._magi2_pin_mapping = m
+    return out
+
+
+# Zero-copy alternative to safe_open reads: one shared mapping per shard file, tensors and expert row
+# slices are views into it. Used when pin_cpu=False, so every rank reads the same page cache instead of
+# materializing its own CPU copy (safe_open's get_tensor / get_slice both allocate).
+_MMAP_FILES: dict[str, dict[str, torch.Tensor]] = {}
+_MMAP_LOCK = threading.Lock()
+
+
+def clear_magi2_mmap_cache() -> None:
+    """Drop cached safetensors mmap views so unloaded checkpoints release file mappings."""
+    with _MMAP_LOCK:
+        _MMAP_FILES.clear()
+
+
+def release_host_memory() -> None:
+    """Reclaim Python objects and return freed glibc heap arenas to the OS (best-effort)."""
+    import ctypes
+    import gc
+
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
+
+
+def _mmap_views(path: str) -> dict[str, torch.Tensor]:
+    with _MMAP_LOCK:
+        views = _MMAP_FILES.get(path)
+        if views is None:
+            views = _MMAP_FILES[path] = safetensors.torch.load_file(path, device="cpu")
+        return views
+
+
+def _read_rows_mmap(path: str, name: str, *, row_range: tuple[int, int] | None) -> torch.Tensor:
+    tensor = _mmap_views(path)[name]
+    if row_range is None:
+        return tensor
+    start, end = row_range
+    if end > tensor.shape[0]:
+        raise ValueError(f"{name}: expert shard rows [{start}, {end}) exceed {tensor.shape[0]}; ep_size mismatches checkpoint")
+    return tensor[start:end]
+
+
 def stream_magi2_units(
     *,
     checkpoint_dir: str,
@@ -564,6 +791,8 @@ def stream_magi2_units(
     pin_cpu: bool = True,
     pin_expert_down_blocks: int = 0,
     max_workers: int = 8,
+    hybrid_host_offload: bool = False,
+    fp8_blockwise: bool = False,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
     if mode == "official":
@@ -605,9 +834,34 @@ def stream_magi2_units(
     total_units = len(unit_names)
     t_start = time.perf_counter()
 
+    # Hybrid host residency (hybrid_host_offload=True or MAGI2_HYBRID_HOST=1, pin_cpu=True): EP expert
+    # shards are private and get page-locked per rank, while untouched dense tensors stay shared mmap
+    # views so all ranks read the same page cache instead of holding 8 private pinned copies.
+    hybrid_host = pin_cpu and (hybrid_host_offload or os.environ.get("MAGI2_HYBRID_HOST", "0") == "1")
+    hybrid_views: set[str] = set()  # target names of the current unit that are shared mmap views
+
     def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
         path, entries = item
         out: dict[str, torch.Tensor] = {}
+        if not pin_cpu:
+            for source_name, target_name in entries:
+                row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
+                out[target_name] = _read_rows_mmap(path, source_name, row_range=row_range)
+            return out
+        if hybrid_host:
+            expert_entries: list[tuple[str, str, tuple[int, int]]] = []
+            for source_name, target_name in entries:
+                row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
+                if row_range is None:
+                    out[target_name] = _read_rows_mmap(path, source_name, row_range=None)
+                    hybrid_views.add(target_name)
+                else:
+                    expert_entries.append((source_name, target_name, row_range))
+            if expert_entries:
+                with safe_open(path, framework="pt") as handle:
+                    for source_name, target_name, row_range in expert_entries:
+                        out[target_name] = _read_rows(handle, source_name, row_range=row_range)
+            return out
         with safe_open(path, framework="pt") as handle:
             for source_name, target_name in entries:
                 row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
@@ -624,6 +878,7 @@ def stream_magi2_units(
             else:
                 unit_device = device
 
+            hybrid_views.clear()
             raw: dict[str, torch.Tensor] = {}
             if len(unit_by_shard) == 1:
                 raw.update(read_shard(next(iter(unit_by_shard.items()))))
@@ -633,8 +888,13 @@ def stream_magi2_units(
 
             if mode == "preview":
                 raw = _relayout_preview_experts(raw)
+            # Reference snapshot: a tensor still identical to its raw read was not transformed, so an
+            # mmap-view entry is still the shared view and must not be pinned privately.
+            orig_refs: dict[str, torch.Tensor] | None = dict(raw) if hybrid_host else None
 
             unit_dict: dict[str, torch.Tensor] = {}
+            already_pinned: set[str] = set()
+            exact_pin_cpu = unit_device.type == "cpu" and (hybrid_host or (pin_cpu and os.environ.get("MAGI2_EXACT_PIN", "1") == "1" and torch.version.cuda is None))
             for name in list(raw.keys()):
                 tensor = raw.pop(name)
                 dtype = torch.float32 if is_fp32_fn(name) else param_dtype
@@ -648,6 +908,77 @@ def stream_magi2_units(
                         if f"{name}_scale" not in raw and f"{name}_scale" not in unit_dict:
                             raise ValueError(f"Missing quantization scales for {name}")
                         dtype = tensor.dtype
+
+                    # Online BF16 -> 128x128 blockwise FP8 quantization on GPU during streaming load.
+                    if (
+                        fp8_blockwise
+                        and weight_key == name
+                        and not is_fp32_fn(name)
+                        and tensor.dtype != torch.float8_e4m3fn
+                        and tensor.ndim in (2, 3)
+                        and tensor.shape[-2] % 128 == 0
+                        and tensor.shape[-1] % 128 == 0
+                    ):
+                        from lightx2v.models.networks.magi2.kernels import quantize_weight_fp8_128x128
+
+                        quant_dev = device if device.type != "cpu" else unit_device
+                        if weight_key.endswith(".moe_mlp.experts.w13_weight") and tensor.ndim == 3:
+                            # Chunked GPU interleave + 128x128 quantization keeps transient VRAM under ~0.5 GiB.
+                            le, two_inter, d = tensor.shape
+                            q_all = torch.empty((le, two_inter, d), dtype=torch.float8_e4m3fn, device=quant_dev)
+                            s_all = torch.empty((le, two_inter // 128, d // 128), dtype=torch.float32, device=quant_dev)
+                            chunk_e = 128
+                            for es in range(0, le, chunk_e):
+                                ee = min(es + chunk_e, le)
+                                sub = _interleave_expert_gate_up(tensor[es:ee].to(device=quant_dev, dtype=dtype))
+                                q_sub, s_sub = quantize_weight_fp8_128x128(sub)
+                                q_all[es:ee] = q_sub
+                                s_all[es:ee] = s_sub
+                                del sub, q_sub, s_sub
+                            del tensor
+                            q_t, s_t = q_all, s_all
+                        else:
+                            t_dev = tensor.to(device=quant_dev, dtype=dtype)
+                            del tensor
+                            if weight_key.endswith(".mlp.up_gate_proj.weight"):
+                                m_cnt = num_modality if (block_idx is not None and block_idx in mm_set) else 1
+                                t_dev = _interleave_grouped_gate_up(t_dev, num_modality=m_cnt)
+                            elif weight_key.endswith(".mlp.shared_expert_fc1.weight"):
+                                t_dev = _interleave_grouped_gate_up(t_dev, num_modality=1)
+                            elif weight_key.endswith(".mlp.modality_specific_shared_expert_fc1.weight"):
+                                t_dev = _interleave_grouped_gate_up(t_dev, num_modality=num_modality)
+                            q_t, s_t = quantize_weight_fp8_128x128(t_dev)
+                            del t_dev
+                        if unit_device.type == "cpu":
+                            q_t = q_t.to("cpu")
+                            s_t = s_t.to("cpu")
+                        unit_dict[name] = q_t
+                        unit_dict[f"{name}_scale"] = s_t
+                        continue
+
+                    if unit_device.type != "cpu":
+                        # Move resident weights to device first so gate/up interleaving runs at HBM bandwidth.
+                        tensor = tensor.to(device=unit_device, dtype=dtype)
+                        if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
+                            tensor = tensor.unsqueeze(0)
+                        elif weight_key.endswith(".mlp.up_gate_proj.weight"):
+                            m_cnt = num_modality if (block_idx is not None and block_idx in mm_set) else 1
+                            tensor = _interleave_grouped_gate_up(tensor, num_modality=m_cnt)
+                        elif weight_key.endswith(".mlp.shared_expert_fc1.weight"):
+                            tensor = _interleave_grouped_gate_up(tensor, num_modality=1)
+                        elif weight_key.endswith(".mlp.modality_specific_shared_expert_fc1.weight"):
+                            tensor = _interleave_grouped_gate_up(tensor, num_modality=num_modality)
+                        elif weight_key.endswith(".moe_mlp.experts.w13_weight"):
+                            tensor = _interleave_expert_gate_up(tensor)
+                        unit_dict[name] = tensor
+                        continue
+
+                    if exact_pin_cpu and weight_key.endswith(".moe_mlp.experts.w13_weight") and tensor.ndim == 3:
+                        unit_dict[name] = _pinned_exact_interleave_expert(tensor, dtype=dtype, pool=pool)
+                        already_pinned.add(name)
+                        del tensor
+                        continue
+
                     if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
                         tensor = tensor.unsqueeze(0)
                     elif weight_key.endswith(".mlp.up_gate_proj.weight"):
@@ -669,6 +1000,31 @@ def stream_magi2_units(
             del raw
 
             if unit_device.type == "cpu" and not pin_cpu:
+                yield uname, _UnpinnedCPUWeightMap(unit_dict)
+            elif unit_device.type == "cpu" and hybrid_host:
+                # Experts (and any transformed tensor) -> exact page-locked private copies; untouched
+                # dense tensors remain shared mmap views (one page-cache copy for all ranks).
+                pinned_b = shared_b = 0
+                for _k in list(unit_dict):
+                    t = unit_dict[_k]
+                    if _k in already_pinned:
+                        pinned_b += t.numel() * t.element_size()
+                        continue
+                    if _k in hybrid_views and orig_refs is not None and orig_refs.get(_k) is t:
+                        shared_b += t.numel() * t.element_size()
+                        continue
+                    unit_dict[_k] = _pinned_exact(t, pool=pool)
+                    pinned_b += unit_dict[_k].numel() * unit_dict[_k].element_size()
+                if unit_idx % 10 == 0 or pinned_b + shared_b > 8 << 30:
+                    logger.info(f"[magi2 hybrid] {uname}: pinned {pinned_b / 2**30:.2f} GiB, shared views {shared_b / 2**30:.2f} GiB")
+                yield uname, _UnpinnedCPUWeightMap(unit_dict)
+            elif unit_device.type == "cpu" and os.environ.get("MAGI2_EXACT_PIN", "1") == "1" and torch.version.cuda is None:
+                # MUSA path: page-lock each streamed tensor at its exact size here and hand the
+                # operators an adopting map, instead of letting every operator re-pin through
+                # torch's power-of-two pinned cache.
+                for _k in list(unit_dict):
+                    if _k not in already_pinned:
+                        unit_dict[_k] = _pinned_exact(unit_dict[_k], pool=pool)
                 yield uname, _UnpinnedCPUWeightMap(unit_dict)
             else:
                 yield uname, unit_dict

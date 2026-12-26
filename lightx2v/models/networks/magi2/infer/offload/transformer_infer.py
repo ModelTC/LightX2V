@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import time
+
 import torch
 
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
@@ -103,25 +105,54 @@ class _Magi2TwoFamilyOffloadMixin:
         for _, mgr in self._family_managers:
             if mgr.contiguous_transfer is not None:
                 mgr.contiguous_transfer.close()
+            if hasattr(mgr, "cuda_buffers"):
+                mgr.cuda_buffers = None
+        self._family_managers.clear()
+        self._block_to_family.clear()
         self._slot_graphs = None
         super().close()
 
     def _run_two_family_offload(self, block_weights, state: torch.Tensor, step_args: tuple) -> torch.Tensor:
+        prof = getattr(self, "_profile_block", False)
+        t_step0 = time.perf_counter() if prof else 0.0
+        if prof:
+            self._prof_reset()
         blocks = block_weights.blocks
         resident = block_weights.resident_block_indices
+        dmgr = getattr(self, "_dense_shard_mgr", None)
+        compute_stream = self.compute_stream if self.compute_stream is not None else torch_device_module.current_stream()
+
+        def _run_resident(b_idx: int, blk, st: torch.Tensor) -> torch.Tensor:
+            if dmgr is not None and b_idx in dmgr.block_plans:
+                ev_ag = self._prof_start() if prof else None
+                dmgr.prefetch(0, b_idx)
+                if prof:
+                    self._prof_end("dense_ag", ev_ag)
+                bound = dmgr.bind(0, b_idx, compute_stream)
+                try:
+                    return self.run_block(b_idx, blk, st, *step_args)
+                finally:
+                    dmgr.unbind(0, bound, compute_stream)
+            return self.run_block(b_idx, blk, st, *step_args)
+
         if not self._family_managers:
             for block_idx, block in enumerate(blocks):
-                state = self.run_block(block_idx, block, state, *step_args)
+                state = _run_resident(block_idx, block, state)
+            if prof:
+                self._prof_flush(time.perf_counter() - t_step0)
             return state
 
         caller = torch_device_module.current_stream(self.load_stream.device)
         self.load_stream.wait_stream(caller)
 
         def _prefetch(mgr: EventSlotWeightAsyncStreamManager, slot_idx: int, pos: int, indices: list[int]) -> None:
+            tp0 = time.perf_counter() if prof else 0.0
             if mgr.contiguous_transfer is not None:
                 mgr.prefetch_to_slot(slot_idx, pos, mgr.contiguous_group.blocks)
             else:
                 mgr.prefetch_to_slot(slot_idx, indices[pos], blocks)
+            if prof:
+                self._prof_record_cpu("h2d_prefetch_cpu", (time.perf_counter() - tp0) * 1000.0)
 
         assigned: dict[int, tuple[list[int], EventSlotWeightAsyncStreamManager, int]] = {}
         cursors: dict[int, int] = {}
@@ -136,10 +167,13 @@ class _Magi2TwoFamilyOffloadMixin:
         try:
             for block_idx in range(len(blocks)):
                 if block_idx in resident:
-                    state = self.run_block(block_idx, blocks[block_idx], state, *step_args)
+                    state = _run_resident(block_idx, blocks[block_idx], state)
                     continue
                 indices, mgr, slot_idx = assigned.pop(block_idx)
+                ev = self._prof_start() if prof else None
                 slot = mgr.wait_ready(slot_idx, stream=self.compute_stream)
+                if prof:
+                    self._prof_end("h2d_wait_gpu", ev)
                 if self._slot_graphs is None:
                     state = self.run_block(block_idx, slot, state, *step_args)
                 else:
@@ -151,6 +185,8 @@ class _Magi2TwoFamilyOffloadMixin:
                     cursors[id(mgr)] = next_pos + 1
                     _prefetch(mgr, slot_idx, next_pos, indices)
                     assigned[next_idx] = (indices, mgr, slot_idx)
+            if prof:
+                self._prof_flush(time.perf_counter() - t_step0)
             return state
         finally:
             self.reset_offload_managers()

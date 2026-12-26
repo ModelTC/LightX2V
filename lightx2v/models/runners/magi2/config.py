@@ -98,7 +98,7 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "flashinfer_nvfp4")
+    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "flashinfer_nvfp4", "mate_fp8")
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
@@ -143,6 +143,11 @@ def load_config(deployment_config: dict) -> dict:
         with open(index, encoding="utf-8") as f:
             metadata = json.load(f).get("metadata", {})
         scheme = _normalize_quant_scheme(metadata.get("quant_scheme"))
+        configured = config.get(scheme_key)
+        if component == "dit" and configured == "fp8-mate" and scheme is None:
+            config["dit_quant_scheme"] = "fp8-mate"
+            config["dit_quantized"] = True
+            continue
         if scheme == "fp8-f16-accum":
             from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason
             from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, WEIGHT_QMAX
@@ -152,9 +157,8 @@ def load_config(deployment_config: dict) -> dict:
             if reason := fp8_f16_accum_mm_unavailable_reason():
                 raise RuntimeError(reason)
             config[f"{component}_fp8_activation_qmax"] = ACTIVATION_QMAX
-        elif scheme not in (None, "fp8-triton"):
+        elif scheme not in (None, "fp8-triton", "fp8-mate"):
             raise ValueError(f"Unsupported MAGI-2 {component} quantization scheme {scheme!r}")
-        configured = config.get(scheme_key)
         if configured not in (None, "Default", scheme) or config.get(f"{component}_quantized", bool(scheme)) != bool(scheme):
             raise ValueError(f"{component} quantization settings do not match {index} (scheme={scheme!r})")
         if scheme:

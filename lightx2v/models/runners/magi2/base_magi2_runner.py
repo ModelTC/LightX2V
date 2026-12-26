@@ -81,6 +81,7 @@ class Magi2BaseRunner(BaseRunner):
         self.sp_group: dist.ProcessGroup | None = None
         self.ep_group: dist.ProcessGroup | None = None
         self.cfg_group: dist.ProcessGroup | None = None
+        self.host_group: dist.ProcessGroup | None = None
         self.cfg_p_size: int = 1
         self.cfg_rank: int = 0
         self.scheduler = None
@@ -102,7 +103,7 @@ class Magi2BaseRunner(BaseRunner):
                 raise error
             return value
         box = [f"{type(error).__name__}: {error}", None] if error is not None else [None, value]
-        dist.broadcast_object_list(box, src=0)
+        dist.broadcast_object_list(box, src=0, group=self.host_group)
         err_msg, result = box
         if err_msg is not None:
             if error is not None:
@@ -139,7 +140,22 @@ class Magi2BaseRunner(BaseRunner):
                 if self.global_rank in ep_ranks:
                     self.ep_group = pg_ep
 
+        if self.world_size > 1:
+            try:
+                self.host_group = dist.new_group(backend="gloo")
+            except Exception as exc:
+                logger.warning(f"[magi2] could not create gloo host_group ({exc}); using default process group")
+                self.host_group = None
+
         logger.info(f"[{self.config.get('model_cls', 'magi2')} rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
+
+    def _host_barrier(self) -> None:
+        if self.world_size <= 1:
+            return
+        if self.host_group is not None:
+            dist.barrier(group=self.host_group)
+        else:
+            dist.barrier()
 
     def init_modules(self) -> None:
         self._init_parallel_groups()
@@ -175,7 +191,7 @@ class Magi2BaseRunner(BaseRunner):
             try:
                 frames_thwc, audio_waveform, fps = self._run_generation(input_info)
                 if self.world_size > 1:
-                    dist.barrier()
+                    self._host_barrier()
 
                 if input_info.return_result_tensor:
                     result = (
@@ -206,6 +222,8 @@ class Magi2BaseRunner(BaseRunner):
                         )
                         self.record_output("video", out_path)
                     logger.info(f"✅ Video saved successfully to: {out_path} ✅")
+                if self.world_size > 1:
+                    self._host_barrier()
                 if GET_RECORDER_MODE():
                     monitor_cli.lightx2v_worker_request_success.inc()
                 return {"video": None, "audio": None}

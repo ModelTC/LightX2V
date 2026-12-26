@@ -43,12 +43,66 @@ except ImportError:
     _HAS_FA3_INTERFACE = False
 
 try:
+    # Moore Threads MUSA: MATE ships an FA3-compatible attention with LSE return.
+    from mate import flash_attn_varlen_func as _mate_fa_func
+
+    _HAS_MATE_FA = True
+except ImportError:
+    _mate_fa_func = None
+    _HAS_MATE_FA = False
+
+try:
+    # Moore Threads MUSA: MATE mubin blockwise FP8 dense SageAttention with LSE return.
+    from mate import sage_attn_quantized as _mate_sage_attn_quantized
+
+    _HAS_MATE_SAGE_FP8 = True
+except ImportError:
+    _mate_sage_attn_quantized = None
+    _HAS_MATE_SAGE_FP8 = False
+
+try:
+    # Moore Threads MUSA: MATE grouped GEMM for ragged MoE experts (BF16 / FP8 K-major).
+    from mate.gemm import ragged_m_moe_gemm_16bit as _mate_ragged_moe_gemm_16bit
+
+    _HAS_MATE_MOE_GEMM = True
+except ImportError:
+    _mate_ragged_moe_gemm_16bit = None
+    _HAS_MATE_MOE_GEMM = False
+
+try:
+    from mate.gemm import ragged_m_moe_gemm_8bit as _mate_ragged_moe_gemm_8bit
+
+    _HAS_MATE_MOE_GEMM_8BIT = True
+except ImportError:
+    _mate_ragged_moe_gemm_8bit = None
+    _HAS_MATE_MOE_GEMM_8BIT = False
+
+try:
+    from mate.deep_gemm import fp8_gemm_nt as _mate_fp8_gemm_nt
+
+    _HAS_MATE_FP8_GEMM = True
+except ImportError:
+    _mate_fp8_gemm_nt = None
+    _HAS_MATE_FP8_GEMM = False
+
+try:
     from magi_attention.api import flex_flash_attn_func as _magi_flex_flash_attn_func
 
     _HAS_MAGI_FFA = True
 except ImportError:
     _magi_flex_flash_attn_func = None
     _HAS_MAGI_FFA = False
+
+
+_LOGGED_PATHS: set = set()
+
+
+def _log_attn_path_once(path: str) -> None:
+    if path not in _LOGGED_PATHS:
+        _LOGGED_PATHS.add(path)
+        from loguru import logger
+
+        logger.info(f"[magi2] attention path: {path}")
 
 
 SWIGLU7_ALPHA = 1.702
@@ -157,18 +211,18 @@ def clear_magi2_runtime_caches() -> None:
 
 
 @triton.jit
-def _swiglu7_interleaved_kernel(x_ptr, out_ptr, n_rows, half_cols: tl.constexpr, alpha, limit, BLOCK_C: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    col_block = tl.program_id(1) * BLOCK_C
-    offs = col_block + tl.arange(0, BLOCK_C)
-    mask = offs < half_cols
-    base_in = row * (2 * half_cols) + 2 * offs
-    g = tl.load(x_ptr + base_in, mask=mask, other=0.0).to(tl.float32)
-    u = tl.load(x_ptr + base_in + 1, mask=mask, other=0.0).to(tl.float32)
-    g = tl.minimum(g, limit)
-    u = tl.minimum(tl.maximum(u, -limit), limit)
+def _swiglu7_interleaved_kernel(x_ptr, out_ptr, n_pairs, alpha, limit, BLOCK_P: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    p_offs = pid * BLOCK_P + tl.arange(0, BLOCK_P)
+    p_mask = p_offs < n_pairs
+    e_offs = pid * (2 * BLOCK_P) + tl.arange(0, 2 * BLOCK_P)
+    e_mask = e_offs < (2 * n_pairs)
+    raw = tl.load(x_ptr + e_offs, mask=e_mask, other=0.0)
+    g, u = tl.split(tl.reshape(raw, (BLOCK_P, 2)))
+    g = tl.minimum(g.to(tl.float32), limit)
+    u = tl.minimum(tl.maximum(u.to(tl.float32), -limit), limit)
     val = g * tl.sigmoid(alpha * g) * (u + 1.0)
-    tl.store(out_ptr + row * half_cols + offs, val.to(out_ptr.dtype.element_ty), mask=mask)
+    tl.store(out_ptr + p_offs, val.to(out_ptr.dtype.element_ty), mask=p_mask)
 
 
 @torch.library.custom_op("lightx2v::magi2_swiglu7_interleaved", mutates_args=())
@@ -184,17 +238,15 @@ def magi2_swiglu7_interleaved_op(x: torch.Tensor) -> torch.Tensor:
         x = x.contiguous()
     out_shape = (*x.shape[:-1], x.shape[-1] // 2)
     out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
-    half_cols = out_shape[-1]
-    n_rows = x.numel() // x.shape[-1]
-    block_c = min(1024, triton.next_power_of_2(half_cols))
-    _swiglu7_interleaved_kernel[(n_rows, triton.cdiv(half_cols, block_c))](
+    n_pairs = out.numel()
+    block_p = 1024
+    _swiglu7_interleaved_kernel[(triton.cdiv(n_pairs, block_p),)](
         x,
         out,
-        n_rows,
-        half_cols=half_cols,
+        n_pairs,
         alpha=SWIGLU7_ALPHA,
         limit=SWIGLU7_LIMIT,
-        BLOCK_C=block_c,
+        BLOCK_P=block_p,
         num_warps=4,
     )
     return out
@@ -208,6 +260,219 @@ def _magi2_swiglu7_interleaved_fake(x: torch.Tensor) -> torch.Tensor:
 def swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
     """Apply clamped interleaved SwiGLU activation."""
     return magi2_swiglu7_interleaved_op(x)
+
+
+# ---------------------------------------------------------------------------
+# 2b. Blockwise FP8 (1x128 activation / 128x128 weight) Triton & MATE Kernels
+# ---------------------------------------------------------------------------
+
+_FP8_E4M3_MAX = 448.0
+
+
+@triton.jit
+def _quant_act_fp8_1x128_kernel(x_ptr, q_ptr, s_ptr, M, K: tl.constexpr, BLOCK_M: tl.constexpr):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_g = tl.program_id(1).to(tl.int64)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = pid_g * 128 + tl.arange(0, 128)
+    mask_m = offs_m < M
+    x = tl.load(x_ptr + offs_m[:, None] * K + offs_k[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
+    scale = amax / 448.0
+    q = tl.clamp(x / scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(q_ptr + offs_m[:, None] * K + offs_k[None, :], q, mask=mask_m[:, None])
+    tl.store(s_ptr + offs_m * (K // 128) + pid_g, scale, mask=mask_m)
+
+
+@triton.jit
+def _swiglu7_fp8_1x128_kernel(x_ptr, q_ptr, s_ptr, M, INTER: tl.constexpr, alpha, limit, BLOCK_M: tl.constexpr):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_g = tl.program_id(1).to(tl.int64)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask_m = offs_m < M
+    offs_256 = pid_g * 256 + tl.arange(0, 256)
+    raw = tl.load(x_ptr + offs_m[:, None] * (2 * INTER) + offs_256[None, :], mask=mask_m[:, None], other=0.0)
+    g, u = tl.split(tl.reshape(raw, (BLOCK_M, 128, 2)))
+    g = tl.minimum(g.to(tl.float32), limit)
+    u = tl.minimum(tl.maximum(u.to(tl.float32), -limit), limit)
+    val = g * tl.sigmoid(alpha * g) * (u + 1.0)
+    amax = tl.maximum(tl.max(tl.abs(val), axis=1), 1e-12)
+    scale = amax / 448.0
+    q = tl.clamp(val / scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
+    offs_128 = pid_g * 128 + tl.arange(0, 128)
+    tl.store(q_ptr + offs_m[:, None] * INTER + offs_128[None, :], q, mask=mask_m[:, None])
+    tl.store(s_ptr + offs_m * (INTER // 128) + pid_g, scale, mask=mask_m)
+
+
+def quant_act_fp8_1x128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dynamic 1x128 per-group E4M3 activation quantization for 2D [M, K] tensors."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    m, k = x.shape
+    if k % 128 != 0:
+        raise ValueError(f"1x128 FP8 quantization requires K divisible by 128, got K={k}")
+    q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
+    s = torch.empty((m, k // 128), dtype=torch.float32, device=x.device)
+    if m == 0:
+        return q, s
+    if x.is_cuda:
+        bm = 16
+        _quant_act_fp8_1x128_kernel[(triton.cdiv(m, bm), k // 128)](x, q, s, m, K=k, BLOCK_M=bm, num_warps=4)
+        return q, s
+    xv = x.float().view(m, k // 128, 128)
+    scale = (xv.abs().amax(dim=-1).clamp(min=1e-12) / _FP8_E4M3_MAX).to(torch.float32)
+    q = (xv / scale.unsqueeze(-1)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn).view(m, k)
+    return q.contiguous(), scale.contiguous()
+
+
+def swiglu7_fp8_1x128(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused interleaved SwiGLU7 + 1x128 E4M3 quantization for 2D [M, 2*INTER] tensors."""
+    if not gu.is_contiguous():
+        gu = gu.contiguous()
+    m, two_inter = gu.shape
+    inter = two_inter // 2
+    if inter % 128 != 0:
+        act = swiglu7_interleaved(gu)
+        return quant_act_fp8_1x128(act)
+    q = torch.empty((m, inter), dtype=torch.float8_e4m3fn, device=gu.device)
+    s = torch.empty((m, inter // 128), dtype=torch.float32, device=gu.device)
+    if m == 0:
+        return q, s
+    if gu.is_cuda:
+        bm = 16
+        _swiglu7_fp8_1x128_kernel[(triton.cdiv(m, bm), inter // 128)](
+            gu,
+            q,
+            s,
+            m,
+            INTER=inter,
+            alpha=SWIGLU7_ALPHA,
+            limit=SWIGLU7_LIMIT,
+            BLOCK_M=bm,
+            num_warps=4,
+        )
+        return q, s
+    return quant_act_fp8_1x128(swiglu7_interleaved(gu))
+
+
+def quantize_weight_fp8_128x128(w: torch.Tensor, *, expert_chunk: int = 128, row_chunk: int = 4096) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric 128x128 blockwise E4M3 quantization for 2D [N, K] or 3D [E, N, K] weights."""
+    if w.ndim not in (2, 3):
+        raise ValueError(f"128x128 FP8 weight quantization expects 2D or 3D tensor, got shape {tuple(w.shape)}")
+    n, k = w.shape[-2], w.shape[-1]
+    if n % 128 != 0 or k % 128 != 0:
+        raise ValueError(f"128x128 FP8 weight quantization requires N, K divisible by 128, got {tuple(w.shape)}")
+    if w.ndim == 3 and w.shape[0] > expert_chunk:
+        e = w.shape[0]
+        q_out = torch.empty((e, n, k), dtype=torch.float8_e4m3fn, device=w.device)
+        s_out = torch.empty((e, n // 128, k // 128), dtype=torch.float32, device=w.device)
+        for start in range(0, e, expert_chunk):
+            end = min(start + expert_chunk, e)
+            wb = w[start:end].float().view(end - start, n // 128, 128, k // 128, 128)
+            amax = wb.abs().amax(dim=(2, 4)).clamp(min=1e-12)
+            sc = (amax / _FP8_E4M3_MAX).to(torch.float32)
+            q_out[start:end] = (wb / sc.unsqueeze(2).unsqueeze(4)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn).view(end - start, n, k)
+            s_out[start:end] = sc
+            del wb, amax, sc
+        return q_out, s_out
+    if w.ndim == 2 and n > row_chunk:
+        q_out = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=w.device)
+        s_out = torch.empty((n // 128, k // 128), dtype=torch.float32, device=w.device)
+        for start in range(0, n, row_chunk):
+            end = min(start + row_chunk, n)
+            wb = w[start:end].float().view((end - start) // 128, 128, k // 128, 128)
+            amax = wb.abs().amax(dim=(1, 3)).clamp(min=1e-12)
+            sc = (amax / _FP8_E4M3_MAX).to(torch.float32)
+            q_out[start:end] = (wb / sc.unsqueeze(1).unsqueeze(3)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn).view(end - start, k)
+            s_out[start // 128 : end // 128] = sc
+            del wb, amax, sc
+        return q_out, s_out
+    wb = w.float().view(*w.shape[:-2], n // 128, 128, k // 128, 128)
+    amax = wb.abs().amax(dim=(-3, -1)).clamp(min=1e-12)
+    scale = (amax / _FP8_E4M3_MAX).to(torch.float32)
+    q = (wb / scale.unsqueeze(-2).unsqueeze(-1)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn).view(*w.shape)
+    return q.contiguous(), scale.contiguous()
+
+
+def _is_fp8_blockwise(weight: torch.Tensor, scale: torch.Tensor | None) -> bool:
+    if scale is None or weight.dtype != torch.float8_e4m3fn:
+        return False
+    return scale.ndim == weight.ndim and weight.shape[-2] % 128 == 0 and weight.shape[-1] % 128 == 0 and scale.shape[-2] == weight.shape[-2] // 128 and scale.shape[-1] == weight.shape[-1] // 128
+
+
+def _fp8_mate_gemm_prequant(
+    xq: torch.Tensor,
+    xs: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    out_dtype: torch.dtype,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if not _HAS_MATE_FP8_GEMM:
+        raise RuntimeError("fp8-mate linear requires mate.deep_gemm.fp8_gemm_nt")
+    m = xq.shape[0]
+    n = weight.shape[0]
+    if out is None:
+        out = torch.empty((m, n), dtype=out_dtype, device=xq.device)
+    if m == 0:
+        return out
+    w_c = weight if weight.is_contiguous() else weight.contiguous()
+    s_c = scale if scale.is_contiguous() else scale.contiguous()
+    _mate_fp8_gemm_nt((xq, xs), (w_c, s_c), out, recipe=(1, 128, 128))
+    return out
+
+
+def fp8_mate_linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Blockwise W8A8 FP8 linear (1x128 act, 128x128 weight) via MATE DeepGEMM."""
+    orig_shape = x.shape
+    x2d = x.reshape(-1, orig_shape[-1])
+    if x2d.shape[0] == 0:
+        return x.new_empty((*orig_shape[:-1], weight.shape[0]))
+    xq, xs = quant_act_fp8_1x128(x2d)
+    out = _fp8_mate_gemm_prequant(xq, xs, weight, scale, x.dtype)
+    return out.view(*orig_shape[:-1], weight.shape[0])
+
+
+def _modality_fp8_blockwise_gemm_prequant(
+    xq: torch.Tensor,
+    xs: torch.Tensor,
+    weights: Sequence[torch.Tensor],
+    scales: Sequence[torch.Tensor],
+    modality_ids: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    runs = cached_modality_runs(modality_ids)
+    if len(runs) == 1:
+        m = runs[0][2]
+        return _fp8_mate_gemm_prequant(xq, xs, weights[m], scales[m], out_dtype)
+    out = torch.empty((xq.shape[0], weights[0].shape[0]), dtype=out_dtype, device=xq.device)
+    for start, count, m in runs:
+        end = start + count
+        _fp8_mate_gemm_prequant(xq[start:end], xs[start:end], weights[m], scales[m], out_dtype, out=out[start:end])
+    return out
+
+
+@torch.library.custom_op("lightx2v::magi2_modality_fp8_blockwise_linear", mutates_args=())
+def magi2_modality_fp8_blockwise_linear_op(
+    x: torch.Tensor,
+    weights: Sequence[torch.Tensor],
+    scales: Sequence[torch.Tensor],
+    modality_ids: torch.Tensor,
+) -> torch.Tensor:
+    if x.shape[0] == 0:
+        return x.new_empty((0, weights[0].shape[0]))
+    xq, xs = quant_act_fp8_1x128(x)
+    return _modality_fp8_blockwise_gemm_prequant(xq, xs, weights, scales, modality_ids, x.dtype)
+
+
+@magi2_modality_fp8_blockwise_linear_op.register_fake
+def _magi2_modality_fp8_blockwise_linear_fake(
+    x: torch.Tensor,
+    weights: Sequence[torch.Tensor],
+    scales: Sequence[torch.Tensor],
+    modality_ids: torch.Tensor,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weights[0].shape[0]))
 
 
 @triton.jit
@@ -1052,6 +1317,253 @@ def _ranked_projections(a, a_scale, w13, w13_scale, w2, w2_scale, blk_e, npp, y,
     )
 
 
+@triton.jit
+def _weighted_combine_kernel(
+    y_ptr,
+    order_inv_ptr,
+    weights_ptr,
+    out_ptr,
+    D: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Gather-sum TOP_K routed expert outputs per (head, token) in FP32 without scatter atomics."""
+    th = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = col < D
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    base_route = th * TOP_K
+    for k in tl.static_range(TOP_K):
+        row = tl.load(order_inv_ptr + base_route + k).to(tl.int64)
+        w = tl.load(weights_ptr + base_route + k).to(tl.float32)
+        val = tl.load(y_ptr + row * D + col, mask=mask, other=0.0).to(tl.float32)
+        acc += w * val
+    tl.store(out_ptr + th * D + col, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _mh_moe_mate_bf16(
+    tokens: torch.Tensor,
+    gate: torch.Tensor,
+    expert_bias: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    top_k: int,
+    route_scale: float,
+    route_norm: bool,
+    score_func: str,
+    num_heads: int,
+    num_experts: int,
+) -> torch.Tensor:
+    """Lossless BF16 multi-head MoE via MATE grouped GEMM + Triton SwiGLU7 + FP32 weighted combine."""
+    num_tokens, _, head_dim = tokens.shape
+    if num_tokens == 0:
+        return torch.empty_like(tokens)
+    inter = w13.shape[1] // 2
+    max_h_bytes = int(float(os.environ.get("MAGI2_MOE_MAX_H_GB", "1.6")) * (1024**3))
+    # Peak scratch holds gu [rows, 2*inter] + act [rows, inter] in BF16 = 6 * inter bytes per routed row.
+    bytes_per_tok = max(1, num_heads * top_k * inter * 6)
+    chunk_tokens = max(1024, max_h_bytes // bytes_per_tok)
+    if num_tokens > chunk_tokens:
+        out = torch.empty_like(tokens)
+        for start in range(0, num_tokens, chunk_tokens):
+            end = min(start + chunk_tokens, num_tokens)
+            out[start:end] = _mh_moe_mate_bf16(
+                tokens[start:end],
+                gate,
+                expert_bias,
+                w13,
+                w2,
+                top_k,
+                route_scale,
+                route_norm,
+                score_func,
+                num_heads,
+                num_experts,
+            )
+        return out
+
+    dev = tokens.device
+    total_experts = num_heads * num_experts
+
+    # Exact FP32 routing matching _mh_moe_torch_fallback.
+    per_head = tokens.float().transpose(0, 1)  # [H, N, D]
+    gate_t = gate.view(num_heads, num_experts, head_dim).transpose(1, 2).float()
+    logits = torch.bmm(per_head, gate_t)  # [H, N, E]
+    scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
+    biased = scores + expert_bias.view(num_heads, 1, num_experts)
+    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]  # [H, N, K]
+    topk_weights = scores.gather(-1, topk_ids)
+    if route_norm and top_k > 1:
+        topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
+    topk_weights = (topk_weights * route_scale).contiguous()
+
+    # Flatten across local heads into [0 .. H*E - 1] with zero host synchronization.
+    # Narrowing expert IDs to int16 (when total_experts <= 32767) accelerates GPU radix argsort ~3x.
+    id_dtype = torch.int16 if total_experts <= 32767 else torch.int32
+    head_offsets = (torch.arange(num_heads, device=dev, dtype=id_dtype) * num_experts).view(num_heads, 1, 1)
+    global_ids = (topk_ids.to(id_dtype) + head_offsets).reshape(-1)
+    order = torch.argsort(global_ids)
+    sorted_ids = global_ids.index_select(0, order).to(torch.int32)
+    counts = torch.bincount(sorted_ids, minlength=total_experts).to(torch.int32)
+
+    per_head_bf16 = tokens.transpose(0, 1).contiguous().view(num_heads * num_tokens, head_dim).bfloat16()
+    tok_idx = torch.div(order, top_k, rounding_mode="floor")
+    a = per_head_bf16.index_select(0, tok_idx).contiguous()
+    del per_head_bf16, tok_idx, sorted_ids, global_ids
+
+    total_rows = a.shape[0]
+    w13_c = w13 if w13.is_contiguous() else w13.contiguous()
+    w2_c = w2 if w2.is_contiguous() else w2.contiguous()
+    gu = torch.empty((total_rows, w13_c.shape[1]), dtype=torch.bfloat16, device=dev)
+    _mate_ragged_moe_gemm_16bit(a, w13_c, counts, gu, gemm_mode="per_expert", major_a_mode="K", major_b_mode="K")
+    del a
+    act = swiglu7_interleaved(gu)
+    del gu
+    y = torch.empty((total_rows, head_dim), dtype=torch.bfloat16, device=dev)
+    _mate_ragged_moe_gemm_16bit(act, w2_c, counts, y, gemm_mode="per_expert", major_a_mode="K", major_b_mode="K")
+    del act
+
+    order_inv = torch.empty((total_rows,), dtype=torch.int32, device=dev)
+    order_inv.scatter_(0, order, torch.arange(total_rows, device=dev, dtype=torch.int32))
+    out_hn = torch.empty((num_heads * num_tokens, head_dim), dtype=tokens.dtype, device=dev)
+    block_d = min(512, triton.next_power_of_2(head_dim))
+    _weighted_combine_kernel[(num_heads * num_tokens, triton.cdiv(head_dim, block_d))](
+        y,
+        order_inv,
+        topk_weights.reshape(-1),
+        out_hn,
+        D=head_dim,
+        TOP_K=top_k,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return out_hn.view(num_heads, num_tokens, head_dim).transpose(0, 1).contiguous()
+
+
+def _mh_moe_mate_fp8(
+    tokens: torch.Tensor,
+    gate: torch.Tensor,
+    expert_bias: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    top_k: int,
+    route_scale: float,
+    route_norm: bool,
+    score_func: str,
+    num_heads: int,
+    num_experts: int,
+) -> torch.Tensor:
+    """Blockwise W8A8 (1x128 / 128x128) multi-head MoE via MATE ragged_m_moe_gemm_8bit + fused SwiGLU7+quant."""
+    num_tokens, _, head_dim = tokens.shape
+    if num_tokens == 0:
+        return torch.empty_like(tokens)
+    inter = w13.shape[1] // 2
+    max_h_bytes = int(float(os.environ.get("MAGI2_MOE_MAX_H_GB", "1.6")) * (1024**3))
+    # Peak scratch holds gu [rows, 2*inter] in BF16 (4*inter B) + hq [rows, inter] in FP8 (1*inter B) = 5*inter B/row.
+    bytes_per_tok = max(1, num_heads * top_k * inter * 5)
+    chunk_tokens = max(1024, max_h_bytes // bytes_per_tok)
+    if num_tokens > chunk_tokens:
+        out = torch.empty_like(tokens)
+        for start in range(0, num_tokens, chunk_tokens):
+            end = min(start + chunk_tokens, num_tokens)
+            out[start:end] = _mh_moe_mate_fp8(
+                tokens[start:end],
+                gate,
+                expert_bias,
+                w13,
+                w2,
+                w13_scale,
+                w2_scale,
+                top_k,
+                route_scale,
+                route_norm,
+                score_func,
+                num_heads,
+                num_experts,
+            )
+        return out
+
+    dev = tokens.device
+    total_experts = num_heads * num_experts
+
+    # Exact FP32 routing matching BF16 reference.
+    per_head = tokens.float().transpose(0, 1)  # [H, N, D]
+    gate_t = gate.view(num_heads, num_experts, head_dim).transpose(1, 2).float()
+    logits = torch.bmm(per_head, gate_t)  # [H, N, E]
+    scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
+    biased = scores + expert_bias.view(num_heads, 1, num_experts)
+    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]  # [H, N, K]
+    topk_weights = scores.gather(-1, topk_ids)
+    if route_norm and top_k > 1:
+        topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
+    topk_weights = (topk_weights * route_scale).contiguous()
+
+    id_dtype = torch.int16 if total_experts <= 32767 else torch.int32
+    head_offsets = (torch.arange(num_heads, device=dev, dtype=id_dtype) * num_experts).view(num_heads, 1, 1)
+    global_ids = (topk_ids.to(id_dtype) + head_offsets).reshape(-1)
+    order = torch.argsort(global_ids)
+    sorted_ids = global_ids.index_select(0, order).to(torch.int32)
+    counts = torch.bincount(sorted_ids, minlength=total_experts).to(torch.int32)
+
+    per_head_bf16 = tokens.transpose(0, 1).contiguous().view(num_heads * num_tokens, head_dim).bfloat16()
+    tok_idx = torch.div(order, top_k, rounding_mode="floor")
+    a = per_head_bf16.index_select(0, tok_idx).contiguous()
+    del per_head_bf16, tok_idx, sorted_ids, global_ids
+
+    total_rows = a.shape[0]
+    aq, a_s = quant_act_fp8_1x128(a)
+    del a
+    w13_c = w13 if w13.is_contiguous() else w13.contiguous()
+    w13_sc = w13_scale if w13_scale.is_contiguous() else w13_scale.contiguous()
+    w2_c = w2 if w2.is_contiguous() else w2.contiguous()
+    w2_sc = w2_scale if w2_scale.is_contiguous() else w2_scale.contiguous()
+
+    gu = torch.empty((total_rows, w13_c.shape[1]), dtype=torch.bfloat16, device=dev)
+    _mate_ragged_moe_gemm_8bit(
+        (aq, a_s),
+        (w13_c, w13_sc),
+        counts,
+        out=gu,
+        gemm_mode="per_expert",
+        major_a_mode="K",
+        major_b_mode="K",
+        scale_granularity_mnk=(1, 128, 128),
+    )
+    del aq, a_s
+    hq, h_s = swiglu7_fp8_1x128(gu)
+    del gu
+    y = torch.empty((total_rows, head_dim), dtype=torch.bfloat16, device=dev)
+    _mate_ragged_moe_gemm_8bit(
+        (hq, h_s),
+        (w2_c, w2_sc),
+        counts,
+        out=y,
+        gemm_mode="per_expert",
+        major_a_mode="K",
+        major_b_mode="K",
+        scale_granularity_mnk=(1, 128, 128),
+    )
+    del hq, h_s
+
+    order_inv = torch.empty((total_rows,), dtype=torch.int32, device=dev)
+    order_inv.scatter_(0, order, torch.arange(total_rows, device=dev, dtype=torch.int32))
+    out_hn = torch.empty((num_heads * num_tokens, head_dim), dtype=tokens.dtype, device=dev)
+    block_d = min(512, triton.next_power_of_2(head_dim))
+    _weighted_combine_kernel[(num_heads * num_tokens, triton.cdiv(head_dim, block_d))](
+        y,
+        order_inv,
+        topk_weights.reshape(-1),
+        out_hn,
+        D=head_dim,
+        TOP_K=top_k,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return out_hn.view(num_heads, num_tokens, head_dim).transpose(0, 1).contiguous()
+
+
 def _mh_moe_torch_fallback(
     tokens: torch.Tensor,
     gate: torch.Tensor,
@@ -1065,6 +1577,29 @@ def _mh_moe_torch_fallback(
     num_heads: int,
     num_experts: int,
 ) -> torch.Tensor:
+    # Routing is per token, so token-chunking is exact; the unchunked body allocates several
+    # full-sequence fp32 intermediates (gathered rows, y_sorted/y_orig and its .float()), which
+    # peaks at multiple GiB per call on long clips and OOMs 80 GiB cards next to resident weights.
+    chunk_tokens = int(os.environ.get("MAGI2_MOE_FALLBACK_CHUNK_TOKENS", "32768"))
+    if tokens.shape[0] > chunk_tokens:
+        return torch.cat(
+            [
+                _mh_moe_torch_fallback(
+                    tokens[start : start + chunk_tokens],
+                    gate,
+                    expert_bias,
+                    w13,
+                    w2,
+                    top_k,
+                    route_scale,
+                    route_norm,
+                    score_func,
+                    num_heads,
+                    num_experts,
+                )
+                for start in range(0, tokens.shape[0], chunk_tokens)
+            ]
+        )
     num_tokens, _, head_dim = tokens.shape
     per_head = tokens.float().transpose(0, 1)
     gate_t = gate.view(num_heads, num_experts, head_dim).transpose(1, 2).float()
@@ -1132,6 +1667,26 @@ def magi2_mh_moe_ranked_op(
     inter = w13.shape[1] // 2
     nvfp4 = w13.dtype == torch.uint8
     fp8 = w13.dtype == torch.float8_e4m3fn
+    fp8_blockwise = fp8 and _is_fp8_blockwise(w13, w13_scale) and _is_fp8_blockwise(w2, w2_scale)
+    if fp8_blockwise:
+        if not _HAS_MATE_MOE_GEMM_8BIT:
+            raise RuntimeError("MAGI-2 blockwise FP8 experts require mate.gemm.ragged_m_moe_gemm_8bit")
+        _log_attn_path_once("MoE path: MATE ragged_m_moe_gemm_8bit (MUSA blockwise FP8)")
+        return _mh_moe_mate_fp8(
+            tokens,
+            gate_fp32,
+            expert_bias,
+            w13,
+            w2,
+            w13_scale,
+            w2_scale,
+            top_k,
+            route_scale,
+            route_norm,
+            score_func,
+            num_heads,
+            num_experts,
+        )
     if nvfp4:
         if torch.cuda.get_device_capability(tokens.device)[0] != 12:
             raise ValueError("MAGI-2 NVFP4 ranked experts require SM120")
@@ -1154,6 +1709,7 @@ def magi2_mh_moe_ranked_op(
         max_h_bytes = int(float(os.environ.get("MAGI2_MOE_MAX_H_GB", "2.0")) * (1024**3))
         bytes_per_tok = max(1, h_local * top_k * inter * 2)
         chunk_tok = max(1024, max_h_bytes // bytes_per_tok)
+        _log_attn_path_once("MoE path: ranked triton/gluon kernels")
         out = torch.empty_like(tokens) if n_tok > chunk_tok else None
         if not (fp8 or nvfp4):
             w13, w2 = w13.bfloat16(), w2.bfloat16()
@@ -1172,6 +1728,18 @@ def magi2_mh_moe_ranked_op(
             return out if out is not None else torch.empty_like(tokens)
     if fp8 or nvfp4:
         raise ValueError("MAGI-2 quantized routed experts require supported CUDA ranked routing with BF16 tokens and sigmoid scores")
+    if (
+        _HAS_MATE_MOE_GEMM
+        and tokens.is_cuda
+        and torch.version.cuda is None
+        and tokens.dtype == torch.bfloat16
+        and w13.dtype == torch.bfloat16
+        and w2.dtype == torch.bfloat16
+        and os.environ.get("MAGI2_MOE_MATE", "1") != "0"
+    ):
+        _log_attn_path_once("MoE path: MATE ragged_m_moe_gemm_16bit (MUSA BF16)")
+        return _mh_moe_mate_bf16(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
+    _log_attn_path_once("MoE path: torch fallback (_mh_moe_torch_fallback)")
     return _mh_moe_torch_fallback(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
 
 
@@ -1250,13 +1818,15 @@ def magi2_ep_moe_overlapped_op(
     num_tokens = h_norm.shape[0]
     moe_hidden = moe_in.shape[1]
     head_dim = moe_hidden // num_heads
-    gate3 = get_gate_bf16x3(gate_fp32)
+    gate3 = get_gate_bf16x3(gate_fp32) if magi2_moe_ranked_supported(moe_in.device, head_dim, w13.shape[1] // 2) else gate_fp32.new_empty(0)
 
     def _routed(owned: torch.Tensor) -> torch.Tensor:
         return magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax)
 
     def _merge(x: torch.Tensor) -> torch.Tensor:
         if merge_scale is not None:
+            if _is_fp8_blockwise(merge_weight, merge_scale):
+                return fp8_mate_linear(x, merge_weight, merge_scale)
             return _fp8_linear(x, merge_weight, merge_scale, activation_qmax)
         return torch.mm(x.to(merge_weight.dtype), merge_weight)
 
@@ -1269,6 +1839,10 @@ def magi2_ep_moe_overlapped_op(
 
     def _shared() -> torch.Tensor:
         if shared_fc1_scale is not None:
+            if _is_fp8_blockwise(shared_fc1_weight, shared_fc1_scale):
+                gu = fp8_mate_linear(h_norm, shared_fc1_weight, shared_fc1_scale)
+                hq, hs = swiglu7_fp8_1x128(gu)
+                return _fp8_mate_gemm_prequant(hq, hs, shared_fc2_weight, shared_fc2_scale, h_norm.dtype)
             if xq is not None:
                 return _shared_down(_fc1(shared_fc1_weight, shared_fc1_scale), shared_fc2_weight, shared_fc2_scale, activation_qmax)
             hidden = swiglu7_interleaved(_fc1(shared_fc1_weight, shared_fc1_scale))
@@ -1277,6 +1851,10 @@ def magi2_ep_moe_overlapped_op(
 
     def _run_per_modality_shared() -> torch.Tensor:
         if mod_fc1_scales:
+            if _is_fp8_blockwise(mod_fc1_weights[0], mod_fc1_scales[0]):
+                gu = magi2_modality_fp8_blockwise_linear_op(h_norm, mod_fc1_weights, mod_fc1_scales, modality_ids)
+                hq, hs = swiglu7_fp8_1x128(gu)
+                return _modality_fp8_blockwise_gemm_prequant(hq, hs, mod_fc2_weights, mod_fc2_scales, modality_ids, h_norm.dtype)
             runs = cached_modality_runs(modality_ids)
             if xq is not None and len(runs) == 1:
                 m = runs[0][2]
@@ -2484,6 +3062,30 @@ def _gate_received(recv_buf, gate):
     return res
 
 
+@triton.jit
+def _sink_scale_inplace_kernel(
+    out_ptr,
+    lse_ptr,
+    sinks_ptr,
+    used,
+    s_tot,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BT: tl.constexpr,
+):
+    """Apply `out[:used] *= sigmoid(lse - sink)` and zero `out[used:s_tot]` in-place without FP32 buffer allocation."""
+    h = tl.program_id(0)
+    t = tl.program_id(1).to(tl.int64) * BT + tl.arange(0, BT)
+    tmask = t < s_tot
+    d = tl.arange(0, D)
+    sink = tl.load(sinks_ptr + h).to(tl.float32)
+    lse_v = tl.load(lse_ptr + h.to(tl.int64) * used + t, mask=t < used, other=0.0).to(tl.float32)
+    sc = tl.where(t < used, tl.sigmoid(lse_v - sink), 0.0)
+    ptr = out_ptr + (t[:, None] * H + h) * D + d[None, :]
+    val = tl.load(ptr, mask=tmask[:, None], other=0.0).to(tl.float32)
+    tl.store(ptr, (val * sc[:, None]).to(out_ptr.dtype.element_ty), mask=tmask[:, None])
+
+
 def _run_fa_with_sinks(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2496,6 +3098,44 @@ def _run_fa_with_sinks(
     used = used_tokens if 0 < used_tokens <= total_tokens else total_tokens
     if used <= 0:
         return q.new_zeros(total_tokens, num_heads, head_dim)
+
+    if _HAS_MATE_FA and q.device.type == "musa":
+        _log_attn_path_once("mate_flash_attn_varlen (MUSA)")
+        out_buf = q.new_empty(total_tokens, num_heads, head_dim)
+        out_raw, lse = _mate_fa_func(
+            q[None, :used],
+            k[None, :used],
+            v[None, :used],
+            max_seqlen_q=used,
+            max_seqlen_k=used,
+            softmax_scale=softmax_scale,
+            causal=False,
+            return_softmax_lse=True,
+            out=out_buf[None, :used],
+        )
+        if out_raw.data_ptr() != out_buf.data_ptr():
+            out_buf[:used].copy_(out_raw[0])
+        if sinks_local is not None and (head_dim & (head_dim - 1)) == 0:
+            _sink_scale_inplace_kernel[(num_heads, triton.cdiv(total_tokens, 16))](
+                out_buf,
+                lse[0].contiguous(),
+                sinks_local.float().contiguous(),
+                used,
+                total_tokens,
+                H=num_heads,
+                D=head_dim,
+                BT=16,
+                num_warps=4,
+            )
+        elif sinks_local is not None:
+            lse_t = lse[0].transpose(0, 1)
+            scale = torch.sigmoid(lse_t.float() - sinks_local.float().unsqueeze(0)).unsqueeze(-1)
+            out_buf[:used] = (out_buf[:used].float() * scale).to(q.dtype)
+            if used < total_tokens:
+                out_buf[used:].zero_()
+        elif used < total_tokens:
+            out_buf[used:].zero_()
+        return out_buf
 
     if _HAS_FA3_INTERFACE and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 9:
         out_raw, lse, *_ = _fa3_func(
@@ -2519,6 +3159,7 @@ def _run_fa_with_sinks(
         return out_raw
 
     # PyTorch reference fallback (CPU / non-Hopper testing)
+    _log_attn_path_once("torch reference (SLOW)")
     out = q.new_zeros(total_tokens, num_heads, head_dim)
     repeat = num_heads // k.shape[1]
     k_seg = k[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used]
@@ -2607,6 +3248,116 @@ def _run_sage_with_sinks(
     return result
 
 
+@triton.jit
+def _quant_attn_seq128_fp8_kernel(x_ptr, q_ptr, s_ptr, used, H: tl.constexpr, D: tl.constexpr):
+    """Per-128-token block E4M3 quantization for [used, H, D] attention Q/K tensors."""
+    pid_b = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    offs_t = pid_b * 128 + tl.arange(0, 128)
+    mask_t = offs_t < used
+    offs_d = tl.arange(0, D)
+    ptrs = x_ptr + (offs_t[:, None] * H + pid_h) * D + offs_d[None, :]
+    x = tl.load(ptrs, mask=mask_t[:, None], other=0.0).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x)), 1e-12)
+    scale = amax / 448.0
+    q = tl.clamp(x / scale, -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(q_ptr + (offs_t[:, None] * H + pid_h) * D + offs_d[None, :], q, mask=mask_t[:, None])
+    tl.store(s_ptr + pid_b * H + pid_h, scale)
+
+
+@triton.jit
+def _quant_attn_per_ch_fp8_kernel(x_ptr, s_ptr, q_ptr, used, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr):
+    """Per-channel E4M3 quantization for [used, H, D] attention V tensors using precomputed scales [H, D]."""
+    pid_b = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    offs_t = pid_b * BT + tl.arange(0, BT)
+    mask_t = offs_t < used
+    offs_d = tl.arange(0, D)
+    scale = tl.load(s_ptr + pid_h * D + offs_d).to(tl.float32)
+    ptrs = x_ptr + (offs_t[:, None] * H + pid_h) * D + offs_d[None, :]
+    x = tl.load(ptrs, mask=mask_t[:, None], other=0.0).to(tl.float32)
+    q = tl.clamp(x / scale[None, :], -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(q_ptr + (offs_t[:, None] * H + pid_h) * D + offs_d[None, :], q, mask=mask_t[:, None])
+
+
+def _quant_attn_seq128_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if not x.is_contiguous():
+        x = x.contiguous()
+    used, h, d = x.shape
+    nb = (used + 127) // 128
+    qx = torch.empty((used, h, d), dtype=torch.float8_e4m3fn, device=x.device)
+    sx = torch.empty((nb, h, 1), dtype=torch.float32, device=x.device)
+    _quant_attn_seq128_fp8_kernel[(nb, h)](x, qx, sx, used, H=h, D=d, num_warps=4)
+    return qx, sx
+
+
+def _quant_attn_per_ch_fp8(v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if not v.is_contiguous():
+        v = v.contiguous()
+    used, h, d = v.shape
+    sv = (v.abs().amax(dim=0).float().clamp_min(1e-12) / _FP8_E4M3_MAX).contiguous()
+    qv = torch.empty((used, h, d), dtype=torch.float8_e4m3fn, device=v.device)
+    bt = 64
+    _quant_attn_per_ch_fp8_kernel[(triton.cdiv(used, bt), h)](v, sv, qv, used, H=h, D=d, BT=bt, num_warps=4)
+    return qv, sv.view(1, h, d)
+
+
+def _run_mate_fp8_with_sinks(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sinks_local: torch.Tensor | None,
+    used_tokens: int,
+    softmax_scale: float,
+) -> torch.Tensor:
+    total_tokens, num_heads, head_dim = q.shape
+    used = used_tokens if 0 < used_tokens <= total_tokens else total_tokens
+    if used <= 0:
+        return q.new_zeros(total_tokens, num_heads, head_dim)
+    if not (_HAS_MATE_SAGE_FP8 and q.device.type == "musa" and (head_dim & (head_dim - 1)) == 0):
+        return _run_fa_with_sinks(q, k, v, sinks_local, used_tokens, softmax_scale)
+
+    _log_attn_path_once("mate_sage_attn_fp8 (MUSA mubin 128x128x-1x1)")
+    qf, qs = _quant_attn_seq128_fp8(q[:used])
+    kf, ks = _quant_attn_seq128_fp8(k[:used])
+    vf, vs = _quant_attn_per_ch_fp8(v[:used])
+    out_raw, lse = _mate_sage_attn_quantized(
+        qf.unsqueeze(0),
+        kf.unsqueeze(0),
+        vf.unsqueeze(0),
+        qs.unsqueeze(0),
+        ks.unsqueeze(0),
+        vs.unsqueeze(0),
+        softmax_scale=softmax_scale,
+        causal=False,
+        quant_recipe=(128, 128, -1, 1),
+        return_lse=True,
+        backend="mubin",
+    )
+    del qf, qs, kf, ks, vf, vs
+    if used == total_tokens:
+        out_buf = out_raw[0]
+    else:
+        out_buf = q.new_empty(total_tokens, num_heads, head_dim)
+        out_buf[:used].copy_(out_raw[0])
+        del out_raw
+    if sinks_local is not None:
+        _sink_scale_inplace_kernel[(num_heads, triton.cdiv(total_tokens, 16))](
+            out_buf,
+            lse[0].contiguous(),
+            sinks_local.float().contiguous(),
+            used,
+            total_tokens,
+            H=num_heads,
+            D=head_dim,
+            BT=16,
+            num_warps=4,
+        )
+    elif used < total_tokens:
+        out_buf[used:].zero_()
+    return out_buf
+
+
 def _pipelined_sp_attention(send, gate, sinks, used_tokens, scale, group, scheme, chunk, candidates):
     """One local KV head. Send it with the last Q slice, then overlap A2A with attention."""
     from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks, prepare_kv
@@ -2689,6 +3440,8 @@ def magi2_sink_attn_qkv_op(
         out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
+    elif attn_type == "mate_fp8":
+        out = _run_mate_fp8_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
     elif attn_type == "flashinfer_nvfp4":
         from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
 

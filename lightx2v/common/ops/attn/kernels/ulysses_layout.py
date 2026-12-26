@@ -13,7 +13,11 @@ The public pre/post wrappers each launch one Triton kernel on the hot path.
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+
+try:
+    from triton.language.extra.cuda import libdevice
+except ModuleNotFoundError:  # non-NVIDIA Triton distributions (e.g. MUSA) expose it one level up
+    from triton.language.extra import libdevice
 
 # Validation and launch-shape helpers
 

@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import math
+import os
+import time
 from functools import partial
 
 import torch
 import torch.distributed as dist
+from loguru import logger
 
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.magi2.arch_config import (
@@ -21,6 +24,7 @@ from lightx2v.models.networks.magi2.infer.module_io import (
     Magi2RefinerPreInferOut,
 )
 from lightx2v.models.networks.magi2.kernels import (
+    _modality_fp8_blockwise_gemm_prequant,
     get_gate_bf16x3,
     get_magi2_sage_attn2,
     magi2_ep_moe_overlapped_op,
@@ -35,6 +39,7 @@ from lightx2v.models.networks.magi2.kernels import (
     mix_residual_streams,
     register_process_group,
     split_modality_ids,
+    swiglu7_fp8_1x128,
     swiglu7_interleaved,
 )
 from lightx2v.models.networks.magi2.weights.common import (
@@ -53,10 +58,115 @@ from lightx2v.models.networks.magi2.weights.transformer_weights import (
     Magi2RefinerTransformerWeights,
     Magi2TransformerWeights,
 )
+from lightx2v_platform.base.global_var import AI_DEVICE
+
+torch_device_module = getattr(torch, AI_DEVICE)
 
 
 def _is_plain_bf16_mm(mm_w) -> bool:
     return not getattr(mm_w, "has_lora_branch", False) and hasattr(mm_w, "weight") and mm_w.weight is not None and mm_w.weight.dtype == torch.bfloat16
+
+
+class _DenseShardGatherManager:
+    """Pure-PyTorch per-block all_gather manager for 8-GPU sharded Dense weights with 1- or 2-slot staging."""
+
+    _ALIGN_BYTES = 256
+
+    def __init__(
+        self,
+        blocks,
+        device: torch.device,
+        *,
+        gather_group: dist.ProcessGroup,
+        async_gather: bool = True,
+    ) -> None:
+        self.device = device
+        self.gather_group = gather_group
+        self.world_size = dist.get_world_size(gather_group)
+        self.async_gather = bool(async_gather)
+        self.block_plans: dict[int, list[tuple[object, tuple[int, ...], torch.dtype, int, int]]] = {}
+
+        max_block_bytes = 0
+        for idx, block in enumerate(blocks):
+            entries: list[tuple[object, tuple[int, ...], torch.dtype, int, int]] = []
+            offset = 0
+            for _, leaf in block.named_weight_leaves():
+                shard = getattr(leaf, "_dense_shard", None)
+                if shard is None:
+                    continue
+                full_shape = leaf._dense_shard_full_shape
+                dtype = leaf._dense_shard_dtype
+                nbytes = shard.numel() * shard.element_size() * self.world_size
+                entries.append((leaf, full_shape, dtype, offset, nbytes))
+                offset = (offset + nbytes + self._ALIGN_BYTES - 1) & ~(self._ALIGN_BYTES - 1)
+            if entries:
+                self.block_plans[idx] = entries
+                if offset > max_block_bytes:
+                    max_block_bytes = offset
+
+        self.num_slots = 2 if (self.async_gather and len(self.block_plans) > 1) else 1
+        self.slot_buffers: list[torch.Tensor] = [torch.empty(max_block_bytes, dtype=torch.uint8, device=device) for _ in range(self.num_slots)] if max_block_bytes > 0 else []
+        self.comm_stream = torch_device_module.Stream(device=device) if self.num_slots > 1 else None
+        self.ready_events = [torch_device_module.Event() for _ in range(self.num_slots)] if self.num_slots > 1 else []
+        self.free_events = [torch_device_module.Event() for _ in range(self.num_slots)] if self.num_slots > 1 else []
+        self._slot_used = [False] * self.num_slots
+        if max_block_bytes > 0:
+            logger.info(
+                f"[magi2] initialized dense shard gather manager: {len(self.block_plans)} sharded blocks, {self.num_slots} slot(s) x {max_block_bytes / (1024**3):.2f} GiB, async={self.num_slots > 1}"
+            )
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.slot_buffers)
+
+    def _gather_into_slot(self, slot_idx: int, block_idx: int) -> None:
+        entries = self.block_plans.get(block_idx)
+        if not entries:
+            return
+        buf = self.slot_buffers[slot_idx]
+        for leaf, _, _, offset, nbytes in entries:
+            dst_u8 = buf.narrow(0, offset, nbytes)
+            src_u8 = leaf._dense_shard.view(torch.uint8).reshape(-1)
+            dist.all_gather_into_tensor(dst_u8, src_u8, group=self.gather_group)
+
+    def prefetch(self, slot_idx: int, block_idx: int) -> None:
+        if block_idx not in self.block_plans:
+            return
+        if self.comm_stream is not None:
+            with torch_device_module.stream(self.comm_stream):
+                if self._slot_used[slot_idx]:
+                    self.comm_stream.wait_event(self.free_events[slot_idx])
+                self._gather_into_slot(slot_idx, block_idx)
+                self.ready_events[slot_idx].record(self.comm_stream)
+        else:
+            self._gather_into_slot(slot_idx, block_idx)
+
+    def bind(self, slot_idx: int, block_idx: int, compute_stream) -> list[object]:
+        entries = self.block_plans.get(block_idx)
+        if not entries:
+            return []
+        if self.comm_stream is not None:
+            compute_stream.wait_event(self.ready_events[slot_idx])
+        buf = self.slot_buffers[slot_idx]
+        bound: list[object] = []
+        for leaf, full_shape, dtype, offset, nbytes in entries:
+            leaf.weight = buf.narrow(0, offset, nbytes).view(dtype).view(full_shape)
+            bound.append(leaf)
+        return bound
+
+    def unbind(self, slot_idx: int, bound_leaves: list[object], compute_stream) -> None:
+        for leaf in bound_leaves:
+            leaf.weight = leaf._dense_shard
+        if bound_leaves and self.comm_stream is not None:
+            self.free_events[slot_idx].record(compute_stream)
+            self._slot_used[slot_idx] = True
+
+    def close(self) -> None:
+        self.slot_buffers.clear()
+        self.block_plans.clear()
+        self.comm_stream = None
+        self.ready_events.clear()
+        self.free_events.clear()
 
 
 class _Magi2BaseTransformerInfer(BaseTransformerInfer):
@@ -94,7 +204,45 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self._sink_end = self._sink_start + local_q
 
         self.infer_func = self.infer_without_offload
+        self._dense_shard_mgr: _DenseShardGatherManager | None = None
         self.init_compile(config)
+        self._profile_block = os.environ.get("MAGI2_PROFILE_BLOCK", "0") == "1" and (not dist.is_initialized() or dist.get_rank() == 0)
+        self._prof_step = 0
+        self._prof_events: list[tuple[str, object, object]] = []
+        self._prof_cpu_ms: dict[str, float] = {}
+
+    def _prof_reset(self) -> None:
+        self._prof_events.clear()
+        self._prof_cpu_ms.clear()
+
+    def _prof_record_cpu(self, key: str, ms: float) -> None:
+        self._prof_cpu_ms[key] = self._prof_cpu_ms.get(key, 0.0) + ms
+
+    def _prof_start(self):
+        ev = torch_device_module.Event(enable_timing=True)
+        ev.record(torch_device_module.current_stream())
+        return ev
+
+    def _prof_end(self, key: str, start_ev) -> None:
+        end_ev = torch_device_module.Event(enable_timing=True)
+        end_ev.record(torch_device_module.current_stream())
+        self._prof_events.append((key, start_ev, end_ev))
+
+    def _prof_flush(self, step_wall_s: float) -> None:
+        if not self._profile_block:
+            return
+        self._prof_step += 1
+        torch_device_module.synchronize()
+        totals: dict[str, float] = {}
+        counts: dict[str, int] = {}
+        for key, s_ev, e_ev in self._prof_events:
+            dt = float(s_ev.elapsed_time(e_ev))
+            totals[key] = totals.get(key, 0.0) + dt
+            counts[key] = counts.get(key, 0) + 1
+        gpu_parts = ", ".join(f"{k}={totals[k]:.1f}ms({counts[k]})" for k in sorted(totals, key=lambda x: -totals[x]))
+        cpu_parts = ", ".join(f"{k}={v:.1f}ms" for k, v in sorted(self._prof_cpu_ms.items(), key=lambda kv: -kv[1]))
+        logger.info(f"[magi2 prof] step={self._prof_step} wall={step_wall_s * 1000:.1f}ms | GPU: {gpu_parts}" + (f" | CPU: {cpu_parts}" if cpu_parts else ""))
+        self._prof_reset()
 
     def get_compile_block_key(self, block_idx: int, block) -> str:
         """Share one compiled graph per homogeneous block family ('mm' dense vs 'main' MoE/single-modality)."""
@@ -120,8 +268,27 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
     def init_offload_managers(self, block_weights, device) -> None:
         del block_weights, device
 
+    def init_dense_shard_manager(
+        self,
+        block_weights,
+        device: torch.device,
+        *,
+        gather_group: dist.ProcessGroup,
+        async_gather: bool = True,
+    ) -> None:
+        mgr = _DenseShardGatherManager(
+            block_weights.blocks,
+            device,
+            gather_group=gather_group,
+            async_gather=async_gather,
+        )
+        self._dense_shard_mgr = mgr if mgr.enabled else None
+
     def close(self) -> None:
         self.compiled_blocks.clear()
+        if self._dense_shard_mgr is not None:
+            self._dense_shard_mgr.close()
+            self._dense_shard_mgr = None
 
     def _infer_dense_mlp(
         self,
@@ -132,8 +299,15 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         pre_normed: bool = False,
     ) -> torch.Tensor:
         h = x if pre_normed else apply_modality_rms_norm(x, mlp_w.pre_norm.weight, num_modality=mlp_w.num_modality, modality_ids=modality_ids, eps=mlp_w.pre_norm.eps)
-        h = swiglu7_interleaved(mlp_w.up_gate_proj.apply(h, modality_ids))
-        return mlp_w.down_proj.apply(h, modality_ids)
+        gu = mlp_w.up_gate_proj.apply(h, modality_ids)
+        down = mlp_w.down_proj
+        if down.fp8_mate and down.linears is not None and not any(mm.has_lora_branch for mm in down.linears):
+            hq, hs = swiglu7_fp8_1x128(gu)
+            del gu
+            return _modality_fp8_blockwise_gemm_prequant(hq, hs, down.actual_weights, down.fp8_scales, modality_ids, h.dtype)
+        h = swiglu7_interleaved(gu)
+        del gu
+        return down.apply(h, modality_ids)
 
     def _infer_moe_mlp(
         self,
@@ -348,8 +522,13 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         modality_ids: torch.Tensor,
         used_tokens: int,
     ) -> torch.Tensor:
+        prof = self._profile_block and not self.use_compile
+        ev = self._prof_start() if prof else None
         qkv = attn_w.linear_qkv.apply(x, modality_ids)
         gate = attn_w.linear_g.apply(x, modality_ids)
+        if prof:
+            self._prof_end("attn_qkvg", ev)
+            ev = self._prof_start()
         sinks_t = attn_w.sinks.tensor.squeeze(0) if attn_w.sinks.tensor.ndim == 2 and attn_w.sinks.tensor.shape[0] == 1 else attn_w.sinks.tensor
         sinks_local = sinks_t[..., self._sink_start : self._sink_end].contiguous()
         out = magi2_sink_attn_qkv_op(
@@ -374,7 +553,13 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             self.scale_candidates,
             self.sage2_load_balance,
         )
-        return attn_w.linear_proj.apply(out, modality_ids)
+        if prof:
+            self._prof_end("attn_core", ev)
+            ev = self._prof_start()
+        res = attn_w.linear_proj.apply(out, modality_ids)
+        if prof:
+            self._prof_end("attn_proj", ev)
+        return res
 
     def infer_block(
         self,
@@ -384,6 +569,8 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         modality_ids: torch.Tensor,
         used_tokens: int,
     ) -> torch.Tensor:
+        prof = self._profile_block and not self.use_compile
+        ev = self._prof_start() if prof else None
         attn_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
             streams,
             block.mhc_attn.proj.tensor,
@@ -395,9 +582,15 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             block.num_modality,
             block.attention.num_modality,
         )
+        if prof:
+            self._prof_end("mhc_pre", ev)
         attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens)
+        ev = self._prof_start() if prof else None
         streams = self._mix(streams, attn_out, h_post, h_res)
         del attn_in, attn_out
+        if prof:
+            self._prof_end("mhc_post", ev)
+            ev = self._prof_start()
 
         mlp_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
             streams,
@@ -410,6 +603,9 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             block.num_modality,
             block.mlp.num_modality,
         )
+        if prof:
+            self._prof_end("mhc_pre", ev)
+            ev = self._prof_start()
         project = self._infer_moe_mlp if block.is_moe_layer else self._infer_dense_mlp
         chunk = self.config.get("token_chunk_size")
         if chunk and len(mlp_in) > chunk:
@@ -419,20 +615,60 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             mlp_out = mlp_in
         else:
             mlp_out = project(block.mlp, mlp_in, modality_ids, pre_normed=True)
-        return self._mix(streams, mlp_out, h_post, h_res)
+        if prof:
+            self._prof_end("mlp_moe" if block.is_moe_layer else "mlp_dense", ev)
+            ev = self._prof_start()
+        out = self._mix(streams, mlp_out, h_post, h_res)
+        if prof:
+            self._prof_end("mhc_post", ev)
+        return out
 
     @torch.no_grad()
     def infer_without_offload(self, block_weights: Magi2TransformerWeights, pre_infer_out: Magi2PreInferOut) -> torch.Tensor:
+        t0 = time.perf_counter() if self._profile_block else 0.0
+        if self._profile_block:
+            self._prof_reset()
         streams = pre_infer_out.streams
-        for block_idx, block in enumerate(block_weights.blocks):
-            streams = self.run_block(
-                block_idx,
-                block,
-                streams,
-                pre_infer_out.rope,
-                pre_infer_out.modality_ids,
-                pre_infer_out.used_tokens,
-            )
+        mgr = self._dense_shard_mgr
+        if mgr is not None and mgr.enabled:
+            compute_stream = torch_device_module.current_stream()
+            num_blocks = len(block_weights.blocks)
+            if mgr.num_slots > 1:
+                mgr.prefetch(0, 0)
+            for block_idx, block in enumerate(block_weights.blocks):
+                cur_slot = block_idx % mgr.num_slots
+                if mgr.num_slots == 1:
+                    ev = self._prof_start() if self._profile_block else None
+                    mgr.prefetch(cur_slot, block_idx)
+                    if self._profile_block:
+                        self._prof_end("dense_ag", ev)
+                else:
+                    if block_idx + 1 < num_blocks:
+                        mgr.prefetch((block_idx + 1) % mgr.num_slots, block_idx + 1)
+                bound = mgr.bind(cur_slot, block_idx, compute_stream)
+                try:
+                    streams = self.run_block(
+                        block_idx,
+                        block,
+                        streams,
+                        pre_infer_out.rope,
+                        pre_infer_out.modality_ids,
+                        pre_infer_out.used_tokens,
+                    )
+                finally:
+                    mgr.unbind(cur_slot, bound, compute_stream)
+        else:
+            for block_idx, block in enumerate(block_weights.blocks):
+                streams = self.run_block(
+                    block_idx,
+                    block,
+                    streams,
+                    pre_infer_out.rope,
+                    pre_infer_out.modality_ids,
+                    pre_infer_out.used_tokens,
+                )
+        if self._profile_block:
+            self._prof_flush(time.perf_counter() - t0)
         return streams
 
 

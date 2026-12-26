@@ -156,6 +156,7 @@ class BaseTransformerModel(ABC):
             "int8-q8f",
             "int8-convrot",
             "fp8-b128-deepgemm",
+            "fp8-mate",
             "fp8-f16-accum",
             "fp8-f32-accum",
             "int8-torchao",

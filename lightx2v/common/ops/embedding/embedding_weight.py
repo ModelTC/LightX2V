@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
+from lightx2v.common.ops.utils import copy_weight_h2d
 from lightx2v.utils.envs import *
 from lightx2v.utils.registry_factory import EMBEDDING_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -100,7 +101,7 @@ class EmbeddingWeightTemplate(metaclass=ABCMeta):
         if weight_name not in destination:
             self.weight = None
             return
-        self.weight = self.weight_cuda_buffer.copy_(destination[weight_name], non_blocking=True)
+        self.weight = copy_weight_h2d(self.weight_cuda_buffer, destination[weight_name])
 
     def load_state_dict_from_disk(self, block_index, adapter_block_index=None):
         if self.is_post_adapter:
