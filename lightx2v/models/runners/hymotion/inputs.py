@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from lightx2v.utils.request_spec import create_request_model
+from lightx2v.models.runners.request_args import create_request_model
 
 from .request_spec import SPECS
 
