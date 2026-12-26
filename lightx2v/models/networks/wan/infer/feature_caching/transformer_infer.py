@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from lightx2v.common.transformer_infer.transformer_infer import BaseTaylorCachingTransformerInfer
 from lightx2v.models.networks.wan.infer.offload.transformer_infer import WanOffloadTransformerInfer
+from lightx2v.utils.device_utils import empty_device_cache
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -89,12 +90,12 @@ class WanTransformerInferTeaCaching(WanTransformerInferCaching):
         if self.config.get("cpu_offload", False):
             modulated_inp = modulated_inp.cpu()
             del modulated_inp
-            torch.cuda.empty_cache()
+            empty_device_cache(AI_DEVICE)
             gc.collect()
 
         if self.clean_cuda_cache:
             del embed, embed0
-            torch.cuda.empty_cache()
+            empty_device_cache(AI_DEVICE)
 
         # 3. return the judgement
         return should_calc
@@ -125,7 +126,7 @@ class WanTransformerInferTeaCaching(WanTransformerInferCaching):
                 x = self.infer_using_cache(pre_infer_out.x)
 
         if self.clean_cuda_cache:
-            torch.cuda.empty_cache()
+            empty_device_cache(AI_DEVICE)
 
         return x
 
@@ -145,7 +146,7 @@ class WanTransformerInferTeaCaching(WanTransformerInferCaching):
         if self.config.get("cpu_offload", False):
             ori_x = ori_x.to("cpu")
             del ori_x
-            torch.cuda.empty_cache()
+            empty_device_cache(AI_DEVICE)
             gc.collect()
         return x
 
@@ -171,7 +172,7 @@ class WanTransformerInferTeaCaching(WanTransformerInferCaching):
         self.previous_e0_even = None
         self.previous_e0_odd = None
 
-        torch.cuda.empty_cache()
+        empty_device_cache(AI_DEVICE)
 
 
 class WanTransformerInferTaylorCaching(WanTransformerInferCaching, BaseTaylorCachingTransformerInfer):
@@ -304,7 +305,7 @@ class WanTransformerInferTaylorCaching(WanTransformerInferCaching, BaseTaylorCac
                             if isinstance(v, torch.Tensor):
                                 cache[key][k] = v.cpu()
             cache.clear()
-        torch.cuda.empty_cache()
+        empty_device_cache(AI_DEVICE)
 
 
 class WanTransformerInferAdaCaching(WanTransformerInferCaching):
@@ -496,7 +497,7 @@ class WanTransformerInferAdaCaching(WanTransformerInferCaching):
         self.args_odd.previous_residual_tiny = None
         self.args_odd.now_residual_tiny = None
 
-        torch.cuda.empty_cache()
+        empty_device_cache(AI_DEVICE)
 
 
 class AdaArgs:
@@ -676,7 +677,7 @@ class WanTransformerInferCustomCaching(WanTransformerInferCaching, BaseTaylorCac
         self.previous_e0_even = None
         self.previous_e0_odd = None
 
-        torch.cuda.empty_cache()
+        empty_device_cache(AI_DEVICE)
 
 
 class WanTransformerInferFirstBlock(WanTransformerInferCaching):
@@ -778,7 +779,7 @@ class WanTransformerInferFirstBlock(WanTransformerInferCaching):
         self.prev_remaining_blocks_residual_even = None
         self.prev_first_block_residual_odd = None
         self.prev_remaining_blocks_residual_odd = None
-        torch.cuda.empty_cache()
+        empty_device_cache(AI_DEVICE)
 
 
 class WanTransformerInferDualBlock(WanTransformerInferCaching):
@@ -902,7 +903,7 @@ class WanTransformerInferDualBlock(WanTransformerInferCaching):
         self.prev_middle_blocks_residual_even = None
         self.prev_front_blocks_residual_odd = None
         self.prev_middle_blocks_residual_odd = None
-        torch.cuda.empty_cache()
+        empty_device_cache(AI_DEVICE)
 
 
 class WanTransformerInferDynamicBlock(WanTransformerInferCaching):
@@ -973,7 +974,7 @@ class WanTransformerInferDynamicBlock(WanTransformerInferCaching):
             self.block_residual_cache_even[i] = None
             self.block_in_cache_odd[i] = None
             self.block_residual_cache_odd[i] = None
-        torch.cuda.empty_cache()
+        empty_device_cache(AI_DEVICE)
 
 
 class WanTransformerInferMagCaching(WanTransformerInferCaching):
@@ -1026,7 +1027,7 @@ class WanTransformerInferMagCaching(WanTransformerInferCaching):
             x = self.infer_using_cache(pre_infer_out.x)
 
         if self.clean_cuda_cache:
-            torch.cuda.empty_cache()
+            empty_device_cache(AI_DEVICE)
 
         return x
 
@@ -1057,7 +1058,7 @@ class WanTransformerInferMagCaching(WanTransformerInferCaching):
         if self.config.get("cpu_offload", False):
             ori_x = ori_x.to("cpu")
             del ori_x
-            torch.cuda.empty_cache()
+            empty_device_cache(AI_DEVICE)
             gc.collect()
         return x
 
@@ -1086,4 +1087,4 @@ class WanTransformerInferMagCaching(WanTransformerInferCaching):
             save_json("wan2_1_mag_ratio", self.norm_ratio)
             save_json("wan2_1_mag_std", self.norm_std)
             save_json("wan2_1_cos_dis", self.cos_dis)
-        torch.cuda.empty_cache()
+        empty_device_cache(AI_DEVICE)
