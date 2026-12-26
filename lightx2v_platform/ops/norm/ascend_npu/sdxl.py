@@ -10,7 +10,13 @@ from lightx2v_platform.registry_factory import PLATFORM_LAYERNORM_WEIGHT_REGISTE
 @PLATFORM_LAYERNORM_WEIGHT_REGISTER("sdxl_unet")
 class SDXLMixedLayerNorm(LayerNormWeightTemplate):
     def apply(self, x):
-        # Only this contiguous CFG layout supports the validated mixed-input path.
-        mixed = x.shape == (2, 1024, 1280) and x.dtype == torch.bfloat16 and x.is_contiguous() and self.eps == 1e-5 and not torch.is_grad_enabled()
+        return self._apply(x, 2)
+
+    def apply_cfg_positive(self, x):
+        # Only the positive slice of the validated CFG pair uses this layout.
+        return self._apply(x, 1)
+
+    def _apply(self, x, batch):
+        mixed = x.shape == (batch, 1024, 1280) and x.dtype == torch.bfloat16 and x.is_contiguous() and self.eps == 1e-5 and not torch.is_grad_enabled()
         with torch.autocast("npu", enabled=False):
             return F.layer_norm(x if mixed else x.float(), (x.shape[-1],), self.weight, self.bias, self.eps).to(x.dtype)

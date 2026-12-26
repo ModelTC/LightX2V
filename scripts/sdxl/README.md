@@ -24,6 +24,8 @@ On MLU590, a matching `torch_mlu_ops` build with Flash Attention and gated GELU 
 
 On Ascend, source CANN's `set_env.sh` first. Generation temporarily disables HF32 for convolution and matmul and restores both settings on exit. Two optional UNet optimizations are off by default. Set `LIGHTX2V_SDXL_ASCEND_BSH_ATTN=1` for fused BSH attention with BF16 inputs and head dimension 64, or `LIGHTX2V_SDXL_ASCEND_MIXED_LN=1` for contiguous BF16 LayerNorm inputs of shape `[2, 1024, 1280]` with FP32 parameters and epsilon `1e-5`. Other inputs follow the default path.
 
+On Ascend 910B2C, BSH also enables request-local K/V reuse for one 1024 × 1024 image with classifier-free guidance, 77 text tokens and a zero-filled omitted negative prompt. Both text rows are projected together. Only the positive branch runs cross-attention, while the negative branch receives the output bias. Splitting the feed-forward weights along output channels gives GEGLU two contiguous inputs and preserves BF16 rounding after GELU. With mixed LayerNorm enabled, the positive branch can also use contiguous `[1, 1024, 1280]` inputs. Explicit negative prompts (including an empty string), supplied embeddings and other shapes keep the previous path. Set `LIGHTX2V_SDXL_ASCEND_ZERO_CFG=0` to disable just this group of optimizations.
+
 ## Inference
 
 ```bash

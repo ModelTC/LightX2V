@@ -125,12 +125,19 @@ class SDXLModel(BaseTransformerModel):
             latents = prepare_latents(request, (batch, 4, height // 8, width // 8), self.device, scheduler.init_noise_sigma)
             # Text is constant across Euler steps. Never share projections across requests.
             cross_kv = {} if self.unet_ops else None
+            block_ops = None
+            prepare = getattr(self.transformer_infer.attention, "prepare_block_ops", None)
+            if prepare is not None and do_cfg and self.weights.force_zeros_for_empty_prompt:
+                block_ops = prepare(request, context, self.weights.unet)
             for t in timesteps:
                 model_input = scheduler.scale_model_input(torch.cat((latents, latents)) if do_cfg else latents, t)
-                noise = self.infer(dict(sample=model_input.to(torch.bfloat16), timestep=t, context=context, pooled=pooled, time_ids=time_ids, cross_kv=cross_kv)).float()
+                noise = self.infer(
+                    {"sample": model_input.to(torch.bfloat16), "timestep": t, "context": context, "pooled": pooled, "time_ids": time_ids, "cross_kv": cross_kv, "block_ops": block_ops}
+                ).float()
                 if do_cfg:
                     noise = apply_guidance(noise, scale, request.guidance_rescale)
                 latents = scheduler.step(noise, t, latents, return_dict=False)[0]
+            del block_ops  # Release request-local projections before FP32 VAE decoding.
             if request.output_type == "latent":
                 return latents
             decoded = self.post_infer.infer(self.weights.vae, latents.float() / self.weights.configs["vae"]["scaling_factor"])
