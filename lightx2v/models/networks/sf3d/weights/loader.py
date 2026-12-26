@@ -3,7 +3,7 @@ from pathlib import Path
 import torch
 from omegaconf import OmegaConf
 
-from lightx2v.utils.utils import load_safetensors_from_path
+from lightx2v.common.checkpoint.weights import load_weights
 
 from .operators import bind_modules
 from .system import SF3D
@@ -30,7 +30,7 @@ def load_sf3d(config, device):
             raise ValueError(f"Expected SF3D {component} for {name}")
     cfg.tets_path = config.get("tets_path", str(root / "assets/160_tets.npz"))
     model = SF3D(cfg).eval()
-    tensors = load_safetensors_from_path(str(root / "model.safetensors"))
+    tensors = load_weights(root / "model.safetensors")
     dino = {k.removeprefix("image_tokenizer.model."): v.to(device=device, dtype=torch.bfloat16) for k, v in tensors.items() if k.startswith("image_tokenizer.model.")}
     # OpenCLIP stores MultiheadAttention's packed projection as in_proj_weight/bias.
     clip = {
