@@ -26,7 +26,9 @@ def load_config(deployment_config):
     transformer_path = os.path.join(deployment_config["model_path"], transformer_subfolder)
     path = os.path.join(transformer_path, "config.json")
     config = {"patch_size": (1, 2, 2)} | read_config(path)
-    config["dit_original_ckpt"] = transformer_path
+    # An implicit original path would take precedence over exported quantized metadata.
+    if not (deployment_config.get("dummy_model") and deployment_config.get("dit_quantized_ckpt")):
+        config["dit_original_ckpt"] = transformer_path
     config.setdefault("fps", 24)
     config.setdefault("video_flow_shift", 12.0)
     config.setdefault("audio_flow_shift", 3.0)

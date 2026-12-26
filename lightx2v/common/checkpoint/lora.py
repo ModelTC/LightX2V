@@ -20,6 +20,15 @@ _LORA_SUFFIXES = {
 _DIFF_SUFFIXES = {".diff": ".weight", ".diff_b": ".bias", ".diff_m": ".modulation"}
 
 
+def normalize_lora_key(key: str) -> str:
+    """Map a separate adapter's checkpoint key to its inference name."""
+    for prefix in ("diffusion_model.", "transformer.", "model.diffusion_model."):
+        if key.startswith(prefix):
+            key = key.removeprefix(prefix)
+            break
+    return key.replace("lora_A", "lora_down").replace("lora_B", "lora_up")
+
+
 class LoRALoader:
     def __init__(self, key_mapping_rules: list[tuple[str, str]] | None = None, *, target_keys: Container[str] = ()):
         self.compiled_rules = [(re.compile(pattern), replacement) for pattern, replacement in key_mapping_rules or ()]

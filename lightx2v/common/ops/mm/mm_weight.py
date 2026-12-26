@@ -7,6 +7,7 @@ from safetensors import safe_open
 
 from lightx2v.common.checkpoint.ggml_tensor import GGMLTensor
 from lightx2v.common.checkpoint.ggml_tensor import dequantize_tensor as gguf_dequantize_tensor
+from lightx2v.common.checkpoint.lora import normalize_lora_key
 from lightx2v.common.ops.compute_stats import gemm_flops
 from lightx2v.common.ops.mm.fp8_f16_accum import (
     fp8_accum_gemm,
@@ -17,7 +18,7 @@ from lightx2v.common.ops.utils import *
 from lightx2v.common.workload_stats import CoreOpStatistics
 from lightx2v.utils.envs import *
 from lightx2v.utils.global_paras import CALIB
-from lightx2v.utils.quant_utils import quantize_weight_per_channel
+from lightx2v.utils.quant_utils import CONVROT_GROUP_SIZES, quantize_weight_per_channel
 from lightx2v.utils.registry_factory import MM_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.mm import w8a8
@@ -568,10 +569,6 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         else:
             self.load_quantized(weight_dict)
 
-    def load_nvfp4(self, weight_dict):
-        assert not self.config.get("weight_auto_quant", False)
-        self.load_quantized(weight_dict)
-
     def load_fp8_perblock128_sym(self, weight_dict):
         if self.config.get("weight_auto_quant", False):
             self.weight = weight_dict[self.weight_name]
@@ -635,11 +632,6 @@ class MMWeightQuantTemplate(MMWeightTemplate):
         scale = abs_max / 448.0
         quantized = torch.clamp(x / scale, -448, 448).to(torch.float8_e4m3fn)
         return quantized, scale.float()
-
-    def act_quant_nvfp4(self, x):
-        # input_global_scale= x.abs().max()
-        input_tensor_quant, input_tensor_scale = sm120_gemm_op("scaled_nvfp4_quant")(x, self.input_global_scale)
-        return input_tensor_quant, input_tensor_scale
 
     def act_quant_mxfp4(self, x):
         input_tensor_quant, input_tensor_scale = sm120_gemm_op("scaled_mxfp4_quant")(x)
@@ -956,358 +948,111 @@ class MMWeightWmxfp8Amxfp8dynamic(MMWeightQuantTemplate):
 
 
 @MM_WEIGHT_REGISTER("nvfp4")
-class MMWeightWnvfp4Anvfp4dynamic(MMWeightQuantTemplate):
-    """
-    Name: W-nvfp4-A-nvfp4-dynamic
+class MMWeightNVFP4(MMWeightQuantTemplate):
+    """NVFP4 linear with a fixed input scale and GEMM multiplier per layer."""
 
-    Quant MM:
-        Weight: nvfp4
-        Act: nvfp4
-    """
-
-    def __init__(
-        self,
-        weight_name,
-        bias_name,
-        create_cuda_buffer=False,
-        create_cpu_buffer=False,
-        lazy_load=False,
-        lazy_load_file=None,
-        is_post_adapter=False,
-        lora_prefix="diffusion_model.blocks",
-        lora_path="",
-    ):
-        super().__init__(
-            weight_name,
-            bias_name,
-            create_cuda_buffer,
-            create_cpu_buffer,
-            lazy_load,
-            lazy_load_file,
-            is_post_adapter,
-            lora_prefix=lora_prefix,
-            lora_path=lora_path,
-        )
-        self.dynamic_activation_scale = False
-        self.load_func = self.load_nvfp4
-        self.input_absmax_name = self.weight_name.replace(".weight", ".input_absmax")
-        self.weight_global_scale_name = self.weight_name + "_global_scale"
-        self.input_global_scale_name = self.weight_name.replace(".weight", ".input_global_scale")
-        self.alpha_name = self.weight_name.replace(".weight", ".alpha")
-        self.act_quant_func = self.act_quant_nvfp4
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.weight_need_transpose = False
+        self.bias = None
+        self._lora_keys = None
+        prefix = self.weight_name.removesuffix(".weight")
+        self.input_global_scale_name = f"{prefix}.input_global_scale"
+        self.alpha_name = f"{prefix}.alpha"
+        self.base_attrs.extend([(self.input_global_scale_name, "input_global_scale", False), (self.alpha_name, "alpha", False)])
 
     def load_quantized(self, weight_dict):
+        if self.lazy_load and not (self.create_cuda_buffer or self.create_cpu_buffer):
+            return
+        if self.lazy_load or self.create_cpu_buffer:
+            path = get_lazy_load_file_path(self.lazy_load_file, self.weight_name)
+            with safe_open(path, framework="pt", device="cpu") as source:
+                weight_dict = {name: source.get_tensor(name) for name, _, _ in self.base_attrs}
+
         if self.create_cuda_buffer:
-            self._load_cuda_buffers(weight_dict)
-        elif self.create_cpu_buffer:
-            self._load_cpu_pin_buffers()
-        else:
-            self._load_default_tensors(weight_dict)
-
-    def _load_cuda_buffers(self, weight_dict):
-        if self.lazy_load:
-            if Path(self.lazy_load_file).is_file():
-                lazy_load_file_path = self.lazy_load_file
-            else:
-                lazy_load_file_path = os.path.join(
-                    self.lazy_load_file,
-                    f"block_{self.weight_name.split('.')[1]}.safetensors",
-                )
-            with safe_open(lazy_load_file_path, framework="pt", device="cpu") as source:
-                (
-                    self.weight_cuda_buffer,
-                    self.weight_scale_cuda_buffer,
-                    self.input_global_scale_cuda_buffer,
-                    self.alpha_cuda_buffer,
-                ) = self._get_cuda_tensor_pair(source, self.lazy_load)
-                self.bias_cuda_buffer = self._get_cuda_bias_tensor(source, self.lazy_load)
-        else:
-            source = weight_dict
-            (
-                self.weight_cuda_buffer,
-                self.weight_scale_cuda_buffer,
-                self.input_global_scale_cuda_buffer,
-                self.alpha_cuda_buffer,
-            ) = self._get_cuda_tensor_pair(source, self.lazy_load)
-            self.bias_cuda_buffer = self._get_cuda_bias_tensor(source, self.lazy_load)
-
-    def _global_scales(self, source, is_lazy, device=None):
-        """Return the checkpoint input scale and GEMM multiplier for a weight."""
-        get = source.get_tensor if is_lazy else source.__getitem__
-        keys = source.keys()
-        if self.dynamic_activation_scale and self.weight_global_scale_name in keys:
-            # Standard NVFP4 conversion stores the weight scale. Dynamic inputs need no calibration.
-            weight_scale = get(self.weight_global_scale_name).to(device=device, dtype=torch.float32)
-            return torch.ones_like(weight_scale), weight_scale.reciprocal()
-        if self.input_absmax_name in keys and not self.dynamic_activation_scale:
-            input_scale = (2688.0 / get(self.input_absmax_name)).to(device=device, dtype=torch.float32)
-            return input_scale, 1.0 / (input_scale * get(self.weight_global_scale_name).to(device=device))
-        return get(self.input_global_scale_name).to(device=device, dtype=torch.float32), get(self.alpha_name).to(device=device, dtype=torch.float32)
-
-    def _get_cuda_tensor_pair(self, source, is_lazy):
-        get = source.get_tensor if is_lazy else source.__getitem__
-        return get(self.weight_name).to(AI_DEVICE), get(self.weight_scale_name).to(AI_DEVICE), *self._global_scales(source, is_lazy, AI_DEVICE)
-
-    def _get_cuda_bias_tensor(self, source, is_lazy):
-        if self.bias_name is None:
-            return None
-        if is_lazy:
-            bias = source.get_tensor(self.bias_name)
-            dtype = self.infer_dtype
-        else:
-            bias = source[self.bias_name]
-            dtype = bias.dtype
-        if self.bias_force_fp32:
-            bias = bias.to(torch.float32)
-        else:
-            bias = bias.to(dtype)
-        return bias.to(AI_DEVICE)
-
-    def _load_cpu_pin_buffers(self):
-        (
-            self.pin_weight,
-            self.pin_weight_scale,
-            self.pin_input_global_scale,
-            self.pin_alpha,
-        ) = self._get_cpu_pin_tensor_pair(self.lazy_load_file, is_lazy=True)
-        self.pin_bias = self._get_cpu_pin_bias_tensor(self.lazy_load_file, is_lazy=True)
-        self.bias = None
-
-    def _get_cpu_pin_tensor_pair(self, source, is_lazy):
-        if is_lazy:
-            if Path(self.lazy_load_file).is_file():
-                lazy_load_file_path = self.lazy_load_file
-            else:
-                lazy_load_file_path = os.path.join(
-                    self.lazy_load_file,
-                    f"block_{self.weight_name.split('.')[1]}.safetensors",
-                )
-            with safe_open(lazy_load_file_path, framework="pt", device="cpu") as source:
-                weight_tensor = source.get_tensor(self.weight_name)
-                scale_tensor = source.get_tensor(self.weight_scale_name)
-                input_global_scale, alpha = self._global_scales(source, is_lazy=True)
-                pin_weight = self._create_pin_tensor(weight_tensor)
-                pin_scale = self._create_pin_tensor(scale_tensor)
-                pin_input_global_scale = self._create_pin_tensor(input_global_scale)
-                pin_alpha = self._create_pin_tensor(alpha)
-        else:
-            weight_tensor = source[self.weight_name]
-            scale_tensor = source[self.weight_scale_name]
-            input_global_scale, alpha = self._global_scales(source, is_lazy=False)
-            pin_weight = self._create_pin_tensor(weight_tensor)
-            pin_scale = self._create_pin_tensor(scale_tensor)
-            pin_input_global_scale = self._create_pin_tensor(input_global_scale)
-            pin_alpha = self._create_pin_tensor(alpha)
-
-        return pin_weight, pin_scale, pin_input_global_scale, pin_alpha
-
-    def _get_cpu_pin_bias_tensor(self, source, is_lazy):
-        if self.bias_name is None:
-            return None
-        if is_lazy:
-            if Path(self.lazy_load_file).is_file():
-                lazy_load_file_path = self.lazy_load_file
-            else:
-                lazy_load_file_path = os.path.join(
-                    self.lazy_load_file,
-                    f"block_{self.weight_name.split('.')[1]}.safetensors",
-                )
-            with safe_open(lazy_load_file_path, framework="pt", device="cpu") as source:
-                bias_tensor = source.get_tensor(self.bias_name)
-                if not self.bias_force_fp32:
-                    bias_tensor = bias_tensor.to(self.infer_dtype)
-                if self.bias_force_fp32:
-                    bias_tensor = bias_tensor.to(torch.float32)
-                return self._create_pin_tensor(bias_tensor)
-        else:
-            bias_tensor = source[self.bias_name]
-            if self.bias_force_fp32:
-                bias_tensor = bias_tensor.to(torch.float32)
-            return self._create_pin_tensor(bias_tensor)
-
-    def _create_pin_tensor(self, tensor, dtype=None):
-        dtype = dtype or tensor.dtype
-        pin_tensor = torch.empty(tensor.shape, pin_memory=True, dtype=dtype)
-        pin_tensor.copy_(tensor)
-        del tensor
-        return pin_tensor
-
-    def _load_default_tensors(self, weight_dict):
-        if not self.lazy_load:
-            (
-                self.weight,
-                self.weight_scale,
-                self.input_global_scale,
-                self.alpha,
-                self.pin_weight,
-                self.pin_weight_scale,
-                self.pin_input_global_scale,
-                self.pin_alpha,
-            ) = self._get_device_tensor_pair(weight_dict)
-            self._load_default_bias(weight_dict)
-        else:
-            self.bias = None
-            self.pin_bias = None
-
-    def _get_device_tensor_pair(self, source):
-        device = source[self.weight_name].device
-        if device.type == "cpu":
-            pin_weight, pin_scale, pin_input_global_scale, pin_alpha = self._get_cpu_pin_tensor_pair(source, is_lazy=False)
-            return (
-                None,
-                None,
-                None,
-                None,
-                pin_weight,
-                pin_scale,
-                pin_input_global_scale,
-                pin_alpha,
-            )
-        else:
-            input_global_scale, alpha = self._global_scales(source, is_lazy=False, device=device)
-            return (
-                source[self.weight_name],
-                source[self.weight_scale_name],
-                input_global_scale,
-                alpha,
-                None,
-                None,
-                None,
-                None,
-            )
-
-    def _load_default_bias(self, source):
-        if self.bias_name is None:
-            self.bias = None
-            self.pin_bias = None
-            self.bias_cuda_buffer = None
+            buffers = create_cuda_buffers(self.base_attrs, weight_dict, lazy_load=False, lazy_load_file=None)
+            self.weight_cuda_buffer = buffers["weight"]
+            self.weight_scale_cuda_buffer = buffers["weight_scale"]
+            self.input_global_scale_cuda_buffer = buffers["input_global_scale"].float()
+            self.alpha_cuda_buffer = buffers["alpha"].float()
+            self.bias_cuda_buffer = buffers["bias"].to(self.infer_dtype) if self.bias_name is not None else None
             return
 
-        if self.create_cuda_buffer:
-            self.bias_cuda_buffer = self._get_cuda_bias_tensor(source, is_lazy=False)
-            self.bias = None
-            self.pin_bias = None
-        else:
-            bias_tensor = source[self.bias_name].float() if self.bias_force_fp32 else source[self.bias_name]
-            device = bias_tensor.device
-            if device.type == "cpu":
-                self.pin_bias = self._get_cpu_pin_bias_tensor(source, is_lazy=False)
-                self.bias = None
-            else:
-                self.bias = bias_tensor
-                self.pin_bias = None
+        device, pinned = create_default_tensors(self.base_attrs, weight_dict)
+        tensors = device or pinned
+        tensors["input_global_scale"] = tensors["input_global_scale"].float()
+        tensors["alpha"] = tensors["alpha"].float()
+        for _, attr, _ in self.base_attrs:
+            setattr(self, attr, device[attr] if device else None)
+            setattr(self, f"pin_{attr}", pinned[attr] if pinned else None)
 
-    def quantize_input(self, x):
-        if self.dynamic_activation_scale:
-            # E2M1 values times E4M3 block scales span 6 * 448.
-            scale = (6 * torch.finfo(torch.float8_e4m3fn).max) / x.abs().amax().float().clamp_min(1e-12)
-            packed, blocks = sm120_gemm_op("scaled_nvfp4_quant")(x, scale)
-            return packed, blocks, scale
-        packed, blocks = self.act_quant_func(x)
-        return packed, blocks, None
+    def register_lora(self, weight_dict, lora_strength=1):
+        if self.create_cpu_buffer and self.lora_path:
+            # A staging slot can start on a block with no adapter.
+            self.lora_strength = lora_strength
+            with safe_open(self.lora_path, framework="pt", device="cpu") as source:
+                self._lora_keys = {normalize_lora_key(key): key for key in source.keys()}
+        super().register_lora(weight_dict, lora_strength)
 
-    def gemm_alpha(self, input_scale):
-        return self.alpha if input_scale is None else (self.alpha * self.input_global_scale) / input_scale
-
-    def project(self, packed, blocks, input_scale):
-        return sm120_gemm_op("cutlass_scaled_nvfp4_mm")(packed, self.weight, blocks, self.weight_scale, alpha=self.gemm_alpha(input_scale), bias=self.bias)
-
-    def apply(self, input_tensor):
-        output = self.project(*self.quantize_input(input_tensor))
-        return self.add_lora(output, input_tensor) if self.has_lora_branch else output
-
-    def to_cuda(self, non_blocking=False):
-        self.weight = self.pin_weight.to(AI_DEVICE, non_blocking=non_blocking)
-        if hasattr(self, "pin_weight_scale"):
-            self.weight_scale = self.pin_weight_scale.to(AI_DEVICE, non_blocking=non_blocking)
-            self.input_global_scale = self.pin_input_global_scale.to(AI_DEVICE, non_blocking=non_blocking)
-            self.alpha = self.pin_alpha.to(AI_DEVICE, non_blocking=non_blocking)
-        if hasattr(self, "pin_bias") and self.pin_bias is not None:
-            self.bias = self.pin_bias.to(AI_DEVICE, non_blocking=non_blocking)
-
-    def to_cpu(self, non_blocking=False):
-        if hasattr(self, "pin_weight"):
-            self.weight = self.pin_weight.copy_(self.weight, non_blocking=non_blocking).cpu()
-            if hasattr(self, "weight_scale_name"):
-                self.weight_scale = self.pin_weight_scale.copy_(self.weight_scale, non_blocking=non_blocking).cpu()
-                self.input_global_scale = self.pin_input_global_scale.copy_(self.input_global_scale, non_blocking=non_blocking).cpu()
-                self.alpha = self.pin_alpha.copy_(self.alpha, non_blocking=non_blocking).cpu()
-            if self.bias is not None:
-                self.bias = self.pin_bias.copy_(self.bias, non_blocking=non_blocking).cpu()
-        else:
-            self.weight = self.weight.to("cpu", non_blocking=non_blocking)
-            if hasattr(self, "weight_scale"):
-                self.weight_scale = self.weight_scale.to("cpu", non_blocking=non_blocking)
-                self.input_global_scale = self.input_global_scale.to("cpu", non_blocking=non_blocking)
-                self.alpha = self.alpha.to("cpu", non_blocking=non_blocking)
-            if hasattr(self, "bias") and self.bias is not None:
-                self.bias = self.bias.to("cpu", non_blocking=non_blocking)
+    def remove_lora(self):
+        self._lora_keys = None
+        super().remove_lora()
 
     def state_dict(self, destination=None):
-        if destination is None:
-            destination = {}
-        destination[self.weight_name] = self.pin_weight if hasattr(self, "pin_weight") else self.weight
-        if self.bias_name is not None:
-            destination[self.bias_name] = self.pin_bias if hasattr(self, "pin_bias") else self.bias
-        destination[self.weight_scale_name] = self.pin_weight_scale if hasattr(self, "pin_weight_scale") else self.weight_scale
-
-        destination[self.input_global_scale_name] = self.pin_input_global_scale if hasattr(self, "pin_input_global_scale") else self.input_global_scale
-        destination[self.alpha_name] = self.pin_alpha if hasattr(self, "pin_alpha") else self.alpha
-
+        destination = state_dict(self, self.base_attrs, {}, destination)
+        if self.has_lora_branch:
+            # Wan uses .alpha for both checkpoints. Transfer the effective LoRA scale separately.
+            prefix = self.weight_name.removesuffix(".weight")
+            destination[f"{prefix}.lora_down.weight"] = self.lora_down
+            destination[f"{prefix}.lora_up.weight"] = self.lora_up
+            destination[f"{prefix}.lora_scale"] = self.lora_strength * self.lora_scale
         return destination
 
     def load_state_dict(self, destination, block_index, adapter_block_index=None):
-        weight_name = resolve_block_name(self.weight_name, block_index, adapter_block_index, self.is_post_adapter)
-        weight_scale_name = resolve_block_name(self.weight_scale_name, block_index, adapter_block_index, self.is_post_adapter)
-        input_global_scale_name = resolve_block_name(self.input_global_scale_name, block_index, adapter_block_index, self.is_post_adapter)
-        alpha_name = resolve_block_name(self.alpha_name, block_index, adapter_block_index, self.is_post_adapter)
-
-        if weight_name not in destination:
-            self.weight = None
+        load_state_dict(self, self.base_attrs, {}, destination, block_index, adapter_block_index)
+        prefix = resolve_block_name(self.weight_name, block_index, adapter_block_index, self.is_post_adapter).removesuffix(".weight")
+        if f"{prefix}.lora_scale" not in destination:
+            if self.has_lora_branch:
+                self.remove_lora()
             return
 
-        self.weight = self.weight_cuda_buffer.copy_(destination[weight_name], non_blocking=True)
-        self.weight_scale = self.weight_scale_cuda_buffer.copy_(destination[weight_scale_name], non_blocking=True)
-        self.input_global_scale = self.input_global_scale_cuda_buffer.copy_(destination[input_global_scale_name], non_blocking=True)
-        self.alpha = self.alpha_cuda_buffer.copy_(destination[alpha_name], non_blocking=True)
-        if self.bias_name is not None:
-            bias_name = resolve_block_name(self.bias_name, block_index, adapter_block_index, self.is_post_adapter)
-            self.bias = self.bias_cuda_buffer.copy_(destination[bias_name], non_blocking=True)
-        else:
-            self.bias = None
+        self.has_lora_branch = True
+        self.lora_strength = 1.0
+        for attr, key in (("lora_down", "lora_down.weight"), ("lora_up", "lora_up.weight"), ("lora_scale", "lora_scale")):
+            source = destination[f"{prefix}.{key}"]
+            buffer = getattr(self, attr, None)
+            if buffer is None or buffer.shape != source.shape or buffer.dtype != source.dtype:
+                buffer = torch.empty_like(source, device=self.weight.device)
+                setattr(self, attr, buffer)
+            buffer.copy_(source, non_blocking=True)
 
     def load_state_dict_from_disk(self, block_index, adapter_block_index=None):
-        self.weight_name = resolve_block_name(self.weight_name, block_index, adapter_block_index, self.is_post_adapter)
-        self.weight_scale_name = resolve_block_name(self.weight_scale_name, block_index, adapter_block_index, self.is_post_adapter)
-        self.input_global_scale_name = resolve_block_name(self.input_global_scale_name, block_index, adapter_block_index, self.is_post_adapter)
-        self.alpha_name = resolve_block_name(self.alpha_name, block_index, adapter_block_index, self.is_post_adapter)
+        keys = {attr: resolve_block_name(name, block_index, adapter_block_index, self.is_post_adapter) for name, attr, _ in self.base_attrs}
+        path = get_lazy_load_file_path(self.lazy_load_file, keys["weight"])
+        with safe_open(path, framework="pt", device="cpu") as source:
+            for attr, key in keys.items():
+                setattr(self, f"{attr}_name", key)
+                getattr(self, f"pin_{attr}").copy_(source.get_tensor(key))
+        if self._lora_keys is None:
+            return
+        self._get_lora_attr_mapping()
+        if self.lora_down_name not in self._lora_keys:
+            if self.has_lora_branch:
+                super().remove_lora()
+            return
+        names = (self.lora_down_name, self.lora_up_name, self.lora_alpha_name)
+        with safe_open(self.lora_path, framework="pt", device="cpu") as source:
+            weights = {name: create_pin_tensor(source.get_tensor(self._lora_keys[name]), dtype=GET_LORA_DTYPE()) for name in names if name in self._lora_keys}
+        super().register_lora(weights, self.lora_strength)
 
-        if self.bias_name is not None:
-            self.bias_name = resolve_block_name(self.bias_name, block_index, adapter_block_index, self.is_post_adapter)
-
-        self.weight_global_scale_name = self.weight_name + "_global_scale"
-        self.input_absmax_name = self.weight_name.replace(".weight", ".input_absmax")
-        lazy_load_file_path = get_lazy_load_file_path(self.lazy_load_file, self.weight_name)
-        with safe_open(lazy_load_file_path, framework="pt", device="cpu") as lazy_load_file:
-            if self.weight_need_transpose:
-                weight_tensor = lazy_load_file.get_tensor(self.weight_name).t()
-            else:
-                weight_tensor = lazy_load_file.get_tensor(self.weight_name)
-
-            self.pin_weight = self.pin_weight.copy_(weight_tensor)
-            del weight_tensor
-
-            weight_scale_tensor = lazy_load_file.get_tensor(self.weight_scale_name)
-            self.pin_weight_scale = self.pin_weight_scale.copy_(weight_scale_tensor)
-            del weight_scale_tensor
-            input_scale, alpha = self._global_scales(lazy_load_file, is_lazy=True)
-            self.pin_input_global_scale.copy_(input_scale)
-            self.pin_alpha.copy_(alpha)
+    def apply(self, input_tensor):
+        packed, blocks = sm120_gemm_op("scaled_nvfp4_quant")(input_tensor, self.input_global_scale)
+        output = sm120_gemm_op("cutlass_scaled_nvfp4_mm")(packed, self.weight, blocks, self.weight_scale, alpha=self.alpha, bias=self.bias)
+        return self.add_lora(output, input_tensor) if self.has_lora_branch else output
 
 
 @MM_WEIGHT_REGISTER("nvfp4-split-n-workaround")
-class MMWeightWnvfp4Anvfp4dynamicSplitNWorkaround(MMWeightWnvfp4Anvfp4dynamic):
+class MMWeightNVFP4SplitNWorkaround(MMWeightNVFP4):
     """Temporary application-level two-way split-N workaround.
 
     This path is intentionally separate from the normal ``nvfp4`` weight type.
@@ -1327,8 +1072,7 @@ class MMWeightWnvfp4Anvfp4dynamicSplitNWorkaround(MMWeightWnvfp4Anvfp4dynamic):
     split_n_alignment = 128
 
     def apply(self, input_tensor):
-        input_tensor_quant, input_tensor_scale, global_scale = self.quantize_input(input_tensor)
-        alpha = self.gemm_alpha(global_scale)
+        input_tensor_quant, input_tensor_scale = sm120_gemm_op("scaled_nvfp4_quant")(input_tensor, self.input_global_scale)
 
         n = self.weight.shape[0]
         required_alignment = self.split_n_parts * self.split_n_alignment
@@ -1347,7 +1091,7 @@ class MMWeightWnvfp4Anvfp4dynamicSplitNWorkaround(MMWeightWnvfp4Anvfp4dynamic):
                     self.weight.narrow(0, start, shard_n),
                     input_tensor_scale,
                     self.weight_scale.narrow(0, start, shard_n),
-                    alpha=alpha,
+                    alpha=self.alpha,
                     bias=bias,
                 )
             )
@@ -1601,7 +1345,7 @@ class MMWeightWint8channelAint8channeldynamicQ8F(MMWeightQuantTemplate):
 class MMWeightWint8ConvRot(MMWeightQuantTemplate):
     """ConvRot W8A8 linear backed by comfy-kitchen."""
 
-    supported_groupsizes = (256, 64, 16)
+    supported_groupsizes = CONVROT_GROUP_SIZES
 
     def __init__(
         self,

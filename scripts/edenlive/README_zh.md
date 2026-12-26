@@ -6,20 +6,19 @@ EdenLive 根据代理录屏、目标首帧和文本提示生成视频。本文�
 
 ## 准备模型
 
-按 LightX2V [快速开始](../../docs/ZH_CN/source/getting_started/quickstart.md)安装环境，下载 [EdenLive 权重](https://huggingface.co/VAST-AI/EdenLive)，然后从仓库根目录转换：
+按 LightX2V [快速开始](../../docs/ZH_CN/source/getting_started/quickstart.md)安装环境，下载 [EdenLive 权重](https://huggingface.co/VAST-AI/EdenLive)，在仓库根目录运行以下命令。
 
 ```bash
 hf download VAST-AI/EdenLive --local-dir ./models/EdenLive
-python tools/convert/convert_edenlive.py --source ./models/EdenLive --output ./models/EdenLive-x2v --all
 ```
 
-RTX 5090 FP8 配置需要 DiT/T5 的 FP8-FP16 权重和 Proxy 的 INT8 ConvRot 权重：
+向使用[权重映射 Skill](../../tools/convert/map_keys/SKILL_ZH.md) 的助手提供 EdenLive 源代码路径，并交给它以下任务。
 
-```bash
-EDEN_MODEL="$PWD/models/EdenLive-x2v" QUANT_DEVICE=cuda:0 bash scripts/edenlive/prepare_fp8_f16_accum_5090.sh
-```
+> 对照源推理代码、LightX2V EdenLive 加载器和权重布局，生成并运行独立脚本，将 `./models/EdenLive` 转到 `./models/EdenLive-x2v`。核对所选配置的 DiT、UMT5 和 CLIP，保留训练好的代理通道、DINO、VAE、分词器和配置，检查转换后的目录能否被加载。
 
-脚本会验证已有权重再复用。最终配置的 DiT/T5 使用 FP8-FP16 累加；Proxy 的 FP8 误差在生成中被放大，因此使用 INT8 ConvRot。该配置需要 SM120 FP8-FP16 算子，转换 Proxy 需要 comfy-kitchen。
+将下面的任务交给[量化 Skill](../../tools/convert/quantize/SKILL_ZH.md)。该配置需要 SM120 FP8-FP16 算子，Proxy 量化依赖 `comfy-kitchen`。
+
+> 根据 RTX 5090 的 FP8 配置，在 `./models/EdenLive-x2v` 中读取 `dit-5b/diffusion_pytorch_model.safetensors`、`umt5/text_encoder/model.safetensors` 和 `vision-encoder/projection.safetensors`。生成并运行独立量化脚本。DiT 和 T5 使用 FP8-FP16 累加。Proxy 的 FP8 误差会在生成中放大，请使用分组 256 的 INT8 ConvRot。将三份权重写到配置指定的 `quantized/` 路径，复用已有权重前核对量化策略和缩放值。
 
 ## 运行
 
@@ -39,18 +38,11 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/edenlive/run_5090.sh
 
 `run_5090.sh` 默认使用 FP8 配置。运行 BF16 时，在同一命令中将 `CONFIG_PATH` 设为 BF16 JSON。迁移模型时，需要修改复制后的 JSON 中模型、量化权重及 LightTAE 的路径。两份配置都开启 Sage、warmup、DiT compile/CUDA Graph、流式 LightTAE 和顶层异步解码；`vae_use_compile` 独立控制解码器编译。KV offload 关闭。
 
-## SOL 注意力、动态 NVFP4 和 LightVAE
+## SOL 注意力、静态 NVFP4 和 LightVAE
 
-将 `CONFIG_PATH` 指向 realtime 目录中的 `wan22_5b_ar_sol_nvfp4_lightvae_5090.json`，填写权重路径，其中 `lightvae_path` 指向兼容的 Wan2.2 解码器。T5 和 Proxy 沿用上面的 FP8 配置所用权重。可从转换后的模型生成 DiT 权重。
+将 `CONFIG_PATH` 指向 realtime 目录中的 `wan22_5b_ar_sol_nvfp4_lightvae_5090.json`，将 `dit_quantized_ckpt` 指向静态 NVFP4 DiT 权重。每个量化线性层都需要包含 `weight`、`weight_scale`、`input_global_scale` 和 `alpha`。加载时直接从权重中读取后两个 FP32 标量。
 
-```bash
-python tools/convert/converter.py --source "$MODEL_PATH/dit-5b/diffusion_pytorch_model.safetensors" \
-  --output "$MODEL_PATH/quantized" --output_name dit-5b-nvfp4-dynamic \
-  --model_type wan_dit --quantized --linear_type nvfp4 \
-  --ignore-keys none --non_linear_dtype torch.bfloat16 --single_file --device cuda
-```
-
-该配置复用标准 `nvfp4` Linear，通过 `nvfp4_dynamic_activation_scale: true` 按输入计算全局激活缩放因子。已有的 EdenLive 动态缩放权重可以直接使用。
+将 `lightvae_path` 指向兼容的 Wan2.2 解码器。T5 和 Proxy 沿用上面 FP8 配置的权重。
 
 环形缓存的查询长度和 KV 长度可以不同。使用项目固定版本的 Sana SM120 后端时，在含 `sol_attn/` 的后端目录用 `patch -p1` 应用 `scripts/edenlive/sol_sm120_rectangular.patch`。此配置开启 SOL 严格模式，LightVAE 解码器需提供 `optimize_inference`。
 

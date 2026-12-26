@@ -18,21 +18,9 @@ from lightx2v.common.ops.mm.mm_weight import (
     MMWeightWfp8channelAfp8channeldynamic,
     MMWeightWint8ConvRot,
     MMWeightWint8channelAint8channeldynamic,
-    MMWeightWnvfp4Anvfp4dynamic,
 )
 from lightx2v.common.ops.mm.projection_group import ConvRotProjectionGroup, FP8F16AccumProjectionGroup, FP8ProjectionGroup, INT8ProjectionGroup, _backend_apis_available
 from lightx2v_platform.ops.mm import w8a8
-
-
-class NVFP4ProjectionGroup:
-    def __init__(self, modules):
-        self.modules = modules
-
-    def apply(self, x):
-        if any(not module.dynamic_activation_scale or not _plain_resident(module) for module in self.modules):
-            return tuple(module.apply(x) for module in self.modules)
-        quantized = self.modules[0].quantize_input(x)
-        return tuple(module.project(*quantized) for module in self.modules)
 
 
 def make_projection_group(modules, *, packed=False, offload_buffers=False):
@@ -61,8 +49,6 @@ def make_projection_group(modules, *, packed=False, offload_buffers=False):
         return INT8ProjectionGroup.from_modules(modules, packed=packed, offload_buffers=offload_buffers)
     if offload_buffers:
         return None
-    if all(type(module) is MMWeightWnvfp4Anvfp4dynamic and module.dynamic_activation_scale and _plain_resident(module) and module.weight is not None and module.weight.is_cuda for module in modules):
-        return NVFP4ProjectionGroup(modules)
     if type(modules[0]) is MMWeightWint8ConvRot:
         return ConvRotProjectionGroup.from_modules(modules, packed=packed)
     return None

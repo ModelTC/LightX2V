@@ -103,10 +103,12 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
             quant_scheme = config.get("dit_quant_scheme", "Default")
             if quant_scheme not in self.quant_schemes:
                 raise NotImplementedError(f"Unsupported MiniMax-H3 DiT quantization scheme {quant_scheme!r}. Supported schemes: {sorted(self.quant_schemes)}")
-            if not config.get("dit_quantized_ckpt"):
+            dummy_model = config.get("dummy_model", False)
+            if not dummy_model and not config.get("dit_quantized_ckpt"):
                 raise ValueError("MiniMax-H3 quantized inference requires dit_quantized_ckpt")
             if quant_scheme in ("fp8-f16-accum", "fp8-f32-accum"):
-                validate_fp8_checkpoint(config["dit_quantized_ckpt"], profile=H3_QUANTIZATION_PROFILE)
+                if not dummy_model:
+                    validate_fp8_checkpoint(config["dit_quantized_ckpt"], profile=H3_QUANTIZATION_PROFILE)
                 if quant_scheme == "fp8-f32-accum":
                     fp8_accum_gemm(torch.float32)
                 else:

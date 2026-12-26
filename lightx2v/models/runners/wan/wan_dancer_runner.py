@@ -11,7 +11,6 @@ from torchvision.transforms import InterpolationMode
 
 from lightx2v.models.input_encoders.hf.wan.wan_dancer.wan_dancer import extract_music_features, split_music_features
 from lightx2v.models.networks.wan.dancer_model import WanDancerModel
-from lightx2v.models.runners.wan.config import find_torch_model_path
 from lightx2v.models.runners.wan.input_info import WanAudioState
 from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.dancer import WanDancerScheduler, WanDancerStepDistillScheduler
@@ -61,7 +60,7 @@ class WanDancerRunner(WanRunner):
     def _vae_config(self):
         offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))
         return {
-            "vae_path": find_torch_model_path(self.config, "vae_path", self.vae_name),
+            "vae_path": self._component_checkpoint("vae_path", self.vae_name),
             "device": torch.device("cpu") if offload else torch.device(AI_DEVICE),
             "parallel": False,
             "use_tiling": False,

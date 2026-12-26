@@ -316,10 +316,9 @@ class MMWeightQuantTemplate(MMWeightTemplate):
     def load_nvfp4(self, weight_dict):
         device = weight_dict[self.weight_name].device
 
-        input_absmax = weight_dict[self.weight_name.replace(".weight", ".input_absmax")]
-        input_global_scale = (2688.0 / input_absmax).to(torch.float32)
-        weight_global_scale = weight_dict[f"{self.weight_name}_global_scale"]
-        alpha = 1.0 / (input_global_scale * weight_global_scale)
+        prefix = self.weight_name.removesuffix(".weight")
+        input_global_scale = weight_dict[f"{prefix}.input_global_scale"].float()
+        alpha = weight_dict[f"{prefix}.alpha"].float()
 
         if device.type == "cpu":
             weight_shape = weight_dict[self.weight_name].shape

@@ -1,5 +1,7 @@
 import torch
 
+CONVROT_GROUP_SIZES = (256, 64, 16)
+
 
 class BaseQuantizer:
     """Calibrate a tensor, its last-axis rows, or contiguous groups of values."""
@@ -147,6 +149,38 @@ def quantize_weight_per_channel(weight: torch.Tensor, dtype: torch.dtype) -> tup
 
     quantized, scales, _ = quantizer.real_quant_tensor(weight.float())
     return quantized.to(dtype), scales
+
+
+def quantize_fp8_per_tensor(weight: torch.Tensor, qmax: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize to FP8 E4M3 with a single FP32 scale for the entire tensor."""
+    values = weight.float()
+    scale = (values.abs().amax() / qmax).clamp_min(torch.finfo(torch.float32).tiny)
+    quantized = (values / scale).clamp(-qmax, qmax).to(torch.float8_e4m3fn)
+    return quantized, scale
+
+
+def convrot_group_size(in_features: int) -> int:
+    for group_size in CONVROT_GROUP_SIZES:
+        if in_features % group_size == 0:
+            return group_size
+    raise ValueError(f"INT8 ConvRot requires in_features divisible by 16, got {in_features}")
+
+
+def quantize_int8_convrot(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rotate groups of input channels and return INT8 weights, per-row FP32 scales and the INT32 group size."""
+    from comfy_kitchen.tensor.int8 import TensorWiseINT8Layout
+
+    group_size = convrot_group_size(weight.shape[1])
+    quantized, params = TensorWiseINT8Layout.quantize(
+        weight.contiguous(),
+        is_weight=True,
+        per_channel=True,
+        convrot=True,
+        convrot_groupsize=group_size,
+        stochastic_rounding=0,
+    )
+    group = torch.tensor(group_size, dtype=torch.int32, device=weight.device)
+    return quantized.contiguous(), params.scale.float().contiguous(), group
 
 
 def quant_fp8(input_tensor):

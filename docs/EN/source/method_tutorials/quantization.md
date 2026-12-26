@@ -61,7 +61,7 @@ hf download lightx2v/Encoders-Lightx2v \
 
 ### Method 2: Self-Quantize Models
 
-For detailed quantization tool usage, refer to: [Model Conversion Documentation](https://github.com/ModelTC/lightx2v/tree/main/tools/convert/readme_zh.md)
+Use the [quantization Skill](https://github.com/ModelTC/lightx2v/blob/main/tools/convert/quantize/SKILL.md) for Wan2.1 DiT, MiniMax-H3 DiT, video VAE decoder and text encoder scripts. It also covers generating scripts for other models.
 
 ---
 
@@ -88,34 +88,23 @@ Use `fp8-triton` or `int8-triton` for standard `dit_quant_scheme` configurations
 #### MiniMax-H3 dedicated FP8 accumulation modes
 
 H100 and RTX 5090 can use `fp8-f16-accum`. H100 also supports `fp8-f32-accum`. Both modes require the NVIDIA Triton package and an architecture-matched `lightx2v-kernel-nvidia-cuda` build. See the [CUDA extension instructions](https://github.com/ModelTC/LightX2V/tree/main/lightx2v_kernel/nvidia/cuda).
-Convert the DiT and Video VAE decoder separately with the `h3-fp8-f16-accum` profile. It uses weight qmax 14 for selected projections, retains standard FP8 for the remaining layers, and records the policy in safetensors metadata. Standard FP8 checkpoints are incompatible with these dedicated modes.
+
+Both accumulation modes use the checkpoints produced below. Start from the original floating-point DiT weights and run this command from the repository root. Use `transformer_ref` for the reference variant.
 
 ```bash
-python tools/convert/converter.py \
-    --source /path/to/MiniMax-H3/transformer \
-    --output /path/to/h3_quantized \
-    --output_name minimax_h3_dit_fp8_f16_accum \
-    --output_ext .safetensors \
-    --model_type h3 \
-    --device cuda \
-    --quantized \
-    --bits 8 \
-    --linear_type fp8 \
-    --quantization_profile h3-fp8-f16-accum \
-    --single_file
+python tools/convert/quantize/quantize_minimax_h3_dit.py \
+  --source /path/to/MiniMax-H3/transformer --linear_type fp8-f16-accum \
+  --output /path/to/minimax_h3_dit_fp8_f16_accum.safetensors
+```
 
-python tools/convert/converter.py \
-    --source /path/to/MiniMax-H3/vae \
-    --output /path/to/h3_quantized \
-    --output_name minimax_h3_video_vae_fp8_f16_accum \
-    --output_ext .safetensors \
-    --model_type h3_video_vae_decoder \
-    --device cuda \
-    --quantized \
-    --bits 8 \
-    --linear_type fp8 \
-    --quantization_profile h3-fp8-f16-accum \
-    --single_file
+The script sets weight qmax to 14 for 300 attention and FFN projections and 448 for 50 AdaLN projections. It writes the `h3-fp8-f16-accum` profile to the safetensors metadata. Standard `fp8-triton` checkpoints are incompatible with this profile.
+
+For the configuration below, quantize the decoder from the original video VAE. The output keeps the encoder unchanged. For `video_vae_quant_scheme=fp8-triton`, use `--linear_type fp8` instead.
+
+```bash
+python tools/convert/quantize/quantize_minimax_h3_vae.py \
+  --source /path/to/MiniMax-H3/vae --linear_type fp8-f16-accum \
+  --output /path/to/minimax_h3_video_vae_fp8_f16_accum.safetensors
 ```
 
 ```json
@@ -157,29 +146,9 @@ FP32 accumulation uses the standard full E4M3 range and does not require a named
 the checkpoint profile because weight and activation quantization must share its validated qmax constraint. It is the
 more aggressive mode and should be qualified for output quality before deployment.
 
-The converter starts from a runtime-compatible combined H3 Video VAE FP8 checkpoint. Its Decoder Linear weights
-and scales must already be FP8 and FP32, with FP16 biases. In this source checkpoint, all Encoder tensors retain the
-original FP32 dtype. The converter validates but does not modify the Decoder. It quantizes 27 of the 33 Encoder Conv3D
-weights; the remaining six sensitive weights and all Encoder biases stay FP32. It does not convert a BF16 Decoder.
-Use the same Encoder FP8 mode for conversion and runtime execution. Decoder tensors and metadata are preserved,
-so `video_vae_quant_scheme` must match the source Decoder (`fp8-triton` or `fp8-f16-accum`). The example below starts
-from an FP8-F16 Decoder checkpoint meeting the dtype requirements above and adds Encoder qmax-21 quantization;
-it does not change the Decoder's qmax-14 policy:
+For the two CUTLASS modes, use a separate script on the output of `quantize_minimax_h3_vae.py`. Preserve the decoder weights, FP32 scales, FP16 biases and checkpoint metadata. Quantize only the 27 Conv3D weights selected by the encoder policy. Keep the other six weights and all encoder biases in FP32. Match `video_vae_quant_scheme` to the decoder and `vae_encoder_conv_mode` to the encoder conversion.
 
-```bash
-python tools/convert/converter.py \
-    --source /path/to/minimax_h3_video_vae_fp8_f16_accum.safetensors \
-    --output /path/to/h3_quantized \
-    --output_name minimax_h3_video_vae_fp8_f16_accum_encoder_conv_q21 \
-    --output_ext .safetensors \
-    --model_type h3_video_vae_encoder \
-    --vae_encoder_conv_mode cutlass_fp8_f16_accum \
-    --device cuda \
-    --quantized \
-    --bits 8 \
-    --linear_type fp8 \
-    --single_file
-```
+> Use the quantization Skill to generate a script that reads `minimax_h3_video_vae_fp8_f16_accum.safetensors`. Apply the `cutlass_fp8_f16_accum` encoder Conv3D policy and preserve decoder tensors and metadata. Save `minimax_h3_video_vae_fp8_f16_accum_encoder_conv_q21.safetensors`.
 
 Add the matching mode and checkpoint to the complete startup JSON selected by `--config_json`,
 or by Python `create_generator(config_json=...)`:
@@ -196,10 +165,19 @@ or by Python `create_generator(config_json=...)`:
 These settings are loaded once with the VAE and apply to subsequent requests. Keep `model_variant` as the
 startup weight selection (`fl2av` or `ref2av`); choose `task` within that variant in each request. Request
 overrides continue to use `size=[height, width]`, `num_frames`, and `save_result_path`; `fps`, compile,
-warmup, and `vae_encoder_conv_mode` remain startup settings. The conversion command above is an offline
-weight-conversion tool, so its output arguments describe a checkpoint rather than an inference result.
+warmup, and `vae_encoder_conv_mode` remain startup settings.
 
 FP8 Conv3D requires SM120 and a `lightx2v-kernel-nvidia-cuda` build containing the operator. It tunes a new Conv3D shape on first use and reuses the result within the process.
+
+### MiniMax-H3 Text Encoder
+
+Start with the indexed BF16 `text_encoder` directory. The script exports Qwen3-VL language layers 0–49 with FP8 projections and BF16 embeddings and norms. In the [FP8 text encoder preset](https://github.com/ModelTC/LightX2V/blob/main/configs/minimax_h3/fp8/minimax_h3_encoder_fp8.json), set `text_encoder_quantized_ckpt` to the output path.
+
+```bash
+python tools/convert/quantize/quantize_minimax_h3_text.py \
+  --source /path/to/MiniMax-H3/text_encoder \
+  --output /path/to/minimax_h3_text_encoder_fp8.safetensors
+```
 
 ### T5 Model Quantization
 
@@ -257,7 +235,7 @@ If memory is insufficient, you can combine parameter offloading to further reduc
 - [Quantization Inference Scripts](https://github.com/ModelTC/LightX2V/tree/main/scripts/quantization)
 
 ### Tool Documentation
-- [Quantization Tool Documentation](https://github.com/ModelTC/lightx2v/tree/main/tools/convert/readme_zh.md)
+- [Quantization Skill](https://github.com/ModelTC/lightx2v/blob/main/tools/convert/quantize/SKILL.md)
 - [LightCompress Quantization Documentation](https://github.com/ModelTC/llmc/blob/main/docs/zh_cn/source/backend/lightx2v.md)
 
 ### Model Repositories

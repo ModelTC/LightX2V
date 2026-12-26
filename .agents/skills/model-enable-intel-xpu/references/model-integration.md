@@ -18,9 +18,9 @@ for s in sorted(glob.glob('MODEL_PATH/**/*.safetensors', recursive=True))[:2]:
 
 | 需要确认 | 用途 |
 |---------|------|
-| block key 正则（如 `transformer_blocks\.(\d+)\.`） | converter.py `model_type_keys_map[...]["key_idx"]` |
+| block key 正则（如 `transformer_blocks\.(\d+)\.`） | 确定层编号和分块规则 |
 | block 总数 | 权重类 `num_layers` |
-| 需量化的子模块名（attention + FFN 的 2D weight） | converter.py `model_type_keys_map[...]["target_keys"]` |
+| 需量化的子模块名（attention + FFN 的 2D weight） | 生成量化脚本时使用的目标键 |
 | 文本编码器加载/forward 峰值和可用内存 | 是否需已支持的量化或 offload |
 | 调度器类型（Flow Matching / DDIM） | Scheduler 实现 |
 
@@ -28,42 +28,25 @@ for s in sorted(glob.glob('MODEL_PATH/**/*.safetensors', recursive=True))[:2]:
 
 ## 第二步：INT8/FP8 转换
 
-### 优先扩展通用转换工具
+### 对齐键名并选择量化范围
 
-`tools/convert/converter.py` 已支持 `wan_dit` / `h3` / `hunyuan_dit` / `wan_t5` / `wan_clip` / `wan_animate_dit` / `qwen_image_dit` / `qwen25vl_llm` / `z_image_dit` / `self_forcing` 等 `--model_type`。量化算法是 per-channel 对称 int8/fp8（见 `tools/convert/quant/quant.py`：INT8 除以 127，FP8 E4M3 除以 `torch.finfo(torch.float8_e4m3fn).max`），scale shape `(out_dim, 1)`，和运行时 `MMWeightInt8IntelXpu`/`MMWeightFp8IntelXpu` 的加载格式完全兼容。**新模型优先在这里加一个 `model_type`，而不是新写一份转换脚本。**
+1. **核对键名**。先确认源权重能否直接加载。标准 Wan2.1 DiT 可用 `tools/convert/map_keys/map_wan_dit_keys.py` 双向改名。衍生模型按 `tools/convert/map_keys/SKILL_ZH.md` 对照两边的推理代码与权重存储，按需生成独立转换脚本。
+2. **确定量化范围。** 按 `tools/convert/quantize/SKILL_ZH.md` 查看实际加载器与算子，在生成的模型脚本中明确选层和保留精度。复用 `lightx2v.utils.quant_utils.quantize_weight_per_channel` 量化 INT8 和 FP8 权重，按输出通道保存形状为 `(out_dim, 1)` 的 FP32 缩放值。
 
-在 `tools/convert/converter.py` 里改 3 处：
+原生 Wan2.1 DiT 可以直接运行示例。FP8 使用 `--linear_type fp8`，需先安装 `qtorch`。
 
-1. **key 映射**（仅当原始 checkpoint 的 key 名和 LightX2V runtime 权重类注册的 key 名不一致时才需要）：在 `get_key_mapping_rules()` 里加一段 `forward`/`backward` 正则规则（参考其中 `wan_dit` 的写法）。如果原始 checkpoint 已经用 LightX2V runtime key（比如 MiniMax H3），像 `h3` 一样直接 `return []`。
-2. **注册 model_type**：`main()` 里 `--model_type` 的 `choices=[...]` 加上新模型名。
-3. **量化范围**：`main()` 里的 `model_type_keys_map` 字典加一条（用 Step 1 确认的 block key 正则位置和量化子模块名）：
-   ```python
-   "{model}": {
-       "key_idx": 2,                       # key.split(".") 中子模块名的下标（block key 正则里那个位置）
-       "target_keys": ["attn", "ffn"],      # 需要量化的 2D weight 所在子模块名
-       "ignore_key": None,                  # 整条 key 都跳过加载的子串，没有就 None
-       # "preserve_non_quant_dtype": True,  # 模型里混有需要保留精度的 FP32 tensor 时打开（参考 h3）
-   },
-   ```
-
-**运行**（参考真实的 MiniMax H3 命令 `tools/convert/examples/convert_minimax_h3_int8_cpu.sh`）：
 ```bash
-python tools/convert/converter.py \
-    --source <原始目录或单个 safetensors> \
-    --output <int8目录> \
-    --output_name {model}_int8 \
-    --model_type {model} \
-    --quantized --linear_type int8 \
-    --device cpu \
-    --single_file
+python tools/convert/quantize/quantize_wan_dit.py --source /path/to/wan-native --output /path/to/wan-int8.safetensors --linear_type int8
+python tools/convert/shard/shard_weights.py --source /path/to/wan-int8.safetensors --output /path/to/blocks
 ```
-FP8 把 `--linear_type` 换成 `fp8` 即可，其余不变。需要 `lazy_load` 分块加载时，把 `--single_file` 换成 `--save_by_block`——转换器按 key 里的 `blocks\.(\d+)\.` 正则自动分组成 `block_N.safetensors` + `non_block.safetensors` + `diffusion_pytorch_model.safetensors.index.json`，`_scale` 权重会和对应权重落在同一分片。该分组只决定文件格式，不会为模型新增 lazy 支持；MiniMax H3 当前仍拒绝 lazy。
+
+第二条命令只适用于支持 `lazy_load` 的模型。MiniMax H3 当前仍拒绝 lazy。
 
 ### 转换内存与产物验证
 
-通用 converter 会持有转换前后的权重；`--save_by_block` 改变保存方式，不等于流式加载。先核对源格式、key 映射和内存预算。确需在内存受限环境转换时，阅读[流式转换参考](streaming-conversion.md)：保留了原按 block 读取模板和产物检查，并列出必须处理的 dtype、精度保留、key 映射与多 shard 限制。优先将必要能力接入现有工具。
+分片工具按 Block 读取 safetensors 权重。若量化阶段内存不足，参考[流式转换](streaming-conversion.md)在生成的脚本中按块读取并处理多分片输入。
 
-检查实际输出文件及 index 的 `weight_map`，抽查每种算子的 shape、dtype、scale 和 non-block 权重。INT8/FP8 与 BF16/FP32 非量化 tensor 的保留规则按 model_type 的 `preserve_non_quant_dtype` 等设置判断，不能把所有非线性权重统一视作 BF16。
+核对分片前后的键名是否一致，抽查张量形状、类型、缩放值以及保留原精度的权重。
 
 ---
 

@@ -305,6 +305,12 @@ class WanRunner(DisaggMixin, DefaultRunner):
             model = build_wan_model_with_lora(WanModel, self.config, wan_model_kwargs, lora_configs, model_type="wan2.1")
         return model
 
+    def _component_checkpoint(self, key, filename):
+        """T5, CLIP and the full VAE initialize their own weights in dummy mode."""
+        if self.config.get("dummy_model", False):
+            return None
+        return find_torch_model_path(self.config, key, filename)
+
     def load_image_encoder(self):
         image_encoder = None
         if has_image_context(self.config):
@@ -321,13 +327,13 @@ class WanRunner(DisaggMixin, DefaultRunner):
                 assert clip_quant_scheme is not None
                 tmp_clip_quant_scheme = clip_quant_scheme.split("-")[0]
                 clip_model_name = f"models_clip_open-clip-xlm-roberta-large-vit-huge-14-{tmp_clip_quant_scheme}.pth"
-                clip_quantized_ckpt = find_torch_model_path(self.config, "clip_quantized_ckpt", clip_model_name)
+                clip_quantized_ckpt = self._component_checkpoint("clip_quantized_ckpt", clip_model_name)
                 clip_original_ckpt = None
             else:
                 clip_quantized_ckpt = None
                 clip_quant_scheme = None
                 clip_model_name = "models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth"
-                clip_original_ckpt = find_torch_model_path(self.config, "clip_original_ckpt", clip_model_name)
+                clip_original_ckpt = self._component_checkpoint("clip_original_ckpt", clip_model_name)
 
             image_encoder = CLIPModel(
                 dtype=torch.float16,
@@ -367,13 +373,13 @@ class WanRunner(DisaggMixin, DefaultRunner):
             assert t5_quant_scheme is not None
             tmp_t5_quant_scheme = t5_quant_scheme.split("-")[0]
             t5_model_name = f"models_t5_umt5-xxl-enc-{tmp_t5_quant_scheme}.pth"
-            t5_quantized_ckpt = find_torch_model_path(self.config, "t5_quantized_ckpt", t5_model_name)
+            t5_quantized_ckpt = self._component_checkpoint("t5_quantized_ckpt", t5_model_name)
             t5_original_ckpt = None
         else:
             t5_quant_scheme = None
             t5_quantized_ckpt = None
             t5_model_name = "models_t5_umt5-xxl-enc-bf16.pth"
-            t5_original_ckpt = find_torch_model_path(self.config, "t5_original_ckpt", t5_model_name)
+            t5_original_ckpt = self._component_checkpoint("t5_original_ckpt", t5_model_name)
 
         text_encoder = T5EncoderModel(
             text_len=self.config["text_len"],
@@ -427,7 +433,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
             vae_device = torch.device(AI_DEVICE)
 
         vae_config = {
-            "vae_path": find_torch_model_path(self.config, "vae_path", self.vae_name),
+            "vae_path": self._component_checkpoint("vae_path", self.vae_name),
             "device": vae_device,
             "parallel": self.get_vae_parallel(),
             "use_tiling": self.config.get("use_tiling_vae", False),
@@ -456,7 +462,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
             vae_device = torch.device(AI_DEVICE)
 
         vae_config = {
-            "vae_path": find_torch_model_path(self.config, "vae_path", self.vae_name),
+            "vae_path": self._component_checkpoint("vae_path", self.vae_name),
             "device": vae_device,
             "parallel": self.get_vae_parallel(),
             "use_tiling": self.config.get("use_tiling_vae", False),
@@ -1285,15 +1291,19 @@ class Wan22MoeRunner(WanRunner):
             logger.error("Model not loaded. Please load model first.")
             return False
 
+        # Lazy loading can leave one or both experts unloaded. Check both before updating either.
+        high, low = self.model.model
+        if (high_lora_path is not None and high is None) or (low_lora_path is not None and low is None):
+            logger.error("Cannot switch LoRA on an unloaded Wan2.2 expert. Set lora_configs at startup.")
+            return False
+
         if high_lora_path is not None:
-            if self.model.model[0] is not None and hasattr(self.model.model[0], "_update_lora"):
-                logger.info(f"Switching high_noise_model LoRA to: {high_lora_path} with strength={high_lora_strength}")
-                self.model.model[0]._update_lora(high_lora_path, high_lora_strength)
+            logger.info(f"Switching high_noise_model LoRA to: {high_lora_path} with strength={high_lora_strength}")
+            high._update_lora(high_lora_path, high_lora_strength)
 
         if low_lora_path is not None:
-            if self.model.model[1] is not None and hasattr(self.model.model[1], "_update_lora"):
-                logger.info(f"Switching low_noise_model LoRA to: {low_lora_path} with strength={low_lora_strength}")
-                self.model.model[1]._update_lora(low_lora_path, low_lora_strength)
+            logger.info(f"Switching low_noise_model LoRA to: {low_lora_path} with strength={low_lora_strength}")
+            low._update_lora(low_lora_path, low_lora_strength)
 
         logger.info("LoRA switched successfully for Wan2.2 MoE models")
         return True
@@ -1341,8 +1351,8 @@ class Wan22DenseRunner(WanRunner):
             resolved_vae_type = "mg_lightvae"
             default_pruning_rate = 0.75
 
-        decoder_path = find_torch_model_path(self.config, "vae_path", decoder_filename)
-        teacher_encoder_path = decoder_path if resolved_vae_type == "wan2.2" else find_torch_model_path(self.config, "lightvae_encoder_vae_pth", "Wan2.2_VAE.pth")
+        decoder_path = self._component_checkpoint("vae_path", decoder_filename)
+        teacher_encoder_path = decoder_path if resolved_vae_type == "wan2.2" else self._component_checkpoint("lightvae_encoder_vae_pth", "Wan2.2_VAE.pth")
 
         return {
             "vae_path": decoder_path,

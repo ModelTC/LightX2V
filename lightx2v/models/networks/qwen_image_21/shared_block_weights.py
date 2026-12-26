@@ -126,10 +126,7 @@ class QwenImage21SharedBlockAdapter:
                 is_fp8_weight = self.quantized and name.endswith(".weight") and len(shape) == 2
                 if (dtype == torch.float8_e4m3fn) != is_fp8_weight:
                     raise ValueError(f"Unexpected Qwen-Image-2.1 block dtype: {name}: {dtype}")
-                # Match the ordinary loader's cast before MM post_process.
-                # Storing the final FP32 scale here avoids a private copy per rank.
-                target_dtype = torch.float32 if name.endswith(".weight_scale") else self._load_dtype(name, dtype)
-                metadata[name] = torch.empty(shape, dtype=target_dtype, device="meta")
+                metadata[name] = torch.empty(shape, dtype=self._load_dtype(name, dtype), device="meta")
             signatures.append((path.name, checkpoint_content_digest(path)))
         required = expected.keys() | _PRIVATE_KEYS
         if entries.keys() != required:
