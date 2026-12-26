@@ -8,6 +8,7 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 @PLATFORM_DEVICE_REGISTER("metax_cuda")
 class MetaxDevice(CudaDevice):
     name = "cuda"
+    image_ops = "lightx2v_platform.ops.utils.metax_cuda.image"
 
     @staticmethod
     def init_device_env():

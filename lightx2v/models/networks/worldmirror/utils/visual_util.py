@@ -3,11 +3,9 @@
 References: https://github.com/facebookresearch/vggt
 """
 
-import copy
-import os
 from typing import Tuple
 
-import cv2
+from lightx2v.utils import reconstruction
 
 try:
     import matplotlib
@@ -24,72 +22,12 @@ except ImportError:
     Rotation = None
 
 
-def segment_sky(image_or_path, onnx_session):
-    """
-    Segments sky from an image using an ONNX model.
-    Thanks for the great model provided by https://github.com/xiongzhu666/Sky-Segmentation-and-Post-processing
-
-    Args:
-        image_or_path: Path to input image (str) or BGR numpy array (H, W, 3)
-        onnx_session: ONNX runtime session with loaded model
-
-    Returns:
-        np.ndarray: Binary mask where 255 indicates non-sky regions
-    """
-
-    if isinstance(image_or_path, (str, os.PathLike)):
-        image = cv2.imread(str(image_or_path))
-    else:
-        image = image_or_path
-    result_map = run_skyseg(onnx_session, [320, 320], image)
-    # resize the result_map to the original image size
-    result_map_original = cv2.resize(result_map, (image.shape[1], image.shape[0]))
-
-    # Fix: Invert the mask so that 255 = non-sky, 0 = sky
-    # The model outputs low values for sky, high values for non-sky
-    output_mask = np.zeros_like(result_map_original)
-    output_mask[result_map_original < 32] = 255  # Use threshold of 32
-    return output_mask
-
-
-def run_skyseg(onnx_session, input_size, image):
-    """
-    Runs sky segmentation inference using ONNX model.
-
-    Args:
-        onnx_session: ONNX runtime session
-        input_size: Target size for model input (width, height)
-        image: Input image in BGR format
-
-    Returns:
-        np.ndarray: Segmentation mask
-    """
-
-    # Pre process:Resize, BGR->RGB, Transpose, PyTorch standardization, float32 cast
-    temp_image = copy.deepcopy(image)
-    resize_image = cv2.resize(temp_image, dsize=(input_size[0], input_size[1]))
-    x = cv2.cvtColor(resize_image, cv2.COLOR_BGR2RGB)
-    x = np.array(x, dtype=np.float32)
-    mean = [0.485, 0.456, 0.406]
-    std = [0.229, 0.224, 0.225]
-    x = (x / 255 - mean) / std
-    x = x.transpose(2, 0, 1)
-    x = x.reshape(-1, 3, input_size[0], input_size[1]).astype("float32")
-
-    # Inference
-    input_name = onnx_session.get_inputs()[0].name
-    output_name = onnx_session.get_outputs()[0].name
-    onnx_result = onnx_session.run([output_name], {input_name: x})
-
-    # Post process
-    onnx_result = np.array(onnx_result).squeeze()
-    min_value = np.min(onnx_result)
-    max_value = np.max(onnx_result)
-    onnx_result = (onnx_result - min_value) / (max_value - min_value)
-    onnx_result *= 255
-    onnx_result = onnx_result.astype("uint8")
-
-    return onnx_result
+# Preserve the existing imports used by WorldMirror callers.
+segment_sky = reconstruction.segment_sky
+run_skyseg = reconstruction.run_skyseg
+integrate_camera_into_scene = reconstruction.integrate_camera_into_scene
+apply_transformation_to_points = reconstruction.apply_transformation_to_points
+generate_camera_mesh_faces = reconstruction.generate_camera_mesh_faces
 
 
 def download_file_from_url(url, filename):
@@ -465,136 +403,3 @@ def convert_predictions_to_glb_scene(
 
     print("GLB Scene built")
     return output_scene
-
-
-def integrate_camera_into_scene(
-    scene,
-    camera_transform: np.ndarray,
-    camera_color: tuple,
-    scale_factor: float,
-):
-    """
-    Adds a camera visualization mesh to the 3D scene.
-
-    Args:
-        scene (trimesh.Scene): The 3D scene to add the camera visualization.
-        camera_transform (np.ndarray): 4x4 transformation matrix for camera positioning.
-        camera_color (tuple): RGB color tuple for the camera mesh.
-        scale_factor (float): Scaling factor for the camera size relative to scene.
-    """
-    # Define camera dimensions based on scene scale
-    camera_base_width = scale_factor * 0.05
-    camera_cone_height = scale_factor * 0.1
-
-    # Create base cone geometry for camera representation
-    base_cone = trimesh.creation.cone(camera_base_width, camera_cone_height, sections=4)
-
-    # Setup rotation transformation (45 degrees around z-axis)
-    z_rotation_matrix = np.eye(4)
-    z_rotation_matrix[:3, :3] = Rotation.from_euler("z", 45, degrees=True).as_matrix()
-    z_rotation_matrix[2, 3] = -camera_cone_height
-
-    # Setup OpenGL coordinate system conversion
-    opengl_coord_transform = np.eye(4)
-    opengl_coord_transform[1, 1] = -1  # Flip Y axis
-    opengl_coord_transform[2, 2] = -1  # Flip Z axis
-
-    # Combine all transformations
-    final_transform = camera_transform @ opengl_coord_transform @ z_rotation_matrix
-
-    # Create slight rotation for mesh variation
-    minor_rotation = np.eye(4)
-    minor_rotation[:3, :3] = Rotation.from_euler("z", 2, degrees=True).as_matrix()
-
-    # Generate multiple vertex sets for complex camera geometry
-    original_vertices = base_cone.vertices
-    scaled_vertices = 0.95 * original_vertices
-    rotated_vertices = apply_transformation_to_points(minor_rotation, original_vertices)
-
-    # Combine all vertex sets
-    all_vertices = np.concatenate([original_vertices, scaled_vertices, rotated_vertices])
-
-    # Transform vertices to final position
-    transformed_vertices = apply_transformation_to_points(final_transform, all_vertices)
-
-    # Generate faces for the complete camera mesh
-    camera_faces = generate_camera_mesh_faces(base_cone)
-
-    # Create and configure the camera mesh
-    camera_mesh = trimesh.Trimesh(vertices=transformed_vertices, faces=camera_faces)
-    camera_mesh.visual.face_colors[:, :3] = camera_color
-
-    # Add the camera mesh to the scene
-    scene.add_geometry(camera_mesh)
-
-
-def apply_transformation_to_points(transform_matrix: np.ndarray, point_array: np.ndarray, output_dim: int = None) -> np.ndarray:
-    """
-    Applies a 4x4 transformation matrix to a collection of 3D points.
-
-    Args:
-        transform_matrix (np.ndarray): 4x4 transformation matrix to apply.
-        point_array (np.ndarray): Array of points to transform.
-        output_dim (int, optional): Target dimension for output points.
-
-    Returns:
-        np.ndarray: Array of transformed points.
-    """
-    point_array = np.asarray(point_array)
-    original_shape = point_array.shape[:-1]
-    target_dim = output_dim or point_array.shape[-1]
-
-    # Transpose transformation matrix for matrix multiplication
-    transposed_transform = transform_matrix.swapaxes(-1, -2)
-
-    # Apply rotation/scaling and translation components
-    transformed_points = point_array @ transposed_transform[..., :-1, :] + transposed_transform[..., -1:, :]
-
-    # Extract desired dimensions and restore original shape
-    final_result = transformed_points[..., :target_dim].reshape(*original_shape, target_dim)
-    return final_result
-
-
-def generate_camera_mesh_faces(base_cone_mesh):
-    """
-    Generates face indices for a complex camera mesh composed of multiple cone layers.
-
-    Args:
-        base_cone_mesh (trimesh.Trimesh): Base cone geometry used as template.
-
-    Returns:
-        np.ndarray: Array of face indices defining the camera mesh topology.
-    """
-    face_indices = []
-    vertex_count_per_cone = len(base_cone_mesh.vertices)
-
-    # Process each face of the base cone
-    for triangle_face in base_cone_mesh.faces:
-        # Skip faces that include the cone tip (vertex 0)
-        if 0 in triangle_face:
-            continue
-
-        # Get vertex indices for current triangle
-        vertex_a, vertex_b, vertex_c = triangle_face
-
-        # Calculate corresponding vertices in second and third cone layers
-        vertex_a_layer2, vertex_b_layer2, vertex_c_layer2 = triangle_face + vertex_count_per_cone
-        vertex_a_layer3, vertex_b_layer3, vertex_c_layer3 = triangle_face + 2 * vertex_count_per_cone
-
-        # Create connecting faces between cone layers
-        connecting_faces = [
-            (vertex_a, vertex_b, vertex_b_layer2),
-            (vertex_a, vertex_a_layer2, vertex_c),
-            (vertex_c_layer2, vertex_b, vertex_c),
-            (vertex_a, vertex_b, vertex_b_layer3),
-            (vertex_a, vertex_a_layer3, vertex_c),
-            (vertex_c_layer3, vertex_b, vertex_c),
-        ]
-
-        face_indices.extend(connecting_faces)
-
-    # Add reverse-winding faces for proper mesh closure
-    reversed_faces = [(vertex_c, vertex_b, vertex_a) for vertex_a, vertex_b, vertex_c in face_indices]
-    face_indices.extend(reversed_faces)
-
-    return np.array(face_indices)
