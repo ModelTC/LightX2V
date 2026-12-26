@@ -37,6 +37,7 @@ RUNNER_MODULES = {
     "ltx2": ModelEntry("ltx2.ltx2_runner", config="ltx2.config.load_config"),
     "ltx2_5": ModelEntry("ltx2.ltx25_runner", config="ltx2.config.load_config"),
     "magi2": ModelEntry("magi2.magi2_runner", config="magi2.config.load_config"),
+    "magi2_dev": ModelEntry("magi2_dev.runner", config="magi2_dev.config.load_config"),
     "minimax_h3": ModelEntry("minimax_h3.minimax_h3_runner", config="minimax_h3.config.load_config"),
     "minimax_h3_animate": ModelEntry("minimax_h3.edit.runner", config="minimax_h3.config.load_config"),
     "minimax_h3_replace": ModelEntry("minimax_h3.edit.runner", config="minimax_h3.config.load_config"),

@@ -1,0 +1,18 @@
+{
+  "native_root": "/data/codes_magi2/MAGI-2-main",
+  "text_encoder_ckpt": "/data/models/magi2/Qwen25-27B/Qwen3.5-27B",
+  "audio_vae_ckpt": "/data/models/magi2/EAR_VAE",
+  "dit_device": "mlu",
+  "text_device": "cpu",
+  "decode_device": "cpu",
+  "resident_gib": 52,
+  "request_defaults": {
+    "size": [
+      720,
+      1280
+    ],
+    "seconds": 1,
+    "infer_steps": 16,
+    "seed": 42
+  }
+}

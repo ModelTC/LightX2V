@@ -9,7 +9,7 @@ from lightx2v.utils.registry_factory import RUNNER_REGISTER
 def build_runner(config):
     """Instantiate a runner and initialize its model modules."""
     model_cls = config["model_cls"]
-    if model_cls != "depth_anything3":
+    if model_cls not in ("depth_anything3", "magi2_dev"):
         import_module("lightx2v.common.ops")
     import_module(f".{RUNNER_MODULES[model_cls].runner}", __package__)
 
