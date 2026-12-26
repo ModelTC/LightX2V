@@ -26,7 +26,7 @@ def validate_config_paths(config):
     if config.get("disagg_mode") in ("encoder", "decode"):
         return
     path = config.get("dit_original_ckpt")
-    # Dummy weights use the original checkpoint's metadata when available.
+    # In dummy mode, dit_original_ckpt takes precedence and must point to exported metadata.
     if config.get("dit_quantized", False) and not (config.get("dummy_model", False) and path):
         path = config.get("dit_quantized_ckpt")
     check_path_exists(path)

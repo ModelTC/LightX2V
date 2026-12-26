@@ -3,7 +3,6 @@ import os
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from loguru import logger
 
 from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.models.networks.wan.autoregressive_model import WanAutoregressiveModel
@@ -55,23 +54,9 @@ class WanAudioModel(WanModel):
 
     def _load_adapter_ckpt(self):
         if self.config.get("dummy_model", False):
-            from lightx2v.models.networks.base_model import SAFETENSORS_DTYPE_MAP, BaseTransformerModel
-
-            dummy_device = str(self.device)
-            logger.info(f"[DummyModel] Generating random adapter weights on device={dummy_device}")
-            tensors_meta = BaseTransformerModel._read_safetensors_metadata(self.config["adapter_model_path"])
-            adapter_weights_dict = {}
-
-            for key, meta in tensors_meta.items():
-                if "audio" in key:
-                    continue
-                shape = meta["shape"]
-                dtype = GET_DTYPE()
-                original_dtype = SAFETENSORS_DTYPE_MAP.get(meta["dtype"])
-                if original_dtype is not None and not original_dtype.is_floating_point:
-                    dtype = original_dtype
-                adapter_weights_dict[key] = torch.randn(shape, dtype=dtype, device=dummy_device) if dtype.is_floating_point else torch.zeros(shape, dtype=dtype, device=dummy_device)
-            return adapter_weights_dict
+            metadata = self._read_safetensors_metadata(self.config["adapter_model_path"])
+            adapter = {key: meta for key, meta in metadata.items() if "audio" not in key}
+            return self._make_dummy_weights(adapter, (), self.device)
 
         adapter_offload = self.config.get("cpu_offload", False)
         load_from_rank0 = self.config.get("load_from_rank0", False)

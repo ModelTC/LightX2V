@@ -8,14 +8,15 @@ SwiftVR 支持图像与视频的恢复和超分辨率，统一使用 `--model_cl
 
 ## 1. 模型下载与转换
 
-完成环境安装后，在 LightX2V 仓库根目录下载并转换官方权重 [H-oliday/SwiftVR](https://huggingface.co/H-oliday/SwiftVR)：
+从仓库根目录下载 [SwiftVR 官方权重](https://huggingface.co/H-oliday/SwiftVR)。
 
 ```bash
 hf download H-oliday/SwiftVR --local-dir /path/to/SwiftVR
-python tools/convert/examples/convert_swiftvr.py \
-  --source /path/to/SwiftVR \
-  --output /path/to/SwiftVR_lightx2v
 ```
+
+将以下任务交给使用[权重映射 Skill](../../tools/convert/map_keys/SKILL_ZH.md) 的助手，并提供源模型代码路径。
+
+> 对照 SwiftVR 源推理实现、LightX2V 的 SwiftVR 加载器和两边的权重布局，生成并运行独立脚本，把 `/path/to/SwiftVR` 转换到 `/path/to/SwiftVR_lightx2v`。保留 REAE、提示词嵌入和 transformer 配置。验证 DiT 权重键、类型、数值及加载结果。
 
 ## 2. 环境安装
 

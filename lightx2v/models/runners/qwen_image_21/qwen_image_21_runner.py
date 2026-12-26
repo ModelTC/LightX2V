@@ -83,18 +83,19 @@ class QwenImage21Runner(DefaultRunner):
                 raise ValueError("qwen_image_21 seq_p_head_parallel_group_size requires seq_p_head_parallel=true")
             if parallel.get("seq_p_quant_scheme") not in (None, "fp8", "fp4"):
                 raise ValueError("qwen_image_21 seq_p_quant_scheme supports only fp8 and fp4")
+        scheme = config.get("dit_quant_scheme", "Default")
         if config.get("dit_quantized"):
-            if config.get("dit_quant_scheme") not in ("fp8-triton", "fp8-f16-accum", "fp8-rocm", "int8-triton", "int8-rocm", "int8-metal", "mxfp8-npu"):
+            if scheme not in ("fp8-triton", "fp8-f16-accum", "fp8-rocm", "int8-triton", "int8-rocm", "int8-metal", "mxfp8-npu"):
                 raise ValueError("qwen_image_21 DiT quantization supports fp8-triton, fp8-f16-accum, fp8-rocm, int8-triton, int8-rocm, int8-metal and mxfp8-npu")
             # fp8-rocm / int8-rocm / mxfp8-npu can quantize BF16 weights on load.
             # int8-metal loads prequantized weights from model_path/transformer by default.
-            if config["dit_quant_scheme"] not in ("fp8-rocm", "int8-rocm", "int8-metal", "mxfp8-npu") and not config.get("dit_quantized_ckpt"):
+            if not config.get("dummy_model") and scheme not in ("fp8-rocm", "int8-rocm", "int8-metal", "mxfp8-npu") and not config.get("dit_quantized_ckpt"):
                 raise ValueError("qwen_image_21 quantization requires dit_quantized_ckpt")
-            if config["dit_quant_scheme"] == "fp8-f16-accum":
+            if scheme == "fp8-f16-accum":
                 validate_fp8_f16_accum_qmax(config.get("dit_fp8_activation_qmax", ACTIVATION_QMAX))
-            elif config["dit_quant_scheme"] == "mxfp8-npu":
+            elif scheme == "mxfp8-npu":
                 self._validate_mxfp8_npu_config(config)
-        elif config.get("dit_quant_scheme", "Default") != "Default":
+        elif scheme != "Default":
             raise ValueError("dit_quant_scheme requires dit_quantized=true")
         if config.get("feature_caching", "NoCaching") != "NoCaching":
             raise ValueError("qwen_image_21 supports exact condition KV caching, not feature caching")
@@ -191,7 +192,8 @@ class QwenImage21Runner(DefaultRunner):
             reason = fp8_f16_accum_mm_unavailable_reason()
             if reason is not None:
                 raise RuntimeError(f"qwen_image_21 fp8-f16-accum is unavailable: {reason}")
-            validate_fp8_checkpoint(self.config["dit_quantized_ckpt"], profile=QWEN_IMAGE_21_QUANTIZATION_PROFILE)
+            if not self.config.get("dummy_model", False):
+                validate_fp8_checkpoint(self.config["dit_quantized_ckpt"], profile=QWEN_IMAGE_21_QUANTIZATION_PROFILE)
         lora_kwargs = {}
         if self.config.get("lora_mode", "merge") == "separate":
             lora = self.config["lora_configs"][0]

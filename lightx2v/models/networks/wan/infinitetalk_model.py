@@ -41,7 +41,9 @@ class WanInfiniteTalkModel(WanModel):
 
         sensitive_layer = set(self.sensitive_layer)
         sensitive_layer.update({"audio_proj.norm", "norm_x"})
-        unified_dtype = GET_DTYPE() == GET_SENSITIVE_DTYPE()
+        if self.config.get("dummy_model", False):
+            metadata = self._read_safetensors_metadata(adapter_model_path)
+            return self._make_dummy_weights(metadata, sensitive_layer, "cpu" if to_cpu else self.device)
 
         if self.config.get("adapter_quantized", False):
             assert self.config["adapter_quant_scheme"] == self.config["dit_quant_scheme"]
@@ -57,7 +59,7 @@ class WanInfiniteTalkModel(WanModel):
                 adapter_weights_dict[key] = tensor.to(device=target_device, dtype=dtype)
             return adapter_weights_dict
         else:
-            return self._load_safetensor_to_dict(adapter_model_path, unified_dtype, sensitive_layer)
+            return self._load_safetensor_to_dict(adapter_model_path, GET_DTYPE() == GET_SENSITIVE_DTYPE(), sensitive_layer)
 
     def _adapter_layers(self):
         for name, layer in self.pre_weight._modules.items():

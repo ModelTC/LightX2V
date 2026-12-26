@@ -63,8 +63,7 @@ def preload_files(config):
 
     def dit_entries(target):
         path = Path(target)
-        # Publish an NVFP4 shard set and its optional calibration as one snapshot.
-        if contiguous or (dit_layout and dit_layout.sidecar):
+        if contiguous:
             return [path]
         return checkpoint_files(path)
 

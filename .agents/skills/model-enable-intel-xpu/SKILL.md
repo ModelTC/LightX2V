@@ -236,7 +236,7 @@ def forward(self, x):
 
 ## 第二步：INT8/FP8 转换
 
-优先扩展 tools/convert/converter.py，保留模型所需 FP32 等非量化精度；save_by_block 不等于流式加载。内存受限的原始模板见 [流式转换参考](references/streaming-conversion.md)。
+按 `tools/convert/quantize/SKILL_ZH.md` 生成量化脚本。
 
 详见 [第二步：INT8/FP8 转换](references/model-integration.md#第二步int8fp8-转换)。
 
@@ -329,8 +329,10 @@ torch.xpu.empty_cache()
 | `lightx2v/common/offload/manager.py` | `WeightAsyncStreamManager`：双缓冲核心，Stream 配置 |
 | `lightx2v/common/modules/weight_module.py` | `WeightModule` / `WeightModuleList` 基类 |
 | `lightx2v/common/ops/utils.py` | `create_cuda_buffers`、`create_cpu_buffers` 和权重复制 |
-| `tools/convert/converter.py` | 通用转换 CLI；新模型加 `model_type`：`get_key_mapping_rules()` + `model_type_keys_map` |
-| `tools/convert/quant/quant.py` | `CONVERT_WEIGHT_REGISTER`；`QuantWeightINT8`/`QuantWeightFP8`（per-channel 对称量化） |
+| `tools/convert/map_keys/SKILL_ZH.md` | Wan 键名转换与衍生模型脚本生成 |
+| `tools/convert/quantize/SKILL_ZH.md` | 运行 Wan2.1 量化示例或根据模型加载器和权重生成量化脚本 |
+| `tools/convert/merge_lora/merge_lora.py`、`tools/convert/shard/shard_weights.py` | 合并 LoRA 或按 Block 分片 |
+| `lightx2v/utils/quant_utils.py` | `quantize_weight_per_channel` 按输出通道量化 INT8 和 FP8 权重，返回 FP32 缩放值 |
 | `lightx2v_platform/ops/mm/intel_xpu/mm_weight.py` | `MM_WEIGHT_REGISTER`；`MMWeightInt8IntelXpu`；`MMWeightFp8IntelXpu` |
 | `lightx2v_platform/ops/norm/intel_xpu/xpu_rms_norm.py` | `PLATFORM_RMS_WEIGHT_REGISTER`（合并进 `RMS_WEIGHT_REGISTER`）；`IntelXpuRMSWeight` |
 | `lightx2v_platform/ops/rope/intel_xpu/minimax_h3_rope.py` | `PLATFORM_ROPE_REGISTER`（合并进 `ROPE_REGISTER`）；`MiniMaxH3XpuRope` |

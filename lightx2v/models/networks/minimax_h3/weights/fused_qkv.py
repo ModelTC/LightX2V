@@ -69,6 +69,9 @@ class FusedQKVStorage:
                     self._bind(attr, self._join(tensors, dim), dim)
                 else:
                     setattr(self.target, attr, None)
+        # Fused ConvRot rotates the shared input once for all three projections.
+        if hasattr(self.sources[0], "_convrot_groupsize"):
+            self.target._convrot_groupsize = self.sources[0]._convrot_groupsize
         self.target.bias = None
         self.target.has_lora_branch = False
 

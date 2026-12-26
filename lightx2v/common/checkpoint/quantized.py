@@ -65,15 +65,12 @@ def quantize_fp8_weight(weight):
 
 
 def quantized_checkpoint_dtype(key, source_dtype, infer_dtype, sensitive_dtype, sensitive_layers, *, scheme):
-    if key.endswith("weight_scale") and scheme in ("fp8-triton", "int8-triton", "int8-metal", "int8-rocm", "fp8-musa"):
+    if scheme == "nvfp4" and key.endswith((".input_global_scale", ".alpha")):
+        return torch.float32
+    if key.endswith("weight_scale") and scheme in ("fp8-triton", "int8-triton", "fp8-f16-accum", "fp8-f32-accum", "int8-convrot", "int8-metal", "int8-rocm", "fp8-musa"):
         return torch.float32
     if source_dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return source_dtype
     if infer_dtype != sensitive_dtype and any(pattern in key for pattern in sensitive_layers):
         return sensitive_dtype
     return infer_dtype
-
-
-def load_nvfp4_calibration(path):
-    calibration = torch.load(path, map_location="cpu", weights_only=True)
-    return {key.replace(".weight", ".input_absmax"): value for key, value in calibration["absmax"].items()}

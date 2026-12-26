@@ -13,7 +13,6 @@ import gc
 import glob
 import json
 import os
-import struct
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 
@@ -23,12 +22,14 @@ from loguru import logger
 from safetensors import safe_open
 
 from lightx2v.common.checkpoint.ggml_tensor import load_gguf_sd_ckpt
-from lightx2v.common.checkpoint.quantized import load_nvfp4_calibration, quantized_checkpoint_dtype
+from lightx2v.common.checkpoint.lora import normalize_lora_key
+from lightx2v.common.checkpoint.quantized import quantized_checkpoint_dtype
 from lightx2v.common.checkpoint.weights import broadcast_weights
 from lightx2v.common.offload.shared_weight_coordinator import coordinate_rank_local_error
 from lightx2v.common.offload.shared_weight_map import validate_shared_operator_views
 from lightx2v.utils.envs import GET_DTYPE, GET_LORA_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.parallel import sync_rank_errors
+from lightx2v.utils.quant_utils import convrot_group_size
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -99,6 +100,8 @@ class BaseTransformerModel(ABC):
         else:
             self.seq_p_group = None
         self.lazy_load = self.config.get("lazy_load", False)
+        if self.config.get("dummy_model", False) and (self.lazy_load or self.config.get("dit_disk_streaming", False)):
+            raise ValueError("dummy_model requires pre-exported metadata. Disable lazy_load and dit_disk_streaming to avoid reading real weights from disk.")
         self.clean_cuda_cache = self.config.get("clean_cuda_cache", False)
         self.dit_quantized = self.config.get("dit_quantized", False)
         if self.dit_quantized:
@@ -191,69 +194,59 @@ class BaseTransformerModel(ABC):
 
     @staticmethod
     def _read_safetensors_metadata(file_path):
-        """Read tensor metadata (names, shapes, dtypes) from safetensors file header without loading data.
+        """Read tensor descriptions exported by tools/convert/export_dummy_meta/export_dummy_meta.py."""
+        with safe_open(file_path, framework="pt", device="cpu") as checkpoint:
+            metadata = checkpoint.metadata() or {}
+            if metadata.get("_is_dummy_meta") != "true" or not metadata.get("_tensor_meta") or checkpoint.keys():
+                raise ValueError(
+                    f"dummy_model requires pre-exported metadata. Invalid checkpoint {file_path}. "
+                    "Run 'python tools/convert/export_dummy_meta/export_dummy_meta.py --source <source> --output <dummy_path>' and use its output."
+                )
+        return json.loads(metadata["_tensor_meta"])
 
-        Supports two kinds of safetensors files:
-        1. Full model files: metadata is extracted from normal tensor header entries.
-        2. Lightweight dummy-meta files (exported by tools/convert/export_dummy_meta.py):
-           all tensor metadata is stored in ``__metadata__._tensor_meta`` as a JSON string,
-           with ``__metadata__._is_dummy_meta == "true"`` as the marker.
-        """
-        with open(file_path, "rb") as f:
-            header_size = struct.unpack("<Q", f.read(8))[0]
-            header_json = f.read(header_size).decode("utf-8")
-        header = json.loads(header_json)
-
-        metadata = header.get("__metadata__", {})
-        if metadata.get("_is_dummy_meta") == "true" and "_tensor_meta" in metadata:
-            return json.loads(metadata["_tensor_meta"])
-
-        tensors = {}
-        for key, info in header.items():
-            if key == "__metadata__":
-                continue
-            tensors[key] = {"shape": info["shape"], "dtype": info["dtype"]}
-        return tensors
+    @staticmethod
+    def _make_dummy_weights(metadata, sensitive_layer, device):
+        weights = {}
+        for key, meta in metadata.items():
+            shape = meta["shape"]
+            dtype = SAFETENSORS_DTYPE_MAP.get(meta["dtype"])
+            if key.endswith(".convrot_groupsize"):
+                weight_key = key.removesuffix(".convrot_groupsize") + ".weight"
+                group_size = convrot_group_size(metadata[weight_key]["shape"][1])
+                weights[key] = torch.full(shape, group_size, dtype=dtype, device=device)
+            elif key.endswith((".weight_scale", ".input_scale", ".input_global_scale", ".alpha")):
+                weights[key] = torch.ones(shape, dtype=dtype, device=device)
+            elif dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                weights[key] = torch.randn(shape, dtype=GET_DTYPE(), device=device).to(dtype)
+            elif dtype is not None and not dtype.is_floating_point:
+                weights[key] = torch.zeros(shape, dtype=dtype, device=device)
+            else:
+                dtype = GET_SENSITIVE_DTYPE() if any(pattern in key for pattern in sensitive_layer) else GET_DTYPE()
+                weights[key] = torch.randn(shape, dtype=dtype, device=device)
+        return weights
 
     def _load_dummy_ckpt(self, unified_dtype, sensitive_layer):
-        """Generate random weight dict by reading safetensors metadata, without loading actual pretrained data.
+        """Validate all exported shards before allocating random weights."""
+        path = self.config.get("dit_original_ckpt")
+        if not path and self.dit_quantized:
+            path = self.config.get("dit_quantized_ckpt")
+        path = path or self.model_path
+        files = self._checkpoint_files(path)
+        if not files:
+            raise ValueError(f"No dummy_model metadata found in {path}. Export it first with tools/convert/export_dummy_meta/export_dummy_meta.py.")
 
-        When dummy_model is enabled, this reads only the file headers to determine tensor names/shapes,
-        then allocates random tensors on self.device (derived from AI_DEVICE / cpu_offload).
-        """
-        logger.info(f"[DummyModel] Generating random weights on device={self.device}")
-
-        if self.config.get("dit_original_ckpt", None):
-            safetensors_path = self.config["dit_original_ckpt"]
-        elif self.config.get("dit_quantized_ckpt", None) and self.dit_quantized:
-            safetensors_path = self.config["dit_quantized_ckpt"]
-        else:
-            safetensors_path = self.model_path
-
-        remove_keys = self.remove_keys if hasattr(self, "remove_keys") else []
-        preserve_keys = self.preserved_keys if hasattr(self, "preserved_keys") else None
-
-        weight_dict = {}
-        for file_path in self._checkpoint_files(safetensors_path):
+        preserve_keys = getattr(self, "preserved_keys", None)
+        metadata = {}
+        for file_path in files:
             logger.info(f"[DummyModel] Reading metadata from {file_path}")
-            tensors_meta = self._read_safetensors_metadata(file_path)
-            for key, meta in tensors_meta.items():
-                if any(rk in key for rk in remove_keys):
+            for key, meta in self._read_safetensors_metadata(file_path).items():
+                if any(rk in key for rk in self.remove_keys):
                     continue
                 if preserve_keys is not None and not any(pk in key for pk in preserve_keys):
                     continue
-                shape = meta["shape"]
-                st_dtype_str = meta["dtype"]
-                if unified_dtype or all(s not in key for s in sensitive_layer):
-                    dtype = GET_DTYPE()
-                else:
-                    dtype = GET_SENSITIVE_DTYPE()
-                original_dtype = SAFETENSORS_DTYPE_MAP.get(st_dtype_str)
-                if original_dtype is not None and not original_dtype.is_floating_point:
-                    dtype = original_dtype
-                weight_dict[key] = torch.randn(shape, dtype=dtype, device=self.device) if dtype.is_floating_point else torch.zeros(shape, dtype=dtype, device=self.device)
+                metadata[key] = meta
 
-        return weight_dict
+        return self._make_dummy_weights(metadata, () if unified_dtype else sensitive_layer, self.device)
 
     def _init_weights(self, weight_dict=None):
         if not self.config.get("shared_cpu_weights", False):
@@ -312,16 +305,6 @@ class BaseTransformerModel(ABC):
             self.transformer_weights = self.transformer_weight_class(self.config)
         if self.post_weight_class is not None:
             self.post_weight = self.post_weight_class(self.config)
-
-        if self.config.get("nvfp4_dynamic_activation_scale", False):
-            from lightx2v.common.ops.mm.mm_weight import MMWeightWnvfp4Anvfp4dynamic, unwrap_tp_weight
-
-            for weights in (self.pre_weight, self.transformer_weights, getattr(self, "post_weight", None)):
-                if weights is not None:
-                    for _, leaf in weights.named_weight_leaves():
-                        linear = unwrap_tp_weight(leaf)
-                        if isinstance(linear, MMWeightWnvfp4Anvfp4dynamic):
-                            linear.dynamic_activation_scale = True
 
         if not self._should_init_empty_model():
             self._apply_weights()
@@ -474,26 +457,12 @@ class BaseTransformerModel(ABC):
         else:
             device = str(self.device)
 
-        prefixes_to_remove = ["diffusion_model.", "transformer.", "model.diffusion_model."]
-
-        def remove_prefix(key):
-            return_key = key
-            for prefix in prefixes_to_remove:
-                if key.startswith(prefix):
-                    return_key = key[len(prefix) :]
-            if "lora_A" in return_key:
-                return_key = return_key.replace("lora_A", "lora_down")
-            if "lora_B" in return_key:
-                return_key = return_key.replace("lora_B", "lora_up")
-            return return_key
-
-        if device == "cpu":
-            with safe_open(file_path, framework="pt", device=device) as f:
-                tensor_dict = {remove_prefix(key): f.get_tensor(key).to(dtype).pin_memory() for key in f.keys()}
-        else:
-            with safe_open(file_path, framework="pt", device=device) as f:
-                tensor_dict = {remove_prefix(key): f.get_tensor(key).to(dtype) for key in f.keys()}
-        return tensor_dict
+        with safe_open(file_path, framework="pt", device=device) as f:
+            weights = {}
+            for key in f.keys():
+                tensor = f.get_tensor(key).to(dtype)
+                weights[normalize_lora_key(key)] = tensor.pin_memory() if device == "cpu" else tensor
+            return weights
 
     def _register_lora(self, lora_path, strength):
         lora_weight = self._load_lora_file(lora_path)
@@ -503,6 +472,8 @@ class BaseTransformerModel(ABC):
         self.transformer_weights.register_diff(lora_weight)
 
     def _update_lora(self, lora_path, strength):
+        if self.lazy_load and self.config.get("dit_quant_scheme") == "nvfp4":
+            raise ValueError("NVFP4 lazy loading reads the startup LoRA during prefetch. Set lora_configs at startup or disable lazy_load to switch adapters.")
         if self.__dict__.get("_numa_cpu_weight_owner") is not None and self.config.get("lora_configs"):
             raise ValueError("Cannot switch LoRA after merging it into NUMA-local weights at startup")
         if getattr(getattr(self, "transformer_infer", None), "resident_blocks", None) is not None:
@@ -597,7 +568,7 @@ class BaseTransformerModel(ABC):
     def _checkpoint_files(self, path):
         if not os.path.isdir(path):
             files = [path]
-        elif self.lazy_load and not self.config.get("dummy_model", False):
+        elif self.lazy_load:
             non_block_file = os.path.join(path, "non_block.safetensors")
             if not os.path.exists(non_block_file):
                 raise ValueError(f"Non-block file not found in {path}. Please check the model path.")
@@ -664,14 +635,6 @@ class BaseTransformerModel(ABC):
                         tensor = f.get_tensor(k)
                         dtype = quantized_checkpoint_dtype(k, tensor.dtype, infer_dtype, sensitive_dtype, sensitive_layer, scheme=scheme)
                         weight_dict[k] = tensor.to(dtype).to(self.device)
-
-            # Load calibration data for nvfp4
-            if scheme == "nvfp4" and not self.config.get("nvfp4_dynamic_activation_scale", False):
-                checkpoint_dir = safetensors_path if os.path.isdir(safetensors_path) else os.path.dirname(safetensors_path)
-                calib_path = os.path.join(checkpoint_dir, "calib.pt")
-                if os.path.exists(calib_path):
-                    logger.info(f"[CALIB] Loaded calibration data from: {calib_path}")
-                    weight_dict.update({k: v.to(self.device) for k, v in load_nvfp4_calibration(calib_path).items()})
 
         return weight_dict
 

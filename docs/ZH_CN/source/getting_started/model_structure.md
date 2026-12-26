@@ -133,7 +133,7 @@ bash scripts/wan22/run_wan22_moe_i2v.sh
 
 ### 使用提示
 
-> 💡 **量化模型使用**：如需使用量化模型，可参考[模型转换脚本](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/readme_zh.md)进行转换，或直接使用下方格式二中的预转换量化模型
+> 💡 **量化模型使用**：如需使用量化模型，可参考[量化 Skill](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/quantize/SKILL_ZH.md)进行转换，或直接使用下方格式二中的预转换量化模型
 >
 > 💡 **显存优化**：对于 RTX 4090 24GB 或更小显存的设备，建议结合量化技术和 CPU 卸载功能：
 > - 量化配置：参考[量化技术文档](../method_tutorials/quantization.md)
@@ -461,7 +461,7 @@ LoRA（Low-Rank Adaptation）模型提供了一种轻量级的模型微调方案
 
 LoRA 文件需与基础模型配套，不能独立运行。通过 `lora_configs` 指定权重路径与强度；Wan2.2 MoE 还需用 `name` 区分高噪声和低噪声模型。
 
-配置示例、静态合并与动态加载的区别，以及组合限制，统一见 [LoRA 部署指南](../deploy_guides/lora_deploy.md#配置文件方式)。需要生成合并后的模型文件时，参考[模型转换说明](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/readme_zh.md)。
+配置示例、静态合并与动态加载的区别，以及组合限制，统一见 [LoRA 部署指南](../deploy_guides/lora_deploy.md#配置文件方式)。需要生成合并后的模型文件时，参考[LoRA 合并说明](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/merge_lora/SKILL_ZH.md)。
 
 ---
 

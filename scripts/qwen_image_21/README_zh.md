@@ -98,19 +98,7 @@ bash scripts/qwen_image_21/qwen_image_21_turbo_i2i.sh
 - 文本编码器 offload、VAE torch.compile。
 - Ulysses SP、FP8 通信、分组 head parallel、文本 TP 和 VAE 并行。
 
-转换 DiT 权重：
-
-```bash
-python tools/convert/converter.py \
-    --source /path/to/Qwen-Image-2.1/transformer \
-    --output /path/to/Qwen-Image-2.1-fp8-f16-accum \
-    --output_name qwen_image_21_fp8_f16_accum \
-    --model_type qwen_image_21_dit \
-    --quantization_profile qwen-image-21-fp8-f16-accum \
-    --quantized --linear_type fp8 --device cuda:0 --single_file
-```
-
-QwenVL FP8 转换命令见 [converter.py](../../tools/convert/converter.py) 中 `convert_qwen_image_21_text_encoder_fp8` 的示例。在对应 JSON 中设置 `dit_quantized_ckpt`、`text_encoder_quantized_ckpt`；在脚本中设置仓库路径、原始模型路径和 GPU 编号。
+使用[量化 Skill](../../tools/convert/quantize/SKILL_ZH.md)生成并验证独立脚本。读取 `transformer/`，用 `qwen-image-21-fp8-f16-accum` 量化 DiT 的 224 个投影。另从 `text_encoder/` 提取 QwenVL 语言层，量化为 FP8，推理时使用 `fp8-triton`。将 JSON 中的 `dit_quantized_ckpt` 和 `text_encoder_quantized_ckpt` 指向对应产物，在启动脚本中设置仓库路径、原始模型路径和 GPU 编号。
 
 ```bash
 # 单卡 1K：文生图 / 图生图

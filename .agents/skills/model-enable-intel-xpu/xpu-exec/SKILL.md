@@ -61,20 +61,16 @@ for f in sorted(fs): print(f'{os.path.getsize(f)/1e9:.1f}GB  {os.path.basename(f
 
 block offload 降低设备权重驻留，但激活、workspace、非 block 权重和 CPU 常驻源仍占内存；它不能保证任意大小的模型都可运行。量化是否有益由峰值、精度和吞吐验证决定，不以固定 5/16 GB 为阈值。
 
-检查 `tools/convert/converter.py` 的 `--model_type`、key 映射和量化范围。converter 尚无 model_type 不代表模型未接入推理；它可能直接读取原始 checkpoint。MiniMax H3 当前支持 model/block offload，明确拒绝 lazy 和 phase。
+需要对齐键名时先参考 `tools/convert/map_keys/SKILL_ZH.md`。按 `tools/convert/quantize/SKILL_ZH.md` 核对模型的加载器和量化范围，生成独立脚本。MiniMax H3 当前支持 model/block offload，明确拒绝 lazy 和 phase。
 
-**INT8 转换模板（先确认 model_type 与权重格式）**：
+原生 Wan2.1 DiT 量化示例。FP8 使用 `--linear_type fp8`。仅在目标模型支持 `lazy_load` 分块加载时执行第二条命令。
+
 ```powershell
-python tools\convert\converter.py --source <原始目录或单个safetensors> --output <int8目录> --output_name <model>_int8 --model_type <model> --quantized --linear_type int8 --device cpu --single_file
+python tools\convert\quantize\quantize_wan_dit.py --source C:\models\wan --output C:\models\wan-int8.safetensors --linear_type int8
+python tools\convert\shard\shard_weights.py --source C:\models\wan-int8.safetensors --output C:\models\wan-blocks
 ```
 
-**FP8 转换**：把 `--linear_type` 换成 `fp8`，其余不变。
-
-仅当目标模型已支持 `lazy_load` 分块加载时，把 `--single_file` 换成 `--save_by_block`，输出目录会是 `block_0.safetensors … block_N.safetensors` + `non_block.safetensors`。
-
-`--save_by_block` 只改变输出组织，不代表转换阶段是流式加载。先估算源权重和转换中间 tensor 的峰值；单文件大小不能直接诊断 mmap 崩溃。转换目录的 index 为 `diffusion_pytorch_model.safetensors.index.json`。
-
-转换后确认：`--single_file` 模式确认输出文件存在；`--save_by_block` 模式确认输出目录包含 `block_0.safetensors … block_N.safetensors` 和 `non_block.safetensors`。
+分片工具按 Block 读取和保存权重。核对输出 `block_N.safetensors` 和 `non_block.safetensors`，懒加载器直接按文件名读取。
 
 ---
 
@@ -225,7 +221,7 @@ Config 中的 `parallel` 部分：
 | 报错 / 现象 | 原因 | 处理 |
 |------------|------|------|
 | `FileNotFoundError` | checkpoint、缓存或输入路径缺失 | 按 traceback 定位组件及其实际路径字段 |
-| `KeyError: block_0.safetensors` | INT8/FP8 未转换或路径错 | 检查 `dit_quantized_ckpt`，重跑 `tools\convert\converter.py`（`--linear_type int8\|fp8`） |
+| `KeyError: block_0.safetensors` | INT8/FP8 未转换或路径错 | 检查 `dit_quantized_ckpt`，按 `tools/convert/quantize/SKILL_ZH.md` 量化并使用 `tools/convert/shard/shard_weights.py` 分片 |
 | `AttributeError: 'NoneType' object has no attribute ...` | Config 中 `attn_type` / `rms_type` / `rope_type` 错误或缺失 | 对照推荐配置逐字段检查 |
 | Windows 构建拒绝 CUTE | 当前 CMake 因已记录的正确性问题禁用该组合 | 选择已验证契约的 ESIMD 或 torch SDPA backend |
 | 因果模型结果异常 | adapter 未传递 causal/mask，可能不会主动报错 | 检查实际调用，使用支持该语义的 backend |
