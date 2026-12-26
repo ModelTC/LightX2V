@@ -2,7 +2,6 @@ from abc import ABCMeta, abstractmethod
 
 import torch
 import torch.distributed as dist
-from loguru import logger
 from safetensors import safe_open
 
 from lightx2v.common.ops.utils import *
@@ -89,8 +88,8 @@ class RMSWeightTemplate(FloatingWeightStorage, metaclass=ABCMeta):
         self.config = {}
         self.lora_prefix = lora_prefix
         self.lora_path = lora_path
+        self._block_diffs = None
         self.has_lora_branch = False
-        self.has_diff = False
         self._get_base_attrs_mapping()
         self._get_lora_attr_mapping()
 
@@ -103,8 +102,9 @@ class RMSWeightTemplate(FloatingWeightStorage, metaclass=ABCMeta):
 
     def describe_storage(self, metadata):
         description = super().describe_storage(metadata)
-        auxiliary = (("weight_diff", self.weight_diff_name),) if self.weight_name is not None else ()
-        return StorageDescription(description.tensors, auxiliary)
+        if not self.has_diff:
+            return description
+        return StorageDescription(description.tensors, (("weight_diff", self.weight_diff_name),))
 
     def _get_lora_attr_mapping(self):
         if self.weight_name is not None:
@@ -112,25 +112,37 @@ class RMSWeightTemplate(FloatingWeightStorage, metaclass=ABCMeta):
             self.lora_attrs = {
                 "weight_diff": "weight_diff_name",
             }
-            self.weight_diff = torch.tensor(0.0, dtype=GET_DTYPE(), device=AI_DEVICE)
         else:
             self.weight_diff_name = None
             self.lora_attrs = {}
 
+    @property
+    def has_diff(self):
+        return hasattr(self, "weight_diff")
+
     def _get_actual_weight(self):
-        if self.weight is None:
-            return None
-        if not hasattr(self, "weight_diff"):
+        if self.weight is None or not self.has_diff:
             return self.weight
         if self.weight_diff.device != self.weight.device or self.weight_diff.dtype != self.weight.dtype:
             self.weight_diff = self.weight_diff.to(device=self.weight.device, dtype=self.weight.dtype)
         return self.weight + self.weight_diff
 
     def register_diff(self, weight_dict):
-        if not self.lazy_load or self.create_cuda_buffer or self.create_cpu_buffer:
-            if self.weight_diff_name is not None and self.weight_diff_name in weight_dict:
-                self.weight_diff = weight_dict[self.weight_diff_name]
-                logger.debug(f"Register Diff to {self.weight_name}")
+        if self.weight_diff_name is None:
+            return
+        if self.lazy_load and self.create_cpu_buffer:
+            # A prefetch slot serves many blocks. Keep only this norm's deltas from the active adapter.
+            target = resolve_block_name(self.weight_diff_name, 0)
+            self._block_diffs = {name: value.cpu() for name, value in weight_dict.items() if name.endswith(".diff") and resolve_block_name(name, 0) == target}
+        elif self.lazy_load and not self.create_cuda_buffer:
+            return
+        self._set_weight_diff(weight_dict.get(self.weight_diff_name))
+
+    def update_lora(self, weight_dict, lora_strength=1):
+        self.register_diff(weight_dict)
+
+    def remove_lora(self):
+        self.register_diff({})
 
     def load(self, weight_dict):
         if not self.create_cuda_buffer and not self.create_cpu_buffer and not self.lazy_load:
@@ -165,33 +177,36 @@ class RMSWeightTemplate(FloatingWeightStorage, metaclass=ABCMeta):
         return state_dict(self, self.base_attrs, self.lora_attrs, destination)
 
     def load_state_dict(self, destination, block_index, adapter_block_index=None):
-        return load_state_dict(
-            self,
-            self.base_attrs,
-            self.lora_attrs,
-            destination,
-            block_index,
-            adapter_block_index,
-        )
+        load_state_dict(self, self.base_attrs, {}, destination, block_index, adapter_block_index)
+        if self.weight_diff_name is not None:
+            self._load_block_diff(block_index, destination)
 
-    def load_lora_state_dict_from_disk(self, block_index):
+    def _set_weight_diff(self, diff):
+        # Offload slots own their copies and may alternate between blocks with and without a delta.
+        if diff is None:
+            if self.has_diff:
+                del self.weight_diff
+        elif not self.create_cuda_buffer and not self.create_cpu_buffer:
+            self.weight_diff = diff
+        elif self.has_diff and self.weight_diff.shape == diff.shape:
+            self.weight_diff.copy_(diff, non_blocking=True)
+        else:
+            device = AI_DEVICE if self.create_cuda_buffer else "cpu"
+            self.weight_diff = diff.to(device=device, dtype=self.infer_dtype, non_blocking=True, copy=True)
+
+    def _load_block_diff(self, block_index, diffs):
+        # The first adapter may arrive after this slot has prefetched a different block.
         self.weight_diff_name = resolve_block_name(self.weight_diff_name, block_index)
-        with safe_open(self.lora_path, framework="pt", device="cpu") as lora_load_file:
-            for lora_attr, lora_attr_name in self.lora_attrs.items():
-                if getattr(self, lora_attr_name) in lora_load_file.keys():
-                    setattr(
-                        self,
-                        lora_attr,
-                        getattr(self, lora_attr).copy_(
-                            lora_load_file.get_tensor(getattr(self, lora_attr_name)),
-                            non_blocking=True,
-                        ),
-                    )
+        if diffs is not None:
+            self._set_weight_diff(diffs.get(self.weight_diff_name))
+        elif self.lora_path:
+            with safe_open(self.lora_path, framework="pt", device="cpu") as lora_load_file:
+                diff = lora_load_file.get_tensor(self.weight_diff_name) if self.weight_diff_name in lora_load_file.keys() else None
+                self._set_weight_diff(diff)
 
     def load_state_dict_from_disk(self, block_index, adapter_block_index=None):
         if self.weight_name is not None:
-            if self.has_lora_branch or self.has_diff:
-                self.load_lora_state_dict_from_disk(block_index)
+            self._load_block_diff(block_index, self._block_diffs)
             self.weight_name = resolve_block_name(self.weight_name, block_index, adapter_block_index, self.is_post_adapter)
             lazy_load_file_path = get_lazy_load_file_path(self.lazy_load_file, self.weight_name)
             with safe_open(lazy_load_file_path, framework="pt", device="cpu") as lazy_load_file:

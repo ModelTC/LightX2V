@@ -13,7 +13,7 @@
 - AMD ROCm
 - 摩尔线程 MUSA
 - 燧原 Enflame S60 (GCU)
-- Intel AIPC PTL
+- Intel XPU
 - 天数智芯 iluvatar
 - 平头哥 PPU
 - 苹果 MPS

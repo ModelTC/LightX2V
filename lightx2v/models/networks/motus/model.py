@@ -364,11 +364,7 @@ class MotusModel(BaseTransformerModel):
             return weight_dict
         if not self.config.get("wan_path"):
             return weight_dict
-        wan_weight_dict = load_weights(
-            self.config["wan_path"],
-            cpu_offload=self.cpu_offload,
-            load_from_rank0=self.config.get("load_from_rank0", False),
-        )
+        wan_weight_dict = load_weights(self.config["wan_path"])
         for key, value in wan_weight_dict.items():
             full_key = f"video_model.wan_model.{key}"
             weight_dict.setdefault(full_key, value)

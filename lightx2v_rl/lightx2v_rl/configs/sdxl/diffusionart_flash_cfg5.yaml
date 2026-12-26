@@ -1,0 +1,8 @@
+inherits: diffusionart_flash
+sampling:
+  guidance_scale: 5.0
+training:
+  detach_uncond: true
+  output_dir: lightx2v_rl/outputs/sdxl_diffusionart_flash_cfg5_pickscore
+evaluation:
+  guidance_scale: 5.0

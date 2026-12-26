@@ -29,7 +29,7 @@ from transformers.image_processing_utils import BaseImageProcessor
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from transformers.video_processing_utils import BaseVideoProcessor
 
-from lightx2v.models.input_encoders.hf.ltx2.utils import KeyValueOperationResult, SDOps
+from lightx2v.models.networks.ltx2.checkpoint import SDOps
 
 GEMMA_CONFIG_METADATA_KEY = "gemma_config"
 TOKENIZER_JSON_TENSOR_KEY = "tokenizer_json"
@@ -58,7 +58,7 @@ _SUBPROCESSOR_BASES: dict[str, type] = {
 
 def _tensor_to_bytes(tensor: torch.Tensor) -> bytes:
     array = tensor.detach().cpu().numpy()
-    if str(array.dtype) == "uint8":
+    if tensor.dtype == torch.uint8:
         return array.tobytes()
     return array.astype("uint8").tobytes()
 
@@ -96,7 +96,7 @@ class LTX25GemmaAssets:
         if not path.is_file() or path.suffix != ".safetensors":
             raise FileNotFoundError(f"LTX-2.5 text encoder must be a .safetensors file, got {path}")
 
-        with safetensors.safe_open(str(path), framework="pt") as handle:
+        with safetensors.safe_open(path, framework="pt") as handle:
             metadata = handle.metadata() or {}
             raw_config = metadata.get(GEMMA_CONFIG_METADATA_KEY)
             if raw_config is None:
@@ -173,18 +173,8 @@ class LTX25GemmaAssets:
             return AutoModelForImageTextToText.from_config(config)
 
 
-def _with_tied_lm_head(ops: SDOps) -> SDOps:
-    return ops.with_kv_operation(
-        operation=lambda key, value: [
-            KeyValueOperationResult(key, value),
-            KeyValueOperationResult("model.lm_head.weight", value),
-        ],
-        key_prefix="model.model.language_model.embed_tokens.weight",
-    )
-
-
 # Released LTX-2.5 TE files use Comfy's flattened Gemma 4 layout.
-LTX25_GEMMA_KEY_OPS = _with_tied_lm_head(
+LTX25_GEMMA_KEY_OPS = (
     SDOps("LTX25_GEMMA_KEY_OPS")
     .with_matching(prefix="model.")
     .with_matching(prefix="vision_model.")
@@ -278,7 +268,7 @@ def populate_gemma4_buffers(model: torch.nn.Module) -> None:
 
 def read_safetensors_metadata(path: str | Path) -> dict[str, Any]:
     """Read and JSON-decode every safetensors metadata entry."""
-    with safetensors.safe_open(str(path), framework="pt") as handle:
+    with safetensors.safe_open(path, framework="pt") as handle:
         metadata = handle.metadata() or {}
     result: dict[str, Any] = {}
     for key, value in metadata.items():

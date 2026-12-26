@@ -63,6 +63,14 @@ def geo_coefficients(sigma: torch.Tensor, next_sigma: torch.Tensor) -> tuple[tor
     return torch.sqrt(a_sq.clamp_min(0.0)), b
 
 
+def geo_transition_parameters(model_output, sample, sigma, next_sigma):
+    """Return the Geo Gaussian mean and std in linear flow coordinates."""
+    a, b = geo_coefficients(sigma, next_sigma)
+    x0 = sample - sigma * model_output
+    x1 = sample + (1 - sigma) * model_output
+    return (1 - next_sigma) * x0 + next_sigma * b * x1, next_sigma * a
+
+
 def geo_reweight_scale(sigma: torch.Tensor, next_sigma: torch.Tensor) -> torch.Tensor:
     """Geometry factor used for Geo's matched policy and KL reweighting."""
     sigma, next_sigma = torch.broadcast_tensors(sigma.float(), next_sigma.float())
@@ -142,11 +150,7 @@ def bridge_step(
     sqrt_dt = torch.sqrt(-dt)
 
     if config.bridge == "geo":
-        x0 = sample - sigma * model_output
-        x1 = sample + (1 - sigma) * model_output
-        a, b = geo_coefficients(sigma, next_sigma)
-        mean = (1 - next_sigma) * x0 + next_sigma * b * x1
-        std = next_sigma * a
+        mean, std = geo_transition_parameters(model_output, sample, sigma, next_sigma)
         std_dev_t = std / sqrt_dt
     elif config.bridge == "flow_grpo":
         std_dev_t = torch.sqrt(sigma / (1 - torch.where(sigma == 1, next_sigma, sigma))) * config.noise_level

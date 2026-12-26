@@ -1,0 +1,7 @@
+{
+  "cpu_offload": true,
+  "offload_granularity": "model",
+  "use_compile": true,
+  "warmup": true,
+  "request_defaults": {"size": [1024, 1024]}
+}

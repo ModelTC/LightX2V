@@ -1,0 +1,2 @@
+inherits: flow_grpo
+algorithm: flow_dppo

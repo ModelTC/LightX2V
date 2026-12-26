@@ -1,7 +1,7 @@
 #!/bin/bash
 
-lightx2v_path=/path/to/LightX2V
-model_path=/path/to/models/YingMusic-SVC
+lightx2v_path=${LIGHTX2V_PATH:-$(cd "$(dirname "$0")/../../.." && pwd)}
+model_path=${MODEL_PATH:-/path/to/models/YingMusic-SVC}
 config_json=${1:-${lightx2v_path}/configs/yingmusic/yingmusic.json}
 host=127.0.0.1
 port=${2:-8020}

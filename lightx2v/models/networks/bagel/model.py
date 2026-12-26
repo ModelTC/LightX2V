@@ -2,7 +2,9 @@ import gc
 import math
 import os
 from copy import deepcopy
+from typing import Optional
 
+import safetensors.torch
 import torch
 from PIL import Image
 from loguru import logger
@@ -21,8 +23,7 @@ from lightx2v.models.networks.bagel.weights.pre_weights import Qwen2PreWeights
 from lightx2v.models.networks.bagel.weights.transformer_weights import Qwen2TransformerWeights
 from lightx2v.models.runners.bagel.i2i_utils import pil_to_bagel_tensor, resize_pil_for_vit
 from lightx2v.models.runners.bagel.t2i_utils import validate_bagel_model_assets
-from lightx2v.utils.envs import *
-from lightx2v.utils.utils import *
+from lightx2v_platform.base.global_var import AI_DEVICE
 
 GEN_THINK_SYSTEM_PROMPT = """You should first think about the planning process in the mind and then generate the image.
 The planning process is enclosed within <think> </think> tags, i.e. <think> planning process here </think> image here"""

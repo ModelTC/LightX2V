@@ -1,11 +1,8 @@
 """Run one fp32 forward pass per scene to collect per-MM-leaf input absmax.
 
-Swaps every MM leaf in the WorldMirror ViT backbone + CameraHead refine_net
-for the ``Calib`` scheme (numerically identical to ``Default`` except it
-records ``max|input|`` into ``CALIB["absmax"][<weight_name>]``). After the
-sweep, writes the resulting per-layer ``input_scale = absmax / 448`` to a
-safetensors that the fp8-pertensor auto-quant path consumes via the runner's
-``input_scale_file`` config entry.
+Each calibrated MM layer tracks its own input range across scenes. Export
+the resulting input_scale = absmax / 448 for fp8-pertensor auto-quantization
+via the runner's input_scale_file setting.
 
 Usage::
 
@@ -129,18 +126,9 @@ def main():
             torch.cuda.synchronize()
         logger.info(f"[calib]   done in {time.perf_counter() - t0:.1f}s")
 
-    # Snapshot CALIB → safetensors.
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     n_written = runner.model.transformer_weights.export_calibration(args.output)
     logger.info(f"[calib] Wrote {n_written} input_scale entries to {args.output}")
-
-    # Report summary stats so we know calibration converged on something
-    # non-degenerate.
-    from lightx2v.utils.global_paras import CALIB  # noqa: E402
-
-    vals = [float(v) for v in CALIB.get("absmax", {}).values()]
-    if vals:
-        logger.info(f"[calib] absmax stats: n={len(vals)} min={min(vals):.3e} max={max(vals):.3e} mean={sum(vals) / len(vals):.3e}")
 
 
 if __name__ == "__main__":

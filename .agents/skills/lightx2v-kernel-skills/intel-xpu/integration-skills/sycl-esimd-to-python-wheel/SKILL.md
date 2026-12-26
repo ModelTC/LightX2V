@@ -19,11 +19,10 @@ Before copying the legacy bridge, read its [validation and device-cache limitati
 | Source | Responsibility |
 |---|---|
 | [CMakeLists.txt](../../../../../../lightx2v_kernel/intel_xpu/CMakeLists.txt) | Target registration, compiler-matched UR shim, SYCL sources, library linkage and wheel installs |
-| [build.sh](../../../../../../lightx2v_kernel/intel_xpu/build.sh) / [build.bat](../../../../../../lightx2v_kernel/intel_xpu/build.bat) | Existing Linux/Windows build and smoke-check orchestration |
+| [build.sh](../../../../../../lightx2v_kernel/intel_xpu/build.sh) / [build.bat](../../../../../../lightx2v_kernel/intel_xpu/build.bat) | Linux and Windows wheel builds, including the Linux CUTE availability check |
 | [entry.cpp](../../../../../../lightx2v_kernel/intel_xpu/csrc/entry.cpp) | Legacy pybind exports: SDP, INT8/FP8/INT4 GEMM and FP8 cache helpers |
 | [Python package](../../../../../../lightx2v_kernel/intel_xpu/python/sycl_kernels/__init__.py) | Library loading, wrappers, CUTE/SLA and norm/RoPE capability probes |
 | [pyproject.toml](../../../../../../lightx2v_kernel/intel_xpu/pyproject.toml) / [build_version.py](../../../../../../lightx2v_kernel/intel_xpu/build_version.py) | Wheel metadata and target-specific version suffixes |
-| [test/](../../../../../../lightx2v_kernel/intel_xpu/test/) | Operator correctness and benchmark entry points |
 
 For a LightX2V change, adapt the existing project. For a standalone wheel, use the bridge layout below and adapt CMake targets, package names, exports and install destinations to the requested output project; do not require changes to LightX2V itself. Read [Windows build notes](references/windows-build-notes.md) for non-interactive shell and tool-discovery failures. Reviewing this documentation alone does not require running a build or inference.
 
@@ -227,16 +226,9 @@ Install exactly the wheel from this build:
 python -m pip install /path/to/selected.whl --force-reinstall --no-deps
 ```
 
-The scripts use `python -m pip wheel . --no-build-isolation`; do not replace it with the old copied `python -m build` launcher. Inspect the wheel's library contents and imported package path, then select tests for the changed operator:
+Keep the existing `python -m pip wheel . --no-build-isolation` command in both scripts. The legacy `python -m build` launcher can fail when CMake is only available on `PATH`.
 
-```bash
-# From the built project's directory, with each kernel's target matching the device:
-python test/test_sdp.py
-python -m pytest test/test_int8.py
-python test/test_fp8.py
-```
-
-Run only relevant tests; CUTE, SLA, RMSNorm and RoPE have separate tests under `test/`. Compare numerical results with the existing reference, validate a non-default stream and repeated calls, and report skipped hardware checks separately. Import success is not numerical or performance acceptance.
+Inspect the wheel contents and the imported package path. Run the changed operator on a matching XPU and compare its results with a reference implementation. Check repeated calls and a non-default stream. Report any hardware checks you skipped separately.
 
 ---
 

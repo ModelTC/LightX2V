@@ -262,7 +262,7 @@ class LTX2Runner(DefaultRunner):
         if self.config.get("use_upsampler", False):
             self.upsampler = self.load_upsampler()
 
-    def load_transformer(self, use_distilled_lora=False):
+    def load_transformer(self):
         ltx2_model_kwargs = {
             "model_path": self.config["model_path"],
             "config": self.config,
@@ -271,7 +271,8 @@ class LTX2Runner(DefaultRunner):
         model = self.transformer_model_class(**ltx2_model_kwargs)
         lora_configs = self.config.get("lora_configs")
         if lora_configs:
-            lora_adapter = LoraAdapter(model, model_prefix="model.diffusion_model.")
+            # The shared loader strips one leading namespace, including "model.".
+            lora_adapter = LoraAdapter(model, key_mapping_rules=[(r"^(?:(?:model\.)?diffusion_model\.)?", "model.diffusion_model.")])
             lora_adapter.apply_lora(lora_configs)
         return model
 
@@ -650,7 +651,7 @@ class LTX2Runner(DefaultRunner):
 
         enc_device = next(self.audio_vae.encoder.parameters()).device
         use_real_mel_spectrogram = self.config.get("use_real_mel_spectrogram", False)
-        decoded = decode_audio_from_file(ap, enc_device, 0.0, max_duration)
+        decoded = decode_audio_from_file(ap, enc_device, max_duration=max_duration)
         if decoded is None:
             raise ValueError(f"ltx2_s2v: failed to decode audio from {ap!r}.")
         decoded = _ltx2_audio_to_stereo(decoded)

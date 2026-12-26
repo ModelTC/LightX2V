@@ -12,3 +12,4 @@ numpy==1.26.4
 Pillow==11.3.0
 omegaconf==2.3.0
 requests>=2.32.3,<3
+open-clip-torch==2.32.0

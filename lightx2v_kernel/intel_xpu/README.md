@@ -67,23 +67,17 @@ cd D:\path\to\LightX2V\lightx2v_kernel\intel_xpu
 call build.bat
 ```
 
-`build.bat` auto-detects Visual Studio (via vswhere), oneAPI, cmake, and the active Python — no hard-coded paths. It runs five steps:
+`build.bat` detects Visual Studio, oneAPI, CMake, and the active Python environment.
 
 | Step | Action | Output |
 |------|--------|--------|
 | 1 | Build ESIMD DLL with `icpx` (PTL-H, doubleGRF) | `lgrf_uni\esimd.unify.lgrf.dll` |
 | 2 | Build PyTorch C++ extension with CMake + ninja | `_cmake_build\_ext.cp311-win_amd64.pyd` |
 | 3 | Copy `.pyd` + `.dll` to package dir | `python\sycl_kernels\` |
-| 4 | Run smoke test | `test\test_sdp.py` |
-| 5 | Build wheel (`pip wheel --no-build-isolation`) | `dist\sycl_kernels-0.0.1-cp311-win_amd64.whl` |
+| 4 | Build wheel (`pip wheel --no-build-isolation`) | `dist\sycl_kernels-0.0.1-cp311-win_amd64.whl` |
 
-Logs: `build_test.log` (full output), `build_test.err` (compiler warnings).
-
-> **Note on wheel build**: Step 5 uses `pip wheel --no-build-isolation` rather than
-> `python -m build --no-isolation`. The latter fails when `cmake` is only a system binary
-> (not pip-installed): scikit-build-core dynamically injects `cmake>=3.22` as a build
-> requirement and the `build` package rejects it. `pip wheel` skips that pre-check and
-> locates cmake directly from PATH.
+The script writes build output to `build.log` and compiler diagnostics to `build.err`.
+Step 4 uses `pip wheel --no-build-isolation` so CMake can be resolved from `PATH`.
 
 ### Linux
 
@@ -96,10 +90,10 @@ cd /path/to/lightx2v_kernel/intel_xpu
 ./build.sh
 ```
 
-The Linux build follows the same five steps as Windows. It produces
-`lgrf_uni/libesimd.unify.lgrf.so`, a `_ext*.so` Python extension, and a Linux
-wheel under `dist/`. Set `PYTHON`, `CMAKE`, or `CXX` to override the detected
-commands; set `SKIP_TESTS=1` only when building on a host without an XPU.
+The Linux build produces `lgrf_uni/libesimd.unify.lgrf.so`, an `_ext*.so` Python
+extension, and a wheel under `dist/`. Set `PYTHON`, `CMAKE`, or `CXX` to override
+the detected commands. The script checks `sycl_kernels.has_cute_fmha()` before
+packaging. Set `SKIP_TESTS=1` to skip this check.
 
 ---
 
@@ -107,6 +101,12 @@ commands; set `SKIP_TESTS=1` only when building on a host without an XPU.
 
 ```cmd
 pip install dist\sycl_kernels-0.0.1-cp311-win_amd64.whl --force-reinstall --no-deps
+```
+
+To use the local Windows build directly, run this command in the project directory after Step 3.
+
+```cmd
+set "PYTHONPATH=%CD%\python;%PYTHONPATH%"
 ```
 
 ---
@@ -160,27 +160,6 @@ out = sycl_kernels.onednn_w4a16(x, weight, scales, zeros, bias)
 
 ---
 
-## Tests
-
-```cmd
-REM Flash Attention — correctness + performance (both fp16 and bf16):
-python test\test_sdp.py
-
-REM W8A16 FP8 GEMM — correctness + benchmark:
-python test\test_fp8.py
-
-REM W4A16 GEMM — correctness + benchmark:
-python test\test_linear.py
-```
-
-> Running from source without installing the wheel: set PYTHONPATH first.
-> ```cmd
-> set PYTHONPATH=D:\path\to\LightX2V\lightx2v_kernel\intel_xpu\python;%PYTHONPATH%
-> python test\test_sdp.py
-> ```
-
----
-
 ## Performance (Intel Arc B390, PTL-H / Xe2)
 
 ### Flash Attention — LightX2V WAN inference shapes
@@ -212,7 +191,6 @@ Both kernels use:
 
 ### W8A16 FP8 GEMM
 
-Run `python test\test_fp8.py` for benchmark numbers on your hardware.
 FP16 activations use the optimised `jit:gemm` path; BF16 falls back to `ocl:ref` on PTL-H.
 
 ---
@@ -239,14 +217,10 @@ lightx2v_kernel\intel_xpu\
 ├── python\sycl_kernels\        # Python package (importable after Step 3)
 │   ├── __init__.py             # DLL load + re-export
 │   └── version.py
-├── test\
-│   ├── test_sdp.py             # Flash Attention correctness + perf
-│   ├── test_fp8.py             # W8A16 FP8 correctness + perf
-│   └── test_linear.py         # W4A16 correctness + perf
 ├── CMakeLists.txt              # CMake build for .pyd
 ├── pyproject.toml              # scikit-build-core wheel config
-├── build.bat                # Original full build script
-├── build.sh                 # Linux full build script
+├── build.bat                   # Windows build script
+└── build.sh                    # Linux build script
 ```
 # CUTE FMHA
 
@@ -319,12 +293,6 @@ When using the local build without reinstalling the package, prepend
 `lightx2v_kernel/intel_xpu/python` to `PYTHONPATH` from the repository root so the
 new Python API and sidecar are loaded together.
 
-Run correctness tests from the repository root with:
-
-```bash
-PYTHONPATH=lightx2v_kernel/intel_xpu/python:$PYTHONPATH python -m pytest lightx2v_kernel/intel_xpu/test/test_minimax_h3_fused_qkv.py -q
-```
-
 ### MiniMax-H3 Video VAE D64 attention
 
 The BMG CUTE FMHA sidecar exposes
@@ -339,11 +307,6 @@ wrapper. Their SYCL kernel names are isolated by library namespace: sharing a
 kernel name between the dense and sparse parameter layouts can cause
 `UR_RESULT_ERROR_DEVICE_LOST` when the VAE runs after SLA. The generic library
 also applies a coordinate-based tail mask for non-aligned lengths such as 1797.
-Run the load-order and numerical regressions on BMG from the repository root:
-
-```bash
-PYTHONPATH=lightx2v_kernel/intel_xpu/python:$PYTHONPATH python -m pytest lightx2v_kernel/intel_xpu/test/test_cute_library_isolation.py -q
-```
 
 ### MiniMax-H3 SLA block-sparse attention
 
@@ -361,10 +324,3 @@ The CUTE kernel fuses sparse QK, online softmax, and PV and never materializes
 the score matrix. The optimized contract is forward-only, non-causal, B=1,
 BF16, D=128, equal Q/K/V head counts, and 128x128 SLA blocks. Other supported
 64/128 block or GQA shapes currently use a slower Triton-XPU fallback.
-
-Benchmark the kernel, router, and dense CUTE baseline separately with:
-
-```bash
-ONEAPI_DEVICE_SELECTOR=level_zero:0 PYTHONPATH=python \
-  python test/bench_sla_sparse_attention.py
-```

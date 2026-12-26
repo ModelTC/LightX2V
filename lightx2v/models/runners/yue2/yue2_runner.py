@@ -14,7 +14,7 @@ from lightx2v.models.audio_encoders.hf.yue2.vae import YuE2AudioVAE
 from lightx2v.models.networks.yue2.model import YuE2Model
 from lightx2v.models.networks.yue2.protocol import CODEC_OFFSET, GenerationConfig, Sampling, SongRequest, negative_prefix, resolve_sampling, token_prefixes
 from lightx2v.models.networks.yue2.tokenizer import YuE2TextTokenizer
-from lightx2v.models.runners.default_runner import DefaultRunner
+from lightx2v.models.runners.audio_runner import AudioRunner
 from lightx2v.models.schedulers.yue2.scheduler import YuE2Scheduler
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.input_info import InputInfo
@@ -30,16 +30,14 @@ class YuE2InputInfo(InputInfo):
 
 
 @RUNNER_REGISTER("yue2")
-class YuE2Runner(DefaultRunner):
+class YuE2Runner(AudioRunner):
     input_info_state = YuE2InputInfo
     _WARMUP_PROMPTS = ("Warm piano instrumental.", "An instrumental arrangement with acoustic piano, rounded bass and gentle brushed drums.")
 
     def set_init_device(self):
-        if not torch.cuda.is_available():
-            raise RuntimeError("This YuE2 integration requires CUDA")
+        super().set_init_device()
         if GET_DTYPE() != torch.bfloat16:
-            raise ValueError("YuE2 currently requires DTYPE=BF16; the VAE remains FP32")
-        self.init_device = torch.device("cuda", torch.cuda.current_device())
+            raise ValueError("YuE2 requires DTYPE=BF16; the VAE remains FP32")
 
     def init_scheduler(self):
         self.generation = GenerationConfig.from_dict(self.config.get("generation", {}))
@@ -77,6 +75,8 @@ class YuE2Runner(DefaultRunner):
 
     @torch.inference_mode()
     def _generate_audio(self, info, allow_truncated=False):
+        if self.init_device.type == "mps":
+            return self._generate_audio_impl(info, allow_truncated)
         previous_tf32 = torch.backends.cuda.matmul.allow_tf32
         previous_fp16 = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
         try:
@@ -155,7 +155,7 @@ class YuE2Runner(DefaultRunner):
     @torch.inference_mode()
     def run_pipeline(self, input_info):
         self.input_info = input_info
-        torch.cuda.reset_peak_memory_stats(self.init_device)
+        self.reset_memory_peak()
         try:
             audio, timing = self._generate_audio(input_info)
             if self.model.tp_rank == 0:
@@ -174,7 +174,7 @@ class YuE2Runner(DefaultRunner):
                     "warmup_seconds": self.warmup_seconds,
                     "compile_graphs_after_warmup": self.compile_graphs_after_warmup,
                     "compile_graphs_total": self.compile_graph_count(),
-                    "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.init_device),
+                    **self.allocation_metrics(),
                 }
             )
             logger.info("YuE2 metrics: {}", json.dumps(self.last_metrics))
@@ -196,12 +196,12 @@ class YuE2Runner(DefaultRunner):
         self.warmup_passes += 1
         logger.info("YuE2 startup warmup begin: {} rounds", len(requests))
         try:
-            with torch.random.fork_rng(devices=[self.init_device.index]):
+            with torch.random.fork_rng(devices=[self.init_device], device_type=self.init_device.type):
                 for request in requests:
                     info = self.create_input_info({"task": "t2a", **request})
                     _, timing = self._generate_audio(info, allow_truncated=True)
                     logger.info("YuE2 warmup round: {}", json.dumps(timing))
-            torch.cuda.synchronize(self.init_device)
+            self.synchronize()
         finally:
             self.scheduler.clear()
             self.input_info = None

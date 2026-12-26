@@ -26,18 +26,21 @@ from lightx2v.models.networks.wan.infer.utils import image_latent_size
 from lightx2v.models.networks.wan.lingbot_model import WanLingbotModel
 from lightx2v.models.networks.wan.model import WanModel
 from lightx2v.models.runners.default_runner import DefaultRunner
+from lightx2v.models.runners.wan.config import find_torch_model_path, resolve_moe_paths
 from lightx2v.models.schedulers.wan.scheduler_factory import create_wan_scheduler, get_wan_distill_method
 from lightx2v.models.video_encoders.hf.wan.vae import WanVAE
 from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE
 from lightx2v.models.video_encoders.hf.wan.vae_tiny import Wan2_2_VAE_tiny, WanVAE_tiny
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import DTYPE_MAP, GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.input_info import align_num_frames
-from lightx2v.utils.profiler import *
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import FIXED_FRAME_ATTENTION_TYPES
-from lightx2v.utils.utils import *
+from lightx2v.utils.utils import best_output_size
 from lightx2v_platform.base.global_var import AI_DEVICE
+
+torch_device_module = getattr(torch, AI_DEVICE)
 
 
 def build_wan_model_with_lora(wan_module, config, model_kwargs, lora_configs, model_type="high_noise_model"):
@@ -87,6 +90,10 @@ class WanRunner(DisaggMixin, DefaultRunner):
         self.tiny_vae_name = "taew2_1.pth"
 
     def close(self):
+        if self.config.get("text_encoder_resident_blocks", 0):
+            for encoder in getattr(self, "text_encoders", None) or ():
+                if isinstance(encoder, T5EncoderModel):
+                    encoder.release_resident_blocks()
         super().close()
         if self.config.get("cpu_weight_store"):
             self.model = self.text_encoders = self.vae_encoder = self.vae_decoder = None
@@ -375,6 +382,8 @@ class WanRunner(DisaggMixin, DefaultRunner):
             tokenizer_path=tokenizer_path,
             shard_fn=None,
             cpu_offload=t5_offload,
+            resident_blocks=self.config.get("text_encoder_resident_blocks", 0),
+            release_resident_after_infer=self.config.get("text_encoder_release_block_offload_buffers", False),
             rms_norm_type=self.config.get("t5_rms_norm_type", "sgl-kernel"),
             t5_quantized=t5_quantized,
             t5_quantized_ckpt=t5_quantized_ckpt,
@@ -499,7 +508,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
             if str(decoder_path).endswith(".safetensors"):
                 from safetensors.torch import load_file
 
-                state = load_file(str(decoder_path), device="cpu")
+                state = load_file(decoder_path, device="cpu")
             else:
                 state = torch.load(decoder_path, map_location="cpu", weights_only=True)
             state = {key.removeprefix("decoder."): value for key, value in state.items() if key.startswith("decoder.")}
@@ -1181,25 +1190,31 @@ class MultiModelStruct:
 class Wan22MoeRunner(WanRunner):
     _SUPPORTS_GENERIC_WARMUP = True
 
+    def get_supported_tasks(self):
+        if (
+            self.config["task"] == "i2v"
+            and self.config.get("distill_method") == "dmd2"
+            and not self.config.get("use_image_encoder", True)
+            and not self.config.get("enable_reuse")
+            and not self.config.get("disagg_mode")
+        ):
+            return ("i2v", "flf2v")
+        return super().get_supported_tasks()
+
+    def prepare_request(self, request_data):
+        if request_data.get("task") is None:
+            request_data = dict(request_data, task=self.config["task"])
+        return super().prepare_request(request_data)
+
+    def run_input_encoder(self):
+        if self.input_info.task == "flf2v":
+            return self._run_input_encoder_local_flf2v()
+        return self._run_input_encoder_local_i2v()
+
     def __init__(self, config):
         super().__init__(config)
-        if self.config.get("dit_quantized", False) and self.config.get("high_noise_quantized_ckpt", None):
-            self.high_noise_model_path = self.config["high_noise_quantized_ckpt"]
-        elif self.config.get("high_noise_original_ckpt", None):
-            self.high_noise_model_path = self.config["high_noise_original_ckpt"]
-        else:
-            self.high_noise_model_path = os.path.join(self.config["model_path"], "high_noise_model")
-            if not os.path.isdir(self.high_noise_model_path):
-                raise FileNotFoundError(f"High Noise Model does not find")
-
-        if self.config.get("dit_quantized", False) and self.config.get("low_noise_quantized_ckpt", None):
-            self.low_noise_model_path = self.config["low_noise_quantized_ckpt"]
-        elif not self.config.get("dit_quantized", False) and self.config.get("low_noise_original_ckpt", None):
-            self.low_noise_model_path = self.config["low_noise_original_ckpt"]
-        else:
-            self.low_noise_model_path = os.path.join(self.config["model_path"], "low_noise_model")
-            if not os.path.isdir(self.low_noise_model_path):
-                raise FileNotFoundError(f"Low Noise Model does not find")
+        if config.get("disagg_mode") not in ("encoder", "decode"):
+            self.high_noise_model_path, self.low_noise_model_path = resolve_moe_paths(config)
 
     def get_warmup_step_indices(self, scheduler):
         step_count = len(scheduler.timesteps)
@@ -1325,8 +1340,8 @@ class Wan22DenseRunner(WanRunner):
             resolved_vae_type = "mg_lightvae"
             default_pruning_rate = 0.75
 
-        decoder_path = self.config.get("vae_path") or find_torch_model_path(self.config, filename=decoder_filename)
-        teacher_encoder_path = decoder_path if resolved_vae_type == "wan2.2" else self.config.get("lightvae_encoder_vae_pth") or find_torch_model_path(self.config, filename="Wan2.2_VAE.pth")
+        decoder_path = find_torch_model_path(self.config, "vae_path", decoder_filename)
+        teacher_encoder_path = decoder_path if resolved_vae_type == "wan2.2" else find_torch_model_path(self.config, "lightvae_encoder_vae_pth", "Wan2.2_VAE.pth")
 
         return {
             "vae_path": decoder_path,

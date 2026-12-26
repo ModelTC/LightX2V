@@ -10,6 +10,8 @@ Offload 在 GPU、CPU 内存以及可选的磁盘之间搬运权重，降低 GPU
 | `offload_granularity: "block"` | 按需搬运 Transformer block |
 | `offload_granularity: "phase"` | 按每个 Transformer block 内的 self-attention、cross-attention、FFN 阶段卸载和预取权重 |
 | `t5_cpu_offload` | 卸载 Wan 的 T5 编码器 |
+| `text_encoder_resident_blocks` | Wan T5 或 MiniMax-H3 文本编码器启用分块卸载时，在两次编码之间保留在 GPU 上的层数。默认值为 0，所有层均按需传输。 |
+| `text_encoder_release_block_offload_buffers` | 设为 `true` 后，每次文本编码结束都会释放常驻层，下次调用时重新加载。MiniMax-H3 还会释放传输缓冲区。 |
 | `clip_cpu_offload` | 卸载使用 CLIP 的模型变体的编码器 |
 | `lazy_load` | 在支持的配置中启用从磁盘按需加载 |
 | `num_disk_workers` | lazy loading 的磁盘加载线程数 |

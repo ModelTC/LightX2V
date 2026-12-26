@@ -179,6 +179,8 @@ class FlashAttn2VarlenWeight(FlashAttn2Weight):
 
 @ATTN_WEIGHT_REGISTER("flash_attn3")
 class FlashAttn3Weight(AttnWeightTemplate):
+    supports_strided_qkv = True
+
     def __init__(self):
         self.config = {}
 
@@ -195,41 +197,25 @@ class FlashAttn3Weight(AttnWeightTemplate):
     ):
         causal = kwargs.get("causal", False)
         softmax_scale = kwargs.get("softmax_scale", None)
-        if len(q.shape) == 3:
-            bs = 1
-            total_seqlen = q.shape[0]
-        elif len(q.shape) == 4:
-            bs = q.shape[0]
-            total_seqlen = bs * q.shape[1]
-
-        if bs == 1:
-            if len(q.shape) == 3:
-                q = q.unsqueeze(0)
-                k = k.unsqueeze(0)
-                v = v.unsqueeze(0)
-            x = flash_attn_func_v3(q, k, v, softmax_scale=softmax_scale, causal=causal).reshape(total_seqlen, -1)
+        if q.ndim == 3:
+            q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
+        batch, length = q.shape[:2]
+        # A single batch row can contain several packed sequences.
+        if cu_seqlens_q is None or (batch == 1 and cu_seqlens_q.numel() == 2):
+            x = flash_attn_func_v3(q, k, v, softmax_scale=softmax_scale, causal=causal)
         else:
-            if cu_seqlens_q.is_cpu:
-                cu_seqlens_q = cu_seqlens_q.to(q.device, non_blocking=True)
-            if cu_seqlens_kv.is_cpu:
-                cu_seqlens_kv = cu_seqlens_kv.to(k.device, non_blocking=True)
-            if len(q.shape) == 4:
-                q = q.reshape(-1, q.shape[-2], q.shape[-1])
-                k = k.reshape(-1, k.shape[-2], k.shape[-1])
-                v = v.reshape(-1, v.shape[-2], v.shape[-1])
             x = flash_attn_varlen_func_v3(
-                q,
-                k,
-                v,
-                cu_seqlens_q,
-                cu_seqlens_kv,
+                q.flatten(0, 1),
+                k.flatten(0, 1),
+                v.flatten(0, 1),
+                cu_seqlens_q.to(q.device, non_blocking=True),
+                cu_seqlens_kv.to(k.device, non_blocking=True),
                 max_seqlen_q,
                 max_seqlen_kv,
                 softmax_scale=softmax_scale,
                 causal=causal,
-            ).reshape(total_seqlen, -1)
-
-        return x
+            )
+        return x.reshape(batch * length, -1)
 
     def apply_with_lse(self, q, k, v, softmax_scale=None):
         """Apply one dense attention block and return LSE as [tokens, heads]."""

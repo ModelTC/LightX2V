@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 
@@ -8,11 +10,11 @@ class LTXVGemmaTokenizer:
     ensuring correct settings and output formatting for downstream consumption.
     """
 
-    def __init__(self, tokenizer_path: str, max_length: int = 256):
+    def __init__(self, tokenizer_path: str | Path, max_length: int = 256):
         """
         Initialize the tokenizer.
         Args:
-            tokenizer_path (str): Path to the pretrained tokenizer files or model directory.
+            tokenizer_path: Path to the pretrained tokenizer files or model directory.
             max_length (int, optional): Max sequence length for encoding. Defaults to 256.
         """
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True, model_max_length=max_length)

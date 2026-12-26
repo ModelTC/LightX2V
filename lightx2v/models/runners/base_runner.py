@@ -111,6 +111,9 @@ class BaseRunner(ABC):
         input_info.update(self.config.get("request_defaults", {}), copy_nested=True)
         input_info.update(request_data)
 
+        if isinstance(input_info.save_result_path, (str, os.PathLike)):
+            input_info.save_result_path = os.path.expanduser(input_info.save_result_path)
+
         if "aspect_ratio" in request_data and "size" not in request_data:
             input_info.size = []
 

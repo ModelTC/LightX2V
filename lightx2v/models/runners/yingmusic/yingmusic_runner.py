@@ -14,20 +14,15 @@ from loguru import logger
 from lightx2v.models.audio_encoders.hf.seedvc.vocoder import SeedVCVocoder
 from lightx2v.models.audio_encoders.hf.yingmusic.frontend import YingMusicFrontend, shift_f0
 from lightx2v.models.networks.yingmusic.model import YingMusicModel
-from lightx2v.models.runners.default_runner import DefaultRunner
+from lightx2v.models.runners.audio_runner import AudioRunner
 from lightx2v.models.schedulers.yingmusic.scheduler import YingMusicScheduler
 from lightx2v.utils.input_info import InputInfo
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 
 
 @RUNNER_REGISTER("yingmusic")
-class YingMusicRunner(DefaultRunner):
+class YingMusicRunner(AudioRunner):
     input_info_state = InputInfo
-
-    def set_init_device(self):
-        if not torch.cuda.is_available():
-            raise RuntimeError("YingMusic requires CUDA")
-        self.init_device = torch.device("cuda", torch.cuda.current_device())
 
     def init_scheduler(self):
         self.scheduler = YingMusicScheduler()
@@ -109,7 +104,7 @@ class YingMusicRunner(DefaultRunner):
         self.check_stop()
         started = time.perf_counter()
         values, metadata = self.encode(info)
-        torch.cuda.synchronize(self.init_device)
+        self.synchronize()
         encoded = time.perf_counter()
         source_f0, applied_shift = shift_f0(values["source_f0"], values["reference_f0"], info.semitone_shift, info.auto_f0_adjust)
         mel, style = values["reference_mel"], values["style"]
@@ -128,12 +123,12 @@ class YingMusicRunner(DefaultRunner):
             chunk = condition[:, processed : processed + window]
             style_chunk = residual[:, processed : processed + window]
             last = processed + window >= frames
-            torch.cuda.synchronize(self.init_device)
+            self.synchronize()
             tick = time.perf_counter()
             prediction = self.scheduler.sample(
                 self.model, torch.cat((reference, chunk), 1), mel, style, torch.cat((reference_residual, style_chunk), 1), info.diffusion_steps, info.cfg_rate, generator, self.check_stop
             )
-            torch.cuda.synchronize(self.init_device)
+            self.synchronize()
             dit_seconds += time.perf_counter() - tick
             tick = time.perf_counter()
             wave = self.rank_zero(lambda mel=prediction: self.vocoder.decode(mel))
@@ -154,7 +149,7 @@ class YingMusicRunner(DefaultRunner):
             processed += chunk.shape[1] - 16
         audio = torch.from_numpy(np.concatenate(output).astype(np.float32)) if self.model.tp_rank == 0 else None
         self.rank_zero(lambda: self.validate_audio(audio, frames * 512))
-        torch.cuda.synchronize(self.init_device)
+        self.synchronize()
         elapsed = time.perf_counter() - started
         return audio, metadata | {
             "generation_seconds": elapsed,
@@ -183,7 +178,7 @@ class YingMusicRunner(DefaultRunner):
     @torch.inference_mode()
     def run_pipeline(self, input_info):
         self.input_info = input_info
-        torch.cuda.reset_peak_memory_stats(self.init_device)
+        self.reset_memory_peak()
         before = self.model.runtime_stats()
         try:
             audio, metrics = self.generate(input_info)
@@ -198,7 +193,7 @@ class YingMusicRunner(DefaultRunner):
                     "warmup_seconds": self.warmup_seconds,
                     "compile_graphs_after_warmup": self.compile_graphs_after_warmup,
                     "compile_graphs_total": self.graph_count(),
-                    "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.init_device),
+                    **self.allocation_metrics(),
                 }
             )
 
@@ -224,12 +219,12 @@ class YingMusicRunner(DefaultRunner):
         python_rng, numpy_rng = random.getstate(), np.random.get_state()
         self.warmup_passes += 1
         try:
-            with torch.random.fork_rng(devices=[self.init_device.index]):
+            with torch.random.fork_rng(devices=[self.init_device], device_type=self.init_device.type):
                 for request in requests:
                     for cfg in (0.0, 0.7):
                         info = self.create_input_info(dict(request) | {"task": "a2a", "diffusion_steps": 1, "cfg_rate": cfg, "seed": 0})
                         self.generate(info)
-            torch.cuda.synchronize(self.init_device)
+            self.synchronize()
         finally:
             random.setstate(python_rng)
             np.random.set_state(numpy_rng)

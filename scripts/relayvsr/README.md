@@ -34,6 +34,16 @@ bash scripts/relayvsr/run_relayvsr_x4_sr.sh
 
 The x4 model also supports 2× output: change `--sr_ratio 4` to `--sr_ratio 2` in the script. It computes at 4× internally, then downsizes the result to 2×.
 
+### Single-GPU offload (RTX 4090 series)
+
+In [run_relayvsr_x4_offload.sh](run_relayvsr_x4_offload.sh), set `lightx2v_path` to the repository root, `model_path` to the weights directory and `video_path` to the input video. Adjust `CUDA_VISIBLE_DEVICES` as needed. Run the following command from the repository root.
+
+```bash
+bash scripts/relayvsr/run_relayvsr_x4_offload.sh
+```
+
+The script uses [configs/relayvsr/4090/relayvsr_x4_offload.json](../../configs/relayvsr/4090/relayvsr_x4_offload.json).
+
 ## 2× usage
 
 Set the paths in the script, then run from the repository root:
@@ -46,11 +56,11 @@ bash scripts/relayvsr/run_relayvsr_x2_sr.sh
 
 | Config | Behavior |
 | --- | --- |
-| `relayvsr_x4.json` | Weights remain on GPU |
-| `relayvsr_x4_block_offload.json` | Wan uses block weight offload; Flash remains on GPU |
-| `relayvsr_x4_sp.json` | Two-GPU sequence parallelism |
+| `relayvsr_x4.json`, `relayvsr_x2.json` | Weights remain on GPU |
+| `4090/relayvsr_x4_offload.json`, `4090/relayvsr_x2_offload.json` | Single GPU with Wan block weight offload and asynchronous double buffering for all Wan self-attention KV layers |
+| `relayvsr_x4_sp.json`, `relayvsr_x2_sp.json` | Two-GPU sequence parallelism |
 
-The 2x model has corresponding `_x2` configurations. Select a mode through `--config_json` in the script.
+Select the configuration matching `model_cls` through `--config_json` in the script.
 
 All configurations enable compilation and warmup by default. Set `use_compile` and `warmup` to `false` in the selected configuration to disable them.
 

@@ -2,11 +2,7 @@ import gc
 import math
 import os
 
-import cv2
-import numpy as np
 import torch
-import torch.distributed as dist
-from PIL import Image
 from loguru import logger
 
 from lightx2v.models.input_encoders.hf.ernie_image.mistral3_model import ErnieImageTextEncoder
@@ -15,11 +11,12 @@ from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.ernie_image.scheduler import ErnieImageScheduler
 from lightx2v.models.video_encoders.hf.ernie_image.vae import ErnieImageVAE
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.image_io import save_image
+from lightx2v.utils.image_io import resolve_image_output_path
 from lightx2v.utils.input_info import ImageState
-from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.utils.utils import is_main_process
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -186,25 +183,15 @@ class ErnieImageRunner(DefaultRunner):
         return images
 
     def _save_images(self, images, input_info):
-        if dist.is_initialized() and dist.get_rank() != 0:
+        if input_info.return_result_tensor or not input_info.save_result_path or not is_main_process():
             return
-        if input_info.return_result_tensor or not input_info.save_result_path:
-            return
-        image_prefix = input_info.save_result_path.rsplit(".", 1)[0]
-        image_suffix = input_info.save_result_path.rsplit(".", 1)[1] if len(input_info.save_result_path.rsplit(".", 1)) > 1 else "png"
-        method = self.config.get("save_image_method", "opencv")
+
         for idx, image in enumerate(images):
-            if idx == 0:
-                image_path = f"{image_prefix}.{image_suffix}"
-            else:
-                image_path = f"{image_prefix}_{idx:05d}.{image_suffix}"
-            with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {image_path}", time_unit="ms"):
-                pixels = image.detach().cpu().float().permute(1, 2, 0).numpy()
-                pixels = (pixels * 255).round().astype(np.uint8)
-                image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-                save_image(image, image_path, method)
-            self.record_output("image", image_path)
-            logger.info(f"Image saved: {image_path}")
+            # ERNIE keeps the requested filename for the first image.
+            path = resolve_image_output_path(input_info.save_result_path, idx or None)
+            self.save_image_tensor(image, path)
+            self.record_output("image", path)
+            logger.info(f"Image saved: {path}")
 
     def _finalize_pipeline_outputs(self, input_info, images, revised_prompts, latents=None, generator=None):
         if latents is not None:

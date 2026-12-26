@@ -1,9 +1,6 @@
 import math
 
-import cv2
-import numpy as np
 import torch
-import torch.distributed as dist
 import torchvision.transforms.functional as TF
 from PIL import Image
 from loguru import logger
@@ -19,12 +16,13 @@ from lightx2v.models.schedulers.qwen_image.scheduler import QwenImageScheduler
 from lightx2v.models.video_encoders.hf.qwen_image.vae import AutoencoderKLQwenImageVAE
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
-from lightx2v.utils.image_io import save_image
+from lightx2v.utils.image_io import resolve_image_output_path
 from lightx2v.utils.input_info import ImageState
 from lightx2v.utils.profiler import *
 
 # from lightx2v.utils.torch_trace_profiler import TorchTraceProfileContext
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
+from lightx2v.utils.utils import is_main_process
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -528,26 +526,13 @@ class QwenImageRunner(DisaggMixin, DefaultRunner):
         pass
 
     def _save_images(self, images, input_info, log_prefix="Image saved"):
-        if dist.is_initialized() and dist.get_rank() != 0:
-            return
-        if input_info.return_result_tensor or input_info.save_result_path is None:
+        if input_info.return_result_tensor or not input_info.save_result_path or not is_main_process():
             return
 
-        image_prefix = input_info.save_result_path.rsplit(".", 1)[0]
-        image_suffix = input_info.save_result_path.rsplit(".", 1)[1] if len(input_info.save_result_path.rsplit(".", 1)) > 1 else "png"
         images = images[0] if isinstance(images[0], list) else images[:1]
-        method = self.config.get("save_image_method", "opencv")
         for idx, image in enumerate(images):
-            path = f"{image_prefix}_{idx:05d}.{image_suffix}" if len(images) > 1 else f"{image_prefix}.{image_suffix}"
-            with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {path}", time_unit="ms"):
-                pixels = image.detach().cpu().float().permute(1, 2, 0).numpy()
-                pixels = (pixels * 255).round().astype(np.uint8)
-                if method == "pil":
-                    image = Image.fromarray(pixels)
-                else:
-                    conversion = cv2.COLOR_RGBA2BGRA if pixels.shape[-1] == 4 else cv2.COLOR_RGB2BGR
-                    image = cv2.cvtColor(pixels, conversion)
-                save_image(image, path, method)
+            path = resolve_image_output_path(input_info.save_result_path, idx if len(images) > 1 else None)
+            self.save_image_tensor(image, path)
             self.record_output("image", path)
             logger.info(f"{log_prefix}: {path}")
 

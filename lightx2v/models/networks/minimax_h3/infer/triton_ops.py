@@ -1,6 +1,6 @@
 import torch
 
-from lightx2v.common.ops.rope import RopeTemplate, TorchRealRope
+from lightx2v.common.ops.rope import TorchRealRope
 from lightx2v.utils.registry_factory import ROPE_REGISTER
 
 try:
@@ -12,37 +12,23 @@ except ImportError:
 
 
 @ROPE_REGISTER("minimax_h3_triton_rope")
-class MiniMaxH3TritonRope(RopeTemplate):
-    """Partial split-half RoPE used by MiniMax-H3.
-
-    H3 rotates only the leading RoPE dimensions of each attention head and
-    leaves the remaining channels unchanged. CUDA tensors use the local
-    Triton kernel; other devices (or environments without Triton) fall back
-    to the shared real-valued RoPE implementation with identical layout.
-    """
+class MiniMaxH3TritonRope(TorchRealRope):
+    """MiniMax-H3 partial split-half RoPE with a Triton kernel for FP32 rotation on CUDA."""
 
     def __init__(self, layout="split_half", compute_dtype=torch.float32):
         super().__init__(layout=layout, compute_dtype=compute_dtype)
         if layout != "split_half":
             raise ValueError("MiniMaxH3TritonRope only supports split_half layout")
-        self.torch_rope = TorchRealRope(layout=layout, compute_dtype=compute_dtype)
 
     def apply(self, query, key, freqs, rotary_dim=None, **kwargs):
-        cos, sin = freqs
-        rotary_dim = cos.shape[-1] if rotary_dim is None else rotary_dim
-        if query.is_cuda and key.is_cuda and triton is not None:
-            return (
-                apply_partial_split_half_rotary_triton(query, cos, sin, rotary_dim),
-                apply_partial_split_half_rotary_triton(key, cos, sin, rotary_dim),
-            )
-        return self.torch_rope.apply(query, key, freqs, rotary_dim=rotary_dim, **kwargs)
+        return self.apply_single(query, freqs, rotary_dim, **kwargs), self.apply_single(key, freqs, rotary_dim, **kwargs)
 
     def apply_single(self, x, freqs, rotary_dim=None, **kwargs):
         cos, sin = freqs
         rotary_dim = cos.shape[-1] if rotary_dim is None else rotary_dim
-        if x.is_cuda and triton is not None:
+        if x.is_cuda and triton is not None and self.compute_dtype == torch.float32:
             return apply_partial_split_half_rotary_triton(x, cos, sin, rotary_dim)
-        return self.torch_rope.apply_single(x, freqs, rotary_dim=rotary_dim, **kwargs)
+        return super().apply_single(x, freqs, rotary_dim=rotary_dim, **kwargs)
 
 
 if triton is not None:

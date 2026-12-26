@@ -37,7 +37,7 @@ from lightx2v.common.ops.mm.fp8_f16_accum import (
     validate_fp8_f16_accum_qmax,
 )
 from lightx2v.common.ops.mm.sgl_kernel import sgl_fp8_scaled_mm
-from lightx2v.common.ops.mm.triton_kernels import fp8_gemm_bias_triton, fp8_gemm_triton, fp8_quantize_triton, int8_gemm_bias_triton, int8_gemm_triton, int8_quantize_triton
+from lightx2v.common.ops.mm.triton_kernels import fp8_gemm_triton, fp8_quantize_triton, int8_gemm_bias_triton, int8_gemm_triton, int8_quantize_triton
 from lightx2v_platform.ops.mm.mthreads_musa.fp8_scaled_mm import fp8_linear as musa_fp8_linear
 
 
@@ -116,34 +116,18 @@ class TritonQuantLinearFp8(nn.Module):
             self.register_buffer("bias", None)
 
     def act_quant_func(self, x):
-        input_tensor_quant, input_tensor_scale = fp8_quantize_triton(x)
-        return input_tensor_quant, input_tensor_scale
+        return fp8_quantize_triton(x)
 
     def forward(self, input_tensor):
-        input_tensor = input_tensor.squeeze(0)
-        shape = (input_tensor.shape[0], self.weight.shape[0])
-        dtype = input_tensor.dtype
-        device = input_tensor.device
-        output_tensor = torch.empty(shape, dtype=dtype, device=device, requires_grad=False)
-
-        input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor)
-        if self.bias is not None:
-            output_tensor = fp8_gemm_bias_triton(
-                input_tensor_quant,
-                self.weight,
-                self.bias.float(),
-                input_tensor_scale,
-                self.weight_scale,
-                output_dtype=torch.bfloat16,
-            )
-        else:
-            output_tensor = fp8_gemm_triton(
-                input_tensor_quant,
-                self.weight,
-                input_tensor_scale,
-                self.weight_scale,
-                output_dtype=torch.bfloat16,
-            )
+        input_tensor_quant, input_tensor_scale = self.act_quant_func(input_tensor.squeeze(0))
+        output_tensor = fp8_gemm_triton(
+            input_tensor_quant,
+            self.weight,
+            input_tensor_scale,
+            self.weight_scale,
+            output_dtype=torch.bfloat16,
+            bias=self.bias,
+        )
         return output_tensor.unsqueeze(0)
 
     def _apply(self, fn):

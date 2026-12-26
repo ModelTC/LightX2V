@@ -7,6 +7,7 @@ from loguru import logger
 
 from lightx2v.models.runners.vsr.vsr_wrapper import compute_scaled_and_target_dims
 from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.utils.utils import get_rank_and_world_size
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -25,11 +26,7 @@ class VAController:
     def __init__(self, model_runner):
         self.reader = None
         self.recorder = None
-        self.rank = 0
-        self.world_size = 1
-        if dist.is_initialized():
-            self.rank = dist.get_rank()
-            self.world_size = dist.get_world_size()
+        self.rank, self.world_size = get_rank_and_world_size()
         self.target_reader_rank = int(os.getenv("READER_RANK", "0")) % self.world_size
         self.target_recorder_rank = int(os.getenv("RECORDER_RANK", "0")) % self.world_size
         self.init_base(model_runner.config, model_runner.input_info, model_runner.vsr_model is not None)
@@ -37,16 +34,12 @@ class VAController:
         self.init_reader(model_runner)
 
     def init_base(self, config, input_info, has_vsr_model):
-        self.stream_config = input_info.stream_config
-        logger.info(f"VAController init base with stream config: {self.stream_config}")
-        self.audio_path = input_info.audio_path
         self.output_video_path = input_info.save_result_path
         if isinstance(self.output_video_path, dict):
             self.output_video_path = self.output_video_path["data"]
 
         self.audio_sr = config.get("audio_sr", 16000)
         self.target_fps = config.get("fps", 16)
-        self.max_num_frames = get_input_value(config, "num_frames", 81)
         self.prev_frame_length = config.get("prev_frame_length", 5)
 
         self.record_fps = config.get("record_fps", self.target_fps)
@@ -78,12 +71,7 @@ class VAController:
         max_end_idx = max(self.est_infer_end_idx, self.est_switch_image_end_idx, self.est_switch_action_end_idx)
         self.min_stay_queue_num = max_end_idx * 2 + 1
 
-        # for seko_talk_ar, the audio_sr is the same as the sample_rate
         self.is_seko_talk_ar = config.get("model_cls") == "seko_talk_ar"
-        if self.is_seko_talk_ar:
-            self.latent_per_chunk = config["ar_config"]["num_frame_per_chunk"]
-            self.audio_window_secs = config.get("audio_window", 1.0)
-            self.look_ahead_secs = config.get("look_ahead", 0.0)
 
     def init_recorder(self):
         if not self.output_video_path or self.rank != self.target_recorder_rank:
@@ -110,69 +98,47 @@ class VAController:
                 sample_rate=self.audio_sr,
                 slice_frame=self.slice_frame,
                 prev_frame=self.prev_frame_length,
-                stream_config=self.stream_config,
             )
 
-    def init_reader(self, model_runner=None):
-        if not isinstance(self.audio_path, dict):
+    def init_reader(self, model_runner):
+        audio_path = model_runner.input_info.audio_path
+        if not isinstance(audio_path, dict):
             return
-        assert self.audio_path["type"] == "stream", f"unexcept audio_path: {self.audio_path}"
-        segment_duration = self.max_num_frames / self.target_fps
-        prev_duration = self.prev_frame_length / self.target_fps
-        omni_work_dir = os.getenv("OMNI_WORK_DIR", None)
-        if omni_work_dir:
+        assert audio_path["type"] == "stream", f"Unexpected audio_path: {audio_path}"
+        config = model_runner.config
+        reader_args = dict(
+            rank=self.rank,
+            world_size=self.world_size,
+            stream_url=audio_path["data"],
+            sample_rate=self.audio_sr,
+            target_rank=self.target_reader_rank,
+        )
+        if os.getenv("OMNI_WORK_DIR"):
             from lightx2v.utils.va_reader_omni import OmniVAReader, SekoAROmniVAReader
 
+            reader_args["model_runner"] = model_runner
             if self.is_seko_talk_ar:
-                self.reader = SekoAROmniVAReader(
-                    rank=self.rank,
-                    world_size=self.world_size,
-                    stream_url=self.audio_path["data"],
-                    sample_rate=self.audio_sr,
-                    latent_per_chunk=self.latent_per_chunk,
-                    audio_window_secs=self.audio_window_secs,
-                    look_ahead_secs=self.look_ahead_secs,
-                    video_fps=self.target_fps,
-                    target_rank=self.target_reader_rank,
-                    model_runner=model_runner,
-                    huoshan_tts_voice_type=self.audio_path.get("huoshan_tts_voice_type", None),
-                    stream_config=self.stream_config,
-                )
+                self.reader = SekoAROmniVAReader(**reader_args, video_fps=self.target_fps)
                 return
-
-            self.reader = OmniVAReader(
-                rank=self.rank,
-                world_size=self.world_size,
-                stream_url=self.audio_path["data"],
-                sample_rate=self.audio_sr,
-                segment_duration=segment_duration,
-                prev_duration=prev_duration,
-                target_rank=self.target_reader_rank,
-                model_runner=model_runner,
-                huoshan_tts_voice_type=self.audio_path.get("huoshan_tts_voice_type", None),
-                stream_config=self.stream_config,
-                va_recorder=self.recorder,
-            )
+            reader_class = OmniVAReader
         else:
+            if self.is_seko_talk_ar:
+                raise ValueError("seko_talk_ar streaming audio requires OMNI_WORK_DIR to provide latent audio chunks.")
             from lightx2v.utils.va_reader import VAReader
 
-            self.reader = VAReader(
-                rank=self.rank,
-                world_size=self.world_size,
-                stream_url=self.audio_path["data"],
-                sample_rate=self.audio_sr,
-                segment_duration=segment_duration,
-                prev_duration=prev_duration,
-                target_rank=self.target_reader_rank,
-            )
+            reader_class = VAReader
+
+        self.reader = reader_class(
+            **reader_args,
+            segment_duration=get_input_value(config, "num_frames", 81) / self.target_fps,
+            prev_duration=self.prev_frame_length / self.target_fps,
+        )
 
     def start(self):
         self.reader.start()
         if self.rank == self.target_recorder_rank:
             assert self.recorder is not None, f"recorder is required for stream audio input for rank {self.rank}"
             self.recorder.start(self.record_w, self.record_h)
-        if self.world_size > 1:
-            dist.barrier()
 
     def next_control(self):
         from lightx2v.utils.va_reader_omni import OmniVAReader
@@ -211,16 +177,19 @@ class VAController:
                     self.prev_tensor.copy_(video_tensor)
                 else:
                     self.flag_tensor.fill_(0)
-            dist.broadcast(self.flag_tensor, src=self.target_recorder_rank)
+            if self.world_size > 1:
+                dist.broadcast(self.flag_tensor, src=self.target_recorder_rank)
             if self.flag_tensor.item() == 1:
-                dist.broadcast(self.prev_tensor, src=self.target_recorder_rank)
+                if self.world_size > 1:
+                    dist.broadcast(self.prev_tensor, src=self.target_recorder_rank)
                 return NextControl(action="blank_to_voice", data=self.prev_tensor)
         else:
             # get the length of stream buffer, broadcast to all ranks
             if self.rank == self.target_recorder_rank:
                 stream_buffer_length = self.recorder.get_buffer_stream_size()
                 self.len_tensor.copy_(stream_buffer_length)
-            dist.broadcast(self.len_tensor, src=self.target_recorder_rank)
+            if self.world_size > 1:
+                dist.broadcast(self.len_tensor, src=self.target_recorder_rank)
             buffer_length = self.len_tensor.item()
             # stream buffer is enough, skip infer
             if buffer_length >= self.min_stay_queue_num:
@@ -256,7 +225,7 @@ class VAController:
         else:
             self.recorder.pub_livestream(images, audios)
 
-    def clear(self):
+    def clear(self, *, success=True):
         self.len_tensor = None
         self.flag_tensor = None
         self.prev_tensor = None
@@ -267,11 +236,11 @@ class VAController:
                 logger.warning(f"Error stopping reader: {e}")
             self.reader = None
         if self.recorder is not None:
-            try:
-                self.recorder.stop()
-            except Exception as e:
-                logger.warning(f"Error stopping recorder: {e}")
-            self.recorder = None
+            recorder, self.recorder = self.recorder, None
+            if success:
+                recorder.stop()
+            else:
+                recorder.abort()
 
     def __del__(self):
-        self.clear()
+        self.clear(success=False)

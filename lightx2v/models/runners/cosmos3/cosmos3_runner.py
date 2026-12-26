@@ -6,7 +6,6 @@ import tempfile
 import wave
 from collections import deque
 
-import cv2
 import imageio
 import imageio_ffmpeg as ffmpeg
 import numpy as np
@@ -29,11 +28,11 @@ from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.cosmos3.scheduler import Cosmos3Scheduler
 from lightx2v.models.video_encoders.hf.cosmos3.vae import Cosmos3WanVAE
 from lightx2v.utils.envs import *
-from lightx2v.utils.image_io import save_image
+from lightx2v.utils.image_io import resolve_image_output_path
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import save_to_video
+from lightx2v.utils.utils import is_main_process, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -889,47 +888,24 @@ class Cosmos3Runner(DefaultRunner):
             raise ValueError("Cosmos3 video output is empty.")
         return torch.stack(frames, dim=0).float().clamp(0, 1)
 
-    def _save_frame_tensor(self, frame, path):
-        method = self.config.get("save_image_method", "opencv")
-        with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {path}", time_unit="ms"):
-            pixels = (frame.detach().float().cpu().clamp(0, 1).numpy() * 255).round().astype(np.uint8)
-            image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-            save_image(image, path, method)
+    def _save_images(self, images, input_info, sound=None):
+        if input_info.return_result_tensor or not input_info.save_result_path or not is_main_process():
+            return
 
-    def _save_images(self, images, input_info, log_prefix="Image saved", sound=None):
-        if dist.is_initialized() and dist.get_rank() != 0:
-            return
-        if input_info.return_result_tensor or not input_info.save_result_path:
-            return
-        save_path = input_info.save_result_path
-        save_dir = os.path.dirname(save_path)
-        if save_dir:
-            os.makedirs(save_dir, exist_ok=True)
         if self._is_video_output(input_info):
+            save_path = input_info.save_result_path
             video = self._images_to_video_tensor(images)
-            save_to_video(
-                video.clamp(0, 1),
-                save_path,
-                fps=float(self.config.get("fps", 24.0)),
-                method=self.config.get("save_video_method", "ffmpeg"),
-            )
+            save_to_video(video, save_path, fps=float(self.config.get("fps", 24.0)))
             self._mux_generated_audio(save_path, sound)
             self.record_output("video", save_path)
             logger.info(f"Video saved: {save_path}")
             return
-        image_prefix, image_suffix = os.path.splitext(save_path)
-        image_suffix = image_suffix.lstrip(".") or "png"
-        images = images if isinstance(images, list) else [images]
-        method = self.config.get("save_image_method", "opencv")
+
         for idx, image in enumerate(images):
-            path = f"{image_prefix}_{idx:05d}.{image_suffix}" if len(images) > 1 else f"{image_prefix}.{image_suffix}"
-            with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {path}", time_unit="ms"):
-                pixels = image.detach().cpu().float().permute(1, 2, 0).numpy()
-                pixels = (pixels * 255).round().astype(np.uint8)
-                image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-                save_image(image, path, method)
+            path = resolve_image_output_path(input_info.save_result_path, idx if len(images) > 1 else None)
+            self.save_image_tensor(image, path)
             self.record_output("image", path)
-            logger.info(f"{log_prefix}: {path}")
+            logger.info(f"Image saved: {path}")
 
     def _finalize_pipeline_outputs(self, input_info, images, latents=None, generator=None, sound=None, action=None):
         if latents is not None:
@@ -999,7 +975,7 @@ class Cosmos3Runner(DefaultRunner):
                     stitched_videos.append(chunk_video.cpu())
                     if chunk_index + 1 < num_chunks:
                         next_frame_path = os.path.join(tmp_dir, f"chunk_{chunk_index + 1:05d}_last.png")
-                        self._save_frame_tensor(video[-1], next_frame_path)
+                        self.save_image_tensor(video[-1], next_frame_path, channels_first=False)
                         current_image_path = next_frame_path
 
                     if hasattr(self, "model") and self.model is not None:
@@ -1014,7 +990,7 @@ class Cosmos3Runner(DefaultRunner):
             self._clear_action_condition_state()
 
         video = torch.cat(stitched_videos, dim=0)
-        self._save_images(video, input_info, log_prefix="Video saved", sound=None)
+        self._save_images(video, input_info)
         self.end_run()
         return self._finalize_pipeline_outputs(input_info, video, generator=generator)
 
@@ -1042,7 +1018,7 @@ class Cosmos3Runner(DefaultRunner):
                 return {"action": action}
             return {"action": None}
         images = self.run_vae_decoder(latents)
-        self._save_images(images, input_info, log_prefix="Image saved", sound=sound)
+        self._save_images(images, input_info, sound=sound)
         self._save_action_output(action)
         self.end_run()
         return self._finalize_pipeline_outputs(input_info, images, latents=latents, generator=generator, sound=sound, action=action)

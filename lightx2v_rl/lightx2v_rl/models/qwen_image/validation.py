@@ -54,11 +54,11 @@ def validate_recipe(config, fewstep):
     world_size = nodes * gpus_per_node
     if config.data.train_batch_size * rollout.n % world_size:
         raise ValueError("train_batch_size * rollout.n must be divisible by the training GPU count.")
-    if nodes > 1:
+    if nodes > 1 and config.reward.get("placement", "http") != "colocate":
         from lightx2v_rl.rewards.endpoint_pool import normalize_endpoints
 
         settings = config.reward.custom_reward_function.reward_kwargs
-        for name, weight in (("unifiedreward", "unifiedreward_weight"), ("hps", "hps_weight")):
+        for name, weight in (("unifiedreward", "unifiedreward_weight"), ("hps", "hps_weight"), ("pickscore", "pickscore_weight")):
             if settings.get(weight, 0) <= 0:
                 continue
             for endpoint in normalize_endpoints(settings[name + "_endpoint"], name=name + "_endpoint"):

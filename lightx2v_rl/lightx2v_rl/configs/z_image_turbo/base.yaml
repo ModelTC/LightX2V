@@ -1,0 +1,27 @@
+inherits: data/diffusionart_geneval
+backend: z_image_turbo
+model_path: lightx2v_rl/models/Z-Image-Turbo
+reward:
+  unifiedreward_backend: responses
+  unifiedreward_weight: 1.0
+  hps_weight: 0.0
+  timeout_seconds: 120
+  max_concurrent_samples: 4
+sampling:
+  steps: 8
+  height: 512
+  width: 512
+  max_sequence_length: 512
+  group_size: 4
+fewstep:
+  bridge: geo
+training:
+  rollouts: 500
+  seed: 42
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  grad_clip: 1.0
+  lora_rank: 16
+  lora_alpha: 16
+  checkpoint_every: 25
+  output_dir: lightx2v_rl/outputs/z_image_turbo_${fewstep.bridge}

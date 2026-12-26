@@ -11,13 +11,14 @@ from torchvision.transforms import InterpolationMode
 
 from lightx2v.models.input_encoders.hf.wan.wan_dancer.wan_dancer import extract_music_features, split_music_features
 from lightx2v.models.networks.wan.dancer_model import WanDancerModel
+from lightx2v.models.runners.wan.config import find_torch_model_path
 from lightx2v.models.runners.wan.input_info import WanAudioState
 from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.dancer import WanDancerScheduler, WanDancerStepDistillScheduler
 from lightx2v.models.video_encoders.hf.wan.dancer_vae import WanDancerVAE
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import find_torch_model_path, is_main_process, mux_audio_from_video, save_to_video
+from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -55,16 +56,6 @@ class WanDancerRunner(WanRunner):
                 raise NotImplementedError("Wan-Dancer 4-step LoRA uses merged mode.")
             model.apply_merged_lora(lora_configs)
         return model
-
-    def load_image_encoder(self):
-        # Reuse Wan's exact CLIP loader; Dancer's public task is s2v but its DiT is I2V.
-        with self.config.temporarily_unlocked():
-            task = self.config["task"]
-            self.config["task"] = "i2v"
-            try:
-                return super().load_image_encoder()
-            finally:
-                self.config["task"] = task
 
     def _vae_config(self):
         offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))

@@ -191,6 +191,7 @@ def build_qwen_case(config, prompt, negative_prompt=" "):
     positions = tuple(op.prepare_positions(freq) for op, freq in zip(operators, freqs))
     pre = QwenPreInferModuleOutput(image, text, temb, temb, freqs, positions)
     infer = QwenImageTransformerInfer(config)
+    infer.reset_infer_states(blocks, pre, infer_condition=text_tokens == lengths[0])
     hidden, encoder_hidden = torch.empty_like(image), torch.empty_like(text)
 
     def reset():

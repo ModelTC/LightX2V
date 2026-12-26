@@ -1,5 +1,24 @@
 # Seed-VC V1 audio conversion
 
+## Apple Silicon (MPS)
+
+From the repository root, activate an arm64 LightX2V environment with MPS-enabled PyTorch and the model dependencies. Prepare the weights as described below. Run sample 1 with the CLI, or start the HTTP service and submit the same sample with the client below.
+
+```bash
+export PLATFORM=mps
+export MODEL_PATH="/path/to/models/Seed-VC"
+export DATA_DIR="/path/to/lightx2v_examples/a2a/seedvc"
+bash scripts/seedvc/run_seedvc.sh 1
+bash scripts/seedvc/server/run_server.sh svc
+```
+
+In another terminal with the same environment:
+
+```bash
+export DATA_DIR="/path/to/lightx2v_examples/a2a/seedvc"
+python scripts/seedvc/server/post_a2a.py --sample-path "$DATA_DIR/svc.json" --output seedvc.wav
+```
+
 [简体中文](README_zh.md)
 
 Content features, reference mel, speaker embeddings and optional F0 prepared by the application pass through the native LightX2V length regulator, DiT, CFM sampler and BigVGAN vocoder to produce complete WAV/FLAC audio.

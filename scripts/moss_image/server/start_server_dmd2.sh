@@ -1,0 +1,28 @@
+#!/bin/bash
+
+# DiffSynth DMD2 8-step LoRA for MOSS-Image-SFT
+# https://modelscope.cn/models/DiffSynth-Studio/MOSS-Image-SFT-TurboLoRA
+# Download the adapter from the LightX2V repository root before running this script.
+# mkdir -p models/MOSS-Image-SFT-TurboLoRA
+# curl -fL https://modelscope.cn/models/DiffSynth-Studio/MOSS-Image-SFT-TurboLoRA/resolve/master/model-8steps-dmd2.safetensors \
+#   -o models/MOSS-Image-SFT-TurboLoRA/model-8steps-dmd2.safetensors
+
+lightx2v_path=/path/to/LightX2V
+model_path=/path/to/MOSS-Image-SFT
+
+export CUDA_VISIBLE_DEVICES=0
+export DTYPE=BF16
+export SENSITIVE_LAYER_DTYPE=FP32
+
+cd "$lightx2v_path"
+source "$lightx2v_path/scripts/base/base.sh"
+
+export LIGHTX2V_CACHE_DIR="$lightx2v_path/save_results/server_cache"
+
+python -m lightx2v.server \
+  --model_cls moss_image \
+  --task t2i \
+  --model_path "$model_path" \
+  --config_json "$lightx2v_path/configs/moss_image/moss_image_dmd2.json" \
+  --host 127.0.0.1 \
+  --port 8000

@@ -1,5 +1,26 @@
 # YingMusic-SVC 端到端音频推理
 
+[English](README.md)
+
+## Apple Silicon 单设备推理
+
+在仓库根目录激活带 MPS 版 PyTorch 的 arm64 LightX2V 环境，按下文准备权重。运行 CLI 样例 1，或启动 HTTP 服务，再用下文的客户端提交同一样例。
+
+```bash
+export PLATFORM=mps
+export MODEL_PATH="/path/to/models/YingMusic-SVC"
+export DATA_DIR="/path/to/lightx2v_examples/a2a/yingmusic"
+bash scripts/yingmusic/run_yingmusic.sh 1
+bash scripts/yingmusic/server/start_server.sh
+```
+
+在另一个终端激活相同环境，并使用相同的数据目录。
+
+```bash
+export DATA_DIR="/path/to/lightx2v_examples/a2a/yingmusic"
+python scripts/yingmusic/server/post_a2a.py --data-dir "$DATA_DIR" --function-id 1 --output yingmusic.wav
+```
+
 环境默认已经配置好，脚本直接使用当前环境的 `python` / `torchrun`。3 个样例共用一个数据目录和一个 `run_yingmusic.sh`，第一个参数指定样例序号。
 
 以下命令均在 LightX2V 仓库根目录执行。运行前，按实际位置设置启动脚本顶部的 `lightx2v_path` 和 `model_path`；样例数据默认读取仓库同级的 `lightx2v_examples/a2a/yingmusic`。
@@ -79,6 +100,42 @@ bash scripts/yingmusic/run_yingmusic.sh 3
 
 输出：`save_results/yingmusic/function_3.wav`
 
+## 在 CUDA 上使用 LightMusic LoRA
+
+使用 [LightMusic](https://github.com/ModelTC/LightMusic) 导出的 `adapter.pt` 和训练时使用的同一份 `YingMusic-SVC-full.pt`。把适配器放到模型目录，或修改 [yingmusic_lora.json](../../configs/yingmusic/yingmusic_lora.json) 中的 `path`。相对路径以 `--model_path` 为基准。`lora_configs` 放在部署 JSON 的顶层。
+
+```json
+{
+  "lora_configs": [{"path": "adapter.pt", "strength": 1.0}]
+}
+```
+
+启动时，LightX2V 会校验基座文件的 SHA-256，并在 CPU 上合并一个 `yingmusic-lora-v1` 适配器。`strength` 默认为 `1.0`，设为 `0.5` 时应用一半权重增量。设为 `0.0` 时仍会校验适配器，但保留基座权重。若要跳过适配器加载，使用 `yingmusic.json`。
+
+请提供已分离的主唱干声和 1–25 秒的目标音色参考音频。
+
+```bash
+lightx2v_path=/path/to/LightX2V
+model_path=/path/to/models/YingMusic-SVC
+cd "$lightx2v_path"
+export PLATFORM=cuda DTYPE=FP16 SENSITIVE_LAYER_DTYPE=FP32
+python -m lightx2v.infer --model_cls yingmusic --task a2a \
+  --model_path "$model_path" --config_json "$lightx2v_path/configs/yingmusic/yingmusic_lora.json" \
+  --source_audio /path/to/lead.wav --reference_audio /path/to/reference.wav \
+  --save_result_path save_results/yingmusic/lora.wav
+```
+
+输出 WAV 同目录下的同名 JSON 会记录 `lora.step`、`lora.rank`、`lora.alpha`、`lora.strength` 和 `lora.base_sha256`。`lora.step` 表示导出权重时的训练步数，`diffusion_steps` 控制推理时的扩散步数。
+
+在同一终端启动 HTTP 服务，再从另一终端运行[客户端](#http-服务)。所有请求共用适配器和强度，修改任一设置后需重启服务。
+
+```bash
+MODEL_PATH="$model_path" bash scripts/yingmusic/server/start_server.sh \
+  "$lightx2v_path/configs/yingmusic/yingmusic_lora.json"
+```
+
+使用 TP2、CPU 卸载或编译预热时，将相同的 `lora_configs` 添加到对应的部署 JSON。MPS 使用 LightMusic 已合并的 `model.pt`，将 `dit_original_ckpt` 设为该文件的路径，并省略 `lora_configs`。
+
 ## 部署方式：与样例选择相互独立
 
 上述 3 个样例都可以继续通过序号切换。普通推理使用 `run_yingmusic.sh`；`run_yingmusic_tp2.sh` 是双卡部署示例。
@@ -86,6 +143,7 @@ bash scripts/yingmusic/run_yingmusic.sh 3
 | 配置 | 用途 |
 |---|---|
 | `yingmusic.json` | 默认单卡 eager，关闭预热 |
+| `yingmusic_lora.json` | 在 CUDA 上[启动时合并一个 LightMusic 适配器](#在-cuda-上使用-lightmusic-lora) |
 | `yingmusic_offload.json` | DiT block 权重放 CPU，两类 block 各使用两个 GPU 复用缓冲区；前端、长度对齐模块、投影和声码器留在 GPU |
 | `yingmusic_tp2.json` | DiT 两卡张量并行，每卡六个注意力头；rank 0 提取音频条件、广播初始噪声并解码 |
 | `yingmusic_compile_warmup.json` | 编译 DiT block，并开启框架启动预热 |

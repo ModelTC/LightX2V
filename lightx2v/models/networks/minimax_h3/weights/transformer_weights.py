@@ -1,10 +1,10 @@
 from functools import partial
 
 import torch.distributed as dist
-import torch.nn.functional as F
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
 from lightx2v.common.ops.mm.mm_weight import unwrap_tp_weight
+from lightx2v.common.ops.silu_mul import silu_mul
 from lightx2v.models.networks.minimax_h3.infer.triton_ops import MiniMaxH3TritonRope  # noqa: F401
 from lightx2v.models.networks.minimax_h3.weights.fused_qkv import FusedQKVStorage
 from lightx2v.utils.envs import DTYPE_MAP
@@ -172,19 +172,14 @@ class MiniMaxH3FeedForwardWeights(WeightModule):
         super().__init__()
         self.add_module("in_proj", _linear(config, f"{prefix}.net.0.proj", create_cuda_buffer=create_cuda_buffer, tp_split="col"))
         self.add_module("out_proj", _linear(config, f"{prefix}.net.2", create_cuda_buffer=create_cuda_buffer, tp_split="row"))
-        self.swiglu_linear = None
-        out_proj_unwrapped = unwrap_tp_weight(self.out_proj)
         # For native FP8, _linear enables this marker only when its GEMM backend is available.
-        has_fp8_activation = getattr(out_proj_unwrapped, "fp8_activation_qmax", None) is not None
-        if has_fp8_activation:
+        if getattr(unwrap_tp_weight(self.out_proj), "fp8_activation_qmax", None) is not None:
             from lightx2v.common.ops.mm.optimized_linear import apply_swiglu_linear
 
-            self.swiglu_linear = partial(apply_swiglu_linear, self.out_proj)
+            self.apply_swiglu = partial(apply_swiglu_linear, self.out_proj)
 
     def apply_swiglu(self, value, gate):
-        if self.swiglu_linear is not None:
-            return self.swiglu_linear(value, gate)
-        return self.out_proj.apply(value * F.silu(gate))
+        return self.out_proj.apply(silu_mul(gate, value))
 
 
 class MiniMaxH3TransformerBlockWeights(WeightModule):

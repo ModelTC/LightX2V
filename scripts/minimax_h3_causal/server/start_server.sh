@@ -1,9 +1,9 @@
 #!/bin/bash
 set -eo pipefail
 
-# Set repository/model paths and dit_original_ckpt in the selected JSON config.
+# Set the LightX2V repository and official model paths.
 lightx2v_path=/data/zhangbilang/LightX2V
-model_path=/data/zhangbilang/models/MiniMaxAI/MiniMax-H3
+model_path=/data/models/sensenova/SenseNova-Realita-V1.0
 
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 source "${lightx2v_path}/scripts/base/base.sh"

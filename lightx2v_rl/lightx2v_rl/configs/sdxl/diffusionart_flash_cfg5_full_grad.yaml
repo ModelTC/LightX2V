@@ -1,0 +1,4 @@
+inherits: diffusionart_flash_cfg5
+training:
+  detach_uncond: false
+  output_dir: lightx2v_rl/outputs/sdxl_diffusionart_flash_cfg5_full_grad_pickscore

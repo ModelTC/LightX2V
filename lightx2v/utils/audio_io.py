@@ -3,52 +3,39 @@
 from __future__ import annotations
 
 import os
-from typing import Tuple, Union
+from functools import cache
 
 import torch
 
-_TORCHAUDIO_DECODE_AVAILABLE = None
 
-
+@cache
 def _torchaudio_decode_available() -> bool:
-    global _TORCHAUDIO_DECODE_AVAILABLE
-    if _TORCHAUDIO_DECODE_AVAILABLE is None:
-        try:
-            import torchcodec  # noqa: F401
-        except Exception:
-            _TORCHAUDIO_DECODE_AVAILABLE = False
-        except Exception as e:
-            print(f"Error importing torchcodec: {e}")
-            _TORCHAUDIO_DECODE_AVAILABLE = False
-        else:
-            _TORCHAUDIO_DECODE_AVAILABLE = True
-    return _TORCHAUDIO_DECODE_AVAILABLE
+    try:
+        import torchcodec  # noqa: F401
+    except (ImportError, OSError, RuntimeError):
+        # A torchcodec install without compatible FFmpeg libraries cannot decode.
+        return False
+    return True
 
 
-def load_audio_file(
-    uri: Union[str, "os.PathLike"],
-    frame_offset: int = 0,
-    num_frames: int = -1,
-    channels_first: bool = True,
-) -> Tuple[torch.Tensor, int]:
-    """Load audio as ``(tensor, sample_rate)``, matching ``torchaudio.load`` defaults."""
+def float_to_pcm16(audio: torch.Tensor) -> torch.Tensor:
+    # FP16 and BF16 round +32767 to +32768, which wraps to negative int16.
+    pcm = torch.round(audio.float() * 32767)
+    return pcm.clamp(-32768, 32767).to(torch.int16)
+
+
+def load_audio_file(uri: str | os.PathLike, frame_offset: int = 0, num_frames: int = -1, channels_first: bool = True) -> tuple[torch.Tensor, int]:
+    """Read [channels, samples] by default or [samples, channels] when channels_first=False.
+
+    Negative offsets start at zero. A length of -1 reads to EOF.
+    """
+    frame_offset = max(frame_offset, 0)
     if _torchaudio_decode_available():
         import torchaudio as ta
 
-        return ta.load(
-            uri,
-            frame_offset=frame_offset,
-            num_frames=num_frames,
-            channels_first=channels_first,
-        )
+        return ta.load(uri, frame_offset=frame_offset, num_frames=num_frames, channels_first=channels_first)
 
     import soundfile as sf
 
-    start = frame_offset if frame_offset > 0 else None
-    stop = None if num_frames < 0 else frame_offset + num_frames
-    data, sample_rate = sf.read(uri, always_2d=True, start=start, stop=stop, dtype="float32")
-    if channels_first:
-        tensor = torch.from_numpy(data.T.copy())
-    else:
-        tensor = torch.from_numpy(data)
-    return tensor, sample_rate
+    data, sample_rate = sf.read(uri, start=frame_offset, frames=num_frames, always_2d=True, dtype="float32")
+    return torch.from_numpy(data.T.copy() if channels_first else data), sample_rate
