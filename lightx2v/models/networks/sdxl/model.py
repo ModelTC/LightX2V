@@ -24,6 +24,8 @@ class SDXLModel(BaseTransformerModel):
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
+        if hasattr(platform, "wrap_sdxl_unet"):
+            self.transformer_infer = platform.wrap_sdxl_unet(self.transformer_infer, self.weights.unet)
 
     def _init_infer_class(self):
         self.pre_infer_class = CLIPTextInfer
@@ -124,7 +126,9 @@ class SDXLModel(BaseTransformerModel):
             scheduler, timesteps = prepare_schedule(self.weights.scheduler_config, request, steps, self.device)
             latents = prepare_latents(request, (batch, 4, height // 8, width // 8), self.device, scheduler.init_noise_sigma)
             # Text is constant across Euler steps. Never share projections across requests.
-            cross_kv = {} if self.unet_ops else None
+            cross_kv = None
+            if self.unet_ops:
+                cross_kv = self.unet_ops.request_cache(request, self.weights, len(timesteps), do_cfg, context)
             block_ops = None
             prepare = getattr(self.transformer_infer.attention, "prepare_block_ops", None)
             if prepare is not None and do_cfg and self.weights.force_zeros_for_empty_prompt:

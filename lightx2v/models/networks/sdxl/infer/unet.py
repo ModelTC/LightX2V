@@ -58,8 +58,11 @@ class SDXLUNetInfer:
             y = w.norm(q + ".norm1").apply(x)
             x = x + self.attend(w, q + ".attn1", y, y, heads)
             if block_ops is None:
-                y = w.norm(q + ".norm2").apply(x)
-                x = x + self.attend(w, q + ".attn2", y, context, heads, cross_kv)
+                if hasattr(cross_kv, "cross"):
+                    x = cross_kv.cross(self, w, q, x, context, heads)
+                else:
+                    y = w.norm(q + ".norm2").apply(x)
+                    x = x + self.attend(w, q + ".attn2", y, context, heads, cross_kv)
                 y = self.geglu(w.linear(q + ".ff.net.0.proj")(w.norm(q + ".norm3").apply(x)))
             else:
                 x = block_ops.cross_residual(self.attend, w, q, x, context, heads)
@@ -77,6 +80,10 @@ class SDXLUNetInfer:
         if self.memory_format == torch.channels_last:
             sample = sample.contiguous(memory_format=self.memory_format)
         x = w.conv("conv_in", padding=1).apply(sample)
+        cache = cross_kv if hasattr(cross_kv, "advance") else None
+        if cache is not None:
+            cache.advance()
+        reuse = cache is not None and cache.reuse
         skips = [x]
         for i in range(3):
             p = f"down_blocks.{i}"
@@ -85,13 +92,20 @@ class SDXLUNetInfer:
                 if i > 0:
                     x = self.spatial_transformer(w, p + f".attentions.{j}", x, context, cfg["attention_head_dim"][i], cfg["transformer_layers_per_block"][i], cross_kv, block_ops)
                 skips.append(x)
+            # The 64x64 features feed the remaining fresh skip connections.
+            if i == 1 and reuse:
+                break
             if i < 2:
                 x = w.conv(p + ".downsamplers.0.conv", stride=2, padding=1).apply(x)
                 skips.append(x)
-        x = resnet(w, "mid_block.resnets.0", x, temb)
-        x = self.spatial_transformer(w, "mid_block.attentions.0", x, context, cfg["attention_head_dim"][-1], cfg["transformer_layers_per_block"][-1], cross_kv, block_ops)
-        x = resnet(w, "mid_block.resnets.1", x, temb)
-        for i in range(3):
+        if reuse:
+            x = cache.coarse
+            cache.coarse = None
+        else:
+            x = resnet(w, "mid_block.resnets.0", x, temb)
+            x = self.spatial_transformer(w, "mid_block.attentions.0", x, context, cfg["attention_head_dim"][-1], cfg["transformer_layers_per_block"][-1], cross_kv, block_ops)
+            x = resnet(w, "mid_block.resnets.1", x, temb)
+        for i in range(1 if reuse else 0, 3):
             p = f"up_blocks.{i}"
             for j in range(3):
                 x = resnet(w, p + f".resnets.{j}", torch.cat((x, skips.pop()), dim=1), temb)
@@ -99,4 +113,6 @@ class SDXLUNetInfer:
                     x = self.spatial_transformer(w, p + f".attentions.{j}", x, context, cfg["attention_head_dim"][2 - i], cfg["transformer_layers_per_block"][2 - i], cross_kv, block_ops)
             if i < 2:
                 x = w.conv(p + ".upsamplers.0.conv", padding=1).apply(F.interpolate(x, size=skips[-1].shape[-2:], mode="nearest"))
+                if i == 0 and cache is not None and cache.save:
+                    cache.coarse = x
         return w.conv("conv_out", padding=1).apply(F.silu(group_norm(w, "conv_norm_out", x)))

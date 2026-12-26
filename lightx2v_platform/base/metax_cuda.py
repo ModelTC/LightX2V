@@ -1,3 +1,5 @@
+import os
+
 import torch
 import torch.distributed as dist
 
@@ -8,6 +10,14 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 @PLATFORM_DEVICE_REGISTER("metax_cuda")
 class MetaxDevice(CudaDevice):
     name = "cuda"
+
+    @staticmethod
+    def wrap_sdxl_unet(infer, weights):
+        if os.getenv("LIGHTX2V_SDXL_METAX_OPTIMIZE") != "1" or "metax" not in torch.__version__ or "C500" not in torch.cuda.get_device_name():
+            return infer
+        from lightx2v_platform.ops.utils.metax_cuda.sdxl import C500UNet
+
+        return C500UNet(infer, weights)
 
     @staticmethod
     def init_device_env():

@@ -1,5 +1,7 @@
 """SDXL base UNet operators for MLU590."""
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -25,6 +27,14 @@ class SDXLUNetOps:
     @staticmethod
     def supports(sample, context):
         return sample.shape == (2, 4, 128, 128) and context.shape == (2, 77, 2048)
+
+    @staticmethod
+    def request_cache(request, weights, steps, do_cfg, context):
+        if do_cfg and context.device.type == "mlu" and context.shape == (2, 77, 2048) and tuple(request.size) == (1024, 1024) and os.getenv("SDXL_MLU_CFG", "tensor") in ("tensor", "bang"):
+            from .sdxl_cfg import RequestCache
+
+            return RequestCache(request, weights, steps)
+        return {}
 
     @staticmethod
     def prepare_weights(tensors):

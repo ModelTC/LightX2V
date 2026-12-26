@@ -1,0 +1,29 @@
+#include <bang.h>
+#include <cnrt.h>
+
+// Sample 0 receives a single repeated output bias; sample 1 receives a full projection.
+// Each task owns paired disjoint rows of both CFG images, so no off-chip expansion is needed.
+template<int C>
+__mlu_entry__ void cfg_add(bfloat16_t* x, const bfloat16_t* delta, const bfloat16_t* bias, int n) {
+    constexpr int tile=40960;
+    __nram__ bfloat16_t first[tile], second[tile], update[tile], b[C];
+    __memcpy(b,bias,C*sizeof(bfloat16_t),GDRAM2NRAM);
+    for (int i=taskId*tile;i<n;i+=taskDim*tile) {
+        __memcpy(first,x+i,tile*sizeof(bfloat16_t),GDRAM2NRAM);
+        __memcpy(second,x+n+i,tile*sizeof(bfloat16_t),GDRAM2NRAM);
+        __memcpy(update,delta+i,tile*sizeof(bfloat16_t),GDRAM2NRAM);
+        __bang_cycle_add(first,first,b,tile,C);
+        __bang_add(second,second,update,tile);
+        __memcpy(x+i,first,tile*sizeof(bfloat16_t),NRAM2GDRAM);
+        __memcpy(x+n+i,second,tile*sizeof(bfloat16_t),NRAM2GDRAM);
+    }
+}
+extern "C" int cfg_merge(bfloat16_t* x,const bfloat16_t* y,const bfloat16_t* bias,int tokens,int width,cnrtQueue_t stream){
+    cnrtDim3_t grid={32,1,1};
+    if(tokens==4096 && width==640)
+        cfg_add<640><<<grid,cnrtFuncTypeBlock,stream>>>(x,y,bias,4096*640);
+    else if(tokens==1024 && width==1280)
+        cfg_add<1280><<<grid,cnrtFuncTypeBlock,stream>>>(x,y,bias,1024*1280);
+    else return -1;
+    return (int)cnrtGetLastError();
+}
