@@ -6,7 +6,6 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from sf3d.models.utils import dot
 
 from ..base import PerCornerUnwrapper, SF3DOps
 from .host.geometry import raster
@@ -68,16 +67,17 @@ def dilate_fill(img, mask, iterations):
 
 
 def _corner_frame(vertices, uvs):
+    # After seam expansion every vertex belongs to one face.
     v0, v1, v2 = vertices.view(-1, 3, 3).unbind(1)
     t0, t1, t2 = uvs.view(-1, 3, 2).unbind(1)
     p, q = v1 - v0, v2 - v0
     a, b = t1 - t0, t2 - t0
     normal = torch.cross(p, q, dim=-1)
     default = normal.new_tensor([0.0, 0.0, 1.0])
-    normal = F.normalize(torch.where(dot(normal, normal) > 1e-20, normal, default), dim=1)
+    normal = F.normalize(torch.where(torch.sum(normal * normal, dim=-1, keepdim=True) > 1e-20, normal, default), dim=1)
     denominator = (a[:, :1] * b[:, 1:2] - a[:, 1:2] * b[:, :1]).clip(1e-6)
     tangent = F.normalize((p * b[:, 1:2] - q * a[:, 1:2]) / denominator, dim=1)
-    tangent = F.normalize(tangent - dot(tangent, normal) * normal, dim=1)
+    tangent = F.normalize(tangent - torch.sum(tangent * normal, dim=-1, keepdim=True) * normal, dim=1)
     return tuple(t[:, None, :].expand(-1, 3, -1).reshape(-1, 3) for t in (normal, tangent))
 
 
