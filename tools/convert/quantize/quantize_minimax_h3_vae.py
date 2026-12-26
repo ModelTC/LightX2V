@@ -11,7 +11,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from lightx2v.common.checkpoint.quantized import quantize_fp8_weight  # noqa: E402
-from lightx2v.utils.quant_utils import quantize_weight_per_channel  # noqa: E402
+from lightx2v.common.quantization import quantize_weight_per_channel  # noqa: E402
 from tools.convert.quantize.quantize_minimax_h3_dit import FP8_F16_METADATA, MAIN_WEIGHTS  # noqa: E402
 
 

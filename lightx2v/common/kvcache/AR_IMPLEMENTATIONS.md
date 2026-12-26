@@ -77,7 +77,7 @@ rolling 的 slot 写入不需要每次新分配/移动历史；captured graph �
 }
 ```
 
-异步解码只读取顶层 `async_vae_decode`，缺省关闭。各流式 runner 通过同一个 [AsyncVAEChunkDecoder](../../utils/async_vae.py) 解析。异步提交使用独立 CUDA stream；解码器内部仍按 chunk 顺序维护状态。H3 Causal 不使用该通用路径，分别通过 `vae_decode_overlap` 和 `audio_vae_decode_overlap` 控制视频、音频解码与 DiT 的重叠执行。
+异步解码只读取顶层 `async_vae_decode`，缺省关闭。各流式 runner 通过同一个 [AsyncVAEChunkDecoder](../../models/runners/async_vae.py) 解析。异步提交使用独立 CUDA stream；解码器内部仍按 chunk 顺序维护状态。H3 Causal 不使用该通用路径，分别通过 `vae_decode_overlap` 和 `audio_vae_decode_overlap` 控制视频、音频解码与 DiT 的重叠执行。
 
 ## 验证边界
 

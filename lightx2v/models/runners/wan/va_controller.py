@@ -1,39 +1,33 @@
 import math
 import os
+from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
 from loguru import logger
 
 from lightx2v.common.request import get_input_value
-from lightx2v.models.runners.vsr.vsr_wrapper import compute_scaled_and_target_dims
 from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
+@dataclass
 class NextControl:
-    def __init__(self, action: str, data: any = None):
-        # action: blank_to_voice, data: prev_video tensor
-        # action: wait, data: None
-        # action: fetch, data: None
-        # action: switch_image, data: image_path
-        # action: perform_action, data: action prompt
-        self.action = action
-        self.data = data
+    action: str
+    data: torch.Tensor | str | None = None
 
 
 class VAController:
     def __init__(self, model_runner):
         self.reader = None
         self.recorder = None
+        self.use_omni = False
         self.rank, self.world_size = get_rank_and_world_size()
-        self.target_reader_rank = int(os.getenv("READER_RANK", "0")) % self.world_size
         self.target_recorder_rank = int(os.getenv("RECORDER_RANK", "0")) % self.world_size
-        self.init_base(model_runner.config, model_runner.input_info, model_runner.vsr_model is not None)
-        self.init_recorder()
-        self.init_reader(model_runner)
 
-    def init_base(self, config, input_info, has_vsr_model):
+        config = model_runner.config
+        input_info = model_runner.input_info
+        self.is_seko_talk_ar = config.get("model_cls") == "seko_talk_ar"
         self.output_video_path = input_info.save_result_path
         if isinstance(self.output_video_path, dict):
             self.output_video_path = self.output_video_path["data"]
@@ -41,13 +35,13 @@ class VAController:
         self.audio_sr = config.get("audio_sr", 16000)
         self.target_fps = config.get("fps", 16)
         self.prev_frame_length = config.get("prev_frame_length", 5)
-
         self.record_fps = config.get("record_fps", self.target_fps)
-
-        self.tgt_h = input_info.size[0]
-        self.tgt_w = input_info.size[1]
+        self.slice_frame = config.get("slice_frame", self.prev_frame_length)
+        self.tgt_h, self.tgt_w = input_info.size
         self.record_h, self.record_w = self.tgt_h, self.tgt_w
-        if "video_super_resolution" in config and has_vsr_model:
+        if "video_super_resolution" in config and model_runner.vsr_model is not None:
+            from lightx2v.models.runners.vsr.vsr_wrapper import compute_scaled_and_target_dims
+
             _, _, self.record_w, self.record_h = compute_scaled_and_target_dims(
                 self.record_w,
                 self.record_h,
@@ -55,50 +49,29 @@ class VAController:
                 multiple=128,
             )
 
-        # how many frames to publish stream as a batch
-        self.slice_frame = config.get("slice_frame", self.prev_frame_length)
-        # estimate the max infer seconds, for immediate switch with local omni
-        slice_interval = max(1e-5, self.slice_frame / self.record_fps)
-
-        est_max_infer_secs = config.get("est_max_infer_secs", 0.6)
-        est_max_switch_image_secs = config.get("est_max_switch_image_secs", 0)
-        est_max_switch_action_secs = config.get("est_max_switch_action_secs", 0)
-
-        self.est_infer_end_idx = math.ceil(est_max_infer_secs / slice_interval)
-        self.est_switch_image_end_idx = math.ceil(est_max_switch_image_secs / slice_interval)
-        self.est_switch_action_end_idx = math.ceil(est_max_switch_action_secs / slice_interval)
-
-        max_end_idx = max(self.est_infer_end_idx, self.est_switch_image_end_idx, self.est_switch_action_end_idx)
-        self.min_stay_queue_num = max_end_idx * 2 + 1
-
-        self.is_seko_talk_ar = config.get("model_cls") == "seko_talk_ar"
+        self.init_recorder()
+        self.init_reader(model_runner)
 
     def init_recorder(self):
         if not self.output_video_path or self.rank != self.target_recorder_rank:
             return
         logger.info(f"Rank {self.rank} init recorder with: {self.output_video_path}")
-        whip_shared_path = os.getenv("WHIP_SHARED_LIB", None)
+        recorder_args = dict(
+            livestream_url=self.output_video_path,
+            fps=self.record_fps,
+            sample_rate=self.audio_sr,
+            slice_frame=self.slice_frame,
+            prev_frame=self.prev_frame_length,
+        )
+        whip_shared_path = os.getenv("WHIP_SHARED_LIB")
         if whip_shared_path and self.output_video_path.startswith("http"):
-            from lightx2v.utils.va_recorder_x264 import X264VARecorder
+            from lightx2v.models.runners.wan.va_recorder_x264 import X264VARecorder
 
-            self.recorder = X264VARecorder(
-                whip_shared_path=whip_shared_path,
-                livestream_url=self.output_video_path,
-                fps=self.record_fps,
-                sample_rate=self.audio_sr,
-                slice_frame=self.slice_frame,
-                prev_frame=self.prev_frame_length,
-            )
+            self.recorder = X264VARecorder(whip_shared_path=whip_shared_path, **recorder_args)
         else:
-            from lightx2v.utils.va_recorder import VARecorder
+            from lightx2v.models.runners.wan.va_recorder import VARecorder
 
-            self.recorder = VARecorder(
-                livestream_url=self.output_video_path,
-                fps=self.record_fps,
-                sample_rate=self.audio_sr,
-                slice_frame=self.slice_frame,
-                prev_frame=self.prev_frame_length,
-            )
+            self.recorder = VARecorder(**recorder_args)
 
     def init_reader(self, model_runner):
         audio_path = model_runner.input_info.audio_path
@@ -111,10 +84,18 @@ class VAController:
             world_size=self.world_size,
             stream_url=audio_path["data"],
             sample_rate=self.audio_sr,
-            target_rank=self.target_reader_rank,
+            target_rank=int(os.getenv("READER_RANK", "0")) % self.world_size,
         )
         if os.getenv("OMNI_WORK_DIR"):
-            from lightx2v.utils.va_reader_omni import OmniVAReader, SekoAROmniVAReader
+            from lightx2v.models.runners.wan.va_reader_omni import OmniVAReader, SekoAROmniVAReader
+
+            self.use_omni = True
+            # Keep enough queued slices to cover inference or an Omni switch.
+            slice_interval = max(1e-5, self.slice_frame / self.record_fps)
+            self.est_infer_end_idx = math.ceil(config.get("est_max_infer_secs", 0.6) / slice_interval)
+            self.est_switch_image_end_idx = math.ceil(config.get("est_max_switch_image_secs", 0) / slice_interval)
+            self.est_switch_action_end_idx = math.ceil(config.get("est_max_switch_action_secs", 0) / slice_interval)
+            self.min_stay_queue_num = max(self.est_infer_end_idx, self.est_switch_image_end_idx, self.est_switch_action_end_idx) * 2 + 1
 
             reader_args["model_runner"] = model_runner
             if self.is_seko_talk_ar:
@@ -124,7 +105,7 @@ class VAController:
         else:
             if self.is_seko_talk_ar:
                 raise ValueError("seko_talk_ar streaming audio requires OMNI_WORK_DIR to provide latent audio chunks.")
-            from lightx2v.utils.va_reader import VAReader
+            from lightx2v.models.runners.wan.va_reader import VAReader
 
             reader_class = VAReader
 
@@ -141,27 +122,18 @@ class VAController:
             self.recorder.start(self.record_w, self.record_h)
 
     def next_control(self):
-        from lightx2v.utils.va_reader_omni import OmniVAReader
-
-        if isinstance(self.reader, OmniVAReader):
-            action_control = self.omni_reader_action_control()
-            if action_control is not None:
-                return action_control
-            image_control = self.omni_reader_image_control()
-            if image_control is not None:
-                return image_control
-            return self.omni_reader_next_control()
-        return NextControl(action="fetch")
+        if not self.use_omni:
+            return NextControl(action="fetch")
+        return self.omni_reader_action_control() or self.omni_reader_image_control() or self.omni_reader_next_control()
 
     def before_control(self):
-        from lightx2v.utils.va_reader_omni import OmniVAReader
-
-        if isinstance(self.reader, OmniVAReader):
-            self.len_tensor = torch.tensor([0], dtype=torch.int32, device=AI_DEVICE)
-            self.flag_tensor = torch.tensor([0], dtype=torch.int32, device=AI_DEVICE)
-            if self.is_seko_talk_ar:
-                self.prev_tensor = torch.full((1, 1, self.prev_frame_length), -1, dtype=torch.int64, device=AI_DEVICE)
-                return
+        if not self.use_omni:
+            return
+        self.len_tensor = torch.zeros(1, dtype=torch.int32, device=AI_DEVICE)
+        self.flag_tensor = torch.zeros(1, dtype=torch.int32, device=AI_DEVICE)
+        if self.is_seko_talk_ar:
+            self.prev_tensor = torch.full((1, 1, self.prev_frame_length), -1, dtype=torch.int64, device=AI_DEVICE)
+        else:
             self.prev_tensor = torch.zeros((1, 3, self.prev_frame_length, self.tgt_h, self.tgt_w), dtype=torch.float, device=AI_DEVICE)
 
     def omni_reader_next_control(self):

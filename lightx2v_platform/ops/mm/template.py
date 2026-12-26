@@ -3,7 +3,7 @@ from abc import ABCMeta, abstractmethod
 
 import torch
 
-from lightx2v.utils.quant_utils import quantize_weight_per_channel
+from lightx2v.common.quantization import quantize_weight_per_channel
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.nvidia_cuda import sm120_gemm_op
 from lightx2v_platform.ops.offload import copy_to_cpu

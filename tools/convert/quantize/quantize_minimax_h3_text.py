@@ -13,7 +13,7 @@ from safetensors.torch import save_file
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from lightx2v.utils.quant_utils import quantize_weight_per_channel  # noqa: E402
+from lightx2v.common.quantization import quantize_weight_per_channel  # noqa: E402
 
 PROJECTIONS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
 NORMS = ("input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm")

@@ -26,19 +26,19 @@ from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.seko_audio.audio_adapter import AudioAdapter, CausalAudioSlidingProcessor
 from lightx2v.models.input_encoders.hf.seko_audio.audio_encoder import SekoAudioEncoderModel
 from lightx2v.models.networks.wan.audio_model import WanAudioARModel, WanAudioModel
+from lightx2v.models.runners.async_vae import AsyncVAEChunkDecoder
 from lightx2v.models.runners.autoregressive_runner import AutoregressiveRunnerMixin
 from lightx2v.models.runners.wan.input_info import WanAudioState
 from lightx2v.models.runners.wan.streaming_vae import WanStreamingVAERunnerMixin
+from lightx2v.models.runners.wan.va_controller import VAController
 from lightx2v.models.runners.wan.wan_runner import WanRunner, build_wan_model_with_lora
 from lightx2v.models.schedulers.wan.audio.scheduler import EulerScheduler, WanAudioARScheduler
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.audio_io import load_audio_file
 from lightx2v.utils.envs import *
 from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.va_controller import VAController
 from lightx2v.utils.video_io import normalize_vae_frames_
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -1710,12 +1710,11 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
             if lazy_vae:
                 self.vae_decoder = self.load_vae_decoder()
             self._pending_vae_segments = deque()
-            decoder = AsyncVAEChunkDecoder.from_config(
+            decoder = AsyncVAEChunkDecoder(
                 self.config,
                 device=AI_DEVICE,
                 vae_decoder=self.vae_decoder,
                 on_chunk=self.publish_decoded_segment,
-                dispatch_in_worker=True,
                 collect_outputs=False,
             )
             logger.info("start ar audio generation")

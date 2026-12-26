@@ -2,7 +2,7 @@
 
 [中文](backends_zh.md) · [Quantize](../SKILL.md) · [Model notes](models.md)
 
-Use the backend selected by the component's inference preset. For an external script, add the repository root to `PYTHONPATH`. Use [lightx2v.utils.quant_utils](../../../../lightx2v/utils/quant_utils.py) for the operations below. Keep model-specific selection and casts in the generated script.
+Use the backend selected by the component's inference preset. For an external script, add the repository root to `PYTHONPATH`. Use [lightx2v.common.quantization](../../../../lightx2v/common/quantization.py) for the operations below. Keep model-specific selection and casts in the generated script.
 
 | Target | Function | Stored scale |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ For native linear layers, pair `foo.weight` with `foo.weight_scale`. The [DiT lo
 Use `comfy-kitchen` with a compatible [operator](../../../../lightx2v/common/ops/mm/mm_weight.py). The helper chooses the largest of 256, 64 and 16 that divides the input width. Store the returned INT32 scalar so inference rotates activations with the same group size.
 
 ```python
-from lightx2v.utils.quant_utils import quantize_int8_convrot
+from lightx2v.common.quantization import quantize_int8_convrot
 
 weight, scale, group_size = quantize_int8_convrot(tensor)
 weights[key] = weight.cpu()

@@ -15,6 +15,7 @@ from safetensors import safe_open
 from lightx2v.models.input_encoders.hf.wan.t5.model import T5EncoderModel
 from lightx2v.models.input_encoders.hf.wan.xlm_roberta.model import CLIPModel
 from lightx2v.models.networks.wan.dreamzero_model import DreamZeroModel
+from lightx2v.models.runners.async_vae import AsyncVAEChunkDecoder
 from lightx2v.models.runners.wan.config import find_torch_model_path
 from lightx2v.models.runners.wan.input_info import WanPolicyState
 from lightx2v.models.runners.wan.streaming_vae import WanStreamingVAERunnerMixin
@@ -23,7 +24,6 @@ from lightx2v.models.schedulers.wan.dreamzero.scheduler import DreamZeroFlowUniP
 from lightx2v.models.video_encoders.hf.wan.vae import WanVAE
 from lightx2v.models.video_encoders.hf.wan.vae_tiny import WanVAE_tiny
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
@@ -657,7 +657,7 @@ class WanDreamZeroRunner(WanStreamingVAERunnerMixin, WanRunner):
     def run_main(self):
         self.init_run()
         schedule = self._frame_schedule()
-        decoder = AsyncVAEChunkDecoder.from_config(self.config, device=AI_DEVICE, vae_decoder=self.vae_decoder, dispatch_in_worker=True)
+        decoder = AsyncVAEChunkDecoder(self.config, device=AI_DEVICE, vae_decoder=self.vae_decoder)
         try:
             with no_sync_profiling(enabled=decoder.is_async):
                 for chunk_id, frame_indices in enumerate(schedule):

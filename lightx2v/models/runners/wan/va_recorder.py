@@ -11,27 +11,64 @@ from lightx2v.utils.video_io import atomic_video_output
 from lightx2v.utils.video_recorder import VideoRecorder
 
 
-def trim_stream_buffer(buffer, size):
-    """Drop only silent trailing slices and keep the frame used to resume inference."""
-    while buffer and len(buffer) > size and buffer[-1][3]:
-        buffer.pop()
-    if not buffer:
-        return None
-    buffer[-1][3] = False
-    return buffer[-1][2]
+class StreamBufferMixin:
+    """Queue editable slices until the sender takes ownership of them."""
 
-
-class VARecorder(VideoRecorder):
-    def __init__(self, livestream_url: str | Path, fps: float = 16.0, sample_rate: int = 16000, slice_frame: int = 1, prev_frame: int = 1):
-        super().__init__(livestream_url, fps, sample_rate=sample_rate)
-        self._output = ExitStack()
+    def _init_stream_buffer(self, slice_frame, prev_frame):
+        assert slice_frame >= prev_frame, "Slice frame must be at least the previous frame count"
+        self.slice_frame = slice_frame
+        self.prev_frame = prev_frame
         self.stream_buffer = deque()
         self._condition = threading.Condition()
         self._stopping = False
+
+    def buffer_stream(self, images: torch.Tensor, audios: torch.Tensor, gen_video: torch.Tensor, valid_duration: float):
+        frames, height, width, channels = images.shape
+        assert frames % self.slice_frame == 0, "Video frames must be divisible by slice_frame"
+        assert channels == 3, "Input must be [N, H, W, C] with C=3"
+        images, audios = self._prepare_stream(images, audios)
+        # WHIP groups stereo samples by video frame. FFmpeg takes a flat mono stream.
+        audio_by_frame = audios.ndim == 2
+        # Duration may have crossed a float32 broadcast. Compare at source sample precision.
+        valid_samples = round(valid_duration * self.sample_rate)
+        segments = []
+        audio_start = 0
+        for start in range(0, frames, self.slice_frame):
+            end = start + self.slice_frame
+            # Leave the last sample boundary open to include any rounding remainder.
+            audio_end = round(end * self.sample_rate / self.fps) if end < frames else None
+            audio = audios[start:end] if audio_by_frame else audios[audio_start:audio_end]
+            gen = gen_video[:, :, end - self.prev_frame : end]
+            segments.append([images[start:end], audio, gen, audio_start >= valid_samples])
+            audio_start = audio_end
+
+        with self._condition:
+            self.set_video_size(width, height)
+            self.stream_buffer.extend(segments)
+            self._condition.notify()
+
+    def get_buffer_stream_size(self):
+        with self._condition:
+            return len(self.stream_buffer)
+
+    def truncate_stream_buffer(self, size: int):
+        """Drop only trailing silence and protect the slice used to resume inference."""
+        with self._condition:
+            buffer = self.stream_buffer
+            while buffer and len(buffer) > size and buffer[-1][3]:
+                buffer.pop()
+            if not buffer:
+                return None
+            buffer[-1][3] = False
+            return buffer[-1][2]
+
+
+class VARecorder(StreamBufferMixin, VideoRecorder):
+    def __init__(self, livestream_url: str | Path, fps: float, sample_rate: int, slice_frame: int, prev_frame: int):
+        super().__init__(livestream_url, fps, sample_rate=sample_rate)
+        self._init_stream_buffer(slice_frame, prev_frame)
+        self._output = ExitStack()
         self.schedule_thread = None
-        self.slice_frame = slice_frame
-        self.prev_frame = prev_frame
-        assert self.slice_frame >= self.prev_frame, "Slice frame must be greater than previous frame"
 
     def start(self, width: int, height: int):
         duration = 1.0
@@ -42,6 +79,8 @@ class VARecorder(VideoRecorder):
         time.sleep(duration)
 
     def set_video_size(self, width: int, height: int):
+        if self._stopping:
+            raise RuntimeError("Stream has stopped")
         if not self.realtime and self.width is None:
             # The first batch starts a local recording. Only a successful stop publishes it.
             self.livestream_url = self._output.enter_context(atomic_video_output(self.livestream_url))
@@ -51,49 +90,21 @@ class VARecorder(VideoRecorder):
             thread.start()
             self.schedule_thread = thread
 
-    def _prepare_batch(self, images, audios):
-        frames, height, width, channels = images.shape
-        assert channels == 3, "Input must be [N, H, W, C] with C=3"
+    def _check_audio_length(self, images, audios):
         audio_frames = round(audios.numel() * self.fps / self.sample_rate)
-        if audio_frames != frames:
-            logger.warning(f"Video and audio frames mismatch, {frames} vs {audio_frames}")
-        self.set_video_size(width, height)
+        if audio_frames != len(images):
+            logger.warning(f"Video and audio frames mismatch, {len(images)} vs {audio_frames}")
+
+    def _prepare_stream(self, images, audios):
+        self._check_audio_length(images, audios)
+        return images, audios.flatten()
 
     def pub_livestream(self, images: torch.Tensor, audios: torch.Tensor):
-        self._prepare_batch(images, audios)
+        _, height, width, channels = images.shape
+        assert channels == 3, "Input must be [N, H, W, C] with C=3"
+        self._check_audio_length(images, audios)
+        self.set_video_size(width, height)
         self._enqueue(images, audios)
-
-    def buffer_stream(self, images: torch.Tensor, audios: torch.Tensor, gen_video: torch.Tensor, valid_duration=1e9):
-        frames = len(images)
-        assert frames % self.slice_frame == 0, "Video frames must be divisible by slice_frame"
-        audios = audios.reshape(-1)
-        # Duration may have crossed a float32 broadcast. Compare at sample precision.
-        valid_samples = round(valid_duration * self.sample_rate)
-
-        segments = []
-        audio_start = 0
-        for start in range(0, frames, self.slice_frame):
-            end = start + self.slice_frame
-            # The caller rounds absolute sample boundaries, so the last slice takes the remainder.
-            audio_end = len(audios) if end == frames else round(end * self.sample_rate / self.fps)
-            gen = gen_video[:, :, end - self.prev_frame : end]
-            segments.append([images[start:end], audios[audio_start:audio_end], gen, audio_start >= valid_samples])
-            audio_start = audio_end
-
-        with self._condition:
-            if self._stopping:
-                raise RuntimeError("Stream has stopped")
-            self._prepare_batch(images, audios)
-            self.stream_buffer.extend(segments)
-            self._condition.notify()
-
-    def get_buffer_stream_size(self):
-        with self._condition:
-            return len(self.stream_buffer)
-
-    def truncate_stream_buffer(self, size: int):
-        with self._condition:
-            return trim_stream_buffer(self.stream_buffer, size)
 
     def schedule_stream_buffer(self):
         interval = self.slice_frame / self.fps

@@ -2,7 +2,7 @@
 
 [English](backends.md) · [量化](../SKILL_ZH.md) · [模型要点](models_zh.md)
 
-以组件推理配置选用的后端为准。仓库外的脚本通过 `PYTHONPATH` 引入仓库根目录。复用 [lightx2v.utils.quant_utils](../../../../lightx2v/utils/quant_utils.py) 中的函数，模型特有的选层和类型转换留在生成的脚本里。
+以组件推理配置选用的后端为准。仓库外的脚本通过 `PYTHONPATH` 引入仓库根目录。复用 [lightx2v.common.quantization](../../../../lightx2v/common/quantization.py) 中的函数，模型特有的选层和类型转换留在生成的脚本里。
 
 | 目标 | 函数 | 保存的缩放值 |
 | --- | --- | --- |
@@ -18,7 +18,7 @@
 使用 `comfy-kitchen` 和兼容的[推理算子](../../../../lightx2v/common/ops/mm/mm_weight.py)。函数从 256、64、16 中选择能整除输入维度的最大分组大小。保存返回的 INT32 标量，推理端据此对激活做相同的分组旋转。
 
 ```python
-from lightx2v.utils.quant_utils import quantize_int8_convrot
+from lightx2v.common.quantization import quantize_int8_convrot
 
 weight, scale, group_size = quantize_int8_convrot(tensor)
 weights[key] = weight.cpu()

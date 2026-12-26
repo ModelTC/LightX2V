@@ -6,8 +6,8 @@ from contextlib import contextmanager
 import torch
 from loguru import logger
 
+from lightx2v.models.runners.async_vae import AsyncVAEChunkDecoder
 from lightx2v.models.runners.lifecycle import RunnerLifecycleMixin
-from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.streaming_video import StreamingVideoWriter, video_chunk_to_uint8
@@ -18,6 +18,8 @@ torch_device_module = getattr(torch, AI_DEVICE)
 
 class AutoregressiveRunnerMixin(RunnerLifecycleMixin):
     """Common lifecycle for autoregressive runners."""
+
+    vae_decode_in_worker = True
 
     @property
     def streaming_video_only(self):
@@ -85,7 +87,7 @@ class AutoregressiveRunnerMixin(RunnerLifecycleMixin):
         return super().process_images_after_vae_decoder()
 
     @contextmanager
-    def streaming_decode(self, *, on_chunk=None, dispatch_in_worker=True, collect_outputs=None):
+    def streaming_decode(self, *, on_chunk=None, collect_outputs=None):
         """Decode, publish and drain chunks through one shared AR lifecycle."""
         if collect_outputs is None:
             collect_outputs = not self.streaming_video_only
@@ -98,12 +100,12 @@ class AutoregressiveRunnerMixin(RunnerLifecycleMixin):
             if on_chunk is not None:
                 on_chunk(output, index)
 
-        decoder = AsyncVAEChunkDecoder.from_config(
+        decoder = AsyncVAEChunkDecoder(
             self.config,
-            device=torch.device(AI_DEVICE),
+            device=AI_DEVICE,
             vae_decoder=self.vae_decoder,
             on_chunk=publish if record or on_chunk is not None else None,
-            dispatch_in_worker=dispatch_in_worker,
+            dispatch_in_worker=self.vae_decode_in_worker,
             collect_outputs=collect_outputs,
         )
         first_error = None

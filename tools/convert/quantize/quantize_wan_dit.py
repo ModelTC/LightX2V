@@ -10,7 +10,7 @@ from safetensors.torch import load_file, save_file
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from lightx2v.utils.quant_utils import quantize_weight_per_channel  # noqa: E402
+from lightx2v.common.quantization import quantize_weight_per_channel  # noqa: E402
 
 DTYPES = {"fp8": torch.float8_e4m3fn, "int8": torch.int8}
 

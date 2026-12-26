@@ -39,33 +39,26 @@ class VAReader:
         rank: int,
         world_size: int,
         stream_url: str,
-        segment_duration: float = 5.0,
-        sample_rate: int = 16000,
-        audio_channels: int = 1,
-        buffer_size: int = 1,
-        prev_duration: float = 0.3125,
-        target_rank: int = 0,
+        segment_duration: float,
+        sample_rate: int,
+        prev_duration: float,
+        target_rank: int,
     ):
         self.ffmpeg_process = None
         self.audio_thread = None
-        if audio_channels != 1:
-            raise ValueError("VAReader only supports mono audio")
-
         self.rank = rank
         self.world_size = world_size
+        self.target_rank = target_rank
         self.stream_url = stream_url
         self.segment_duration = segment_duration
         self.sample_rate = sample_rate
-        self.audio_channels = audio_channels
-        # int16 = 2 bytes
+        # Both inputs produce mono S16LE.
         self.chunk_size = int(self.segment_duration * self.sample_rate) * 2
         self.prev_size = int(prev_duration * self.sample_rate) * 2
         if not 0 <= self.prev_size < self.chunk_size:
             raise ValueError(f"Expected 0 <= overlap < segment size, got {self.prev_size} and {self.chunk_size} bytes")
 
-        self.audio_queue = queue.Queue(maxsize=buffer_size)
-        self.target_rank = target_rank % self.world_size
-
+        self.audio_queue = queue.Queue(maxsize=1)
         self.size_tensor = torch.empty(1, dtype=torch.int32, device="cuda")
         self.audio_tensor = torch.zeros(self.chunk_size, dtype=torch.uint8, device="cuda")
 
@@ -87,7 +80,7 @@ class VAReader:
             logger.info(f"VAReader {self.rank}/{self.world_size} started successfully")
 
     def _rtmp_command(self):
-        return ["ffmpeg", "-loglevel", "error", "-i", self.stream_url, "-vn", "-ar", str(self.sample_rate), "-ac", str(self.audio_channels), "-f", "s16le", "-"]
+        return ["ffmpeg", "-loglevel", "error", "-i", self.stream_url, "-vn", "-ar", str(self.sample_rate), "-ac", "1", "-f", "s16le", "-"]
 
     def _whep_command(self):
         return [
@@ -101,7 +94,7 @@ class VAReader:
             "plc=false",
             "!audioconvert",
             "!audioresample",
-            f"!audio/x-raw,format=S16LE,channels={self.audio_channels},rate={self.sample_rate}",
+            f"!audio/x-raw,format=S16LE,channels=1,rate={self.sample_rate}",
             "!fdsink",
             "fd=1",
         ]
@@ -131,11 +124,11 @@ class VAReader:
         except Exception:
             logger.exception("Audio pull worker failed")
 
-    def get_audio_segment(self, timeout: float = 1.0):
+    def get_audio_segment(self):
         audio_data = None
         if self.rank == self.target_rank:
             try:
-                audio_data = self.audio_queue.get(timeout=timeout)
+                audio_data = self.audio_queue.get(timeout=1.0)
             except queue.Empty:
                 logger.warning("Timed out waiting for audio segment")
         if self.world_size > 1:
