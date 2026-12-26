@@ -13,6 +13,6 @@ fi
 "${PYTHON_BIN:-python}" -m lightx2v.infer \
     --model_cls sf3d --task i23d \
     --model_path "$model_path" --config_json "$config_json" \
-    --image_path "$INPUT_PATH" \
+    ${INPUT_PATH:+--image_path "$INPUT_PATH"} \
     --save_result_path "${SAVE_RESULT_PATH:-$lightx2v_path/save_results/sf3d/result.glb}" \
     ${SEED:+--seed "$SEED"} "$@"
