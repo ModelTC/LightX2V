@@ -72,6 +72,7 @@ def infer_single_stream_block(weights, apply_rope, x: Tensor, split_len: int, ad
 class HYMotionTransformerInfer(BaseTransformerInfer):
     def __init__(self, config, weights):
         self.apply_rope = motion_rope if weights.apply_rope_to_single_branch else joint_rope
+        self.time_freqs = (None, None)
         self.init_compile(config)
 
     def get_compile_block_key(self, block_idx, block):
@@ -84,16 +85,24 @@ class HYMotionTransformerInfer(BaseTransformerInfer):
         return infer_single_stream_block(block, self.apply_rope, *args)
 
     def infer(self, weights, x: Tensor, ctxt_input: Tensor, vtxt_input: Tensor, timesteps: Tensor, attn_mask: Tensor, ctxt_mask_temporal: Tensor) -> Tensor:
+        motion, text, adapter = self.prepare(weights, x, ctxt_input, vtxt_input, timesteps, ctxt_mask_temporal)
+        features = self.run_blocks(weights, motion, text, adapter, attn_mask)
+        return final_layer(weights.final_layer, features[:, : motion.shape[1]], adapter)
+
+    def prepare(self, weights, x, ctxt_input, vtxt_input, timesteps, ctxt_mask_temporal):
         motion_feat = weights.input_encoder(x)
-        timestep_feat = timestep_embedding(weights.timestep_encoder, timesteps)
+        timestep_feat = timestep_embedding(weights.timestep_encoder, timesteps, self.time_freqs[0])
         vtxt_feat = apply_layers(weights.vtxt_encoder.linears, vtxt_input.to(motion_feat.dtype))
         adapter = timestep_feat + vtxt_feat
         ctxt_feat = weights.ctxt_encoder(ctxt_input.to(motion_feat.dtype))
-        ctxt_feat = refine_text(weights.text_refiner, x=ctxt_feat, t=timesteps, mask=ctxt_mask_temporal)
+        ctxt_feat = refine_text(weights.text_refiner, x=ctxt_feat, t=timesteps, mask=ctxt_mask_temporal, freqs=self.time_freqs[1])
+        return motion_feat, ctxt_feat, adapter
+
+    def run_blocks(self, weights, motion_feat, ctxt_feat, adapter, attn_mask):
         for index, block in enumerate(weights.double_blocks):
             motion_feat, ctxt_feat = self.run_block(index, block, motion_feat, ctxt_feat, adapter, attn_mask)
         split_len = motion_feat.shape[1]
         x = torch.cat((motion_feat, ctxt_feat), 1)
         for index, block in enumerate(weights.single_blocks, start=weights.mm_double_blocks_layers):
             x = self.run_block(index, block, x, split_len, adapter, attn_mask)
-        return final_layer(weights.final_layer, x[:, :split_len], adapter)
+        return x

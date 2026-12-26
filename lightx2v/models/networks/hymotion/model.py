@@ -35,6 +35,10 @@ class HYMotionModel(BaseTransformerModel):
 
     def _init_infer(self):
         self.transformer_infer = self.transformer_infer_class(self.config, self.weights.motion_transformer)
+        if self.config.get("hymotion_graph"):
+            from .infer.graph import HYMotionGraph
+
+            self.transformer_infer = HYMotionGraph(self.transformer_infer, self.weights.motion_transformer, PLATFORM)
         self.pre_infer = self.pre_infer_class(self.text_weights, self.weights.text_encoder_cfg, self.config.get("clip_text_cleanup", "basic"), device=self.device)
 
     def _seq_parallel_pre_process(self, pre_infer_out):

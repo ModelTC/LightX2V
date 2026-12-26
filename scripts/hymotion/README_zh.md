@@ -93,4 +93,28 @@ python scripts/hymotion/server/post_t2m.py
 | 沐曦 C500 | `metax_cuda` | `scripts/platforms/metax/run_hymotion.sh` | `MACA_VISIBLE_DEVICES` / `CUDA_VISIBLE_DEVICES` |
 | 昇腾 | `ascend_npu` | `scripts/platforms/ascend_npu/run_hymotion.sh` | `ASCEND_RT_VISIBLE_DEVICES` |
 
+### 可选的单卡图重放
+
+使用源码仓库、对应平台的运行环境及上述权重路径。原默认配置保持不变。连续处理单种子、启用 CFG 的请求时，可选用 `configs/hymotion/hymotion_graph.json`。在运行推理的源码目录和环境中，仅需为当前设备编译一次对应内核。
+
+| 设备 | 编译方式 | 图捕获范围 |
+| --- | --- | --- |
+| 寒武纪 MLU590 | 使用 cncc 和 CNRT 执行 `bash scripts/hymotion/build_rope.sh mlu` | MLUGraph 捕获一次 Transformer 推理，含条件编码及输出投影 |
+| 沐曦 C500 | 使用 mxcc 和 MACA 执行 `bash scripts/hymotion/build_rope.sh metax` | MACA 的 CUDAGraph 捕获 27 个 Transformer 块 |
+| 昇腾 910B2C | 直接使用 torch_npu | NPUGraph 捕获 27 个块及输出投影 |
+
+```bash
+# device 取 mlu、metax 或 ascend_npu
+device=ascend_npu
+CONFIG_JSON=configs/hymotion/hymotion_graph.json bash scripts/platforms/$device/run_hymotion.sh --num_frames 120
+```
+
+首次满足条件时预热并建图。后续逐步更新输入及联合注意力掩码。交错旋转使用 FP32 计算并返回 BF16。CFG 和 Euler 积分保留在图外。请使用单流串行推理、权重常驻模式，不能同时启用编译、CPU 卸载或并行。其他输入形状或切换执行流时使用原始实现。
+
+按上表设置 `PLATFORM` 并指定一张可见卡，可对照原版与图重放在两条不同提示词下的 20 帧和 360 帧动作张量。以昇腾为例可执行以下命令。
+
+```bash
+PLATFORM=ascend_npu ASCEND_RT_VISIBLE_DEVICES=0 DTYPE=BF16 python -m scripts.hymotion.check_graph
+```
+
 [Tencent-Hunyuan/HY-Motion-1.0](https://github.com/Tencent-Hunyuan/HY-Motion-1.0) · [模型许可证](../../lightx2v/models/networks/hymotion/LICENSE.txt)

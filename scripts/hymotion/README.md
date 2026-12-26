@@ -93,4 +93,28 @@ Use the vendor's PyTorch and device extensions. Matrix multiplication and attent
 | MetaX/Muxi C500 | `metax_cuda` | `scripts/platforms/metax/run_hymotion.sh` | `MACA_VISIBLE_DEVICES` / `CUDA_VISIBLE_DEVICES` |
 | Ascend | `ascend_npu` | `scripts/platforms/ascend_npu/run_hymotion.sh` | `ASCEND_RT_VISIBLE_DEVICES` |
 
+### Optional single-device graph replay
+
+Use a source checkout, the vendor runtime and the weight paths above. The default configuration stays unchanged. For repeated single-seed requests with CFG, select `configs/hymotion/hymotion_graph.json`. Build only the kernel for your hardware, once, in the same checkout and runtime.
+
+| Device | Build command | Captured work |
+| --- | --- | --- |
+| MLU590 | `bash scripts/hymotion/build_rope.sh mlu` with cncc and CNRT | MLUGraph covers one transformer step including conditioning and projection |
+| MetaX C500 | `bash scripts/hymotion/build_rope.sh metax` with mxcc and MACA | CUDAGraph on MACA covers the 27 transformer blocks |
+| Ascend 910B2C | Uses torch_npu directly | NPUGraph covers the 27 blocks and output projection |
+
+```bash
+# Choose mlu, metax or ascend_npu
+device=ascend_npu
+CONFIG_JSON=configs/hymotion/hymotion_graph.json bash scripts/platforms/$device/run_hymotion.sh --num_frames 120
+```
+
+The first eligible step warms up and captures the graph. Each replay refreshes the inputs, including the joint attention mask. Interleaved rotation uses FP32 arithmetic and returns BF16. CFG and Euler updates stay outside the graph. Use a single serial inference stream with resident weights. Compilation, CPU offload and parallel execution are incompatible. Other input shapes or streams use the original implementation.
+
+To compare eager and captured motion tensors for two prompts at 20 and 360 frames, set `PLATFORM` from the table above and expose one device. For example, on Ascend run
+
+```bash
+PLATFORM=ascend_npu ASCEND_RT_VISIBLE_DEVICES=0 DTYPE=BF16 python -m scripts.hymotion.check_graph
+```
+
 [Tencent-Hunyuan/HY-Motion-1.0](https://github.com/Tencent-Hunyuan/HY-Motion-1.0) · [Model license](../../lightx2v/models/networks/hymotion/LICENSE.txt)

@@ -27,6 +27,9 @@ def load_config(deployment_config):
         deployment_config,
     )
 
+    if config.get("hymotion_graph") and any(config.get(key) for key in ("use_compile", "cpu_offload", "parallel", "cfg_parallel")):
+        raise ValueError("hymotion_graph requires a single device with resident weights and use_compile=false")
+
     unsupported = [key for key in UNSUPPORTED_FEATURES if config.get(key)]
     if unsupported:
         raise NotImplementedError(f"Unsupported HY-Motion features: {', '.join(unsupported)}")

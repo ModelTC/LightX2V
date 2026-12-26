@@ -16,8 +16,8 @@ def apply_layers(layers, x):
     return x
 
 
-def timestep_embedding(weights, timesteps):
-    embedding = sinusoidal_embedding(timesteps, weights.embedding_dim, time_factor=weights.time_factor)
+def timestep_embedding(weights, timesteps, freqs=None):
+    embedding = sinusoidal_embedding(timesteps, weights.embedding_dim, time_factor=weights.time_factor, freqs=freqs)
     return apply_layers(weights.blocks, embedding).unsqueeze(1)
 
 
@@ -26,10 +26,15 @@ def final_layer(weights, x, adapter):
     return weights.linear(modulate(weights.norm_final(x), shift=shift, scale=scale))
 
 
-def sinusoidal_embedding(timesteps: Tensor, embedding_dim: int, temperature: float = 10000.0, time_factor: float = 1.0) -> Tensor:
-    timesteps = timesteps * time_factor
+def timestep_frequencies(embedding_dim, temperature=10000.0):
     half = embedding_dim // 2
-    freqs = torch.exp(-torch.log(torch.tensor(temperature)) * torch.arange(start=0, end=half, dtype=torch.float) / half).to(device=timesteps.device)
+    return torch.exp(-torch.log(torch.tensor(temperature)) * torch.arange(start=0, end=half, dtype=torch.float) / half)
+
+
+def sinusoidal_embedding(timesteps: Tensor, embedding_dim: int, temperature: float = 10000.0, time_factor: float = 1.0, freqs=None) -> Tensor:
+    timesteps = timesteps * time_factor
+    if freqs is None:
+        freqs = timestep_frequencies(embedding_dim, temperature).to(device=timesteps.device)
     args = timesteps[:, None].float() * freqs[None]
     return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
 
