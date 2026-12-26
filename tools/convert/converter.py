@@ -2,14 +2,13 @@ import argparse
 import gc
 import glob
 import json
-import math
 import multiprocessing
 import os
 import re
 import shutil
 import sys
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,12 +18,12 @@ from safetensors import safe_open
 from safetensors import torch as st
 from tqdm import tqdm
 
-sys.path.append(str(Path(__file__).parent.parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 quant_path = str(Path(__file__).parent / "quant")
 if quant_path not in sys.path:
     sys.path.insert(0, quant_path)
 
-from h3_fp8_f16_accum import create_h3_fp8_f16_accum_quantization  # noqa: E402
+from h3_fp8_f16_accum import H3FP8F16AccumQuantization  # noqa: E402
 from lingbot_fast_fp8_f16_accum import TARGET_KEYS as LINGBOT_FAST_TARGET_KEYS  # noqa: E402
 from lingbot_fast_fp8_f16_accum import LingbotFastFP8F16AccumQuantization  # noqa: E402
 from quant import *  # noqa: E402
@@ -32,13 +31,13 @@ from qwen_image_21_fp8_f16_accum import QwenImage21FP8F16AccumQuantization  # no
 from t5_fp8_f16_accum import T5FP8F16AccumQuantization  # noqa: E402
 from wan_fp8_f16_accum import WanFP8F16AccumQuantization  # noqa: E402
 
-from lightx2v.utils.fp8_f16_accum_checkpoint import (  # noqa: E402
+from lightx2v.common.checkpoint.lora import LoRALoader  # noqa: E402
+from lightx2v.common.checkpoint.quantized import (  # noqa: E402
     H3_QUANTIZATION_PROFILE,
     QWEN_IMAGE_21_QUANTIZATION_PROFILE,
     T5_QUANTIZATION_PROFILE,
     WAN_QUANTIZATION_PROFILE,
 )
-from lightx2v.utils.lora_loader import LoRALoader  # noqa: E402
 from lightx2v.utils.registry_factory import CONVERT_WEIGHT_REGISTER  # noqa: E402
 from tools.convert.h3_video_vae_encoder import (  # noqa: E402
     FP8_ENCODER_CONV_MODES,
@@ -201,17 +200,13 @@ def _validate_lora_merge(lora_path, weight_dict, lora_weights, lora_pairs, lora_
     if not lora_pairs and not lora_diffs:
         raise ValueError(f"No supported LoRA weights found in: {lora_path}")
 
-    consumed_keys = set()
+    consumed_keys = set(lora_diffs.values())
     for pair_info in lora_pairs.values():
         consumed_keys.update((pair_info["up_key"], pair_info["down_key"]))
-        if pair_info["mid_key"] is not None:
-            consumed_keys.add(pair_info["mid_key"])
-    consumed_keys.update(diff_info["diff_key"] for diff_info in lora_diffs.values())
 
     tensor_keys = {key for key in lora_weights if not key.endswith(".alpha")}
     unsupported_keys = sorted(tensor_keys - consumed_keys)
     missing_model_keys = sorted((set(lora_pairs) | set(lora_diffs)) - set(weight_dict))
-    missing_alpha_keys = sorted(model_key for model_key, pair_info in lora_pairs.items() if pair_info["alpha"] is None)
 
     shape_mismatches = []
     for model_key, pair_info in lora_pairs.items():
@@ -224,12 +219,12 @@ def _validate_lora_merge(lora_path, weight_dict, lora_weights, lora_pairs, lora_
             shape_mismatches.append(f"{model_key}: up={tuple(lora_up.shape)}, down={tuple(lora_down.shape)}")
             continue
         expected_shape = (lora_up.shape[0], lora_down.shape[1])
-        if lora_up.shape[1] != lora_down.shape[0] or tuple(param.shape) != expected_shape:
+        if lora_down.shape[0] == 0 or lora_up.shape[1] != lora_down.shape[0] or tuple(param.shape) != expected_shape:
             shape_mismatches.append(f"{model_key}: base={tuple(param.shape)}, up={tuple(lora_up.shape)}, down={tuple(lora_down.shape)}")
 
-    for model_key, diff_info in lora_diffs.items():
-        if model_key in weight_dict and tuple(weight_dict[model_key].shape) != tuple(lora_weights[diff_info["diff_key"]].shape):
-            shape_mismatches.append(f"{model_key}: base={tuple(weight_dict[model_key].shape)}, diff={tuple(lora_weights[diff_info['diff_key']].shape)}")
+    for model_key, diff_key in lora_diffs.items():
+        if model_key in weight_dict and tuple(weight_dict[model_key].shape) != tuple(lora_weights[diff_key].shape):
+            shape_mismatches.append(f"{model_key}: base={tuple(weight_dict[model_key].shape)}, diff={tuple(lora_weights[diff_key].shape)}")
 
     problems = []
     if unsupported_keys:
@@ -238,8 +233,15 @@ def _validate_lora_merge(lora_path, weight_dict, lora_weights, lora_pairs, lora_
         problems.append(f"missing base-model keys ({len(missing_model_keys)}): {missing_model_keys[:3]}")
     if shape_mismatches:
         problems.append(f"shape mismatches ({len(shape_mismatches)}): {shape_mismatches[:3]}")
-    if require_alpha and alpha is None and missing_alpha_keys:
-        problems.append(f"alpha is missing for {len(missing_alpha_keys)} LoRA pairs; pass --lora_alpha with the training alpha (8 for the MiniMax-H3 Turbo LoRA)")
+    if require_alpha:
+        pairs_without_alpha = sum(pair["alpha"] is None for pair in lora_pairs.values())
+        if pairs_without_alpha and alpha is None:
+            problems.append(f"alpha is missing for {pairs_without_alpha} LoRA pairs; pass --lora_alpha with the training alpha")
+        if alpha is not None and alpha <= 0 and (pairs_without_alpha or lora_diffs):
+            problems.append(f"--lora_alpha must be positive, got {alpha}")
+        invalid_alpha = [key for key, pair in lora_pairs.items() if pair["alpha"] is not None and pair["alpha"] <= 0]
+        if invalid_alpha:
+            problems.append(f"non-positive per-layer alpha ({len(invalid_alpha)}): {invalid_alpha[:3]}")
     if problems:
         raise ValueError(f"LoRA validation failed for {lora_path}: " + "; ".join(problems))
 
@@ -255,27 +257,22 @@ def load_loras(lora_path, weight_dict, alpha, key_mapping_rules=None, strength=1
         key_mapping_rules: Optional list of (pattern, replacement) regex rules for key mapping
         strength: Additional strength factor for LoRA deltas
         strict: Fail instead of producing a partially merged checkpoint
-        require_alpha: Require a global or per-layer alpha for every LoRA pair
+        require_alpha: Require a positive global or per-layer alpha for MiniMax-H3
 
     Returns:
         Number of LoRA weight adjustments applied
     """
-    if alpha is not None and not math.isfinite(alpha):
-        raise ValueError(f"LoRA alpha must be finite, got {alpha}")
-    if strength is not None and not math.isfinite(strength):
-        raise ValueError(f"LoRA strength must be finite, got {strength}")
     logger.info(f"Loading LoRA from: {lora_path} with alpha={alpha}, strength={strength}")
 
-    # Load LoRA weights from safetensors file
     with safe_open(lora_path, framework="pt") as f:
         lora_weights = {k: f.get_tensor(k) for k in f.keys()}
 
-    # Create LoRA loader with key mapping rules
-    lora_loader = LoRALoader(key_mapping_rules=key_mapping_rules)
-
+    # Without key conversion, a prefix may be part of the actual target name.
+    lora_loader = LoRALoader(key_mapping_rules=key_mapping_rules, target_keys=() if key_mapping_rules else weight_dict.keys())
     lora_pairs = lora_loader.extract_lora_pairs(lora_weights)
     lora_diffs = lora_loader.extract_lora_diffs(lora_weights)
     if strict:
+        expected_count = len(lora_pairs) + len(lora_diffs)
         _validate_lora_merge(
             lora_path=lora_path,
             weight_dict=weight_dict,
@@ -286,16 +283,19 @@ def load_loras(lora_path, weight_dict, alpha, key_mapping_rules=None, strength=1
             require_alpha=require_alpha,
         )
 
-    # Apply LoRA weights to model
-    applied_count = lora_loader.apply_lora(
-        weight_dict=weight_dict,
-        lora_weights=lora_weights,
+    applied_count = lora_loader.apply_parsed_lora(
+        weight_dict,
+        lora_weights,
+        lora_pairs,
+        lora_diffs,
         alpha=alpha,
         strength=strength,
+        raise_on_error=True,
     )
-    expected_count = len(lora_pairs) + len(lora_diffs)
     if strict and applied_count != expected_count:
         raise RuntimeError(f"LoRA merge was incomplete for {lora_path}: applied {applied_count} of {expected_count} adjustments")
+    if not applied_count:
+        raise RuntimeError(f"No LoRA weights were applied from {lora_path}")
     return applied_count
 
 
@@ -404,7 +404,7 @@ def _convert_qwen3vl_text_encoder_fp8(args, required_names, quantized_names, mod
             metadata={
                 "format": "pt",
                 "model": metadata_model,
-                "quantization": "fp8-sgl",
+                "quantization": "fp8",
             },
         )
         os.replace(temporary_path, output_path)
@@ -435,8 +435,8 @@ def convert_qwen_image_21_text_encoder_fp8(args):
     Example:
         python tools/convert/converter.py \
             --source /path/to/Qwen-Image-2.1/text_encoder \
-            --output /path/to/Qwen-Image-2.1-qwenvl-language-fp8-sgl \
-            --output_name qwen_image_21_qwenvl_language_fp8_sgl \
+            --output /path/to/Qwen-Image-2.1-qwenvl-language-fp8 \
+            --output_name qwen_image_21_qwenvl_language_fp8 \
             --model_type qwen_image_21_text_encoder \
             --quantized --linear_type fp8 --device cuda:0 --single_file
     """
@@ -517,44 +517,26 @@ def convert_weights(args):
         if len(src_files) > 1:
             gc.collect()  # Force garbage collection between files
 
-    if args.direction is not None:
-        rules = get_key_mapping_rules(args.direction, args.model_type)
-        converted_weights = {}
-        logger.info("Converting keys...")
-
-        # Pre-compile regex patterns for better performance
+    rules = get_key_mapping_rules(args.direction, args.model_type) if args.direction is not None else None
+    if rules:
         compiled_rules = [(re.compile(pattern), replacement) for pattern, replacement in rules]
 
         def convert_key(key):
-            """Convert a single key using compiled rules"""
-            new_key = key
             for pattern, replacement in compiled_rules:
-                new_key = pattern.sub(replacement, new_key)
-            return new_key
+                key = pattern.sub(replacement, key)
+            return key
 
-        # Batch convert keys using list comprehension (faster than loop)
-        keys_list = list(merged_weights.keys())
-
-        # Use parallel processing for large models
-        if len(keys_list) > 1000 and args.parallel:
-            logger.info(f"Using parallel processing for {len(keys_list)} keys")
-            # Use ThreadPoolExecutor for I/O bound regex operations
-            num_workers = min(8, multiprocessing.cpu_count())
-
-            with ThreadPoolExecutor(max_workers=num_workers) as executor:
-                # Submit all conversion tasks
-                future_to_key = {executor.submit(convert_key, key): key for key in keys_list}
-
-                # Process results as they complete with progress bar
-                for future in tqdm(as_completed(future_to_key), total=len(keys_list), desc="Converting keys (parallel)"):
-                    original_key = future_to_key[future]
-                    new_key = future.result()
-                    converted_weights[new_key] = merged_weights[original_key]
+        if args.parallel and len(merged_weights) > 1000:
+            with ThreadPoolExecutor(max_workers=min(8, multiprocessing.cpu_count())) as executor:
+                mapped_keys = list(tqdm(executor.map(convert_key, merged_weights), total=len(merged_weights), desc="Converting keys (parallel)"))
         else:
-            # For smaller models, use simple loop with less overhead
-            for key in tqdm(keys_list, desc="Converting keys"):
-                new_key = convert_key(key)
-                converted_weights[new_key] = merged_weights[key]
+            mapped_keys = map(convert_key, tqdm(merged_weights, desc="Converting keys"))
+
+        converted_weights = {}
+        for key, new_key in zip(merged_weights, mapped_keys, strict=True):
+            if new_key in converted_weights:
+                raise ValueError(f"Duplicate key after conversion: {key} maps to an existing key {new_key}")
+            converted_weights[new_key] = merged_weights[key]
     else:
         converted_weights = merged_weights
 
@@ -574,26 +556,11 @@ def convert_weights(args):
             elif len(args.lora_strength) != len(args.lora_path):
                 raise ValueError(f"Number of strength ({len(args.lora_strength)}) must match number of lora_path ({len(args.lora_path)}) or be 1")
 
-        # Determine if we should apply key mapping rules to LoRA keys
-        key_mapping_rules = None
-        if args.lora_key_convert == "convert" and args.direction is not None:
-            # Apply same conversion as model
-            key_mapping_rules = get_key_mapping_rules(args.direction, args.model_type)
-            logger.info("Applying key conversion to LoRA weights")
-        elif args.lora_key_convert == "same":
-            # Don't convert LoRA keys
-            logger.info("Using original LoRA keys without conversion")
-        else:  # auto
-            # Auto-detect: if model was converted, try with conversion first
-            if args.direction is not None:
-                key_mapping_rules = get_key_mapping_rules(args.direction, args.model_type)
-                logger.info("Auto mode: will try with key conversion first")
-
+        key_mapping_rules = None if args.lora_key_convert == "same" else rules
+        strict_lora = args.model_type == "h3"
         for idx, path in enumerate(args.lora_path):
-            # Pass key mapping rules to handle converted keys properly
             strength = args.lora_strength[idx] if args.lora_strength is not None else 1.0
             alpha = args.lora_alpha[idx] if args.lora_alpha is not None else None
-            strict_lora = args.model_type == "h3"
             load_loras(
                 path,
                 converted_weights,
@@ -634,128 +601,104 @@ def convert_weights(args):
                         if bias_key in converted_weights:
                             converted_weights[bias_key] = converted_weights[bias_key].to(torch.float16)
 
-    os.makedirs(args.output, exist_ok=True)
+    output_dir = Path(args.output)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    index_name = "diffusion_pytorch_model.safetensors.index.json"
+    input_files = [*src_files, *(args.lora_path or [])]
+    if os.path.isdir(args.source):
+        input_files.extend(Path(args.source).glob("*.index.json"))
+
+    def checked_output_path(filename):
+        path = output_dir / filename
+        if path.exists() and any(path.samefile(source) for source in input_files):
+            raise ValueError(f"Refusing to overwrite an input file: {path}")
+        return path
 
     if args.output_ext == ".pth":
-        torch.save(converted_weights, os.path.join(args.output, args.output_name + ".pth"))
+        torch.save(converted_weights, checked_output_path(f"{args.output_name}.pth"))
+    elif args.single_file:
+        output_path = checked_output_path(f"{args.output_name}.safetensors")
+        shard_name = re.compile(r"(?:.+_part\d+|block_\d+|non_block)\.safetensors")
+        if (output_dir / index_name).exists() or any(shard_name.fullmatch(path.name) for path in output_dir.glob("*.safetensors") if path != output_path):
+            raise ValueError(f"Sharded weights already exist in {output_dir}. Use a separate directory for single-file output.")
+        total_size = sum(tensor.numel() * tensor.element_size() for tensor in converted_weights.values())
+        total_size_gb = total_size / (1024**3)
+        logger.info(f"Saving model to single file: {output_path} ({total_size_gb:.2f}GB)")
+        if total_size_gb > 10:
+            logger.warning("Saving a large model as a single file may require significant memory. Consider using --save_by_block or default chunked saving.")
 
+        metadata = args.quantization_policy.metadata if args.quantization_policy is not None else None
+        try:
+            st.save_file(converted_weights, output_path, metadata=metadata)
+        except MemoryError:
+            logger.error("Memory error while saving. Use --save_by_block or remove --single_file to use chunked saving.")
+            raise
     else:
-        index = {"metadata": {"total_size": 0}, "weight_map": {}}
-        if args.single_file:
-            output_filename = f"{args.output_name}.safetensors"
-            output_path = os.path.join(args.output, output_filename)
-            logger.info(f"Saving model to single file: {output_path}")
-
-            # For memory efficiency with large models
-            try:
-                # If model is very large (over threshold), consider warning
-                total_size = sum(tensor.numel() * tensor.element_size() for tensor in converted_weights.values())
-                total_size_gb = total_size / (1024**3)
-
-                if total_size_gb > 10:  # Warn if model is larger than 10GB
-                    logger.warning(f"Model size is {total_size_gb:.2f}GB. This will require significant memory to save as a single file.")
-                    logger.warning("Consider using --save_by_block or default chunked saving for better memory efficiency.")
-
-                # Save the entire model as a single file
-                metadata = args.quantization_policy.metadata if args.quantization_policy is not None else None
-                st.save_file(converted_weights, output_path, metadata=metadata)
-                logger.info(f"Model saved successfully to: {output_path} ({total_size_gb:.2f}GB)")
-
-            except MemoryError:
-                logger.error("Memory error while saving. The model is too large to save as a single file.")
-                logger.error("Please use --save_by_block or remove --single_file to use chunked saving.")
-                raise
-            except Exception as e:
-                logger.error(f"Error saving model: {e}")
-                raise
-        elif args.save_by_block:
-            logger.info("Backward conversion: grouping weights by block")
-            block_groups = defaultdict(dict)
-            non_block_weights = {}
+        shards = defaultdict(dict)
+        if args.save_by_block:
             block_pattern = re.compile(r"blocks\.(\d+)\.")
-
             for key, tensor in converted_weights.items():
                 match = block_pattern.search(key)
                 if match:
                     block_idx = match.group(1)
                     if args.model_type == "wan_animate_dit" and "face_adapter" in key:
                         block_idx = str(int(block_idx) * 5)
-                    block_groups[block_idx][key] = tensor
+                    filename = f"block_{block_idx}.safetensors"
                 else:
-                    non_block_weights[key] = tensor
-
-            for block_idx, weights_dict in tqdm(block_groups.items(), desc="Saving block chunks"):
-                output_filename = f"block_{block_idx}.safetensors"
-                output_path = os.path.join(args.output, output_filename)
-                st.save_file(weights_dict, output_path)
-                for key in weights_dict:
-                    index["weight_map"][key] = output_filename
-                index["metadata"]["total_size"] += os.path.getsize(output_path)
-
-            if non_block_weights:
-                output_filename = f"non_block.safetensors"
-                output_path = os.path.join(args.output, output_filename)
-                st.save_file(non_block_weights, output_path)
-                for key in non_block_weights:
-                    index["weight_map"][key] = output_filename
-                index["metadata"]["total_size"] += os.path.getsize(output_path)
-
+                    filename = "non_block.safetensors"
+                shards[filename][key] = tensor
         else:
-            chunk_idx = 0
-            current_chunk = {}
-            for idx, (k, v) in tqdm(enumerate(converted_weights.items()), desc="Saving chunks"):
-                current_chunk[k] = v
-                if args.chunk_size > 0 and (idx + 1) % args.chunk_size == 0:
-                    output_filename = f"{args.output_name}_part{chunk_idx}.safetensors"
-                    output_path = os.path.join(args.output, output_filename)
-                    logger.info(f"Saving chunk to: {output_path}")
-                    st.save_file(current_chunk, output_path)
-                    for key in current_chunk:
-                        index["weight_map"][key] = output_filename
-                    index["metadata"]["total_size"] += os.path.getsize(output_path)
-                    current_chunk = {}
-                    chunk_idx += 1
+            for idx, (key, tensor) in enumerate(converted_weights.items()):
+                chunk_idx = idx // args.chunk_size if args.chunk_size > 0 else 0
+                shards[f"{args.output_name}_part{chunk_idx}.safetensors"][key] = tensor
 
-            if current_chunk:
-                output_filename = f"{args.output_name}_part{chunk_idx}.safetensors"
-                output_path = os.path.join(args.output, output_filename)
-                logger.info(f"Saving final chunk to: {output_path}")
-                st.save_file(current_chunk, output_path)
-                for key in current_chunk:
-                    index["weight_map"][key] = output_filename
-                index["metadata"]["total_size"] += os.path.getsize(output_path)
+        # Directory loaders read every safetensors file, including files absent from the new index.
+        for path in output_dir.glob("*.safetensors"):
+            if path.name not in shards:
+                raise ValueError(f"Existing weights {path} would be loaded alongside the new shards. Use a separate output directory.")
+        index_path = checked_output_path(index_name)
+        shard_paths = {name: checked_output_path(name) for name in shards}
+        index = {"metadata": {"total_size": 0}, "weight_map": {}}
+        for name, path in tqdm(shard_paths.items(), desc="Saving shards"):
+            st.save_file(shards[name], path)
+            for key in shards[name]:
+                index["weight_map"][key] = name
+            index["metadata"]["total_size"] += path.stat().st_size
 
-        # Save index file
-        if not args.single_file:
-            index_path = os.path.join(args.output, "diffusion_pytorch_model.safetensors.index.json")
-            with open(index_path, "w", encoding="utf-8") as f:
-                json.dump(index, f, indent=2)
-            logger.info(f"Index file written to: {index_path}")
+        with index_path.open("w", encoding="utf-8") as f:
+            json.dump(index, f, indent=2)
+        logger.info(f"Index file written to: {index_path}")
 
     if os.path.isdir(args.source) and args.copy_no_weight_files:
         copy_non_weight_files(args.source, args.output)
 
 
 def copy_non_weight_files(source_dir, target_dir):
-    ignore_extensions = [".pth", ".pt", ".safetensors", ".index.json"]
+    source_root = Path(source_dir).resolve()
+    target_root = Path(target_dir).resolve()
+    if source_root == target_root:
+        return
 
-    logger.info(f"Start copying non-weighted files and subdirectories...")
+    ignore_extensions = (".pth", ".pt", ".safetensors", ".index.json")
 
-    for item in tqdm(os.listdir(source_dir), desc="copy non-weighted file"):
-        source_item = os.path.join(source_dir, item)
-        target_item = os.path.join(target_dir, item)
+    def copy_directory(source, target):
+        target.mkdir(parents=True, exist_ok=True)
+        for item in source.iterdir():
+            destination = target / item.name
+            if item.is_dir():
+                if item.resolve() != target_root:
+                    copy_directory(item, destination)
+            elif item.is_file() and not item.name.endswith(ignore_extensions):
+                if destination.exists():
+                    # Replacing the entry avoids writing through links to input weights.
+                    with TemporaryDirectory(dir=target) as temporary_dir:
+                        copied = shutil.copy2(item, temporary_dir)
+                        os.replace(copied, destination)
+                else:
+                    shutil.copy2(item, destination)
 
-        try:
-            if os.path.isdir(source_item):
-                os.makedirs(target_item, exist_ok=True)
-                copy_non_weight_files(source_item, target_item)
-            elif os.path.isfile(source_item) and not any(source_item.endswith(ext) for ext in ignore_extensions):
-                shutil.copy2(source_item, target_item)
-                logger.debug(f"copy file: {source_item} -> {target_item}")
-        except Exception as e:
-            logger.error(f"copy {source_item} : {str(e)}")
-
-    logger.info(f"Non-weight files and subdirectories copied")
+    copy_directory(source_root, target_root)
+    logger.info("Non-weight files and subdirectories copied")
 
 
 def main():
@@ -877,7 +820,7 @@ def main():
         "--lora_key_convert",
         choices=["auto", "same", "convert"],
         default="auto",
-        help="How to handle LoRA key conversion: 'auto' (detect from LoRA), 'same' (use original keys), 'convert' (apply same conversion as model)",
+        help="'auto' (default) and 'convert' follow --direction. With 'same' or no direction, try the full target key before stripping one common prefix.",
     )
     parser.add_argument("--parallel", action="store_true", default=True, help="Use parallel processing for faster conversion (default: True)")
     parser.add_argument("--no-parallel", dest="parallel", action="store_false", help="Disable parallel processing")
@@ -1047,7 +990,7 @@ def main():
                 args.quantization_policy = T5FP8F16AccumQuantization(args.model_type)
                 args.preserve_non_quant_dtype = True
             else:
-                args.quantization_policy = create_h3_fp8_f16_accum_quantization(args.quantization_profile, args.model_type)
+                args.quantization_policy = H3FP8F16AccumQuantization(args.model_type)
         except ValueError as profile_error:
             parser.error(str(profile_error))
 

@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import COMMON, PROMPT, VIDEO
-from lightx2v.utils.request_spec import Argument, RequestSpec
+from lightx2v.models.runners.request_args import COMMON, PROMPT, VIDEO, Argument, RequestSpec
 
 HUNYUAN_VIDEO15 = RequestSpec(
     {

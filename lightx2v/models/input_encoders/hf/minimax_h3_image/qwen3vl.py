@@ -1,25 +1,14 @@
 """Qwen3-VL prompt and reference-image encoding for MiniMax-H3-Image."""
 
 import torch
-from loguru import logger
 
 from lightx2v.models.input_encoders.hf.minimax_h3.qwen3vl import MINIMAX_H3_TEXT_TAG, MiniMaxH3Qwen3VLTextEncoder
 from lightx2v.models.input_encoders.hf.minimax_h3_image.qwen3vl_vision import MiniMaxH3ImageQwen3VLVisionTower
-from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 class MiniMaxH3ImageTextEncoder(MiniMaxH3Qwen3VLTextEncoder):
     max_sequence_length = 4096
-
-    def load_vision_encoder(self):
-        if self.vision_encoder is None:
-            text_encoder_path = self._component_path("text_encoder_path", "text_encoder")
-            vision_config = dict(self._read_model_config(text_encoder_path)["vision_config"])
-            logger.info("Building MiniMax-H3-Image Qwen3-VL vision tower from {}", text_encoder_path)
-            self.vision_encoder = MiniMaxH3ImageQwen3VLVisionTower.from_pretrained(text_encoder_path, vision_config)
-            if not self.cpu_offload:
-                self.vision_encoder.to(AI_DEVICE)
-        return self.vision_encoder
+    vision_tower_cls = MiniMaxH3ImageQwen3VLVisionTower
 
     def _prompt_token_ids(self, prompt):
         if not isinstance(prompt, str):

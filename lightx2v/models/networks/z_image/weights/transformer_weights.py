@@ -142,7 +142,7 @@ class ZImageTransformerBlock(WeightModule):
         self.config = config
         self.has_modulation = has_modulation
         self.layer_norm_type = config.get("layer_norm_type", "Triton")
-        self.rms_norm_type = config.get("rms_norm_type", "sgl-kernel")
+        self.rms_norm_type = config.get("rms_norm_type", "rmsnorm-triton")
 
         self.lazy_load = lazy_load
         if self.lazy_load:

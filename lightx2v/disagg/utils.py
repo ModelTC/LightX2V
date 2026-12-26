@@ -7,10 +7,11 @@ import torch
 import torchvision.transforms.functional as TF
 from PIL import Image
 
+from lightx2v.common.request import get_input_value
+from lightx2v.models.runners.request_args import get_request_default_arguments
+from lightx2v.models.runners.wan.config import find_torch_model_path, resolve_moe_paths
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.request_defaults import get_input_value, get_request_default_arguments
 from lightx2v.utils.set_config import build_startup_config
-from lightx2v.utils.utils import find_torch_model_path
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 logger = logging.getLogger(__name__)
@@ -147,7 +148,7 @@ def load_wan_text_encoder(config: Dict[str, Any]):
         tokenizer_path=tokenizer_path,
         shard_fn=None,
         cpu_offload=t5_offload,
-        rms_norm_type=config.get("t5_rms_norm_type", "sgl-kernel"),
+        rms_norm_type=config.get("t5_rms_norm_type", "rmsnorm-triton"),
         t5_quantized=t5_quantized,
         t5_quantized_ckpt=t5_quantized_ckpt,
         quant_scheme=t5_quant_scheme,
@@ -331,17 +332,7 @@ def load_wan_transformer(config: Dict[str, Any]):
         print("Loading MultiModelStruct module start", flush=True)
         print("Loading MultiModelStruct module done", flush=True)
 
-        high_noise_model_path = os.path.join(config["model_path"], "high_noise_model")
-        if config.get("dit_quantized", False) and config.get("high_noise_quantized_ckpt", None):
-            high_noise_model_path = config["high_noise_quantized_ckpt"]
-        elif config.get("high_noise_original_ckpt", None):
-            high_noise_model_path = config["high_noise_original_ckpt"]
-
-        low_noise_model_path = os.path.join(config["model_path"], "low_noise_model")
-        if config.get("dit_quantized", False) and config.get("low_noise_quantized_ckpt", None):
-            low_noise_model_path = config["low_noise_quantized_ckpt"]
-        elif not config.get("dit_quantized", False) and config.get("low_noise_original_ckpt", None):
-            low_noise_model_path = config["low_noise_original_ckpt"]
+        high_noise_model_path, low_noise_model_path = resolve_moe_paths(config)
 
         if not config.get("lazy_load", False) and not config.get("unload_modules", False):
             lora_configs = config.get("lora_configs")

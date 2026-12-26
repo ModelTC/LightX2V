@@ -17,7 +17,7 @@ CUDA 路径由 [offload/__init__.py](../../../../lightx2v_platform/ops/offload/_
 
 入口使用目标 NVIDIA 设备，必要时显式设置 `PLATFORM=cuda`，避免从 NPU shell 继承错误平台。CUDA 示例使用 `CUDA_VISIBLE_DEVICES`；不要同时把 NPU 环境选择写入同一个入口。
 
-对比时固定主 dtype、敏感层 dtype 和量化方案。当前 Wan CUDA 示例是 FP8-vLLM 权重配 BF16 计算，Qwen 示例是原始 BF16。两者仅是 [模型案例](model-examples.md)，不能据此将所有 CUDA 权重限制为 FP8 或 BF16。
+对比时固定主 dtype、敏感层 dtype 和量化方案。当前 Wan CUDA 示例是 FP8 权重配 BF16 计算，Qwen 示例是原始 BF16。两者仅是 [模型案例](model-examples.md)，不能据此将所有 CUDA 权重限制为 FP8 或 BF16。
 
 新增量化方案前检查算子的 `describe_storage()` 与加载行为是否一致，尤其是 transpose、scale、bias 精度和设备辅助状态。已有量化计算内核不等于已有连续布局存储契约。
 

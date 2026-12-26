@@ -15,6 +15,7 @@ from safetensors import safe_open
 from lightx2v.models.input_encoders.hf.wan.t5.model import T5EncoderModel
 from lightx2v.models.input_encoders.hf.wan.xlm_roberta.model import CLIPModel
 from lightx2v.models.networks.wan.dreamzero_model import DreamZeroModel
+from lightx2v.models.runners.wan.config import find_torch_model_path
 from lightx2v.models.runners.wan.input_info import WanPolicyState
 from lightx2v.models.runners.wan.streaming_vae import WanStreamingVAERunnerMixin
 from lightx2v.models.runners.wan.wan_runner import WanRunner
@@ -24,9 +25,10 @@ from lightx2v.models.video_encoders.hf.wan.vae_tiny import WanVAE_tiny
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import find_torch_model_path, save_to_video
+from lightx2v.utils.video_io import save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -154,7 +156,9 @@ class WanDreamZeroRunner(WanStreamingVAERunnerMixin, WanRunner):
             tokenizer_path=tokenizer_path,
             shard_fn=None,
             cpu_offload=t5_offload,
-            rms_norm_type=self.config.get("t5_rms_norm_type", "sgl-kernel"),
+            resident_blocks=self.config.get("text_encoder_resident_blocks", 0),
+            release_resident_after_infer=self.config.get("text_encoder_release_block_offload_buffers", False),
+            rms_norm_type=self.config.get("t5_rms_norm_type", "rmsnorm-triton"),
             t5_quantized=False,
             t5_quantized_ckpt=None,
             quant_scheme=None,
@@ -671,28 +675,31 @@ class WanDreamZeroRunner(WanStreamingVAERunnerMixin, WanRunner):
             finally:
                 self.vae_decoder.reset_decode_state()
         self.pred_action = torch.cat(self.pred_action_lst, dim=0)
-        result = self.process_images_after_vae_decoder()
-        self.end_run()
-        return result
+        try:
+            return self.process_images_after_vae_decoder()
+        finally:
+            self.end_run()
 
     def process_images_after_vae_decoder(self):
         self.gen_video_final = self.gen_video
         video_path = self.input_info.save_result_path
         if not video_path:
             raise ValueError("DreamZero requires save_result_path from input_info.")
-        video_path = str(video_path)
-        action_path = self.input_info.save_action_path
-        if not action_path:
-            action_path = str(Path(video_path).with_suffix(".actions.npy"))
-        elif not os.path.isabs(action_path):
-            action_path = os.path.join(os.path.dirname(video_path), action_path)
-        save_to_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10), method=self.config.get("save_video_method", "imageio"))
-        os.makedirs(os.path.dirname(action_path) or ".", exist_ok=True)
-        np.save(action_path, self.pred_action.numpy())
-        self.record_output("video", video_path)
-        self.record_output("action", action_path if action_path.endswith(".npy") else action_path + ".npy")
-        logger.info("Saved DreamZero video to {}", video_path)
-        logger.info("Saved DreamZero actions to {}", action_path)
+        if is_main_process():
+            save_to_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10))
+            action_path = self.input_info.save_action_path
+            if action_path:
+                if not action_path.endswith(".npy"):
+                    action_path += ".npy"
+                action_path = Path(video_path).parent / action_path
+                action_path.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                action_path = Path(video_path).with_suffix(".actions.npy")
+            np.save(action_path, self.pred_action.numpy())
+            self.record_output("video", video_path)
+            self.record_output("action", action_path)
+            logger.info("Saved DreamZero video to {}", video_path)
+            logger.info("Saved DreamZero actions to {}", action_path)
         if self.input_info.return_result_tensor:
             return {"video": self.gen_video_final, "actions": self.pred_action}
         return {"video": None}

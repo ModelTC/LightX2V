@@ -8,15 +8,16 @@ from loguru import logger
 
 from lightx2v.models.input_encoders.hf.wan.t5.model import T5EncoderModel
 from lightx2v.models.networks.motus.model import MotusModel
+from lightx2v.models.runners.wan.config import find_torch_model_path
 from lightx2v.models.runners.wan.wan_runner import Wan22DenseRunner
 from lightx2v.models.schedulers.motus.scheduler import MotusScheduler
 from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE
 from lightx2v.models.video_encoders.hf.wan.vae_tiny import Wan2_2_VAE_tiny
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.envs import *
-from lightx2v.utils.profiler import *
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
+from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import find_torch_model_path, save_to_video, wan_vae_to_comfy
+from lightx2v.utils.video_io import normalize_vae_frames_, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -55,10 +56,7 @@ class MotusRunner(Wan22DenseRunner):
         self.init_device = torch.device(AI_DEVICE)
 
     def _wan_lookup_config(self):
-        lookup_config = self.config.copy()
-        with lookup_config.temporarily_unlocked():
-            lookup_config["model_path"] = self.config["wan_path"]
-        return lookup_config
+        return self.config | {"model_path": self.config["wan_path"]}
 
     def init_scheduler(self):
         self.scheduler = MotusScheduler(self.config)
@@ -145,7 +143,7 @@ class MotusRunner(Wan22DenseRunner):
         return str(Path(self.input_info.save_result_path).expanduser().resolve().with_suffix(".actions.json"))
 
     def _save_outputs(self, decoded_video: torch.Tensor, pred_actions: torch.Tensor):
-        video = wan_vae_to_comfy(decoded_video)
+        video = normalize_vae_frames_(decoded_video)
         video_path = str(Path(self.input_info.save_result_path).expanduser().resolve())
         action_path = self._resolve_action_output_path()
 

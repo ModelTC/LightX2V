@@ -17,9 +17,9 @@ python -m lightx2v.infer \
   --model_cls wan22_edenlive_ar \
   --task i2v \
   --model_path "${model_path}" \
-  --config_json "${lightx2v_path}/configs/edenlive/realtime/wan22_5b_ar_fp8_sgl_hopper.json" \
+  --config_json "${lightx2v_path}/configs/edenlive/realtime/wan22_5b_ar_fp8_hopper.json" \
   --prompt "A cinematic scene with detailed, realistic lighting." \
   --image_path /path/to/cover.png \
   --video_path /path/to/recording.mp4 \
   --seed 2026092901 \
-  --save_result_path "${lightx2v_path}/save_results/edenlive_5b_hopper_fp8_sgl_24fps.mp4"
+  --save_result_path "${lightx2v_path}/save_results/edenlive_5b_hopper_fp8_24fps.mp4"

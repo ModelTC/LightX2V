@@ -118,10 +118,10 @@ class PerceiverAttentionCA(nn.Module):
         self.norm_q = nn.LayerNorm(inner_dim, elementwise_affine=not adaLN)
 
         if quantized:
-            if quant_scheme == "fp8":
-                self.to_q = SglQuantLinearFp8(inner_dim, inner_dim)
+            if quant_scheme == "fp8-triton":
+                self.to_q = QuantLinearFp8(inner_dim, inner_dim)
                 self.to_kv = nn.Linear(kv_dim, inner_dim * 2)
-                self.to_out = SglQuantLinearFp8(inner_dim, inner_dim)
+                self.to_out = QuantLinearFp8(inner_dim, inner_dim)
             else:
                 raise ValueError(f"Unsupported quant_scheme: {quant_scheme}")
         else:

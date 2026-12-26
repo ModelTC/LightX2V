@@ -8,7 +8,7 @@ from lightx2v.disagg.services.decoder import DecoderService
 from lightx2v.disagg.services.encoder import EncoderService
 from lightx2v.disagg.services.transformer import TransformerService
 from lightx2v.disagg.utils import set_config
-from lightx2v.utils.utils import seed_all
+from lightx2v.utils.envs import seed_all
 
 # Setup basic logging
 logging.basicConfig(level=logging.INFO)

@@ -20,6 +20,7 @@ from lightx2v.common.offload.block_loader import OffloadGroup, prepare_contiguou
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
 from lightx2v.common.offload.resident import uniform_resident_indices
 from lightx2v.common.offload.safetensors_checkpoint import SafetensorsCheckpoint
+from lightx2v.common.request import get_input_value
 from lightx2v.models.networks.qwen_image.infer.module_io import QwenPreInferModuleOutput
 from lightx2v.models.networks.qwen_image.infer.offload.transformer_infer import validate_qwen_residency_config
 from lightx2v.models.networks.qwen_image.infer.transformer_infer import QwenImageTransformerInfer
@@ -31,10 +32,10 @@ from lightx2v.models.networks.wan.infer.pre_infer import WanPreInfer
 from lightx2v.models.networks.wan.infer.transformer_infer import WanTransformerInfer
 from lightx2v.models.networks.wan.infer.utils import image_latent_size
 from lightx2v.models.networks.wan.weights.transformer_weights import WanTransformerAttentionBlock
+from lightx2v.models.runners.request_args import get_request_default_arguments, set_input_value
 from lightx2v.models.schedulers.qwen_image.scheduler import QwenEmbedRope
 from lightx2v.models.schedulers.wan.scheduler_factory import create_wan_scheduler
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
-from lightx2v.utils.request_defaults import get_input_value, get_request_default_arguments, set_input_value
 from lightx2v.utils.set_config import build_startup_config
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.offload import get_block_offload_backend
@@ -191,6 +192,7 @@ def build_qwen_case(config, prompt, negative_prompt=" "):
     positions = tuple(op.prepare_positions(freq) for op, freq in zip(operators, freqs))
     pre = QwenPreInferModuleOutput(image, text, temb, temb, freqs, positions)
     infer = QwenImageTransformerInfer(config)
+    infer.reset_infer_states(blocks, pre, infer_condition=text_tokens == lengths[0])
     hidden, encoder_hidden = torch.empty_like(image), torch.empty_like(text)
 
     def reset():

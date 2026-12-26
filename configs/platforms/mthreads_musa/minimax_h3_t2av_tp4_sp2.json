@@ -11,7 +11,7 @@
   "vae_cpu_offload": false,
   "vae_decode_parallel": true,
   "attn_type": "flash_attn3",
-  "rms_type": "sgl-kernel",
+  "rms_type": "rmsnorm-triton",
   "rope_type": "torch_real_rope",
   "feature_caching": "NoCaching",
   "use_compile": true,

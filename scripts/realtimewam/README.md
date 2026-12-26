@@ -121,7 +121,7 @@ LightX2V also provides memory optimizations, including text encoder offload and 
 | **RealtimeWAM<sup>†</sup>** | ✅ | BF16 | 14.11 | 15.74 |
 | **RealtimeWAM<sup>†</sup>** | ✅ | FP8 | **8.98** | **10.57** |
 
-Enable text encoder offload with `"t5_cpu_offload": true`. To load an offline FP8 checkpoint, set `"dit_quantized": true`, `"dit_quant_scheme": "fp8-sgl"`, and `"dit_quantized_ckpt"` to its `.pt` path. Weights are loaded directly in FP8. Activations are quantized dynamically during inference. Allocated memory is measured with `torch.cuda.memory_allocated()`. `nvidia-smi` usage also includes PyTorch's cached memory, CUDA contexts, and other GPU allocations.
+Enable text encoder offload with `"t5_cpu_offload": true`. To load an offline FP8 checkpoint, set `"dit_quantized": true`, `"dit_quant_scheme": "fp8-triton"`, and `"dit_quantized_ckpt"` to its `.pt` path. Weights are loaded directly in FP8. Activations are quantized dynamically during inference. Allocated memory is measured with `torch.cuda.memory_allocated()`. `nvidia-smi` usage also includes PyTorch's cached memory, CUDA contexts, and other GPU allocations.
 
 ### Evaluation
 

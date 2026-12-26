@@ -2,7 +2,6 @@ from abc import ABCMeta, abstractmethod
 
 import torch
 import torch.distributed as dist
-from loguru import logger
 from safetensors import safe_open
 
 from lightx2v.common.ops.utils import *
@@ -12,18 +11,6 @@ from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.offload.weight_storage import FloatingWeightStorage, StorageDescription
 
 from .compile_ops import mean_square, rms_norm_from_sum, sum_square
-
-try:
-    import sgl_kernel
-    from sgl_kernel.utils import is_arch_support_pdl
-except ImportError:
-    sgl_kernel = None
-    is_arch_support_pdl = None
-
-try:
-    from flashinfer.norm import rmsnorm as flashinfer_rmsnorm
-except ImportError:
-    flashinfer_rmsnorm = None
 
 try:
     from magi_compiler import magi_register_custom_op
@@ -38,30 +25,6 @@ except ModuleNotFoundError as exc:
     if exc.name != "triton":
         raise
     fused_qk_rms_norm = None
-
-
-@torch.library.custom_op(
-    "lightx2v::rmsnorm_flashinfer",
-    mutates_args=(),
-    device_types="cuda",
-)
-def rmsnorm_flashinfer(
-    input_tensor: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-    enable_pdl: bool,
-) -> torch.Tensor:
-    return flashinfer_rmsnorm(input_tensor, weight, eps, enable_pdl=enable_pdl)
-
-
-@rmsnorm_flashinfer.register_fake
-def rmsnorm_flashinfer_fake(
-    input_tensor: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-    enable_pdl: bool,
-) -> torch.Tensor:
-    return torch.empty_like(input_tensor)
 
 
 class RMSWeightTemplate(FloatingWeightStorage, metaclass=ABCMeta):
@@ -89,8 +52,8 @@ class RMSWeightTemplate(FloatingWeightStorage, metaclass=ABCMeta):
         self.config = {}
         self.lora_prefix = lora_prefix
         self.lora_path = lora_path
+        self._block_diffs = None
         self.has_lora_branch = False
-        self.has_diff = False
         self._get_base_attrs_mapping()
         self._get_lora_attr_mapping()
 
@@ -103,8 +66,9 @@ class RMSWeightTemplate(FloatingWeightStorage, metaclass=ABCMeta):
 
     def describe_storage(self, metadata):
         description = super().describe_storage(metadata)
-        auxiliary = (("weight_diff", self.weight_diff_name),) if self.weight_name is not None else ()
-        return StorageDescription(description.tensors, auxiliary)
+        if not self.has_diff:
+            return description
+        return StorageDescription(description.tensors, (("weight_diff", self.weight_diff_name),))
 
     def _get_lora_attr_mapping(self):
         if self.weight_name is not None:
@@ -112,25 +76,37 @@ class RMSWeightTemplate(FloatingWeightStorage, metaclass=ABCMeta):
             self.lora_attrs = {
                 "weight_diff": "weight_diff_name",
             }
-            self.weight_diff = torch.tensor(0.0, dtype=GET_DTYPE(), device=AI_DEVICE)
         else:
             self.weight_diff_name = None
             self.lora_attrs = {}
 
+    @property
+    def has_diff(self):
+        return hasattr(self, "weight_diff")
+
     def _get_actual_weight(self):
-        if self.weight is None:
-            return None
-        if not hasattr(self, "weight_diff"):
+        if self.weight is None or not self.has_diff:
             return self.weight
         if self.weight_diff.device != self.weight.device or self.weight_diff.dtype != self.weight.dtype:
             self.weight_diff = self.weight_diff.to(device=self.weight.device, dtype=self.weight.dtype)
         return self.weight + self.weight_diff
 
     def register_diff(self, weight_dict):
-        if not self.lazy_load or self.create_cuda_buffer or self.create_cpu_buffer:
-            if self.weight_diff_name is not None and self.weight_diff_name in weight_dict:
-                self.weight_diff = weight_dict[self.weight_diff_name]
-                logger.debug(f"Register Diff to {self.weight_name}")
+        if self.weight_diff_name is None:
+            return
+        if self.lazy_load and self.create_cpu_buffer:
+            # A prefetch slot serves many blocks. Keep only this norm's deltas from the active adapter.
+            target = resolve_block_name(self.weight_diff_name, 0)
+            self._block_diffs = {name: value.cpu() for name, value in weight_dict.items() if name.endswith(".diff") and resolve_block_name(name, 0) == target}
+        elif self.lazy_load and not self.create_cuda_buffer:
+            return
+        self._set_weight_diff(weight_dict.get(self.weight_diff_name))
+
+    def update_lora(self, weight_dict, lora_strength=1):
+        self.register_diff(weight_dict)
+
+    def remove_lora(self):
+        self.register_diff({})
 
     def load(self, weight_dict):
         if not self.create_cuda_buffer and not self.create_cpu_buffer and not self.lazy_load:
@@ -165,33 +141,36 @@ class RMSWeightTemplate(FloatingWeightStorage, metaclass=ABCMeta):
         return state_dict(self, self.base_attrs, self.lora_attrs, destination)
 
     def load_state_dict(self, destination, block_index, adapter_block_index=None):
-        return load_state_dict(
-            self,
-            self.base_attrs,
-            self.lora_attrs,
-            destination,
-            block_index,
-            adapter_block_index,
-        )
+        load_state_dict(self, self.base_attrs, {}, destination, block_index, adapter_block_index)
+        if self.weight_diff_name is not None:
+            self._load_block_diff(block_index, destination)
 
-    def load_lora_state_dict_from_disk(self, block_index):
+    def _set_weight_diff(self, diff):
+        # Offload slots own their copies and may alternate between blocks with and without a delta.
+        if diff is None:
+            if self.has_diff:
+                del self.weight_diff
+        elif not self.create_cuda_buffer and not self.create_cpu_buffer:
+            self.weight_diff = diff
+        elif self.has_diff and self.weight_diff.shape == diff.shape:
+            self.weight_diff.copy_(diff, non_blocking=True)
+        else:
+            device = AI_DEVICE if self.create_cuda_buffer else "cpu"
+            self.weight_diff = diff.to(device=device, dtype=self.infer_dtype, non_blocking=True, copy=True)
+
+    def _load_block_diff(self, block_index, diffs):
+        # The first adapter may arrive after this slot has prefetched a different block.
         self.weight_diff_name = resolve_block_name(self.weight_diff_name, block_index)
-        with safe_open(self.lora_path, framework="pt", device="cpu") as lora_load_file:
-            for lora_attr, lora_attr_name in self.lora_attrs.items():
-                if getattr(self, lora_attr_name) in lora_load_file.keys():
-                    setattr(
-                        self,
-                        lora_attr,
-                        getattr(self, lora_attr).copy_(
-                            lora_load_file.get_tensor(getattr(self, lora_attr_name)),
-                            non_blocking=True,
-                        ),
-                    )
+        if diffs is not None:
+            self._set_weight_diff(diffs.get(self.weight_diff_name))
+        elif self.lora_path:
+            with safe_open(self.lora_path, framework="pt", device="cpu") as lora_load_file:
+                diff = lora_load_file.get_tensor(self.weight_diff_name) if self.weight_diff_name in lora_load_file.keys() else None
+                self._set_weight_diff(diff)
 
     def load_state_dict_from_disk(self, block_index, adapter_block_index=None):
         if self.weight_name is not None:
-            if self.has_lora_branch or self.has_diff:
-                self.load_lora_state_dict_from_disk(block_index)
+            self._load_block_diff(block_index, self._block_diffs)
             self.weight_name = resolve_block_name(self.weight_name, block_index, adapter_block_index, self.is_post_adapter)
             lazy_load_file_path = get_lazy_load_file_path(self.lazy_load_file, self.weight_name)
             with safe_open(lazy_load_file_path, framework="pt", device="cpu") as lazy_load_file:
@@ -355,54 +334,20 @@ class RMSWeightTPTorch(RMSWeightTPFP32):
         return output if weight is None else output * weight
 
 
-@RMS_WEIGHT_REGISTER("sgl-kernel")
-class RMSWeightSgl(RMSWeight):
-    def __init__(
-        self,
-        weight_name,
-        create_cuda_buffer=False,
-        create_cpu_buffer=False,
-        lazy_load=False,
-        lazy_load_file=None,
-        is_post_adapter=False,
-        eps=1e-6,
-        lora_prefix="diffusion_model.blocks",
-        lora_path="",
-    ):
-        super().__init__(
-            weight_name,
-            create_cuda_buffer,
-            create_cpu_buffer,
-            lazy_load,
-            lazy_load_file,
-            is_post_adapter,
-            eps,
-            lora_prefix,
-            lora_path,
-        )
-        self.enable_pdl = is_arch_support_pdl() if is_arch_support_pdl is not None else False
-
+@RMS_WEIGHT_REGISTER("rmsnorm-triton")
+class RMSWeightTriton(RMSWeight):
     def apply(self, input_tensor):
         weight = self._get_actual_weight()
-        if weight is not None and sgl_kernel is not None and self.sensitive_layer_dtype == self.infer_dtype:
-            input_tensor = input_tensor.contiguous()
-            orig_shape = input_tensor.shape
-            input_tensor = input_tensor.view(-1, orig_shape[-1])
-            if torch.compiler.is_compiling() and flashinfer_rmsnorm is not None and input_tensor.dtype in (torch.float16, torch.bfloat16):
-                input_tensor = rmsnorm_flashinfer(input_tensor, weight, self.eps, self.enable_pdl)
-            else:
-                input_tensor = sgl_kernel.rmsnorm(input_tensor, weight, self.eps, enable_pdl=self.enable_pdl)
-            input_tensor = input_tensor.view(orig_shape)
-        else:
-            # sgl_kernel is not available or dtype!=torch.bfloat16/float16, fallback to default implementation
-            if self.sensitive_layer_dtype != self.infer_dtype:
-                input_tensor = input_tensor * torch.rsqrt(input_tensor.float().pow(2).mean(-1, keepdim=True) + self.eps).to(self.infer_dtype)
-            else:
-                input_tensor = input_tensor * torch.rsqrt(input_tensor.pow(2).mean(-1, keepdim=True) + self.eps)
-            if weight is not None:
-                input_tensor = (input_tensor * weight).to(self.infer_dtype)
+        if self.sensitive_layer_dtype != self.infer_dtype:
+            # Keep the checkpoint's original rounding order on sensitive layers.
+            inv = torch.rsqrt(input_tensor.float().square().mean(-1, keepdim=True) + self.eps)
+            output = input_tensor * inv.to(self.infer_dtype)
+            return output if weight is None else (output * weight).to(self.infer_dtype)
+        if not input_tensor.is_cuda:
+            return super().apply(input_tensor)
+        from lightx2v_platform.ops.norm.rms_norm import rms_norm
 
-        return input_tensor
+        return rms_norm(input_tensor, weight, self.eps)
 
 
 @RMS_WEIGHT_REGISTER("fp32_variance")
@@ -719,8 +664,4 @@ class RMSWeightDualNorm3DRope:
 
 
 def apply_projection_norm(norm, projected):
-    if torch.compiler.is_compiling() and type(norm) is RMSWeightSgl and not projected.is_contiguous() and norm.sensitive_layer_dtype == norm.infer_dtype and flashinfer_rmsnorm is not None:
-        # The compiled SGL path already uses this kernel. Its row-stride
-        # support avoids copying slices of the packed projection output.
-        return rmsnorm_flashinfer(projected, norm._get_actual_weight(), norm.eps, norm.enable_pdl)
     return norm.apply(projected)

@@ -15,6 +15,7 @@ except ImportError:
     logger.info("If you want to run animate model, please install decord.")
 
 
+from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.models.input_encoders.hf.animate.face_encoder import FaceEncoder
 from lightx2v.models.input_encoders.hf.animate.motion_encoder import Generator
 from lightx2v.models.networks.wan.animate_model import WanAnimateModel
@@ -24,7 +25,6 @@ from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import load_weights, remove_substrings_from_keys
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -482,8 +482,7 @@ class WanAnimateRunner(WanRunner):
     def load_encoders(self):
         motion_encoder = Generator(size=512, style_dim=512, motion_dim=20).eval().requires_grad_(False).to(GET_DTYPE()).to(AI_DEVICE)
         face_encoder = FaceEncoder(in_dim=512, hidden_dim=5120, num_heads=4).eval().requires_grad_(False).to(GET_DTYPE()).to(AI_DEVICE)
-        motion_weight_dict = remove_substrings_from_keys(load_weights(self.config["model_path"], include_keys=["motion_encoder"]), "motion_encoder.")
-        face_weight_dict = remove_substrings_from_keys(load_weights(self.config["model_path"], include_keys=["face_encoder"]), "face_encoder.")
-        motion_encoder.load_state_dict(motion_weight_dict)
-        face_encoder.load_state_dict(face_weight_dict)
+        weights = load_weights(self.config["model_path"], include_keys=["motion_encoder", "face_encoder"])
+        for name, encoder in (("motion_encoder", motion_encoder), ("face_encoder", face_encoder)):
+            encoder.load_state_dict({key.replace(f"{name}.", ""): value for key, value in weights.items() if name in key})
         return motion_encoder, face_encoder

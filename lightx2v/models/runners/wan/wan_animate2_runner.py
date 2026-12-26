@@ -1,8 +1,8 @@
 import inspect
 import math
 import os
-import socket
 import subprocess
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import timedelta
 
@@ -22,151 +22,20 @@ from lightx2v.models.networks.wan.animate2_model import WanAnimate2Model
 from lightx2v.models.runners.wan.wan_runner import WanRunner, build_wan_model_with_lora
 from lightx2v.models.schedulers.wan.animate2 import WanAnimate2Scheduler
 from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video, wan_vae_to_comfy
-from lightx2v.utils.video_recorder import VideoRecorder
+from lightx2v.utils.video_io import atomic_video_output, mux_audio_from_video, normalize_vae_frames_
+from lightx2v.utils.video_recorder import VideoRecorder, is_livestream
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 class _Animate2VideoRecorder(VideoRecorder):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.returncode = None
-
-    def start_ffmpeg_process_local(self):
-        needs_even_padding = self.width % 2 != 0 or self.height % 2 != 0
-        if needs_even_padding:
-            logger.warning(
-                "Wan-Animate-2 stream output is {}x{}; padding to even dimensions for yuv420p compatibility.",
-                self.width,
-                self.height,
-            )
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-color_range",
-            "pc",
-            "-colorspace",
-            "rgb",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "iec61966-2-1",
-            "-r",
-            str(self.fps),
-            "-s",
-            f"{self.width}x{self.height}",
-            "-i",
-            f"tcp://127.0.0.1:{self.video_port}",
-            "-b:v",
-            "4M",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
-            "-g",
-            str(max(1, round(self.fps))),
-        ]
-        if needs_even_padding:
-            ffmpeg_cmd.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
-        ffmpeg_cmd.extend(
-            [
-                "-pix_fmt",
-                "yuv420p",
-                "-f",
-                "mp4",
-                self.livestream_url,
-                "-y",
-                "-loglevel",
-                self.ffmpeg_log_level,
-            ]
-        )
-        try:
-            self.ffmpeg_process = subprocess.Popen(ffmpeg_cmd)
-            logger.info("Wan-Animate-2 FFmpeg stream started with PID: {}", self.ffmpeg_process.pid)
-            logger.info("FFmpeg command: {}", " ".join(ffmpeg_cmd))
-        except Exception as exc:
-            logger.error("Failed to start Wan-Animate-2 FFmpeg stream: {}", exc)
-            raise
-
-    def stop(self, wait=True):
-        if not wait:
-            return self._abort()
-
-        process = self.ffmpeg_process
-        try:
-            super().stop(wait=True)
-        finally:
-            self.returncode = process.returncode if process is not None else None
-        return self.returncode
-
-    def _abort(self):
-        """Stop promptly after inference failure instead of draining queued frames."""
-        if self.ffmpeg_process is None and self.video_queue is None and self.video_conn is None and self.video_socket is None:
-            return self.returncode
-
-        process = self.ffmpeg_process
-        if self.video_queue is not None:
-            while True:
-                try:
-                    self.video_queue.get_nowait()
-                except Exception:
-                    break
-            self.video_queue.put(None)
-
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=2)
-
-        # If FFmpeg had not connected yet, wake the worker's blocking accept()
-        # with a short-lived local peer before closing the listening socket.
-        wake_conn = None
-        if self.video_socket is not None and self.video_thread is not None and self.video_thread.is_alive():
-            try:
-                wake_conn = socket.create_connection(("127.0.0.1", self.video_port), timeout=0.2)
-            except OSError:
-                pass
-            try:
-                self.video_socket.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            self.video_socket.close()
-            self.video_socket = None
-
-        if self.video_thread is not None and self.video_thread.is_alive():
-            self.video_thread.join(timeout=2)
-            if self.video_thread.is_alive():
-                logger.warning("Wan-Animate-2 video worker did not stop within 2 seconds after abort.")
-
-        if wake_conn is not None:
-            wake_conn.close()
-        if self.video_conn is not None:
-            try:
-                self.video_conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            self.video_conn.close()
-            self.video_conn = None
-        if self.video_socket is not None:
-            self.video_socket.close()
-            self.video_socket = None
-
-        self.ffmpeg_process = None
-        self.video_thread = None
-        self.video_queue = None
-        self.stoppable_t = None
-        self.returncode = process.returncode if process is not None else None
-        logger.info("Wan-Animate-2 stream recorder aborted.")
-        return self.returncode
+    def _local_output_options(self):
+        options = super()._local_output_options()
+        if self.width % 2 or self.height % 2:
+            logger.warning("Padding Wan-Animate-2 output {}x{} to even dimensions for yuv420p.", self.width, self.height)
+            options.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
+        return options
 
 
 @RUNNER_REGISTER("wan2.2_animate2_distilled")
@@ -436,6 +305,8 @@ class WanAnimate2Runner(WanRunner):
         reference_rgb = reference_bgr[:, :, ::-1]
 
         target_height, target_width = self.get_target_size()
+
+        self.flex_attention_origin_area = (target_width, target_height)
         target_area = target_width * target_height
         self.reference_image, self.output_crop = self._resize_by_area(
             reference_rgb,
@@ -567,28 +438,14 @@ class WanAnimate2Runner(WanRunner):
             return output_path.get("data", "")
         return output_path
 
-    def _should_stream_save_video(self):
-        return bool(self.config.get("stream_save_video", True) and not self.input_info.return_result_tensor and self._output_video_path() and is_main_process())
-
     def init_run(self):
         self.gen_video_final = None
         self.get_video_segment_num()
         self.all_out_frames = []
         self.previous_frame = None
-        self.stream_save_video = self._should_stream_save_video()
         self.stream_written_frames = 0
         save_result = self._output_video_path() is not None
         self.collect_output = bool(self.input_info.return_result_tensor or (save_result and is_main_process() and not self.stream_save_video))
-        self.stream_video_recorder = None
-
-        if self.stream_save_video:
-            output_path = self._output_video_path()
-            os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-            self.stream_video_recorder = _Animate2VideoRecorder(
-                livestream_url=output_path,
-                fps=float(self.config.get("fps", 24)),
-            )
-            logger.info("Wan-Animate-2 will stream {} frames to {}", self.real_frame_len, output_path)
 
         if self.config.get("lazy_load", False) or self.config.get("unload_modules", False):
             self.model = self.load_transformer()
@@ -658,7 +515,6 @@ class WanAnimate2Runner(WanRunner):
         if list(generation_y.shape[1:]) != latent_shape[1:]:
             raise RuntimeError(f"Generation conditioning shape {tuple(generation_y.shape)} does not match latent shape {latent_shape}.")
 
-        target_height, target_width = self.get_target_size()
         animate2 = {
             "reference_latents": reference_latents,
             "reference_y": reference_y,
@@ -667,7 +523,7 @@ class WanAnimate2Runner(WanRunner):
             "generation_clip": self.generation_clip,
             "reference_kv_cache": self._build_reference_cache(reference_latents),
             "origin_len": clip_len,
-            "origin_area": [target_width, target_height],
+            "origin_area": self.flex_attention_origin_area,
             "clip_len": clip_len,
         }
         self.input_info.latent_shape = latent_shape
@@ -730,11 +586,8 @@ class WanAnimate2Runner(WanRunner):
         valid_frames = min(video.shape[2], max(remaining_frames, 0))
         if valid_frames <= 0:
             return
-        if self.stream_video_recorder is None:
-            raise RuntimeError("Wan-Animate-2 stream recorder is not initialized.")
-
         video = self._crop_output_video(video[:, :, :valid_frames]).cpu()
-        frames = wan_vae_to_comfy(video).contiguous()
+        frames = normalize_vae_frames_(video).contiguous()
         self.stream_video_recorder.pub_video(frames)
         self.stream_written_frames += valid_frames
 
@@ -742,7 +595,11 @@ class WanAnimate2Runner(WanRunner):
         self.previous_frame = self.gen_video[0, :, -1:].detach().clone()
         output = self.gen_video if segment_idx == 0 else self.gen_video[:, :, 1:]
         if self.stream_save_video:
-            self._publish_video_segment(output)
+            with sync_rank_errors("Wan-Animate-2 segment output"):
+                if is_main_process():
+                    self._publish_video_segment(output)
+                    if segment_idx == self.video_segment_num - 1 and self.stream_written_frames != self.real_frame_len:
+                        raise RuntimeError(f"Wan-Animate-2 expected {self.real_frame_len} frames, got {self.stream_written_frames}")
         elif self.collect_output:
             self.all_out_frames.append(output.cpu())
         del self.gen_video
@@ -750,12 +607,6 @@ class WanAnimate2Runner(WanRunner):
         self._release_segment_conditioning()
 
     def process_images_after_vae_decoder(self):
-        if self.stream_save_video:
-            if self.stream_written_frames != self.real_frame_len:
-                raise RuntimeError(f"Wan-Animate-2 streamed an unexpected number of frames: expected={self.real_frame_len}, actual={self.stream_written_frames}.")
-            self.gen_video_final = None
-            return {"video": None}
-
         if not self.collect_output:
             self.gen_video_final = None
             return {"video": None}
@@ -764,62 +615,51 @@ class WanAnimate2Runner(WanRunner):
         self.gen_video_final = self._crop_output_video(video)
         return super().process_images_after_vae_decoder()
 
-    def _close_stream_video(self, *, wait, mux_audio):
-        recorder = getattr(self, "stream_video_recorder", None)
-        if recorder is None:
-            return
-
-        self.stream_video_recorder = None
-        output_path = self._output_video_path()
-        returncode = recorder.stop(wait=wait)
-        if not mux_audio:
-            return
-        if returncode != 0:
-            raise RuntimeError(f"Wan-Animate-2 FFmpeg stream failed with exit code {returncode}.")
-        if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
-            raise RuntimeError(f"Wan-Animate-2 FFmpeg stream did not produce a valid output file: {output_path}")
-
-        input_video_path = self.input_info.video_path
-        if input_video_path:
-            muxed_path = mux_audio_from_video(
-                input_video_path,
-                output_path,
-                prefer_copy=self.config.get("audio_mux_prefer_copy", True),
-            )
-            if muxed_path:
-                logger.info("Audio muxed from input video: {}", input_video_path)
-        logger.info("Wan-Animate-2 video saved to {}", output_path)
+    @contextmanager
+    def _stream_output(self, path):
+        # end_run releases input_info before the recorder finishes.
+        input_video = self.input_info.video_path
+        live = is_livestream(path)
+        with nullcontext(path) if live else atomic_video_output(path) as output:
+            with _Animate2VideoRecorder(output, fps=float(self.config.get("fps", 24))) as recorder:
+                yield recorder
+            if not live and input_video:
+                mux_audio_from_video(input_video, output, prefer_copy=self.config.get("audio_mux_prefer_copy", True))
+        logger.info("Wan-Animate-2 finished writing {}", path)
 
     def run_main(self):
-        try:
+        path = self._output_video_path()
+        self.stream_save_video = bool(self.config.get("stream_save_video", True) and not self.input_info.return_result_tensor and path)
+        if not self.stream_save_video:
             return super().run_main()
-        except BaseException:
-            try:
-                self._close_stream_video(wait=False, mux_audio=False)
-            except Exception:
-                logger.exception("Failed to stop Wan-Animate-2 stream recorder after an inference error.")
-            raise
+
+        with ExitStack() as files:
+            with sync_rank_errors("Wan-Animate-2 recorder setup"):
+                if is_main_process():
+                    self.stream_video_recorder = files.enter_context(self._stream_output(path))
+            result = super().run_main()
+            with sync_rank_errors("Wan-Animate-2 recording"):
+                files.close()
+            return result
 
     def end_run(self):
-        try:
-            self._close_stream_video(wait=True, mux_audio=True)
-        finally:
-            for name in (
-                "generation_clip",
-                "generation_reference_latents",
-                "reference_pixels",
-                "previous_frame",
-                "reference_kv_cache_manager",
-                "all_out_frames",
-                "driving_frames",
-                "reference_image",
-                "segment_plan",
-                "output_crop",
-                "stream_video_recorder",
-                "stream_save_video",
-                "stream_written_frames",
-                "collect_output",
-            ):
-                if hasattr(self, name):
-                    delattr(self, name)
-            super().end_run()
+        for name in (
+            "generation_clip",
+            "generation_reference_latents",
+            "reference_pixels",
+            "previous_frame",
+            "reference_kv_cache_manager",
+            "all_out_frames",
+            "driving_frames",
+            "reference_image",
+            "segment_plan",
+            "output_crop",
+            "flex_attention_origin_area",
+            "stream_video_recorder",
+            "stream_save_video",
+            "stream_written_frames",
+            "collect_output",
+        ):
+            if hasattr(self, name):
+                delattr(self, name)
+        super().end_run()

@@ -8,12 +8,15 @@ import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import AudioVideoState, get_input_value
 from lightx2v.models.audio_encoders.hf.minimax_h3 import MiniMaxH3AudioVAE
 from lightx2v.models.input_encoders.hf.minimax_h3 import MiniMaxH3MpsQwen3VLTextEncoder, MiniMaxH3Qwen3VLTextEncoder
 from lightx2v.models.networks.minimax_h3.infer.offload.transformer_infer import MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.lora import MiniMaxH3LoraAdapter
 from lightx2v.models.networks.minimax_h3.model import MiniMaxH3Model
 from lightx2v.models.networks.minimax_h3.packing import (
+    FPS,
+    FRAMES_PER_CHUNK,
     TEXT_TAG,
     align_num_frames,
     audio_latent_num_frames,
@@ -37,23 +40,21 @@ from lightx2v.models.networks.minimax_h3.packing_ref2av import (
     prepare_reference_image,
     prepare_reference_waveform,
     resample_reference_frames,
-    resolve_reference_image_size,
     trim_reference_num_frames,
 )
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.minimax_h3 import MiniMaxH3Scheduler
 from lightx2v.models.schedulers.minimax_h3.resampling import validate_draft_steps, validate_resample_start_step
-from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
 from lightx2v.models.video_encoders.hf.minimax_h3 import MiniMaxH3VideoVAE
+from lightx2v.models.video_encoders.hf.minimax_h3_causal.video_writer import MiniMaxH3StreamingVideoWriter
 from lightx2v.server.metrics import monitor_cli
+from lightx2v.utils.audio_io import Audio
 from lightx2v.utils.envs import DTYPE_MAP, GET_RECORDER_MODE
 from lightx2v.utils.image_io import load_rgb_image
-from lightx2v.utils.input_info import AudioVideoState
-from lightx2v.utils.ltx2_media_io import encode_video
+from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import resize_resampling_frames
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, resize_rgb_frames
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -112,8 +113,16 @@ class MiniMaxH3Runner(DefaultRunner):
     def __init__(self, config):
         if config.get("lazy_load", False) or config.get("unload_modules", False):
             raise NotImplementedError("MiniMax-H3 does not support lazy_load or unload_modules yet; use the released sharded checkpoint with model or block CPU offload.")
+        self.video_writer = None
         super().__init__(config)
         self.loaded_transformer_partition = "transformer_ref" if config.get("model_variant") == "ref2av" else "transformer"
+
+    def close(self):
+        super().close()
+        for encoder in getattr(self, "text_encoders", None) or ():
+            encoder.unload_text_encoder()
+        if self.config.get("cpu_weight_store"):
+            self.model = self.text_encoders = self.video_vae = self.audio_vae = None
 
     def init_modules(self):
         super().init_modules()
@@ -200,8 +209,13 @@ class MiniMaxH3Runner(DefaultRunner):
         self.__dict__.pop("inputs", None)
 
     def end_run(self):
-        self.clear_conditioning_state()
-        super().end_run()
+        try:
+            if self.video_writer is not None:
+                self.video_writer.close()
+        finally:
+            self.video_writer = None
+            self.clear_conditioning_state()
+            super().end_run()
 
     def init_scheduler(self):
         self.scheduler = MiniMaxH3Scheduler(self.config)
@@ -300,25 +314,26 @@ class MiniMaxH3Runner(DefaultRunner):
             use_compile=self.config.get("vae_use_compile", False),
             attn_type=self.config.get("vae_attn_type", "torch_sdpa"),
             offload_granularity=self.config.get("video_vae_offload_granularity", "model"),
+            cpu_weight_store=self.config.get("cpu_weight_store"),
             shared_cpu_config=self.config if self.config.get("video_vae_shared_cpu_weights", False) else None,
         )
         self._vae_decode_tile_shapes = self.config.get("vae_decode_tile_shape", {})
         self._validate_vae_decode_tile_shapes(self._vae_decode_tile_shapes, video_vae)
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
         if self.config.get("vae_encode_parallel", False):
-            world_size = dist.get_world_size() if dist.is_initialized() else 1
             if world_size > 1:
                 video_vae.enable_encode_parallel()
                 logger.info(f"MiniMax-H3 spatiotemporal-tile VAE encode parallel enabled over {world_size} ranks")
             else:
                 logger.info("MiniMax-H3 VAE encode parallel disabled for single-rank inference")
         if self.config.get("vae_decode_parallel", False):
-            world_size = dist.get_world_size() if dist.is_initialized() else 1
             if world_size > 1:
-                video_vae.enable_decode_parallel()
-                logger.info(f"MiniMax-H3 VAE spatiotemporal tile parallelism enabled over {world_size} ranks")
+                tile_batch_size = self.config.get("vae_decode_tile_batch_size", 1)
+                video_vae.enable_decode_parallel(tile_batch_size=tile_batch_size)
+                logger.info(f"MiniMax-H3 VAE tile parallelism enabled over {world_size} ranks, up to {tile_batch_size} tiles per decoder call")
             else:
                 logger.info("MiniMax-H3 VAE spatiotemporal tile parallelism disabled for single-rank inference")
-        audio_vae = MiniMaxH3AudioVAE.from_pretrained(self.config["model_path"], device=AI_DEVICE, cpu_offload=cpu_offload)
+        audio_vae = MiniMaxH3AudioVAE.from_pretrained(self.config["model_path"], device=AI_DEVICE, cpu_offload=cpu_offload, cpu_weight_store=self.config.get("cpu_weight_store"))
         configured_sample_rate = int(self.config.get("audio_sampling_rate", audio_vae.sampling_rate))
         if configured_sample_rate != audio_vae.sampling_rate:
             raise ValueError(f"MiniMax-H3 audio_sampling_rate must match the Audio VAE checkpoint: config={configured_sample_rate}, checkpoint={audio_vae.sampling_rate}")
@@ -380,7 +395,7 @@ class MiniMaxH3Runner(DefaultRunner):
         images = [prepare_keyframe_image(image, self.request_height, self.request_width, stretch=index == 0) for index, image in enumerate(images)]
         return images, anchors
 
-    def _prepare_references(self, sources):
+    def _prepare_references(self, sources, *, resize_pool=None):
         entries = [{kind: path} for kind, paths in sources.items() for path in paths]
         if not entries:
             raise ValueError("MiniMax-H3 ref2av requires --image_path, --video_path, or --audio_path")
@@ -399,21 +414,19 @@ class MiniMaxH3Runner(DefaultRunner):
             raise ValueError(f"reference_image_resize_mode must be one of {REFERENCE_IMAGE_RESIZE_MODES}, got {resize_mode!r}")
 
         references = []
-        max_duration = self.request_num_frames / 24.0
+        max_duration = self.request_num_frames / FPS
         for entry, kind in zip(entries, kinds):
             if kind == "image":
                 image = load_rgb_image(entry["image"])
-                height, width = resolve_reference_image_size(
-                    *image.size,
-                    target_width=self.request_width,
-                    target_height=self.request_height,
-                    mode=resize_mode,
-                )
-                logger.info(f"MiniMax-H3 reference image resized with {resize_mode!r}: {image.width}x{image.height} -> {width}x{height}")
-                references.append(MiniMaxH3PreparedReference("image", image=prepare_reference_image(image, height, width)))
+                prepared = prepare_reference_image(image, target_width=self.request_width, target_height=self.request_height, mode=resize_mode, resize_pool=resize_pool)
+                logger.info(f"MiniMax-H3 reference image resized with {resize_mode!r}: {image.width}x{image.height} -> {prepared.width}x{prepared.height}")
+                references.append(MiniMaxH3PreparedReference("image", image=prepared))
                 continue
             if kind == "video":
                 video = entry["video"]
+                if isinstance(video, MiniMaxH3PreparedReference):
+                    references.append(video)
+                    continue
                 soundtrack = None
                 if isinstance(video, (str, os.PathLike)):
                     frames, fps, decoded_soundtrack = decode_reference_video(video)
@@ -425,7 +438,7 @@ class MiniMaxH3Runner(DefaultRunner):
                         )
                 else:
                     frames = np.asarray(video)
-                    fps = float(entry.get("fps", 24.0))
+                    fps = FPS
                 frames = prepare_reference_frames(resample_reference_frames(frames, float(entry.get("fps", fps))), self.request_num_frames)
                 reference = MiniMaxH3PreparedReference("video", has_audio=soundtrack is not None, frames=frames)
                 if soundtrack is not None:
@@ -433,27 +446,18 @@ class MiniMaxH3Runner(DefaultRunner):
                     reference.waveform = prepare_reference_waveform(waveform, soundtrack.sampling_rate, self.audio_vae.sampling_rate, max_duration)
                 references.append(reference)
                 continue
-            value = entry["audio"]
-            if isinstance(value, (str, os.PathLike)):
-                waveform, sample_rate = decode_reference_audio(value)
-                decoded = Audio(
-                    waveform=waveform,
-                    sampling_rate=int(entry.get("sample_rate", sample_rate)),
-                )
-            else:
-                decoded = Audio(
-                    waveform=torch.as_tensor(value),
-                    sampling_rate=int(entry.get("sample_rate", self.audio_vae.sampling_rate)),
-                )
-            waveform = decoded.waveform.squeeze(0) if decoded.waveform.ndim == 3 else decoded.waveform
-            references.append(
-                MiniMaxH3PreparedReference(
-                    "audio",
-                    has_audio=True,
-                    waveform=prepare_reference_waveform(waveform, decoded.sampling_rate, self.audio_vae.sampling_rate, max_duration),
-                )
-            )
+            references.append(self._prepare_reference_audio(entry["audio"]))
         return references
+
+    def _prepare_reference_audio(self, value):
+        if isinstance(value, (str, os.PathLike)):
+            waveform, sample_rate = decode_reference_audio(value)
+        else:
+            waveform, sample_rate = torch.as_tensor(value), self.audio_vae.sampling_rate
+        if waveform.ndim == 3:
+            waveform = waveform.squeeze(0)
+        waveform = prepare_reference_waveform(waveform, int(sample_rate), self.audio_vae.sampling_rate, self.request_num_frames / FPS)
+        return MiniMaxH3PreparedReference("audio", has_audio=True, waveform=waveform)
 
     def _ensure_vae_loaded(self):
         if self.video_vae is None or self.audio_vae is None:
@@ -496,6 +500,43 @@ class MiniMaxH3Runner(DefaultRunner):
         value = getattr(self.input_info, key, None)
         return get_input_value(self.config, key, default) if value is None else value
 
+    def _read_resampling_source(self, source):
+        height, width = self.request_height, self.request_width
+        with sync_rank_errors("MiniMax-H3 source video preparation"):
+            frames, fps, soundtrack = decode_reference_video(source)
+            if not math.isfinite(fps) or abs(fps - FPS) > 1e-4:
+                raise ValueError(f"Source video must have {FPS} fps; got {fps}. Convert it explicitly before regeneration")
+            if len(frames) != self.request_num_frames:
+                raise ValueError(f"Source video has {len(frames)} frames; request has {self.request_num_frames}. Regeneration preserves duration and does not trim or pad video")
+            if soundtrack is None:
+                raise ValueError("Source video has no soundtrack. MiniMax-H3 regeneration requires a source video with audio")
+
+            source_size = frames.shape[1:3]
+            workers = self.config.get("resample_resize_workers", 4)
+            world_size = dist.get_world_size() if self.config.get("resample_resize_parallel", True) and dist.is_initialized() else 1
+            if world_size == 1 or source_size == (height, width):
+                return resize_rgb_frames(frames, height, width, workers=workers), soundtrack, source_size
+
+            # Gather equally sized uint8 slices before CPU normalization.
+            chunk_size = (len(frames) + world_size - 1) // world_size
+            start = dist.get_rank() * chunk_size
+            frames = frames[start : start + chunk_size]
+            count = len(frames)
+            if count:
+                frames = resize_rgb_frames(frames, height, width, workers=workers)
+            device = "cpu" if dist.get_backend() == "gloo" else AI_DEVICE
+            if count == chunk_size:
+                local = torch.from_numpy(frames).to(device)
+            else:
+                local = torch.zeros((chunk_size, height, width, 3), dtype=torch.uint8, device=device)
+                if count:
+                    local[:count].copy_(torch.from_numpy(frames))
+            del frames
+            gathered = torch.empty((chunk_size * world_size, height, width, 3), dtype=torch.uint8, device=device)
+
+        dist.all_gather_into_tensor(gathered, local)
+        return gathered[: self.request_num_frames].cpu().numpy(), soundtrack, source_size
+
     def _prepare_resampling_source(self):
         """Resize source RGB to the target canvas, then encode clean AV.
 
@@ -504,34 +545,14 @@ class MiniMaxH3Runner(DefaultRunner):
         """
         self.source_video_latents = None
         self.source_audio_latents = None
-        resample_source_video = self._resample_option("resample_source_video")
+        source = self._resample_option("resample_source_video")
         draft_steps = validate_draft_steps(getattr(self.input_info, "draft_steps", None), self.scheduler.infer_steps)
-        if draft_steps is not None and resample_source_video:
+        if draft_steps is not None and source:
             raise ValueError("MiniMax-H3 draft_steps cannot be combined with resample_source_video")
-        if not resample_source_video:
+        if not source:
             return
         validate_resample_start_step(self._resample_option("resample_start_step", 1), self.scheduler.infer_steps)
-        validate_t2av_geometry(self.request_num_frames, self.request_height, self.request_width)
-        source = os.fspath(resample_source_video)
-        if not os.path.isfile(source):
-            raise ValueError(f"MiniMax-H3 regeneration source is not a local file: {source}")
-        frames, fps, soundtrack = decode_reference_video(source)
-        if not math.isfinite(fps) or abs(fps - 24.0) > 1e-4:
-            raise ValueError(f"Source video must have 24 fps; got {fps}. Convert it explicitly before regeneration")
-        if frames.shape[0] != self.request_num_frames:
-            raise ValueError(f"Source video has {frames.shape[0]} frames; request has {self.request_num_frames}. Regeneration preserves duration and does not trim or pad video")
-        if soundtrack is None:
-            raise ValueError("Source video has no soundtrack. MiniMax-H3 regeneration requires a source video with audio")
-        source_height, source_width = frames.shape[1:3]
-        if (source_height, source_width) != (self.request_height, self.request_width):
-            frames = resize_resampling_frames(
-                frames,
-                self.request_height,
-                self.request_width,
-                workers=self.config.get("resample_resize_workers", 4),
-                parallel=self.config.get("resample_resize_parallel", True),
-                device=AI_DEVICE,
-            )
+        frames, soundtrack, (source_height, source_width) = self._read_resampling_source(source)
         self._ensure_vae_loaded()
         pixels = torch.from_numpy(frames).permute(3, 0, 1, 2)[None].float().div_(255.0)
         self.source_video_latents = self.video_vae.encode_condition(pixels, video=True).float()
@@ -540,9 +561,9 @@ class MiniMaxH3Runner(DefaultRunner):
         # only codec padding / the final fractional hop. No temporal resize.
         num_samples = audio_latent_num_frames(self.request_num_frames) * self.audio_vae.hop_length
         waveform, sample_rate = soundtrack
-        waveform = prepare_reference_waveform(waveform, sample_rate, self.audio_vae.sampling_rate, self.request_num_frames / 24.0 + 0.1)
+        waveform = prepare_reference_waveform(waveform, sample_rate, self.audio_vae.sampling_rate, self.request_num_frames / FPS + 0.1)
         missing = num_samples - waveform.shape[-1]
-        if missing > self.audio_vae.sampling_rate / 24:
+        if missing > self.audio_vae.sampling_rate / FPS:
             raise ValueError("Source audio is more than one video frame shorter than the requested clip; refusing an implicit duration change")
         waveform = torch.nn.functional.pad(waveform, (0, max(0, missing)))[:, :num_samples].contiguous()
         self.source_audio_latents = self.audio_vae.encode(waveform).float()
@@ -695,6 +716,21 @@ class MiniMaxH3Runner(DefaultRunner):
             self.video_vae.set_decode_tile_shape(*tile_shape)
             logger.info(f"MiniMax-H3 Video VAE decode tile shape for {resolution}: {tile_shape[0]}x{tile_shape[1]}")
 
+    def init_video_writer(self, output_path):
+        if not output_path or self.input_info.return_result_tensor:
+            return
+        if os.path.splitext(output_path)[1].lower() != ".mp4":
+            raise ValueError(f"MiniMax-H3 AV output uses H.264/AAC; save_result_path must end in .mp4, got {output_path!r}")
+        if is_main_process():
+            self.video_writer = MiniMaxH3StreamingVideoWriter(
+                output_path,
+                self.request_num_frames,
+                int(self.config.get("fps", FPS)),
+                audio_sampling_rate=self.audio_vae.sampling_rate,
+                pinned_memory=self.config.get("vae_rgb_pinned_memory", AI_DEVICE == "cuda"),
+                video_codec_options=self.config.get("video_codec_options", DEFAULT_X264_OPTIONS),
+            )
+
     @ProfilingContext4DebugL1(
         "Run VAE Decoder",
         recorder_mode=GET_RECORDER_MODE(),
@@ -713,65 +749,51 @@ class MiniMaxH3Runner(DefaultRunner):
             channels=int(self.config.get("in_channels", 24)),
             patch_size=tuple(self.config.get("patch_size", (1, 2, 2))),
         )
-        audio_latents = unpack_audio_tokens(audio_rows, self.scheduler.num_audio_latents)
         self.set_vae_decode_tile_shape()
 
-        with ProfilingContext4DebugL1("Run Video VAE Decoder"):
-            video = self.video_vae.decode(video_latents)
+        self.init_video_writer(self.input_info.save_result_path)
+        # Overlap AAC encoding with the other ranks' video tiles.
         audio = None
-        if not self.video_vae.decode_parallel or dist.get_rank() == 0:
-            with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
-                audio = self.audio_vae.decode(audio_latents)
+        if self.video_writer is not None and self.video_vae.decode_parallel and not self.video_vae.cpu_offload:
+            audio = self.decode_output_audio(audio_rows)
+            self.video_writer.audio = self._writer_audio(audio)
+        with ProfilingContext4DebugL1("Run Video VAE Decoder"):
+            video = self.video_vae.decode(video_latents, output_writer=self.video_writer)
+        if audio is None and (not self.video_vae.decode_parallel or is_main_process()):
+            audio = self.decode_output_audio(audio_rows)
         return video, audio
 
-    @staticmethod
-    def _video_to_uint8_frames(video):
-        if video.ndim != 5 or video.shape[0] != 1 or video.shape[1] != 3:
-            raise ValueError(f"decoded H3 video must be [1,3,F,H,W], got {tuple(video.shape)}")
-        frames = video[0].permute(1, 2, 3, 0)
-        if frames.dtype != torch.uint8:
-            frames = (frames.float() * 255.0).round().to(torch.uint8)
-        return frames.contiguous().cpu()
+    def _writer_audio(self, audio):
+        return Audio(waveform=audio[0].float().cpu(), sampling_rate=self.audio_vae.sampling_rate)
+
+    @ProfilingContext4DebugL1("Run Audio VAE Decoder")
+    def decode_output_audio(self, audio_rows):
+        latents = unpack_audio_tokens(audio_rows, self.scheduler.num_audio_latents)
+        return self.audio_vae.decode(latents)
 
     def process_images_after_vae_decoder(self):
-        if self.video_vae.decode_parallel and dist.get_rank() != 0:
-            return {"video": None, "audio": None}
-        if self.input_info.return_result_tensor:
-            return {
-                # Match the public tensor layout of the reference pipeline:
-                # [batch, frames, channels, height, width].
-                "video": self.gen_video.permute(0, 2, 1, 3, 4).contiguous().cpu(),
-                "audio": self.gen_audio.cpu(),
-                "sampling_rate": self.audio_vae.sampling_rate,
-            }
+        if self.gen_video is not None:
+            if self.input_info.return_result_tensor:
+                return {
+                    "video": self.gen_video.permute(0, 2, 1, 3, 4).contiguous().cpu(),
+                    "audio": self.gen_audio.cpu(),
+                    "sampling_rate": self.audio_vae.sampling_rate,
+                }
+            # A runner can finish decoding the entire video before it starts encoding.
+            self.init_video_writer(self.input_info.save_result_path)
+            if self.video_writer is not None:
+                for chunk in self.gen_video.split(FRAMES_PER_CHUNK, dim=2):
+                    self.video_writer.write(self.video_vae.rgb_to_uint8(chunk))
 
-        output_path = self.input_info.save_result_path
-        if output_path and (not dist.is_initialized() or dist.get_rank() == 0):
-            if os.path.splitext(output_path)[1].lower() != ".mp4":
-                raise ValueError(f"MiniMax-H3 AV output uses H.264/AAC; save_result_path must end in .mp4, got {output_path!r}")
-            parent = os.path.dirname(os.path.abspath(output_path))
-            os.makedirs(parent, exist_ok=True)
-            frames = self._video_to_uint8_frames(self.gen_video)
-            waveform = self.gen_audio[0].float().cpu()
-            audio = Audio(
-                waveform=waveform,
-                sampling_rate=self.audio_vae.sampling_rate,
-            )
-            logger.info(f"Saving MiniMax-H3 audio-video output to {output_path}")
-            with ProfilingContext4DebugL2("Save Audio-Video Output"):
-                encode_video(
-                    video=frames,
-                    fps=int(self.config.get("fps", 24)),
-                    audio=audio,
-                    output_path=output_path,
-                    video_chunks_number=1,
-                    video_codec_options=self.config.get("video_codec_options"),
-                )
-            logger.info(f"MiniMax-H3 output saved to {output_path}")
+        if self.video_writer is not None:
+            if self.video_writer.audio is None:
+                self.video_writer.audio = self._writer_audio(self.gen_audio)
+            with ProfilingContext4DebugL2("Finish Audio-Video Output"):
+                self.video_writer.finish()
+            logger.info("Video saved to {}", self.video_writer.output_path)
         return {"video": None, "audio": None}
 
-    @ProfilingContext4DebugL2("Run DiT")
-    def run_main(self):
+    def run_denoising_window(self):
         should_offload_transformer = self.config.get("cpu_offload", False)
         transformer_offloaded = not should_offload_transformer
         try:
@@ -784,8 +806,7 @@ class MiniMaxH3Runner(DefaultRunner):
                     self._offload_transformer()
                     transformer_offloaded = True
 
-            self.gen_video, self.gen_audio = self.run_vae_decoder(video_rows, audio_rows)
-            return self.process_images_after_vae_decoder()
+            return self.run_vae_decoder(video_rows, audio_rows)
         finally:
             # ``init_run`` can fail after a partial device transfer. Preserve
             # the original exception while still making a best-effort return
@@ -793,6 +814,16 @@ class MiniMaxH3Runner(DefaultRunner):
             if should_offload_transformer and not transformer_offloaded:
                 with suppress(Exception):
                     self._offload_transformer()
+
+    def _run_generation(self):
+        self.gen_video, self.gen_audio = self.run_denoising_window()
+        return self.process_images_after_vae_decoder()
+
+    @ProfilingContext4DebugL2("Run DiT")
+    def run_main(self):
+        try:
+            return self._run_generation()
+        finally:
             try:
                 self._release_low_memory_vae()
             finally:

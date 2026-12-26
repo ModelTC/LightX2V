@@ -1,0 +1,4 @@
+inherits: diffusionart
+training:
+  timestep_selection: high_noise
+  output_dir: lightx2v_rl/outputs/sdxl_diffusionart_flash_pickscore

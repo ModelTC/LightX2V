@@ -3,7 +3,7 @@ set -euo pipefail
 
 lightx2v_path="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 model_path="${MODEL_PATH:?Set MODEL_PATH to SekoTalk-Distill-AR-0703}"
-config_path="${CONFIG_PATH:-${lightx2v_path}/configs/seko_talk/ar/seko_talk_ar_fp8_sgl_480p_5090_tp2_sp4.json}"
+config_path="${CONFIG_PATH:-${lightx2v_path}/configs/seko_talk/ar/seko_talk_ar_fp8_480p_5090_tp2_sp4.json}"
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 

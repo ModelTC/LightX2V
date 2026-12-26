@@ -257,7 +257,7 @@ FP8:
 {
     "dit_quantized_ckpt": "./models/wan2.1_i2v_720p_multi/wan2.1_i2v_720p_scaled_fp8_e4m3_lightx2v_4step.safetensors",
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-vllm"
+    "dit_quant_scheme": "fp8-triton"
 }
 ```
 
@@ -267,7 +267,7 @@ INT8:
 {
     "dit_quantized_ckpt": "./models/wan2.1_i2v_720p_multi/wan2.1_i2v_720p_int8_lightx2v_4step.safetensors",
     "dit_quantized": true,
-    "dit_quant_scheme": "int8-vllm"
+    "dit_quant_scheme": "int8-triton"
 }
 ```
 ### 使用提示
@@ -381,7 +381,7 @@ FP8:
     "high_noise_quantized_ckpt": "./models/wan2.2_models_multi/high_noise_model/wan2.2_i2v_A14b_high_noise_scaled_fp8_e4m3_lightx2v_4step.safetensors",
     "low_noise_quantized_ckpt": "./models/wan2.2_models_multi/low_noise_model/wan2.2_i2v_A14b_low_noise_scaled_fp8_e4m3_lightx2v_4step.safetensors",
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-vllm"
+    "dit_quant_scheme": "fp8-triton"
 }
 ```
 
@@ -392,7 +392,7 @@ INT8:
     "high_noise_quantized_ckpt": "./models/wan2.2_models_multi/high_noise_model/wan2.2_i2v_A14b_high_noise_int8_lightx2v_4step.safetensors",
     "low_noise_quantized_ckpt": "./models/wan2.2_models_multi/low_noise_model/wan2.2_i2v_A14b_low_noise_int8_lightx2v_4step.safetensors",
     "dit_quantized": true,
-    "dit_quant_scheme": "int8-vllm"
+    "dit_quant_scheme": "int8-triton"
 }
 ```
 

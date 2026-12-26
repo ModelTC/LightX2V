@@ -1,17 +1,15 @@
 import argparse
-import os
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import torchaudio as ta
 from loguru import logger
 
 from lightx2v.shot_runner.shot_base import ShotPipeline, load_clip_configs
-from lightx2v.shot_runner.utils import SlidingWindowReader, save_audio, save_to_video
+from lightx2v.shot_runner.utils import SlidingWindowReader, merge_and_save_clips
 from lightx2v.utils.audio_io import load_audio_file
+from lightx2v.utils.envs import seed_all
 from lightx2v.utils.profiler import *
-from lightx2v.utils.utils import seed_all
 
 
 class ShotStreamPipeline(ShotPipeline):  # type:ignore
@@ -75,17 +73,7 @@ class ShotStreamPipeline(ShotPipeline):  # type:ignore
             overlap = pipe.prev_frame_length
             self.global_tail_video = gen_clip_video[:, :, -self.max_tail_len :]
 
-        gen_lvideo = torch.cat(gen_video_list, dim=2).float()
-        gen_lvideo = torch.clamp(gen_lvideo, -1, 1)
-        merge_audio = np.concatenate(cut_audio_list, axis=0).astype(np.float32)
-        if s2v_input_info.save_result_path is not None:
-            out_path = os.path.join("./", "video_merge.mp4")
-            audio_file = os.path.join("./", "audio_merge.wav")
-
-            save_to_video(gen_lvideo, out_path, model_fps)
-            save_audio(merge_audio, audio_file, out_path, output_path=s2v_input_info.save_result_path)
-            os.remove(out_path)
-            os.remove(audio_file)
+        merge_and_save_clips(gen_video_list, cut_audio_list, model_fps, model_sr, s2v_input_info.save_result_path)
 
 
 def main():

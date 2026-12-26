@@ -7,6 +7,7 @@ from PIL import Image
 
 from lightx2v.models.input_encoders.hf.vace.vace_processor import VaceVideoProcessor
 from lightx2v.models.networks.wan.vace_model import WanVaceModel
+from lightx2v.models.runners.wan.config import resolve_moe_paths
 from lightx2v.models.runners.wan.wan_runner import MultiModelStruct, WanRunner, build_wan_model_with_lora
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
@@ -196,23 +197,8 @@ class WanVaceRunner(WanRunner):
 class Wan22MoeVaceRunner(WanVaceRunner):
     def __init__(self, config):
         super().__init__(config)
-        if self.config.get("dit_quantized", False) and self.config.get("high_noise_quantized_ckpt", None):
-            self.high_noise_model_path = self.config["high_noise_quantized_ckpt"]
-        elif self.config.get("high_noise_original_ckpt", None):
-            self.high_noise_model_path = self.config["high_noise_original_ckpt"]
-        else:
-            self.high_noise_model_path = os.path.join(self.config["model_path"], "high_noise_model")
-            if not os.path.isdir(self.high_noise_model_path):
-                raise FileNotFoundError(f"High Noise Model does not find")
-
-        if self.config.get("dit_quantized", False) and self.config.get("low_noise_quantized_ckpt", None):
-            self.low_noise_model_path = self.config["low_noise_quantized_ckpt"]
-        elif not self.config.get("dit_quantized", False) and self.config.get("low_noise_original_ckpt", None):
-            self.low_noise_model_path = self.config["low_noise_original_ckpt"]
-        else:
-            self.low_noise_model_path = os.path.join(self.config["model_path"], "low_noise_model")
-            if not os.path.isdir(self.low_noise_model_path):
-                raise FileNotFoundError(f"Low Noise Model does not find")
+        if config.get("disagg_mode") not in ("encoder", "decode"):
+            self.high_noise_model_path, self.low_noise_model_path = resolve_moe_paths(config)
 
     def load_transformer(self):
         lora_configs = self.config.get("lora_configs")

@@ -101,7 +101,7 @@ class LTX2TransformerBlock(WeightModule):
         # implementation is selected consistently by rms_norm_type.
         self.add_module(
             "norm",
-            RMS_WEIGHT_REGISTER[config.get("rms_norm_type", "sgl-kernel")](
+            RMS_WEIGHT_REGISTER[config.get("rms_norm_type", "rmsnorm-triton")](
                 weight_name=None,
                 create_cuda_buffer=create_cuda_buffer,
                 create_cpu_buffer=create_cpu_buffer,
@@ -348,7 +348,7 @@ class LTX2Attention(WeightModule):
 
         self.lazy_load = lazy_load
         self.lazy_load_file = lazy_load_file
-        self.attn_rms_norm_type = self.config.get("rms_norm_type", "sgl-kernel")
+        self.attn_rms_norm_type = self.config.get("rms_norm_type", "rmsnorm-triton")
         self.apply_gated_attention = self.config.get("apply_gated_attention", False)
         self.add_module(
             "rope",
@@ -551,7 +551,7 @@ class LTX2AttentionTP(WeightModule):
 
         self.lazy_load = lazy_load
         self.lazy_load_file = lazy_load_file
-        self.attn_rms_norm_type = self.config.get("rms_norm_type", "sgl-kernel")
+        self.attn_rms_norm_type = self.config.get("rms_norm_type", "rmsnorm-triton")
         self.apply_gated_attention = self.config.get("apply_gated_attention", False)
         self.add_module(
             "rope",

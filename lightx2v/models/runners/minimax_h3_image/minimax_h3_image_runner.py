@@ -9,6 +9,7 @@ from PIL import Image
 from loguru import logger
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from lightx2v.common.request import ImageState, get_input_value
 from lightx2v.models.input_encoders.hf.minimax_h3_image import MiniMaxH3ImageTextEncoder
 from lightx2v.models.input_encoders.hf.minimax_h3_image.preprocess import get_image_canvas_size, image_to_tensor, prepare_reference_images
 from lightx2v.models.networks.minimax_h3_image.model import MiniMaxH3ImageModel
@@ -16,13 +17,11 @@ from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.minimax_h3_image import MiniMaxH3ImageScheduler
 from lightx2v.models.video_encoders.hf.minimax_h3_image import MiniMaxH3ImageVAE
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.envs import GET_RECORDER_MODE
+from lightx2v.utils.envs import GET_RECORDER_MODE, seed_all
 from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, seed_all
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -35,6 +34,11 @@ class MiniMaxH3ImageRunner(DefaultRunner):
         "A wide cinematic photograph of a quiet mountain lake at dawn. A wooden rowboat rests beside a weathered dock in the foreground, with small ripples reflecting a pale orange sky. Across the water, a dark pine forest rises toward snow-covered peaks. Thin layers of mist drift between the trees and the shore. Soft morning light catches the reeds and smooth stones at the edge of the lake.",
     )
 
+    def close(self):
+        super().close()
+        for encoder in getattr(self, "text_encoders", None) or ():
+            encoder.unload_text_encoder()
+
     def __init__(self, config):
         if config.get("enable_cfg", False) or config.get("cfg_parallel", False):
             raise ValueError("MiniMax-H3-Image is guidance-distilled and does not have a CFG/unconditional branch")
@@ -46,6 +50,12 @@ class MiniMaxH3ImageRunner(DefaultRunner):
         if get_input_value(config, "negative_prompt", None) or config.get("sample_guide_scale", 1.0) != 1.0:
             raise ValueError("MiniMax-H3-Image uses one positive branch without negative prompts or guidance")
         super().__init__(config)
+
+    def create_input_info(self, request_data):
+        info = super().create_input_info(request_data)
+        if info.quality is not None and (type(info.quality) is not int or not 0 <= info.quality <= 100):
+            raise ValueError("quality must be an integer from 0 to 100")
+        return info
 
     @ProfilingContext4DebugL1("Warmup")
     def run_warmup(self):
@@ -376,7 +386,7 @@ class MiniMaxH3ImageRunner(DefaultRunner):
             method = self.config.get("save_image_method", "opencv")
             with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {output_path}", time_unit="ms"):
                 image = self._prepare_output_image(value, method)
-                save_image(image, output_path, method)
+                save_image(image, output_path, method, quality=self.input_info.quality)
             logger.info(f"✅ Image saved successfully to: {output_path} ✅")
         return {"images": None}
 

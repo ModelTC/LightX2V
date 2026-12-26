@@ -1,0 +1,12 @@
+inherits: flow_grpo
+algorithm: longcat
+reward:
+  multireward_normalization: max_group_std
+sampling:
+  steps: 16
+  noise_level: 1.0
+  noise_cap: 0.45
+  sde_steps_range: [0, 6]
+training:
+  reference_kl_beta: 0.0003
+  rollouts: 1500
