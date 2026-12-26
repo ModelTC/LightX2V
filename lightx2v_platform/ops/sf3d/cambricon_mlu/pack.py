@@ -37,20 +37,22 @@ def pack(chw, d, normal):
     return y
 
 
-def torch_pack(chw, d, normal):
-    x = chw.permute(1, 2, 0)
-    if normal:
-        d = d * ((x[..., 0] == 0.5) & (x[..., 1] == 0.5) & (x[..., 2] == 1.0)).unsqueeze(-1)
-    return (256.0 * x + d).clamp_(0, 255).floor_().to(torch.uint8).contiguous()
-
-
 def prepare_noise(device):
-    # Draw in exactly the original order. Host work overlaps the queued scene graph.
-    result = []
+    # Stage the two textures while the scene graph runs. Empty meshes must not
+    # advance NumPy's generator, so commit the draws only when a texture is used.
+    rng = np.random.RandomState(0)
+    rng.set_state(np.random.get_state())
+    staged = []
     for _ in range(2):
-        noise = np.random.rand(1024, 1024, 1).astype(np.float32) - 0.5
-        result.append(torch.from_numpy(noise).pin_memory().to(device, non_blocking=True))
-    return lambda chw, normal: pack(chw.contiguous(), result[int(normal)], normal).cpu().numpy()
+        noise = rng.rand(1024, 1024, 1).astype(np.float32) - 0.5
+        staged.append((torch.from_numpy(noise).pin_memory().to(device, non_blocking=True), rng.get_state()))
+
+    def encode(chw, normal):
+        noise, state = staged[int(normal)]
+        np.random.set_state(state)
+        return pack(chw.contiguous(), noise, normal).cpu().numpy()
+
+    return encode
 
 
 def quantize(chw, normal):

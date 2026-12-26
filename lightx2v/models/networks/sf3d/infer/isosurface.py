@@ -1,26 +1,18 @@
 import torch
 
-from lightx2v_platform.ops.sf3d import MLU_FAST
-
 from .mesh import Mesh
 
 
-def extract_surface(weights, pos_nx3, sdf_n, tet_fx4):
+def extract_surface(weights, pos_nx3, sdf_n, tet_fx4, order_edges):
     with torch.no_grad():
         occ_n = sdf_n > 0
         occ_fx4 = occ_n[tet_fx4.reshape(-1)].reshape(-1, 4)
         occ_sum = torch.sum(occ_fx4, -1)
         valid_tets = (occ_sum > 0) & (occ_sum < 4)
-        occ_sum = occ_sum[valid_tets]
 
         # find all vertices
         all_edges = tet_fx4[valid_tets][:, weights.base_tet_edges].reshape(-1, 2)
-        if MLU_FAST and all_edges.device.type == "mlu":
-            # Each edge has two integer endpoints. Avoid a radix sort for each pair.
-            a, b = all_edges.unbind(-1)
-            all_edges = torch.stack((torch.minimum(a, b), torch.maximum(a, b)), dim=-1)[:, None]
-        else:
-            all_edges = all_edges.sort(dim=1).values[:, None]
+        all_edges = order_edges(all_edges)[:, None]
         unique_edges, idx_map = torch.unique(all_edges, dim=0, return_inverse=True)
 
         unique_edges = unique_edges.long()
@@ -65,8 +57,8 @@ def extract_surface(weights, pos_nx3, sdf_n, tet_fx4):
     return verts, faces
 
 
-def infer_isosurface(weights, level, deformation):
+def infer_isosurface(weights, level, deformation, order_edges):
     vertices = weights._grid_vertices
     vertices = vertices + (weights.points_range[1] - weights.points_range[0]) / weights.resolution * torch.tanh(deformation)
-    positions, faces = extract_surface(weights, vertices, level, weights.indices)
+    positions, faces = extract_surface(weights, vertices, level, weights.indices, order_edges)
     return Mesh(positions, faces)

@@ -1,11 +1,8 @@
-from contextlib import nullcontext
-
 import torch
 from sf3d.utils import default_cond_c2w
 
 from lightx2v.models.networks.base_model import BaseTransformerModel
-from lightx2v_platform.base.global_var import PLATFORM
-from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
+from lightx2v_platform.ops.sf3d import create_ops
 
 from .infer.backbone import infer_transformer
 from .infer.image import create_intrinsic_from_fov_deg
@@ -16,7 +13,7 @@ from .weights.loader import load_sf3d
 class SF3DModel(BaseTransformerModel):
     def __init__(self, config, device):
         super().__init__(config["model_path"], config, device, model_type="sf3d")
-        self.precision = getattr(PLATFORM_DEVICE_REGISTER[PLATFORM], "native_precision", nullcontext)
+        self.ops = create_ops(device, config)
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
@@ -31,10 +28,12 @@ class SF3DModel(BaseTransformerModel):
 
     def _init_infer(self):
         cfg = self.weights.cfg
-        self.camera_c2w = default_cond_c2w(cfg.default_distance).to(self.device)
         intrinsic, normalized = create_intrinsic_from_fov_deg(cfg.default_fovy_deg, cfg.cond_image_size, cfg.cond_image_size)
-        self.intrinsic = intrinsic.to(self.device)
-        self.intrinsic_normalized = normalized.to(self.device)
+        self.camera = {
+            "c2w_cond": default_cond_c2w(cfg.default_distance).to(self.device).view(1, 1, 4, 4),
+            "intrinsic_cond": intrinsic.to(self.device).view(1, 1, 3, 3),
+            "intrinsic_normed_cond": normalized.to(self.device).view(1, 1, 3, 3),
+        }
 
     @torch.no_grad()
     def infer(self, inputs):
@@ -51,13 +50,6 @@ class SF3DModel(BaseTransformerModel):
     @torch.no_grad()
     def generate(self, image, bake_resolution=1024):
         mask, rgb = prepare_image(self.weights, image)
-        batch = {
-            "rgb_cond": rgb[None],
-            "mask_cond": mask[None],
-            "c2w_cond": self.camera_c2w.view(1, 1, 4, 4),
-            "intrinsic_cond": self.intrinsic.view(1, 1, 3, 3),
-            "intrinsic_normed_cond": self.intrinsic_normalized.view(1, 1, 3, 3),
-        }
-        with self.precision():
-            meshes, materials = generate_mesh(self.weights, batch, bake_resolution, self.infer)
+        with self.ops.precision():
+            meshes, materials = generate_mesh(self.weights, rgb[None, None], mask[None, None], self.camera, bake_resolution, self.infer, self.ops)
         return meshes[0], materials

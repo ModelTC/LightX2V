@@ -54,5 +54,9 @@ def load_sf3d(config, device):
     bind_modules(model)
     model.requires_grad_(False)
     model.image_tokenizer.weights = TensorWeights(dino)
+    model.image_tokenizer.weights.rgb_stats = (
+        torch.tensor([0.485, 0.456, 0.406], device=device, dtype=torch.float32).view(1, 1, 3, 1, 1),
+        torch.tensor([0.229, 0.224, 0.225], device=device, dtype=torch.float32).view(1, 1, 3, 1, 1),
+    )
     model.image_estimator.visual_weights = TensorWeights(clip)
     return model

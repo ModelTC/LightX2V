@@ -89,11 +89,11 @@ ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_sf3d.sh
 
 ```bash
 # MLU590 (G++/OpenMP and cncc)
-SF3D_NATIVE=/tmp/sf3d-geometry-build bash lightx2v_platform/ops/sf3d_fast/host/build.sh
-bash lightx2v_platform/ops/sf3d_fast/build.sh
+SF3D_NATIVE=/tmp/sf3d-geometry-build bash lightx2v_platform/ops/sf3d/cambricon_mlu/host/build.sh
+bash lightx2v_platform/ops/sf3d/cambricon_mlu/build.sh
 
 # MetaX C500 (mxcc)
-MACA_PATH=/opt/maca bash lightx2v_platform/ops/sf3d_metax/build.sh
+MACA_PATH=/opt/maca bash lightx2v_platform/ops/sf3d/metax_cuda/build.sh
 ```
 
 使用 Python API 时，在导入 LightX2V 前将 `PLATFORM` 设为 `cambricon_mlu`、`metax_cuda` 或 `ascend_npu`。昇腾推理期间关闭卷积和矩阵乘法的 HF32，结束后恢复原设置。

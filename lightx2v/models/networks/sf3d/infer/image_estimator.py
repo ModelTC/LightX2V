@@ -31,14 +31,10 @@ _STATISTICS = {
 }
 
 
-def infer_image_estimator(weights, cond_image: Float[Tensor, "B 1 H W 3"]) -> dict:
+def infer_image_estimator(weights, cond_image: Float[Tensor, "B 1 H W 3"], ops) -> dict:
     cond_image = nn.functional.interpolate(cond_image.flatten(0, 1).permute(0, 3, 1, 2).contiguous(), size=(224, 224), mode="bilinear", align_corners=False)
     cond_image = Normalize(mean=(0.48145466, 0.4578275, 0.40821073), std=(0.26862954, 0.26130258, 0.27577711))(cond_image)
-    fast = getattr(weights, "mlu_fast", None)
-    if fast is not None and fast.clip:
-        image_features = fast.clip_image(openclip_image, weights.visual_weights, cond_image)
-    else:
-        image_features = openclip_image(weights.visual_weights, cond_image)
+    image_features = ops.run("clip", lambda pixels: openclip_image(weights.visual_weights, pixels), cond_image)
     distribution = _DISTRIBUTIONS[weights.cfg.distribution]
     statistic = _STATISTICS[weights.cfg.distribution_eval]
     outputs = {}

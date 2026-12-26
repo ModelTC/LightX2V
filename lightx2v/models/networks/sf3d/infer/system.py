@@ -14,8 +14,7 @@ from sf3d.models.utils import normalize
 from torch import Tensor
 
 from .camera import infer_camera
-from .geometry import convert_data, dilate_fill, float32_to_uint8_np, scale_tensor
-from .image import resize_condition
+from .geometry import convert_data, scale_tensor
 from .image_estimator import infer_image_estimator
 from .isosurface import infer_isosurface
 from .mesh import Mesh, TextureBake
@@ -24,7 +23,7 @@ from .triplane import detokenize_triplane, embed_triplane
 from .vision import dinov2_image
 
 
-def triplane_to_meshes(weights, triplanes: Float[Tensor, "B 3 Cp Hp Wp"]) -> list[Mesh]:
+def triplane_to_meshes(weights, triplanes: Float[Tensor, "B 3 Cp Hp Wp"], order_edges) -> list[Mesh]:
     meshes = []
     for i in range(triplanes.shape[0]):
         triplane = triplanes[i]
@@ -33,7 +32,7 @@ def triplane_to_meshes(weights, triplanes: Float[Tensor, "B 3 Cp Hp Wp"]) -> lis
         decoded = infer_material(weights.decoder, values, ("vertex_offset", "density"))
         sdf = decoded["density"] - weights.cfg.isosurface_threshold
         deform = decoded["vertex_offset"].squeeze(0)
-        mesh: Mesh = infer_isosurface(weights.isosurface_helper, sdf.view(-1, 1), deform.view(-1, 3))
+        mesh: Mesh = infer_isosurface(weights.isosurface_helper, sdf.view(-1, 1), deform.view(-1, 3), order_edges)
         mesh.v_pos = scale_tensor(mesh.v_pos, weights.isosurface_helper.points_range, weights.bbox)
         meshes.append(mesh)
     return meshes
@@ -51,10 +50,10 @@ def query_triplane(weights, positions: Float[Tensor, "*B N 3"], triplanes: Float
     return out
 
 
-def get_scene_codes(weights, batch, infer_fn) -> Float[Tensor, "B 3 C H W"]:
-    batch_size, n_input_views = batch["rgb_cond"].shape[:2]
-    camera_embeds = infer_camera(weights.camera_embedder, **batch)
-    input_image_tokens: Float[Tensor, "B Nv Cit Nit"] = dinov2_image(weights.image_tokenizer.weights, rearrange(batch["rgb_cond"], "B Nv H W C -> B Nv C H W"), camera_embeds)
+def get_scene_codes(weights, rgb, camera, infer_fn) -> Float[Tensor, "B 3 C H W"]:
+    batch_size, n_input_views = rgb.shape[:2]
+    camera_embeds = infer_camera(weights.camera_embedder, **camera)
+    input_image_tokens: Float[Tensor, "B Nv Cit Nit"] = dinov2_image(weights.image_tokenizer.weights, rearrange(rgb, "B Nv H W C -> B Nv C H W"), camera_embeds)
     input_image_tokens = rearrange(input_image_tokens, "B Nv C Nt -> B (Nv Nt) C", Nv=n_input_views)
     tokens: Float[Tensor, "B Ct Nt"] = embed_triplane(weights.tokenizer, batch_size)
     tokens = infer_fn({"hidden_states": tokens, "encoder_hidden_states": input_image_tokens})
@@ -70,52 +69,30 @@ def prepare_image(weights, image):
     return (mask_cond, rgb_cond)
 
 
-def _bake_texture(values, mask, pack=None, normal=False, metax_bake=None):
+def _bake_texture(encode, values, mask, normal=False):
     texture = values.new_zeros((*mask.shape, 3))
     texture[mask] = values.reshape(-1, 3)
     image = texture.permute(2, 0, 1)[None].contiguous()
-    if metax_bake is not None:
-        return metax_bake(image, mask[None, None].contiguous(), normal)
-    padded = dilate_fill(image, mask[None, None], iterations=mask.shape[0] // 150)
-    if pack is not None:
-        return pack(padded.squeeze(0), normal)
-    return convert_data(padded.squeeze(0).permute(1, 2, 0).contiguous())
+    pixels = encode(image, mask[None, None].contiguous(), normal)
+    result = Image.fromarray(pixels).convert("RGB")
+    result.format = "JPEG"
+    return result
 
 
-def generate_mesh(weights, batch, bake_resolution: int, infer_fn) -> tuple[list[trimesh.Trimesh], dict[str, Any]]:
-    batch["rgb_cond"] = resize_condition(batch["rgb_cond"], weights.cfg.cond_image_size)
-    batch["mask_cond"] = resize_condition(batch["mask_cond"], weights.cfg.cond_image_size)
-    fast = getattr(weights, "mlu_fast", None)
-    if fast is not None and fast.scene:
-        scene_codes = fast.scene_codes(get_scene_codes, weights, batch, infer_fn)
-    else:
-        scene_codes = get_scene_codes(weights, batch, infer_fn)
-    metax_bake = getattr(weights, "metax_bake", None) if bake_resolution == 1024 else None
-    pack = None
-    noise_state = None
-    if fast is not None and fast.pack and bake_resolution == 1024:
-        pack = fast.pack
-        if fast.overlap and scene_codes.shape[0] == 1:
-            from lightx2v_platform.ops.sf3d_fast.pack import prepare_noise
-
-            noise_state = np.random.get_state()
-            pack = prepare_noise(scene_codes.device)
-    global_dict = infer_image_estimator(weights.image_estimator, batch["rgb_cond"] * batch["mask_cond"])
+def generate_mesh(weights, rgb, mask, camera, bake_resolution: int, infer_fn, ops) -> tuple[list[trimesh.Trimesh], dict[str, Any]]:
+    scene_codes = ops.run("scene", lambda pixels: get_scene_codes(weights, pixels, camera, infer_fn), rgb)
+    encode = ops.texture_encoder(bake_resolution, scene_codes.device, scene_codes.shape[0])
+    global_dict = infer_image_estimator(weights.image_estimator, rgb * mask, ops)
     with torch.autocast(device_type=scene_codes.device.type, enabled=False):
         scene_codes = scene_codes.float()
-        meshes = triplane_to_meshes(weights, scene_codes)
+        meshes = triplane_to_meshes(weights, scene_codes, ops.order_edges)
         rets = []
         for i, mesh in enumerate(meshes):
             if mesh.v_pos.shape[0] == 0:
-                # An empty mesh never consumes texture dither in the reference path.
-                if noise_state is not None:
-                    np.random.set_state(noise_state)
                 rets.append(trimesh.Trimesh())
                 continue
-            if fast is not None:
-                mesh.mlu_fast = fast
-            mesh.unwrap_uv()
-            bake = TextureBake(weights.baker, mesh, bake_resolution)
+            mesh.unwrap_uv(ops)
+            bake = TextureBake(weights.baker, mesh, bake_resolution, ops)
             bake_mask = bake.mask
             gb_pos = bake.interpolate(mesh.v_pos)[bake_mask]
             tri_query = query_triplane(weights, gb_pos, scene_codes[i])[0]
@@ -128,18 +105,8 @@ def generate_mesh(weights, batch, bake_resolution: int, infer_fn) -> tuple[list[
             normal_tangent = torch.bmm(tangent_matrix.transpose(1, 2), normal.unsqueeze(-1)).squeeze(-1)
             bump = (normal_tangent * 0.5 + 0.5).clamp(0, 1)
 
-            if pack is not None or metax_bake is not None:
-                base = _bake_texture(decoded["features"], bake_mask, pack, metax_bake=metax_bake)
-                detail = _bake_texture(bump, bake_mask, pack, normal=True, metax_bake=metax_bake)
-            else:
-                base = float32_to_uint8_np(_bake_texture(decoded["features"], bake_mask))
-                bump_np = _bake_texture(bump, bake_mask)
-                dither_mask = np.all(bump_np == (0.5, 0.5, 1.0), axis=-1, keepdims=True).astype(np.float32)
-                detail = float32_to_uint8_np(bump_np, dither_mask=dither_mask)
-            basecolor_tex = Image.fromarray(base).convert("RGB")
-            basecolor_tex.format = "JPEG"
-            bump_tex = Image.fromarray(detail).convert("RGB")
-            bump_tex.format = "JPEG"
+            basecolor_tex = _bake_texture(encode, decoded["features"], bake_mask)
+            bump_tex = _bake_texture(encode, bump, bake_mask, normal=True)
             metallic = global_dict["decoder_metallic"][i].item()
             roughness = global_dict["decoder_roughness"][i].item()
             verts_np = convert_data(mesh.v_pos)

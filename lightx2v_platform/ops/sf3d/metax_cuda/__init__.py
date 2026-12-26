@@ -8,15 +8,27 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from ..base import SF3DOps
+
 _LIBRARY = Path(__file__).with_name("atlas.so")
 
 
-def available(device, config):
-    if os.getenv("SF3D_METAX_PACK", "1") != "1" or device.type != "cuda" or not _LIBRARY.is_file():
-        return False
-    if config["bake_resolution"] != 1024 or config["foreground_ratio"] != 0.85 or not config["deterministic_algorithms"]:
-        return False
-    return "C500" in torch.cuda.get_device_name(device) and torch.cuda.get_device_properties(device).warp_size == 64
+class MetaXOps(SF3DOps):
+    # The MetaX texture baker is built without CUDA kernels.
+    baker_device = "cpu"
+
+    def __init__(self, device, config):
+        self.use_atlas = (
+            os.getenv("SF3D_METAX_PACK", "1") == "1"
+            and _LIBRARY.is_file()
+            and config["foreground_ratio"] == 0.85
+            and config["deterministic_algorithms"]
+            and "C500" in torch.cuda.get_device_name(device)
+            and torch.cuda.get_device_properties(device).warp_size == 64
+        )
+
+    def texture_encoder(self, resolution, device, batch_size):
+        return bake if self.use_atlas and resolution == 1024 else self.encode_texture
 
 
 @lru_cache(maxsize=1)

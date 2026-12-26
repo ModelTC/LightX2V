@@ -6,20 +6,13 @@ import torch
 import torch.nn.functional as F
 
 from lightx2v.common.ops.attn.torch_sdpa import TorchSDPAWeight
-from lightx2v_platform.ops.sf3d import MLU_FAST
 
 attention = TorchSDPAWeight()
 
 
 def dinov2_image(w, images, condition):
     b, views, _c, h, width = images.shape
-    if MLU_FAST and images.device.type == "mlu" and hasattr(w, "mlu_rgb_stats"):
-        mean, std = w.mlu_rgb_stats
-    else:
-        mean = torch.tensor([0.485, 0.456, 0.406], device=images.device).reshape(1, 1, 3, 1, 1)
-        std = torch.tensor([0.229, 0.224, 0.225], device=images.device).reshape(1, 1, 3, 1, 1)
-        if MLU_FAST and images.device.type == "mlu":
-            w.mlu_rgb_stats = (mean, std)
+    mean, std = w.rgb_stats
     pixels = ((images - mean) / std).flatten(0, 1)
     condition = condition.flatten(0, 1)
     p = "embeddings"

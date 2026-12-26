@@ -36,7 +36,6 @@ def _specialize_resizes(net):
             net.set_submodule(node.target, nn.Upsample(size=sizes[layer], mode="bilinear", align_corners=layer.align_corners))
 
     net.graph.eliminate_dead_code()
-    net.graph.lint()
     net.recompile()
     net.delete_all_unused_submodules()
 
@@ -44,7 +43,8 @@ def _specialize_resizes(net):
 class MLUBackground:
     """Session interface used by rembg's U2netSession for mask prediction."""
 
-    def __init__(self, session, device):
+    def __init__(self, session, device, ops):
+        self.ops = ops
         self.inputs = session.inner_session.get_inputs()
         self.device = device
         path = Path(session.u2net_home()) / "u2net.onnx"
@@ -60,14 +60,11 @@ class MLUBackground:
     @torch.inference_mode()
     def run(self, output_names, feed):
         image = torch.from_numpy(feed[self.inputs[0].name])
-        if image.shape != (1, 3, 320, 320):
-            raise ValueError("U2Net expects a 320x320 RGB image after rembg preprocessing")
         image = image.to(self.device, memory_format=torch.channels_last)
         previous = torch.backends.cnnl.allow_tf32
         try:
             torch.backends.cnnl.allow_tf32 = False
-            fast = getattr(self, "mlu_fast", None)
-            outputs = fast.mask(self.net, image) if fast is not None and fast.background else self.net(image)
+            outputs = self.ops.run("mask", self.net, image)
         finally:
             torch.backends.cnnl.allow_tf32 = previous
         return [output.cpu().numpy() for output in outputs]

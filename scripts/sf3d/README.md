@@ -89,11 +89,11 @@ Run only the commands for your platform before launching inference.
 
 ```bash
 # MLU590 (G++/OpenMP and cncc)
-SF3D_NATIVE=/tmp/sf3d-geometry-build bash lightx2v_platform/ops/sf3d_fast/host/build.sh
-bash lightx2v_platform/ops/sf3d_fast/build.sh
+SF3D_NATIVE=/tmp/sf3d-geometry-build bash lightx2v_platform/ops/sf3d/cambricon_mlu/host/build.sh
+bash lightx2v_platform/ops/sf3d/cambricon_mlu/build.sh
 
 # MetaX C500 (mxcc)
-MACA_PATH=/opt/maca bash lightx2v_platform/ops/sf3d_metax/build.sh
+MACA_PATH=/opt/maca bash lightx2v_platform/ops/sf3d/metax_cuda/build.sh
 ```
 
 For the Python API, set `PLATFORM` to `cambricon_mlu`, `metax_cuda` or `ascend_npu` before importing LightX2V. Ascend inference temporarily disables HF32 for convolutions and matrix multiplication and restores both settings on exit.

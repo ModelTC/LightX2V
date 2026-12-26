@@ -7,8 +7,7 @@ from lightx2v.models.networks.sf3d.infer.image import remove_background, resize_
 from lightx2v.models.networks.sf3d.model import SF3DModel
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
-from lightx2v_platform.ops.sf3d import MLU_FAST, create_background_session
+from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 @RUNNER_REGISTER("sf3d")
@@ -19,20 +18,9 @@ class SF3DRunner(BaseRunner):
     def init_modules(self):
         self.device = torch.device(AI_DEVICE)
         self.model = SF3DModel(self.config, self.device)
-        self.background = create_background_session(self.device)
-        if MLU_FAST and self.device.type == "mlu":
-            from lightx2v_platform.ops.sf3d_fast import SF3DAcceleration
-
-            self.fast = SF3DAcceleration(self.model.weights, self.background.inner_session)
-
-        elif PLATFORM == "metax_cuda":
-            from lightx2v_platform.ops import sf3d_metax
-
-            if sf3d_metax.available(self.device, self.config):
-                self.model.weights.metax_bake = sf3d_metax.bake
+        self.background = self.model.ops.background_session(self.device)
 
     def close(self):
-        self.fast = None
         self.background = None
         super().close()
 
