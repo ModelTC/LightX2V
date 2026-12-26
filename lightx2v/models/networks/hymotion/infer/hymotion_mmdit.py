@@ -16,14 +16,17 @@ from .token_refiner import refine_text
 attention = TorchSDPAWeight()
 
 
-def motion_rope(rotary, motion_q, motion_k, text_q, text_k):
-    motion_q, motion_k = apply_rotary_emb(rotary, motion_q, motion_k)
+def joint_qk(motion_q, motion_k, text_q, text_k):
     return torch.cat((motion_q, text_q), dim=1), torch.cat((motion_k, text_k), dim=1)
 
 
+def motion_rope(rotary, motion_q, motion_k, text_q, text_k):
+    motion_q, motion_k = apply_rotary_emb(rotary, motion_q, motion_k)
+    return joint_qk(motion_q, motion_k, text_q, text_k)
+
+
 def joint_rope(rotary, motion_q, motion_k, text_q, text_k):
-    q = torch.cat((motion_q, text_q), dim=1)
-    k = torch.cat((motion_k, text_k), dim=1)
+    q, k = joint_qk(motion_q, motion_k, text_q, text_k)
     return apply_rotary_emb(rotary, q, k)
 
 
@@ -80,12 +83,12 @@ class HYMotionTransformerInfer(BaseTransformerInfer):
 
     def infer_block(self, block, *args):
         if isinstance(block, MMDoubleStreamBlock):
-            return infer_double_stream_block(block, self.apply_rope, *args)
-        return infer_single_stream_block(block, self.apply_rope, *args)
+            return infer_double_stream_block(block, *args)
+        return infer_single_stream_block(block, *args)
 
     def infer(self, weights, x: Tensor, ctxt_input: Tensor, vtxt_input: Tensor, timesteps: Tensor, attn_mask: Tensor, ctxt_mask_temporal: Tensor) -> Tensor:
         motion, text, adapter = self.prepare(weights, x, ctxt_input, vtxt_input, timesteps, ctxt_mask_temporal)
-        features = self.run_blocks(weights, motion, text, adapter, attn_mask)
+        features = self.run_blocks(weights, motion, text, adapter, attn_mask, self.apply_rope)
         return final_layer(weights.final_layer, features[:, : motion.shape[1]], adapter)
 
     def prepare(self, weights, x, ctxt_input, vtxt_input, timesteps, ctxt_mask_temporal):
@@ -97,11 +100,11 @@ class HYMotionTransformerInfer(BaseTransformerInfer):
         ctxt_feat = refine_text(weights.text_refiner, x=ctxt_feat, t=timesteps, mask=ctxt_mask_temporal)
         return motion_feat, ctxt_feat, adapter
 
-    def run_blocks(self, weights, motion_feat, ctxt_feat, adapter, attn_mask):
+    def run_blocks(self, weights, motion_feat, ctxt_feat, adapter, attn_mask, apply_rope):
         for index, block in enumerate(weights.double_blocks):
-            motion_feat, ctxt_feat = self.run_block(index, block, motion_feat, ctxt_feat, adapter, attn_mask)
+            motion_feat, ctxt_feat = self.run_block(index, block, apply_rope, motion_feat, ctxt_feat, adapter, attn_mask)
         split_len = motion_feat.shape[1]
         x = torch.cat((motion_feat, ctxt_feat), 1)
         for index, block in enumerate(weights.single_blocks, start=weights.mm_double_blocks_layers):
-            x = self.run_block(index, block, x, split_len, adapter, attn_mask)
+            x = self.run_block(index, block, apply_rope, x, split_len, adapter, attn_mask)
         return x
