@@ -6,12 +6,23 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 @PLATFORM_DEVICE_REGISTER("ascend_npu")
 class NpuDevice:
+    submanifold_conv3d = "lightx2v_platform.ops.sparse.ascend_npu.submanifold_conv3d"
+    trellis2_decoder = "lightx2v_platform.ops.sparse.ascend_npu.Trellis2Decoder"
+    mesh_hole_fill = "lightx2v_platform.ops.mesh.ascend_npu.fill_mesh_holes"
     name = "ascend_npu"
     block_offload_backend = "lightx2v_platform.ops.offload.ascend_npu.NpuBlockOffload"
 
     @staticmethod
     def init_device_env():
+        from dataclasses import replace
+
         import lightx2v_platform.compilation.ascend_npu  # noqa: F401
+        from lightx2v.models.runners.registry import RUNNER_MODULES
+
+        # Keep TRELLIS dependencies lazy and preserve its config and request spec.
+        entry = RUNNER_MODULES.get("trellis2")
+        if entry is not None and entry.runner == "trellis2.trellis2_runner":
+            RUNNER_MODULES["trellis2"] = replace(entry, runner="trellis2.ascend_npu")
 
     @staticmethod
     def is_available() -> bool:

@@ -37,13 +37,17 @@ dependencies = [
     "torchvision",
     "torchaudio",
     "diffusers",
-    "transformers",
+    "transformers>=4.57.0",
     "tokenizers",
     "tqdm",
     "accelerate",
     "safetensors",
     "opencv-python",
     "pillow-heif>=1.0",
+    "Pillow",
+    "timm",
+    "kornia",
+    "trimesh",
     "imageio",
     "imageio-ffmpeg",
     "einops",
@@ -89,6 +93,9 @@ include-package-data = true
 [tool.setuptools.packages.find]
 include = ["lightx2v*"]
 exclude = ["lightx2v_kernel*"]
+
+[tool.setuptools.package-data]
+"lightx2v.models.networks.trellis2" = ["LICENSE"]
 
 [tool.ruff]
 exclude = [

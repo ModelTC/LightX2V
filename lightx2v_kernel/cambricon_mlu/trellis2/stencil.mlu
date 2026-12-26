@@ -1,0 +1,31 @@
+#include <bang.h>
+#include <cnrt.h>
+
+// A zero-padded row-major grid stores feature-row IDs. Read each 3x3x3
+// stencil as nine adjacent z triplets. Keep the original x,y,z offset order.
+constexpr int TILE_ROWS = 2048;
+
+__mlu_entry__ void stencil(const int32_t* grid, const int32_t* keys, int32_t* out, int n, int side) {
+    __nram__ int32_t base[TILE_ROWS], offset[TILE_ROWS], triplet[3 * TILE_ROWS], col[TILE_ROWS];
+    for (int start = taskId * TILE_ROWS; start < n; start += taskDim * TILE_ROWS) {
+        int count = (n - start < TILE_ROWS) ? n - start : TILE_ROWS;
+        int padded = (count + 63) / 64 * 64;
+        __memcpy(base, keys + start, count * 4, GDRAM2NRAM);
+        for (int xy = 0; xy < 9; ++xy) {
+            int delta = ((xy / 3 - 1) * side + (xy % 3 - 1)) * side - 1;
+            __bang_add_scalar(offset, base, delta * 4, padded);
+            __gather(triplet, grid, (uint32_t*)offset, 12, GDRAM2NRAM, 12, count);
+            for (int z = 0; z < 3; ++z) {
+                __memcpy(col, triplet + z, 4, NRAM2NRAM, 4, 12, count - 1);
+                __memcpy(out + (xy * 3 + z) * n + start, col, count * 4, NRAM2GDRAM);
+            }
+        }
+    }
+}
+
+extern "C" int launch_stencil(const int32_t* grid, const int32_t* keys, int32_t* out, int n, int side,
+                              cnrtQueue_t queue) {
+    cnrtDim3_t tasks = {32, 1, 1};
+    stencil<<<tasks, cnrtFuncTypeBlock, queue>>>(grid, keys, out, n, side);
+    return (int)cnrtGetLastError();
+}

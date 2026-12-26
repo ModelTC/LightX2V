@@ -7,7 +7,9 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 @PLATFORM_DEVICE_REGISTER("metax_cuda")
 class MetaxDevice(CudaDevice):
+    trellis2_decoder = "lightx2v_platform.ops.sparse.metax_cuda.Trellis2Decoder"
     name = "cuda"
+    mesh_hole_fill = "lightx2v_platform.ops.mesh.torch_mesh.fill_mesh_holes"
 
     @staticmethod
     def init_device_env():

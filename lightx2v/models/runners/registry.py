@@ -8,9 +8,18 @@ from importlib import import_module
 class ModelEntry:
     runner: str
     config: str = "config.load_config"
+    config_required: bool = True
+    startup: str | None = None
+
+    @property
+    def startup_arguments(self):
+        if self.startup is None:
+            return {}
+        return import_module(f".{self.startup}", __package__).STARTUP_ARGUMENTS
 
 
 RUNNER_MODULES = {
+    "trellis2": ModelEntry("trellis2.trellis2_runner", config="trellis2.config.load_config", config_required=False, startup="trellis2.request_spec"),
     "yingmusic": ModelEntry("yingmusic.yingmusic_runner", "yingmusic.config.load_config"),
     "yue2": ModelEntry("yue2.yue2_runner", "yue2.config.load_config"),
     "seedvc": ModelEntry("seedvc.seedvc_runner", "seedvc.config.load_config"),
