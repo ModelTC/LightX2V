@@ -79,6 +79,8 @@ MACA_VISIBLE_DEVICES=0 bash scripts/platforms/metax/run_sf3d.sh
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_sf3d.sh
 ```
 
+On Ascend, set `LIGHTX2V_SF3D_ASCEND_FAST=1` before launch or before importing LightX2V to keep per-corner UVs and use FP32 pooling for texture padding. The default path remains available by leaving the variable unset. Both paths generate both textures at the requested resolution.
+
 For the Python API, set `PLATFORM` to `cambricon_mlu`, `metax_cuda` or `ascend_npu` before importing LightX2V. Ascend inference temporarily disables HF32 for convolutions and matrix multiplication and restores both settings on exit.
 
 The input can be RGB or RGBA. Existing alpha is preserved; opaque inputs use background removal. The default foreground ratio is 0.85 and texture resolution is 1024. Use `PYTHON_BIN` to select the interpreter, or `CONFIG_JSON` to override `foreground_ratio`, `bake_resolution` or `tets_path`.

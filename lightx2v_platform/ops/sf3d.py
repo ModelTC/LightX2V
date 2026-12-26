@@ -1,5 +1,7 @@
 """Device placement for the upstream SF3D extensions and UV padding."""
 
+import os
+
 import torch
 import torch.nn.functional as F
 from uv_unwrapper import Unwrapper as _Unwrapper
@@ -9,6 +11,7 @@ from lightx2v_platform.base.global_var import PLATFORM
 # MetaX uses CUDA tensors but the texture baker is built without CUDA kernels.
 UV_DEVICE = "cpu" if PLATFORM in ("cambricon_mlu", "ascend_npu") else None
 BAKER_DEVICE = "cpu" if PLATFORM == "metax_cuda" else UV_DEVICE
+ASCEND_FAST = PLATFORM == "ascend_npu" and os.getenv("LIGHTX2V_SF3D_ASCEND_FAST") == "1"
 
 
 class _PerCornerUnwrapper(_Unwrapper):
@@ -19,7 +22,7 @@ class _PerCornerUnwrapper(_Unwrapper):
         return corners, indices
 
 
-Unwrapper = _PerCornerUnwrapper if PLATFORM == "cambricon_mlu" else _Unwrapper
+Unwrapper = _PerCornerUnwrapper if PLATFORM == "cambricon_mlu" or ASCEND_FAST else _Unwrapper
 
 
 def _fold_3x3(columns, height, width):
@@ -76,3 +79,7 @@ def _mlu_dilate_fill(img, mask, iterations):
 
 
 UV_PADDING = _mlu_dilate_fill if PLATFORM == "cambricon_mlu" else None
+if ASCEND_FAST:
+    from .sf3d_ascend import dilate_fill
+
+    UV_PADDING = dilate_fill

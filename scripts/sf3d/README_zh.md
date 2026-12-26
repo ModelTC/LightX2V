@@ -79,6 +79,8 @@ MACA_VISIBLE_DEVICES=0 bash scripts/platforms/metax/run_sf3d.sh
 ASCEND_RT_VISIBLE_DEVICES=0 bash scripts/platforms/ascend_npu/run_sf3d.sh
 ```
 
+昇腾用户可以在启动脚本或导入 LightX2V 前设置 `LIGHTX2V_SF3D_ASCEND_FAST=1`。该选项直接保留每个三角形角点的 UV，用 FP32 池化计算纹理扩边，按指定分辨率生成颜色和法线两张贴图。不设置时沿用原路径。
+
 使用 Python API 时，在导入 LightX2V 前将 `PLATFORM` 设为 `cambricon_mlu`、`metax_cuda` 或 `ascend_npu`。昇腾推理期间关闭卷积和矩阵乘法的 HF32，结束后恢复原设置。
 
 输入可以是 RGB 或 RGBA，已有透明区域会保留，不透明图片执行背景去除。默认前景比例为 0.85、纹理尺寸为 1024。设置 `PYTHON_BIN` 选择解释器，通过可选的 `CONFIG_JSON` 覆盖 `foreground_ratio`、`bake_resolution` 或 `tets_path`。
