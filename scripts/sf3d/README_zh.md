@@ -64,6 +64,8 @@ curl --fail --location https://raw.githubusercontent.com/Stability-AI/stable-fas
 
 ## 推理
 
+四个平台共用 [sf3d.json](../../configs/sf3d/sf3d.json)。启动脚本自动传入该配置。直接运行 `python -m lightx2v.infer` 时请指定 `--config_json configs/sf3d/sf3d.json`。
+
 ```bash
 MODEL_PATH=/path/to/stable-fast-3d \
 INPUT_PATH=/path/to/one-image.png \

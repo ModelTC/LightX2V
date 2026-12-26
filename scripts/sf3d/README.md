@@ -64,6 +64,8 @@ For background removal, rembg needs its `u2net.onnx` model in `~/.u2net`; prepar
 
 ## Inference
 
+All four launchers pass [sf3d.json](../../configs/sf3d/sf3d.json) by default. When calling `python -m lightx2v.infer` directly, pass `--config_json configs/sf3d/sf3d.json`.
+
 ```bash
 MODEL_PATH=/path/to/stable-fast-3d \
 INPUT_PATH=/path/to/one-image.png \
