@@ -5,7 +5,7 @@ description: Split DiT safetensors into block_N and non_block files for LightX2V
 
 # Split weights by block
 
-[中文](SKILL_ZH.md) · [Sharding script](shard_weights.py)
+[Sharding script](shard_weights.py)
 
 ## Disk lazy loading
 

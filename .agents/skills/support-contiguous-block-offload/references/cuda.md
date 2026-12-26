@@ -1,37 +1,35 @@
 # NVIDIA GPU
 
-简体中文 | [English](cuda_en.md)
+## Default behavior and platform isolation
 
-## 默认行为与平台隔离
+The CUDA path selects `TorchBlockOffload` through `_DEFAULT_BLOCK_OFFLOAD_BACKENDS` in [offload/__init__.py](../../../../lightx2v_platform/ops/offload/__init__.py), using the registered platform name `cuda`. It requires no changes to [CudaDevice](../../../../lightx2v_platform/base/nvidia.py). A platform class's explicit `block_offload_backend` takes precedence over the default mapping. This backend allocates pinned CPU storage and device byte buffers and submits copies on the current stream. Reuse the common layout and manager rather than creating a separate CUDA model loader.
 
-CUDA 路径由 [offload/__init__.py](../../../../lightx2v_platform/ops/offload/__init__.py) 的 `_DEFAULT_BLOCK_OFFLOAD_BACKENDS` 按平台注册名 `cuda` 选择 `TorchBlockOffload`，无需修改 [CudaDevice](../../../../lightx2v_platform/base/nvidia.py)。平台类显式声明的 `block_offload_backend` 优先于默认映射。该 backend 在 CPU 分配 pinned storage，在设备分配字节 buffer，并在当前 stream 提交复制。沿用公共布局和 manager，不另建 CUDA 模型 loader。
+Before changing code, record the target model's configuration and key outputs with contiguous layout disabled. Preserve CUDA's default operators, checkpoint conversions, precision, shapes, and scheduling. After common code changes, validate both the per-tensor baseline and contiguous paths.
 
-修改前记录目标模型未开启连续布局时的配置和关键输出。保留 CUDA 默认算子、checkpoint 转换、精度、shape 和调度；改动公共代码后验证 per-tensor baseline 与 contiguous 两条路径。
+- NVIDIA execution must not depend on `torch_npu`, CANN, or successful registration of Ascend operators. Load platform modules through the existing platform registration entry points.
+- Keep dependencies needed only by a selected operator in that operator's loading branch. See [QwenImageTransformerInfer](../../../../lightx2v/models/networks/qwen_image/infer/transformer_infer.py): Qwen Triton modulation kernels are imported only for `modulate_type=triton`, preserving the default selection.
+- Do not replace CUDA's default attention, RoPE, or norm with generic PyTorch implementations merely to support NPU.
+- Reporting `device.type == "cuda"` or inheriting `CudaDevice` does not enable this capability for another vendor. The default mapping matches only the registered platform name `cuda`; other platforms must declare support. Preserve the original device definition in `nvidia.py` without adding offload backend attributes.
 
-- NVIDIA 运行不能依赖 `torch_npu`、CANN 或 Ascend 算子注册成功。平台模块按既有平台注册入口加载。
-- 仅所选算子需要的依赖放入对应加载分支。参考 [QwenImageTransformerInfer](../../../../lightx2v/models/networks/qwen_image/infer/transformer_infer.py)：`modulate_type=triton` 才导入 Qwen Triton 调制内核，默认选择保持原样。
-- 不因 NPU 适配而把 CUDA 默认 attention、RoPE 或 norm 全部换成通用 PyTorch 实现。
-- 不因为其他芯片报告 `device.type == "cuda"` 或继承 `CudaDevice` 就启用该能力；默认映射仅匹配平台注册名 `cuda`，其他平台仍需声明支持。保持 `nvidia.py` 原有设备定义，不向其中添加 offload 后端属性。
+## Configuration and weights
 
-## 配置与权重
+Select the intended NVIDIA device in the entry point. Set `PLATFORM=cuda` explicitly when needed to avoid inheriting an NPU platform from the shell. CUDA examples use `CUDA_VISIBLE_DEVICES`; do not combine NPU environment selection into the same launcher.
 
-入口使用目标 NVIDIA 设备，必要时显式设置 `PLATFORM=cuda`，避免从 NPU shell 继承错误平台。CUDA 示例使用 `CUDA_VISIBLE_DEVICES`；不要同时把 NPU 环境选择写入同一个入口。
+Hold the main dtype, sensitive-layer dtype, and quantization scheme constant when comparing variants. The current Wan CUDA example uses FP8 weights with BF16 computation, while the Qwen example uses original BF16 weights. These are [model examples](model-examples.md), not restrictions requiring all CUDA weights to use FP8 or BF16.
 
-对比时固定主 dtype、敏感层 dtype 和量化方案。当前 Wan CUDA 示例是 FP8 权重配 BF16 计算，Qwen 示例是原始 BF16。两者仅是 [模型案例](model-examples.md)，不能据此将所有 CUDA 权重限制为 FP8 或 BF16。
+Before adding a quantization scheme, check that the operator's `describe_storage()` matches its loading behavior, especially transposition, scale/bias precision, and auxiliary device state. An existing quantized compute kernel does not establish a contiguous-layout storage contract.
 
-新增量化方案前检查算子的 `describe_storage()` 与加载行为是否一致，尤其是 transpose、scale、bias 精度和设备辅助状态。已有量化计算内核不等于已有连续布局存储契约。
+Use the same platform operators for baseline and contiguous runs. Record the weights actually transferred and their byte counts; total model parameter size is not the H2D byte count per step.
 
-baseline 与 contiguous 使用同一平台算子。记录实际传输的是哪些权重及其字节量，不把全模型参数量当成每步 H2D 字节量。
+## Validation priorities
 
-## 验证重点
+Select relevant checks from [Validation](validation.md), paying particular attention to:
 
-按 [验证流程](validation.md) 选择相关检查，特别关注：
+1. CUDA import isolation: common loading and model weight classes must initialize even when imports of Ascend operator modules are blocked.
+2. Stable addresses for both slots and pinned CPU sources. Synchronize as needed before checking values and strides after asynchronous copies.
+3. Each model manager uses its own group, rejects duplicate registration or incorrect blocks, and closes its transfer during cleanup.
+4. Baseline/contiguous generation comparisons with matching configurations, plus regression checks for CUDA's default computation before and after the change.
 
-1. CUDA import isolation：禁止 Ascend 算子模块导入，仍能初始化公共加载和模型权重类。
-2. 两个 slot 的地址稳定、CPU 源保持 pinned；异步复制后按必要同步检查值和 stride。
-3. 各模型的 manager 独立使用自己的 group，拒绝重复注册或错误 blocks，清理时关闭各自 transfer。
-4. 同配置的 baseline/contiguous 生成对照，以及改动前后 CUDA 默认计算的回归。
+Copying small matrices does not validate complete attention, RoPE, text encoding, or VAE behavior. State the scope of smoke tests with reduced steps or resolution. NPU changes that touch shared functions still require the applicable CUDA checks above.
 
-仅用小矩阵检查权重复制，不能证明完整 attention、RoPE、文本编码器和 VAE 正确；缩短步数或分辨率的 smoke test 要注明范围。NPU 改动若触及共用函数，CUDA 的上述检查仍需按影响范围覆盖。
-
-修改、替换 stream 或 event 协议时验证依赖和重叠，不通过删除同步或增加全设备同步来掩盖错误。性能测量只在用户需要时执行。
+When changing stream or event protocols, validate dependencies and overlap. Do not hide errors by removing synchronization or adding whole-device synchronization. Measure performance only when requested.

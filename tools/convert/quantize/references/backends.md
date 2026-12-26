@@ -1,6 +1,6 @@
 # Quantization formats
 
-[中文](backends_zh.md) · [Quantize](../SKILL.md) · [Model notes](models.md)
+[Quantize](../SKILL.md) · [Model notes](models.md)
 
 Use the backend selected by the component's inference preset. For an external script, add the repository root to `PYTHONPATH`. Use [lightx2v.common.quantization](../../../../lightx2v/common/quantization.py) for the operations below. Keep model-specific selection and casts in the generated script.
 

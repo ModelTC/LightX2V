@@ -1,55 +1,53 @@
-# 验证与结果说明
+# Validation and Reporting Results
 
-简体中文 | [English](validation_en.md)
+Select checks according to the change. Documentation or simple script edits do not automatically require full model execution. When storage, copying, or scheduling changes, validate data and lifetimes before generation comparisons. Use a Python environment matching the target device.
 
-根据本次改动选择检查，不为文档或简单脚本修改无条件启动完整模型。更改存储、复制或调度时，先验证数据与生命周期，再做生成对照。使用匹配目标设备的 Python 环境。
+## Entry points and effective configuration
 
-## 入口与有效配置
+Inspect the model, configuration, task, paths, and environment variables actually passed by each launcher. `scripts/base/base.sh` can override environment settings supplied before it is sourced, especially debugging/timing settings. Read its current contents and explicitly set values after sourcing when needed. Current Qwen layout scripts set BF16, sensitive-layer precision following the main dtype, and `PROFILING_DEBUG_LEVEL=0` after sourcing.
 
-核对脚本实际传入的模型、配置、任务、路径和环境变量。`scripts/base/base.sh` 可能覆盖调用前设置的环境，尤其是调试计时；读取其当前内容，必要时在 source 后明确设置。当前 Qwen layout 脚本在 source 后设置 BF16、敏感层跟随主精度和 `PROFILING_DEBUG_LEVEL=0`。
+Shell syntax checks, JSON parsing, and replacing the Python inference process with an argument recorder can validate command construction, paths with spaces, working-directory independence, and environment overrides. They do not establish successful model execution. Do not create a permanent testing framework for these low-impact checks.
 
-脚本语法、JSON 解析以及用参数捕获替代 Python 推理进程，可以验证命令拼接、含空格路径、工作目录独立性和环境覆盖。它们不代表模型执行成功，不为这些低影响检查新增长期测试框架。
+Within a platform, the two configurations should differ only where needed to select the layout. If weights, precision, inputs, or operators differ, restore comparable conditions or explicitly state that the experiment cannot attribute results to contiguous layout.
 
-同平台的两个配置应仅在布局开关上有必要差异。若模型权重、精度、输入或算子不同，先恢复可比条件，或明确此实验不能归因于连续布局。
+## Storage and transfers
 
-## 存储与传输
+Development-only validation scripts are not distributed with the repository. Inspect the tests actually available in the workspace, then validate storage, copies, and scheduling affected by the change. Do not assume the target machine contains local test files.
 
-开发期的专用验证脚本不随仓库发布。先检查工作区实际可用的测试，再针对本次修改验证存储、复制与调度；不要假定目标机器包含本地测试文件。
+Select the platform through `PLATFORM`: `cuda`, `ascend_npu`, `cambricon_mlu`, or `musa`. MUSA retains the torchada compatibility path. Select a single device with the corresponding visibility environment variable. Vendor kernels require validation on their own platforms; CUDA checks of their storage and copies are substitute-device validation, not proof of target-device computation or complete generation.
 
-平台通过 `PLATFORM` 选择：CUDA 为 `cuda`，NPU 为 `ascend_npu`，MLU 为 `cambricon_mlu`，MUSA 为 `musa`；MUSA 沿用 torchada 兼容路径。使用对应设备的可见性环境变量选择单卡。厂商算子的原生内核需要在所属平台验证；在 CUDA 上检查其存储和复制，只能作为替代设备验证，不能等同于目标芯片计算或完整生成通过。
+Key invariants:
 
-关键不变量：
+- Every planned CPU tensor belongs to the target block's storage, has the planned address/offset, dtype, shape, and stride, and is pinned. Reject out-of-bounds access and unconsumed entries explicitly.
+- Baseline tensors can happen to be adjacent because of allocator behavior. Establish contiguous layout from shared storage and the complete layout, not just neighboring pointers. A single tensor's `is_contiguous()` does not establish whole-block contiguity.
+- Both device slots retain correct values and stable addresses after repeated H2D transfers. Auxiliary state follows its block, and the main CPU sources remain unchanged during inference.
+- Cover the first and last blocks, wraparound, the next step, CFG branches, and, where applicable, successive requests and isolation between independent managers.
+- Reject incorrect checkpoint precision/shapes, missing or out-of-scope prefixes, duplicate ownership, and unsupported operators before consuming weights. Binding must not escape the planned storage.
+- Each manager closes its transfer, waiting for unfinished computation and copies before storage is released.
 
-- 每个计划中的 CPU tensor 属于目标 block 的 storage，地址与 offset、dtype、shape、stride 一致且已 pin；越界或未消费项明确失败。
-- baseline tensor 可能因分配器碰巧相邻。判断连续布局看共同 storage 与完整布局，不能只看相邻指针，也不能把单个 tensor 的 `is_contiguous()` 当成整个 block 连续。
-- 两个设备 slots 重复 H2D 后值正确、地址稳定，辅助状态跟随对应 block；主 CPU 源在推理期间不改变。
-- 覆盖首块、末块、回绕、下一 step、CFG 分支，以及适用的连续请求和独立 manager 之间的隔离。
-- 错误 checkpoint 精度、shape、前缀遗漏/越界、重复所有权及不支持算子在消费权重前失败；计划完成后的绑定不能逃离预分配 storage。
-- manager 关闭自己的 transfer，释放存储前等待未完成的计算与传输。
+For copies to CPU on NPU, separately check contiguous and transposed/noncontiguous host destinations against original weights after multiple round trips. Data movement is expected to preserve values bit for bit; do not hide copy corruption by relaxing numerical tolerances.
 
-涉及 NPU CPU 目标拷贝时单独检查连续和转置/非连续 host 目标，多轮往返后与原始权重比较。数据移动预期保持逐位一致；不要用放宽数值容差掩盖复制损坏。
+## Real inference comparisons
 
-## 真实推理对照
+On the same device and environment, fix checkpoint, dtype, seed, input, resolution/frame count, sampling steps, CFG, operators, and component offload. Use the production baseline and contiguous paths. Substitute kernels or custom inference loops are insufficient for final acceptance.
 
-在同一设备和环境中，固定 checkpoint、dtype、seed、输入、分辨率/帧数、采样步数、CFG、算子和组件 offload。分别使用正式 baseline 与 contiguous 路径，不用替代 kernel 或自制推理循环作为最终验收。
+1. Establish that baseline generation works. If both variants fail, investigate their common loading, computation, and VAE paths.
+2. Start with an appropriate number of real blocks/steps for a smoke test. Resolve data and scheduling issues before testing the target scale.
+3. Compare relevant intermediate/final latents and decoded outputs. Prefer exact comparisons for deterministic paths. Where nondeterminism exists, repeat the same baseline to establish its variability before explaining tolerances and quality judgments.
+4. After changing common code or platform dispatch, retain regression evidence for CUDA's default behavior. Instantiating a new NPU configuration is insufficient.
 
-1. 先确认 baseline 可正常生成。两者都有异常时，排查共同的加载、计算和 VAE 路径。
-2. 用适量真实 blocks/steps 做 smoke test，发现数据与调度问题后再运行目标规模。
-3. 比较适用的中间/最终 latents 和解码输出。确定性路径优先精确对照；确有非确定性时，先用同一 baseline 重复运行界定波动，再解释容差与质量判断。
-4. 修改公共或平台分派代码后保留 CUDA 默认行为的回归证据。不能只证明新的 NPU 配置可以实例化。
+Report each platform separately, with a concrete scope and statuses such as unverified, storage tests passed, partial real inference passed, or complete generation passed. Records should include the code version, a diff or checksum information for uncommitted changes, device, software versions, configuration, checkpoint, inputs, execution scope, and result location. Do not hardcode expected passing test counts; an entirely skipped suite is not a successful validation.
 
-每个平台单独报告“未验证、存储测试通过、部分真实推理通过、完整生成通过”等状态及具体范围。示例记录应包含代码版本（有未提交改动时附 diff 或校验信息）、设备、软件版本、配置、checkpoint、输入、执行范围和结果位置。不要固定测试通过数量；整套用例被 skip 不等于验证通过。
+Historical results apply only to the version tested. If no NPU is available, state that there are no real 910B results for this change. Provide commands for the target machine and the outputs to check. Do not invent successful validation or turn current restrictions into permanent unsupported status.
 
-历史通过记录只证明当时的版本。没有 NPU 就明确说明没有 910B 实机结果；给出目标机器可执行命令和待检查输出，不伪造通过状态，也不把当前限制改写为永久不支持。
+## Performance and memory, only when requested
 
-## 性能与内存，仅按需测量
+Analyze benefits after establishing correctness. Use matching conditions, warmup, and repeated measurements. Report end-to-end inference, denoising, H2D submission time, and device transfer intervals separately. State whether profiling is enabled and account for its overhead.
 
-正确性通过后再分析收益。使用匹配条件的 warmup 和多次测量，分别报告端到端、denoise、H2D 提交时间与设备传输区间；标明 profiler 是否启用及其扰动。
+- Contiguous offload has no inference-time packing. Do not add staging/packing back merely to simplify a comparison.
+- Device event intervals can include host submission gaps or waits; they are not necessarily pure DMA time. Nested or overlapping computation, transfer, and host-wait measurements cannot simply be added.
+- Count bytes actually copied, distinguishing block payload, padding, auxiliary state, and multiple CFG traversals. State whether reported bandwidth uses decimal (`GB/s`) or binary units.
+- Record peak CPU checkpoint-loading memory, persistent pinned storage, device slots, and other component memory separately. Fewer individual allocations do not imply fewer weight bytes.
+- CPU cache state after packing is a hypothesis to test in a specific experiment. Slower H2D alone does not establish stale DRAM, a cache-coherence error, or a fixed hardware bottleneck.
 
-- 连续方案没有推理时 pack，不能为比较方便人为加回 staging 整合。
-- 设备 event 区间可能包含 host 提交空隙或等待，不等同于纯 DMA 时间；嵌套、重叠的计算、传输和 host wait 不能直接相加。
-- 字节量按实际复制计数，区分 block payload、padding、辅助状态和 CFG 多次遍历；`GB/s` 注明十进制或二进制单位。
-- 分开记录 CPU checkpoint 加载峰值、常驻 pinned 存储、设备 slots 和其他组件内存。减少独立分配不等于减少主体权重字节量。
-- CPU pack 后缓存状态只是特定实验的待验证因素，不能从 H2D 变慢直接断言 DRAM 未更新、缓存一致性错误或固定硬件瓶颈。
-
-计时代码不自动进入正式推理路径，不恢复用户已删除的 benchmark 基础设施。根据用户要求保存必要证据，并区分测量事实和原因推测。
+Do not automatically add timing code to production inference or restore benchmark infrastructure the user removed. Preserve evidence requested by the user and distinguish measurements from explanations that remain hypotheses.

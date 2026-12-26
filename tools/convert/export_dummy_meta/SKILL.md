@@ -5,7 +5,7 @@ description: Export tensor names, shapes and dtypes for LightX2V dummy_model. Pr
 
 # Export dummy metadata
 
-[中文](SKILL_ZH.md) · [Export script](export_dummy_meta.py) · [Dummy loader](../../../lightx2v/models/networks/base_model.py)
+[Export script](export_dummy_meta.py) · [Dummy loader](../../../lightx2v/models/networks/base_model.py)
 
 ## One checkpoint
 

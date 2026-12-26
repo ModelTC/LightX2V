@@ -1,76 +1,74 @@
 # LightX2V Warmup Implementation Patterns
 
-简体中文 | [English](implementation-patterns_en.md)
+Read this reference for a code skeleton, family-specific behavior, or performance diagnostics. Use `rg` to locate the current interfaces before adapting an example.
 
-仅在需要代码骨架、family 特例或性能诊断时阅读本文件。以当前仓库为准，用 `rg` 重新定位接口，不要机械复制。
+## Contents
 
-## 目录
+- [Reference entry points](#reference-entry-points)
+- [Execution mode snapshot](#execution-mode-snapshot)
+- [Starting with a model that lacks warmup](#starting-with-a-model-that-lacks-warmup)
+- [Runner skeleton](#runner-skeleton)
+- [Wan modes](#wan-modes)
+- [Qwen-Image modes](#qwen-image-modes)
+- [MiniMax-H3-Image modes](#minimax-h3-image-modes)
+- [LTX2 modes](#ltx2-modes)
+- [Lingbot-Video modes](#lingbot-video-modes)
+- [Cold-start boundaries and common pitfalls](#cold-start-boundaries-and-common-pitfalls)
+- [Scheduler clear contract](#scheduler-clear-contract)
+- [Allocator cache pitfalls](#allocator-cache-pitfalls)
+- [Experiment template](#experiment-template)
 
-- [参考入口](#参考入口)
-- [运行模式快照](#运行模式快照)
-- [没有 warmup 的模型从哪里开始](#没有-warmup-的模型从哪里开始)
-- [Runner 骨架](#runner-骨架)
-- [Wan 模式](#wan-模式)
-- [Qwen-Image 模式](#qwen-image-模式)
-- [MiniMax-H3-Image 模式](#minimax-h3-image-模式)
-- [LTX2 模式](#ltx2-模式)
-- [Lingbot-Video 模式](#lingbot-video-模式)
-- [冷启动边界与典型误区](#冷启动边界与典型误区)
-- [Scheduler clear 合同](#scheduler-clear-合同)
-- [Allocator cache 反模式](#allocator-cache-反模式)
-- [实验模板](#实验模板)
+## Reference entry points
 
-## 参考入口
-
-| 用途 | 参考位置 |
+| Purpose | Location |
 |---|---|
-| 公共 warmup 生命周期、GC | `lightx2v/models/runners/base_runner.py` |
-| warmup 开关和拒绝条件 | `lightx2v/models/runners/default_runner.py` |
-| Wan task/MoE/lazy 模式 | `lightx2v/models/runners/wan/wan_runner.py` |
-| Wan 状态清理 | `lightx2v/models/schedulers/wan/scheduler.py` |
-| Qwen T2I/I2I 模式 | `lightx2v/models/runners/qwen_image/qwen_image_runner.py` |
-| Qwen RoPE/diffusers 状态清理 | `lightx2v/models/schedulers/qwen_image/scheduler.py` |
-| MiniMax-H3-Image T2I/I2I 逐轮 prompt | `lightx2v/models/runners/minimax_h3_image/minimax_h3_image_runner.py` |
-| LTX2 多阶段/iterator 模式 | `lightx2v/models/runners/ltx2/ltx2_runner.py` |
-| LTX2 latent/sigma 清理 | `lightx2v/models/schedulers/ltx2/scheduler.py` |
-| 测试发现 | `rg --files tests test_cases` |
+| Shared warmup lifecycle and GC | `lightx2v/models/runners/base_runner.py` |
+| Warmup toggle and rejection conditions | `lightx2v/models/runners/default_runner.py` |
+| Wan task, MoE, and lazy modes | `lightx2v/models/runners/wan/wan_runner.py` |
+| Wan state cleanup | `lightx2v/models/schedulers/wan/scheduler.py` |
+| Qwen T2I and I2I modes | `lightx2v/models/runners/qwen_image/qwen_image_runner.py` |
+| Qwen RoPE and diffusers state cleanup | `lightx2v/models/schedulers/qwen_image/scheduler.py` |
+| MiniMax-H3-Image T2I and I2I prompts by round | `lightx2v/models/runners/minimax_h3_image/minimax_h3_image_runner.py` |
+| LTX2 multistage and iterator paths | `lightx2v/models/runners/ltx2/ltx2_runner.py` |
+| LTX2 latent and sigma cleanup | `lightx2v/models/schedulers/ltx2/scheduler.py` |
+| Warmup resolution order | [RunnerLifecycleMixin](../../../../lightx2v/models/runners/lifecycle.py) |
 
-## 运行模式快照
+## Execution mode snapshot
 
-这是当前基础实现的导航，不是永久能力声明。表中每格为“正式推理 / warmup”；适配时仍须按具体 `model_cls`、task 和子类重新检查。
+The table summarizes the current base implementations. Each cell reports production inference / warmup. Recheck the exact `model_cls`, task, and subclass when integrating a model.
 
-| 模型范围 | normal | CPU model | CPU block | CPU phase | lazy block | lazy phase |
+| Model scope | Normal | CPU model | CPU block | CPU phase | Lazy block | Lazy phase |
 |---|---|---|---|---|---|---|
-| Wan 通用 T2V/I2V/FLF2V 路径 | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ |
-| Qwen-Image T2I/I2I，非 layered | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ |
-| LTX2 T2AV/I2AV | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | — / — | — / — | — / — |
-| Lingbot-Video T2I/T2V/I2V | ✓ / ✓ | — / — | — / — | — / — | — / — | — / — |
+| Generic Wan T2V, I2V, and FLF2V | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ |
+| Qwen-Image T2I and I2I, excluding layered | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ |
+| LTX2 T2AV and I2AV | ✓ / ✓ | ✓ / ✓ | ✓ / ✓ | — / — | — / — | — / — |
+| Lingbot-Video T2I, T2V, and I2V | ✓ / ✓ | — / — | — / — | — / — | — / — | — / — |
 
-代码依据：
+Code evidence
 
-- Wan offload infer 选择 model/block/phase；weights 同时提供 block/phase CUDA staging 和 lazy CPU staging；runner 的 lazy warmup 复用正式加载并在 `finally` 清理。专用 Wan 子类可能缩小范围，必须单查。
-- Qwen-Image model 负责整模上下卡，offload infer 和 weights 实现 block/phase 及两种 lazy staging；runner 支持 T2I/I2I eager/lazy warmup，但拒绝 layered。
-- LTX2 offload infer 只接受 model/block，phase 会报错。当前 weights 没有 lazy block CPU staging，runner 也明确拒绝 lazy warmup，因此不能把代码中的 `lazy_load` 分支当作完整支持。
-- Lingbot-Video model 直接拒绝 CPU offload，runner 拒绝 lazy/unload；warmup 只覆盖 normal。
+- Wan offload inference dispatches model, block, and phase. Its weights provide block and phase CUDA staging and lazy CPU staging. The runner reuses production loading for lazy warmup and cleans up in `finally`. Check specialized subclasses separately.
+- The Qwen-Image model moves the full model to and from the device. Its offload infer and weights implement block and phase and both kinds of lazy staging. The runner supports eager and lazy warmup for T2I and I2I and rejects layered.
+- LTX2 offload infer accepts model and block and raises for phase. Its weights lack lazy block CPU staging, and its runner rejects lazy warmup explicitly.
+- The Lingbot-Video model rejects CPU offload, and its runner rejects lazy load and unload. Warmup covers normal inference.
 
-“—”表示当前链路不闭合。不要在 warmup 适配中顺手实现缺失的正式 offload/lazy 能力。
+A dash marks an incomplete path. Keep integration within supported production offload and lazy-load modes.
 
-## 没有 warmup 的模型从哪里开始
+## Starting with a model that lacks warmup
 
-固定前提：公共 hook 保证 warmup 在首个正式请求前执行一次。具体 runner 不处理请求后重入。
+The shared hook runs once before the first formal request. Model-specific runners can rely on startup-only execution.
 
-1. 先完成主文的运行模式矩阵，区分正式推理能力和 warmup 能力。
-2. 确认 runner 是否继承 `DefaultRunner`，以及哪个具体 `init_modules()` 被公共 hook 包装。
-3. 沿正式 `run_pipeline()` 标出 encoder、scheduler prepare、单步循环、阶段转换、decoder 和 `end_run()`。
-4. 在共享这些算子图的最小 runner 类上新增 `run_warmup()`；不修改 `infer.py` 或公共 hook。
-5. 若该 runner 有不同算子图的子类，让子类显式 opt-in。
-6. 先完成 normal 单 task，再逐项复用已验证模式的加载和卸载方法。
+1. Complete the execution mode matrix from the main skill. Assess production inference and warmup separately.
+2. Check whether the runner inherits `DefaultRunner` and identify the concrete `init_modules()` wrapped by the shared hook.
+3. Trace production `run_pipeline()` through the encoder, scheduler prepare, step loop, stage transitions, decoder, and `end_run()`.
+4. Add `run_warmup()` to the smallest runner class that shares the operator graph. Reuse the shared hook and `infer.py` entry point.
+5. Require explicit opt-in from subclasses with different operator graphs.
+6. Start with normal inference for one task, then reuse the verified loading and unloading methods for other modes.
 
-在 runner 中声明 `_WARMUP_SHAPES`、`_WARMUP_PROMPTS`，统一由 `_prepare_warmup_inputs()` 构造预热输入。按加载与清理的职责划分 `run_warmup()`、`_run_warmup()` 和 `clear_warmup_state()`。lazy 优先复用正式 cleanup。
+Declare `_WARMUP_SHAPES` and `_WARMUP_PROMPTS` in the runner. Build warmup inputs in `_prepare_warmup_inputs()`. Split `run_warmup()`, `_run_warmup()`, and `clear_warmup_state()` according to loading and cleanup responsibilities. Prefer production cleanup for lazy load.
 
-## Runner 骨架
+## Runner skeleton
 
-按目标 runner 调整占位符：
+Adapt the guard and loading methods to the target runner.
 
 ```python
 @ProfilingContext4DebugL1("Warmup")
@@ -91,17 +89,14 @@ def run_warmup(self):
     self._maybe_freeze_gc()
 ```
 
-要求：
+- `supports_warmup()` stands for the target task and subclass guard. Use the actual guard rather than adding a redundant helper.
+- `_prepare_warmup_inputs()` is the runner convention for input preparation. Split other helpers by responsibility.
+- Check version-specific features when a runner serves multiple versions. With explicit `warmup=true`, raise an error for unsupported models, versions, tasks, or modes.
+- Keep startup warmup checks, locks, and one-time state in the startup hook.
+- Run lazy cleanup in `finally`.
+- Call `_maybe_freeze_gc()` after `_run_warmup()` returns. The shared method skips freezing in lazy mode.
 
-- `supports_warmup()` 只是 task/subclass guard 的占位符；不要只为套骨架新增无意义方法。
-- `_prepare_warmup_inputs()` 是 runner 的输入准备约定。其他 helper 按实际职责拆分。
-- 多个模型版本共用 runner 时同时检查版本特征；显式 `warmup=true` 遇到不支持的 model、版本、task 或模式必须报错，不能 warning 后继续。
-- 不要在 `run_pipeline()` 中增加 warmup 判断、锁或一次性状态。
-- lazy cleanup 必须位于 `finally`。
-- `_maybe_freeze_gc()` 必须在 `_run_warmup()` 返回后。
-- lazy 模式由公共方法跳过 freeze。
-
-单模型 T2I 示例。各轮 prompt 独占一行，scheduler 参数和 step 选择按实际模型补齐。
+This single-model T2I example keeps each prompt on one line. Fill in scheduler arguments and step selection for the actual model.
 
 ```python
 class ExampleImageRunner(DefaultRunner):
@@ -128,7 +123,7 @@ class ExampleImageRunner(DefaultRunner):
                 inputs = self._prepare_warmup_inputs(warmup_index, height, width)
                 scheduler.prepare(...)
 
-                # 仅当该 scheduler 不能跨 step gap 复用内部状态时，在此加入 reset。
+                # Reset only when the scheduler cannot reuse its state across a step gap.
                 for step_index in self.get_warmup_step_indices(scheduler):
                     scheduler.step_pre(step_index)
                     self.model.infer(inputs)
@@ -146,91 +141,70 @@ class ExampleImageRunner(DefaultRunner):
                 self.__dict__.pop("inputs", None)
 ```
 
-单轮路径也通过 `_prepare_warmup_inputs(0, ...)` 取一条自然文本。纯帧 runner 的 helper 准备帧或 tensor，`_WARMUP_PROMPTS = ()`。
+A single-round path selects one prompt through `_prepare_warmup_inputs(0, ...)`. Frame-only runners prepare frames or tensors in the helper and use `_WARMUP_PROMPTS = ()`.
 
-部分路径通过 `RunnerLifecycleMixin.get_warmup_resolutions()` 在预设尺寸末尾加入 `config["size"]`，并去除相同的预设尺寸。以最终列表的序号取 prompt。EdenLive 和 MatrixGame4 的两个预设尺寸最多产生三轮，因此为第三轮准备独立文本。Wan 自回归的部分子类和 SekoTalk AR 没有预设尺寸，只用配置尺寸执行一轮，轮内覆盖多个 chunk。
+`get_warmup_resolutions()` uses [`get_input_value(self.config, "size")`](../../../../lightx2v/common/request.py) to read the configured size, including values under `request_defaults`. Index prompts in the order returned by the helper. EdenLive and MatrixGame4 can run up to three rounds from two presets, so they provide a separate prompt for the third round. Some Wan autoregressive subclasses and SekoTalk AR have no presets and run one round at the configured size with multiple chunks inside that round.
 
-MoE 等多模型分支应按目标 runner 现有的模型集合，对所有实际加载过的模型执行下卡清理；已有内层 `finally` 负责下卡时复用该边界。
+For MoE or other multi-model branches, use the target runner's model set and offload every model that was actually loaded. Reuse an existing inner `finally` boundary if it handles offload.
 
-只保存本实现实际修改且后续不会自动恢复的 infer steps、sigma、guidance 等状态；不要为启动时必然为空的 `input_info/inputs` 增加快照。`clear_warmup_state()` 必须让 generator 保持 `None`，正式请求再按自己的 seed 创建。`prepare/reset` 参数和非连续 step 语义必须来自该 scheduler；仅在多步 solver history、跨分支状态或其他内部状态不能跨 gap 复用时重置。若确实需要重置但没有 `reset(step_index=...)`，重新执行正式 `prepare()`，不要发明兼容接口。
+Save only changed state that will need restoring, such as step count, sigmas, or guidance. Restore startup defaults for `input_info` and `inputs`. Leave the generator as `None` after `clear_warmup_state()` so the formal request can create one from its own seed. Use the scheduler's actual `prepare/reset` arguments and step-gap semantics. Reset only when solver history, branch state, or other internal state cannot carry across the gap. If the scheduler needs a reset and has no `reset(step_index=...)`, rerun its production `prepare()`.
 
-generator 必须在输入准备前清空，因为 I2V 的 VAE Encoder 可能先用它采样 conditioning，随后 scheduler 才继续生成初始 noise。Encoder 后再清空会改变正式请求的随机数消费顺序。
+Clear the generator before input preparation. An I2V VAE encoder may use it to sample conditioning before the scheduler continues to generate initial noise. Clearing it after encoding changes the production RNG consumption order.
 
-## Wan 模式
+## Wan modes
 
-使用场景：
+Use this pattern for T2V, I2V, and FLF2V, Wan2.2 dense and MoE, changing resolutions, and distillation schedulers.
 
-- T2V/I2V/FLF2V；
-- Wan2.2 dense/MoE；
-- changing resolution；
-- distill scheduler。
+- The current generic path warms `480×480` and `720×1280` for T2V, I2V, and FLF2V. Require explicit opt-in for subclasses.
+- T2V needs only text input.
+- I2V runs the image and VAE encoders at each warmup shape.
+- FLF2V prepares first and last frames and passes both to the encoder.
+- A single-model path typically uses Step 0.
+- MoE uses the first effective step of the high-noise and low-noise branches.
+- Reset Wan UniPC or MoE scheduler state when the two representative steps are nonconsecutive and would otherwise reuse the wrong solver or branch state.
+- Wan MoE changes `sample_guide_scale` during branch switching. Save the initialization value and restore it in the outermost `finally`.
+- Verify opt-in separately for specialized paths such as VACE, audio, animate, and self-forcing.
 
-关键点：
+## Qwen-Image modes
 
-- 当前通用路径固定 warmup `480×480` 和 `720×1280`，支持 T2V/I2V/FLF2V；子类必须显式 opt-in。
-- T2V 只需要文本输入。
-- I2V 每个 warmup shape 执行 Image Encoder 和 VAE Encoder。
-- FLF2V 为首尾帧分别构造输入，并把两帧同时送入 encoder。
-- 普通单模型通常使用 Step 0。
-- MoE 选择 high-noise 和 low-noise 各自第一个有效 step。
-- Wan UniPC/MoE 的两个代表 step 不连续时 reset scheduler，避免复用错误的 solver/分支状态。
-- Wan MoE 会在分支切换时修改 `sample_guide_scale`；warmup 前保存初始化值并在最外层 `finally` 恢复。
-- 专用 Wan 子类必须自行声明支持，避免 VACE、audio、animate、self-forcing 等错误继承。
+Use this pattern for T2I, I2I, packed image latents, and position or RoPE caches.
 
-## Qwen-Image 模式
+- The current warmup uses `480×480` and `832×1248` for non-layered T2I and I2I.
+- T2I uses prompts of different lengths and runs the text encoder in both rounds. Reuse encoded output and its `txt_seq_lens` only for matching text conditions.
+- I2I reruns image-conditioned text encoding and VAE encoding at each shape.
+- Execute one `step_pre → infer → step_post` directly to avoid the extra profiling from `run(total_steps=1)`.
+- Step 0 output can go directly to the existing VAE decoder.
+- Clear packed latents, image IDs, timesteps, RoPE, and diffusers `_step_index/_begin_index` in the scheduler.
+- Clear the request-specific RoPE cache in model pre-infer.
+- In each shape's `finally`, restore the startup baseline with `input_info = None` and remove `inputs`.
+- For the first formal I2I step, compare actual image and text tokens, guard logs, and timing. Follow the requested sample count.
 
-使用场景：
+## MiniMax-H3-Image modes
 
-- T2I；
-- I2I；
-- packed image latent；
-- position/RoPE cache。
+- The current warmup shapes are `2048×2048` and `3552×4736`. T2I, I2I, single GPU, and SP4 index the same short and long single-line prompts by round.
+- Verify the length difference with the actual tokenizer. The two current prompt texts are 8 and 79 tokens before any added conditioning. The final I2I conditioning sequence also includes reference-image tokens.
+- For Dynamo diagnostics, check both text-related `aux_length` and image token shape. Use `TORCH_LOGS=recompiles` to locate the guard and each rank's `Warmup cost` to identify the phase.
 
-关键点：
+## LTX2 modes
 
-- 当前实现固定 warmup `480×480` 和 `832×1248`，支持非 layered 的 T2I/I2I。
-- T2I 两轮用不同长度的 prompt，各自执行 Text Encoder。只有实际文本条件相同时才按键复用编码输出及对应的 `txt_seq_lens`。
-- I2I 每个 shape 重新运行包含图片的 Text Encoder 和 VAE Encoder。
-- 直接执行一个 `step_pre → infer → step_post`；不要用带额外 profiling 的 `run(total_steps=1)`。
-- Step 0 输出可直接进入现有 VAE decode。
-- 清理 scheduler 中的 packed latent、image ids、timesteps、RoPE、内部 diffusers `_step_index/_begin_index`。
-- 清理 model pre-infer 的 request-specific RoPE cache。
-- warmup 只发生在首个请求前；每个 shape 的 `finally` 直接把 `input_info` 设为 `None` 并移除 `inputs`，不要保存旧请求快照。
-- 比较正式 I2I 首步时，结合实际图像和文本 token、guard 日志和计时。按任务约定决定样本数。
+Use this pattern for T2AV and I2AV, Stage 1 with spatial upsampling and Stage 2, video decode iterators, and scheduler state for both video and audio latents.
 
-## MiniMax-H3-Image 模式
+- Single-stage warmup uses `480×480` and `512×768`. The upsampler path uses `480×480` and `1024×1536`.
+- Align Stage 1 pixel dimensions to the VAE spatial factor.
+- The upsampler warmup shape is the final target size. Stage 1 uses the aligned size after dividing by the upsample scale.
+- Use Step 0 to cover the first formal DiT forward.
+- Use the final step to unpatchify video and audio latents for Stage 2 or VAE decode.
+- The current base Euler scheduler has no multistep history, so it can keep its state across the gap between the first and final steps.
+- Use the existing upsampler and VAE encoder preparation path for Stage 2.
+- Fully consume the iterator returned by `video_vae.decode()`.
+- Scheduler cleanup releases video and audio latents, predictions, sigmas, and the generator.
+- Stage 2 `reset_sigmas()` changes `infer_steps`. Save it as `stage1_infer_steps` and restore it before each warmup shape and in the outermost `finally`.
 
-- 当前两个预热尺寸为 `2048×2048` 和 `3552×4736`。T2I、I2I、单卡和 SP4 共用按序号索引的一短一长两条单行 prompt。
-- 用实际 tokenizer 验证文本长度差异。当前两条原始文本分别为 8 和 79 token。I2I 的最终条件序列还包含参考图像相关 token。
-- 诊断 Dynamo 时同时核对文本条件相关的 `aux_length` 和图像 token shape。用 `TORCH_LOGS=recompiles` 定位 guard，按 rank 的 `Warmup cost` 确认事件发生阶段。
+### LTX2 lazy-load and offload review
 
-## LTX2 模式
+Current warmup supports CPU model and block offload and explicitly rejects phase and lazy load. Reassess warmup after the repository supports the corresponding production paths.
 
-使用场景：
-
-- T2AV/I2AV；
-- Stage 1 + spatial upsampler + Stage 2；
-- video decode iterator；
-- video/audio latent 双 scheduler state。
-
-关键点：
-
-- 当前实现支持 T2AV/I2AV；单阶段固定 warmup `480×480`、`512×768`，upsampler 路径固定 `480×480`、`1024×1536`。
-- 根据 VAE spatial factor 对齐 Stage 1 像素尺寸。
-- upsampler warmup 的输入 shape 是最终目标尺寸；Stage 1 使用除以 upsample scale 后的对齐尺寸。
-- Step 0 用于覆盖正式首个 DiT forward。
-- 最后一步用于 unpatchify video/audio latent；没有最后一步时，输出不能可靠进入 Stage 2/VAE。
-- 当前基础 Euler scheduler 没有多步 history，首尾 step 不连续也无需 reset。
-- Stage 2 必须调用现有 upsampler/VAE encoder 的准备路径。
-- `video_vae.decode()` 返回 iterator；必须迭代完成。
-- scheduler clear 同时释放 video/audio latent、prediction、sigma 和 generator。
-- `reset_sigmas()` 会在 Stage 2 改变 `infer_steps`；保存为 `stage1_infer_steps`，在每个 warmup shape 开始前和最外层 `finally` 恢复。
-
-### LTX2 lazy/offload 审查
-
-当前只支持 CPU model/block warmup，显式拒绝 phase 和 lazy。仅在仓库后续补齐正式 lazy 推理时，才重新审查并扩展 warmup。
-
-同步检查：
+Check these files together.
 
 ```text
 lightx2v/models/networks/ltx2/weights/transformer_weights.py
@@ -238,78 +212,71 @@ lightx2v/models/networks/ltx2/infer/offload/transformer_infer.py
 lightx2v/common/offload/manager.py
 ```
 
-验证 CPU/CUDA buffers、disk prefetch、CPU swap 和每次 infer 的 `reset_infer_states()`。加载链未闭合时不能靠 warmup 绕过；若失败在 `load_transformer()`，外层 `Warmup cost` 也不代表 block 已被预热。
+Verify CPU and CUDA buffers, disk prefetch, CPU swap, and `reset_infer_states()` for each inference. Confirm loading succeeds before evaluating block warmup. If `load_transformer()` fails, the outer `Warmup cost` only measures the attempted path.
 
-## Lingbot-Video 模式
+## Lingbot-Video modes
 
-使用场景：T2I、T2V、I2V normal。
+Use this pattern for normal T2I, T2V, and I2V.
 
-关键点：
+- Current warmup uses `480×480` and `320×832`. These lower-area shapes cover different height and width regimes and a landscape aspect ratio while limiting live-tensor peaks during warmup.
+- T2I and T2V encode the distinct prompts separately. I2V uses an in-memory image at each shape to exercise VAE and VLM conditioning.
+- The I2V VAE encoder consumes the scheduler generator before noise generation. Clear the generator before preparing each shape, then let the scheduler continue generating noise.
+- Step 0 covers the single transformer path. After decode, clear conditioning, generator, latents, timesteps, sigmas, and solver history.
+- When the scheduler inherits Wan, reuse its full `clear()` and then clear Lingbot-specific state.
 
-- 当前固定 warmup `480×480` 和 `320×832`；两个较低面积 shape 分别覆盖目标高度、宽度和横屏形态，避免 warmup 自身越过大视频 live tensor 峰值。
-- T2I/T2V 的不同 prompt 各自执行文本编码。I2V 每个 shape 用内存图片重走 VAE/VLM 条件编码。
-- I2V VAE Encoder 会先消费 scheduler generator；每个 shape 必须先将 generator 置空，再准备输入，最后由 scheduler 继续生成 noise。
-- 单一 transformer 路径执行 Step 0 即可；decode 后清理 conditioning、generator、latents、timesteps、sigmas 和 solver history。
-- scheduler 继承 Wan 时复用其完整 `clear()`，再清理 Lingbot 独有状态，不要复制一份不完整字段列表。
+## Cold-start boundaries and common pitfalls
 
-## 冷启动边界与典型误区
+Warmup can preserve compiled graphs, selected kernels, the eager allocator cache, and reusable process or system file caches. Formal requests still perform the following work.
 
-warmup 可以保留 compile graph、已选择的 kernel、eager allocator cache，以及进程或系统允许复用的文件 cache。它不能消除正式请求必须重新执行的工作：
+- Full-model CPU-to-GPU transfer in CPU model offload.
+- Weight transfer, buffer swapping, and stream synchronization on each block or phase offload step.
+- Rebuilding models, offload managers, staging buffers, and object state after lazy cleanup.
+- Rebuilding request-specific RoPE or position caches cleared for correctness.
+- Running encoders or branches specific to the formal input and handling its shape, dtype, or layout.
 
-- CPU model offload 的整模 CPU→GPU；
-- block/phase offload 每一步的权重传输、buffer swap 和 stream synchronize；
-- lazy cleanup 后重建的模型、offload manager、staging buffer 和对象状态；
-- 为正确性而清理的 request-specific RoPE/position cache；
-- 正式输入独有的 encoder、shape、dtype、layout 或分支。
+Compare warmup and no-warmup runs when evaluating warmup, then separate avoidable cold-start work from the costs of the formal request lifecycle. Use more evidence than Step 1 and Step 2 timing alone.
 
-因此先比较 warmup/no-warmup，再把正式 Step 1 拆成“可避免冷启动”和“生命周期固有成本”，不能只与 Step 2 做相等性判断。
-
-| 误区或现象 | 正确判断 |
+| Pitfall or symptom | What to verify |
 |---|---|
-| 脚本或 config 接受某个 offload 值，就视为支持 | 必须同时找到 infer 分派、weights staging、manager 初始化和 cleanup |
-| 直接调用完整 `run_pipeline()` 最真实 | 会混入保存、profiling、请求 cleanup；应复用其内部正式方法 |
-| 用一个 dummy forward 或只创建 decoder iterator | 没覆盖真实 scheduler/分支，iterator 也必须完整消费 |
-| 只按 `_WARMUP_SHAPES` 的元素数推算轮数 | 核对最终列表是否加入配置尺寸或去重，prompt 按实际序号取值 |
-| 原配置缺少 LoRA/checkpoint 时静默删除后继续 | 替代配置只能做 smoke test；原配置仍是未验证/阻塞 |
-| 生产 shape 在目标设备本身 OOM，仍强行用于 warmup | 先用 no-warmup 复现；可用较低面积 shape 覆盖不同轴，但不能声称 exact compile graph 已覆盖 |
-| 相同 H×W 就能预热 compile | 还要一致的帧/token、dtype、stride/layout、CFG/MoE 和 Dynamo leaf-op 分派 |
-| I2V Encoder 后再把 generator 设为 `None` | 会改变 conditioning 与初始 noise 的随机数顺序；必须在可能消费 RNG 的 Encoder 前重置 |
-| 所有模型只跑 Step 0 | 分支模型要覆盖各分支；需 unpatchify/finalize 的模型还要跑最后一步 |
-| 非连续 step 一律 reset，或一律不 reset | 读取 scheduler history；只在状态无法跨 gap 复用时 reset/prepare |
-| 保留 generator 或请求级 RoPE cache 可以提速 | 会污染 seed 或 shape；请求状态必须清理，安全的持久 cache 应由正式实现定义 |
-| warmup 后调用无条件 `empty_cache()` 更干净 | 会释放 allocator/workspace，正式 Step 1 再次分配 |
-| model offload 的 Step 1 仍慢说明 warmup 失败 | 正式 Step 1 必须重新整模上卡；只归因 warmup 可消除的剩余部分 |
-| lazy warmup 后正式请求不应再初始化 manager | lazy cleanup 会释放模型和 manager；这是内存语义，不应为耗时保留悬挂引用 |
-| lazy cleanup 只需 `self.model = None` | scheduler 和 compiled closure 仍可能持有 infer/staging；断开引用并用 `weakref` 验证 |
-| warmup 日志出现新 Triton 编译就继续增加轮数 | 先找正式请求与 warmup 的 graph guard、shape、分支或 leaf kernel 差异 |
-| VAE 的 OOM/32-bit index 或加载失败属于 warmup bug | 用对应 no-warmup 路径复现；相同位置失败是模型/decoder/offload 基础问题 |
-| 为修 warmup 改公共权重或 offload 基础设施 | 除非正式推理本身有已确认缺陷，否则保持 warmup 改动在 runner/scheduler |
+| A script or config accepts an offload value | Locate inference dispatch, weight staging, manager initialization, and cleanup. |
+| Calling full `run_pipeline()` during warmup | Reuse production stage methods to keep saving, full request profiling, and request cleanup out of warmup. |
+| A dummy forward or a decoder iterator left unconsumed | Exercise the real scheduler and branches and fully consume the iterator. |
+| Inferring the round count from `_WARMUP_SHAPES` | Check for an appended config size and deduplication. Index prompts by actual order. |
+| Removing a missing LoRA or checkpoint from the original config | Label the alternative as a smoke test and record the blocked or unverified original config. |
+| The production shape runs out of memory on the target device | Reproduce without warmup. Use smaller shapes for axis coverage and report the remaining exact graph coverage gap. |
+| Warmup and production use the same H×W | Also match frames and tokens, dtype, strides and layout, CFG or MoE, and Dynamo leaf-op dispatch. |
+| Setting the generator to `None` after I2V encoding | Reset before any encoder that may consume RNG to preserve conditioning and noise order. |
+| Using only Step 0 for every model | Cover each branch. Include the final step when required by unpatchify or finalization. |
+| Always resetting or always keeping state across step gaps | Inspect scheduler history and reset or prepare only where state cannot carry across the gap. |
+| Keeping the generator or request-specific RoPE cache for speed | Clear request state to preserve seeds and shapes. Reuse only persistent caches defined as safe by the production implementation. |
+| Unconditional `empty_cache()` after warmup | Check for allocator or workspace reallocation on formal Step 1. |
+| Slow Step 1 under model offload | Measure the full-model transfer and then attribute the remaining overhead that warmup could eliminate. |
+| Reinitializing the manager after lazy warmup | Preserve lazy cleanup semantics. The formal request rebuilds the released model and manager. |
+| Lazy cleanup only sets `self.model = None` | Break infer and staging references from the scheduler and compiled closures. Verify release with `weakref`. |
+| A new Triton compile appears in warmup logs | Check graph guards, shapes, branches, and leaf kernels before adding rounds. |
+| VAE OOM, a 32-bit indexing error, or loading failure | Reproduce without warmup. Failure at the same point indicates a model, decoder, or offload issue. |
+| A proposed fix changes shared weight or offload infrastructure | Keep warmup changes in the runner and scheduler unless the production path has a confirmed infrastructure defect. |
 
-## Scheduler clear 合同
+## Scheduler clear contract
 
-按 family 的实际字段调整：
+Adapt the fields to the family.
 
-| 类别 | clear |
+| Category | Fields to clear |
 |---|---|
-| 随机状态 | generator |
-| latent | latent/video/audio state、mask、conditioning latent |
-| 当前输出 | cond/uncond/guided noise prediction |
-| solver | model outputs、timestep history、last sample、order |
-| 请求索引 | step index、begin index、CFG/MoE branch |
-| shape cache | request-specific RoPE/position/cu_seqlens |
+| Random state | Generator |
+| Latents | Latent, video, and audio state, masks, conditioning latents |
+| Current outputs | Conditional, unconditional, and guided noise predictions |
+| Solver | Model outputs, timestep history, last sample, order |
+| Request indices | Step index, begin index, CFG or MoE branch |
+| Shape cache | Request-specific RoPE, position, and `cu_seqlens` |
 
-不要清理：
+Preserve compiled graphs, kernel caches, reusable eager allocator cache, and resident model weights.
 
-- 编译 graph；
-- kernel cache；
-- eager 模式希望保留的 allocator cache；
-- 模型常驻权重。
+Trace `end_run()`. If the formal request also calls `clear()`, verify that changes preserve repeated-request behavior.
 
-检查 `end_run()` 调用链。若正式请求也调用 `clear()`，确认变更符合重复请求语义。
+## Allocator cache pitfalls
 
-## Allocator cache 反模式
-
-重点检查 warmup 返回后、正式首次 DiT 之前：
+Inspect the interval from warmup completion to the first formal DiT step.
 
 ```python
 text_encoder_output = self.run_text_encoder(self.input_info)
@@ -317,28 +284,23 @@ torch_device_module.empty_cache()
 gc.collect()
 ```
 
-典型时序：
+Typical sequence
 
 ```text
-warmup DiT/VAE decode 完成
-  → 正式 Text/Image/VAE Encoder
+Warmup DiT and VAE decode complete
+  → formal text, image, and VAE encoders
   → empty_cache()
-  → 正式 DiT Step 1
+  → formal DiT Step 1
 ```
 
-kernel/compile 仍已预热，但 allocator block/workspace 被释放。典型表现：
+Kernels and compile state remain warm. The allocator blocks or workspace have been released. Typical signs include the following.
 
-- warmup 日志显示 encoder、DiT 和 decode 均已完整执行；
-- 正式 Step 1 仍稳定慢于同阶段 Step 2–5；
-- Step 1 前出现 GPU 空档，功耗或利用率需要重新爬升；
-- scheduler、step 选择和正式 shape 均已确认正确。
+- Warmup logs show the encoders, DiT, and decoder completed.
+- Formal Step 1 is consistently slower than Steps 2–5 of the same stage.
+- A GPU idle gap before Step 1 is followed by a rise in power or utilization.
+- Scheduler behavior, selected steps, and the formal shape are verified.
 
-处理：
-
-- eager 删除强制清理或使用 `self.maybe_empty_cache()`；
-- lazy/unload 在临时引用释放后保留必要清理；
-- 分别检查 T2*、I2* 和 decode 分支；
-- 对比三组：
+In eager mode, remove unconditional cleanup or use `self.maybe_empty_cache()`. For lazy load or unload, retain required cleanup after releasing temporary references. Check T2*, I2*, and decode branches separately. Compare these conditions.
 
 ```text
 warmup + unconditional empty_cache
@@ -346,33 +308,33 @@ warmup + pressure-aware/no empty_cache
 no-warmup
 ```
 
-若第二组稳定消除 Step 1 差距，归因于 allocator/workspace 冷启动，不要继续扩大 warmup step 或修改 scheduler。
+If the second group reliably eliminates the Step 1 gap, attribute the gap to allocator or workspace cold start. Keep the step selection and scheduler behavior focused on the original coverage requirements.
 
-### Model offload 的两个清理边界
+### Two cleanup boundaries in model offload
 
-不要把 encoder 后、transformer 上卡前的清理，与 transformer 下卡后的清理视为同一职责；逐处做消融实验：
+Test cleanup after encoding and before transformer transfer independently of cleanup after transformer offload.
 
-- encoder 后强制 `empty_cache()` 可能释放 warmup 留下且正式 DiT 可复用的 allocator/workspace。若 pressure-aware 清理能稳定降低延迟且不增加峰值，可只放宽这一处。
-- model offload 下卡后若不释放大块 allocator cache，权重虽已回到 CPU，服务空闲显存仍可能接近满卡；下一请求会在实际分配时触发回收/重试，导致 encoder、上卡和 Step 1 变慢。因此这一边界通常仍需显式释放，但必须由连续请求和空闲显存实测确认。
+- Unconditional `empty_cache()` after encoding can release allocator blocks or workspaces preserved by warmup. If pressure-aware cleanup reliably lowers latency at the same peak memory, limit the change to this boundary.
+- After model offload, large cached allocations can keep idle GPU memory near capacity even though the weights are on CPU. The next request may trigger reclamation or retries during allocation, slowing encoding, model transfer, and Step 1. Explicit release is often still needed here. Validate with consecutive requests and idle memory measurements.
 
-至少连续运行三次相同请求，分别记录 encoder、Prepare DiT/H2D、Step 1、D2H、VAE、E2E 和请求间空闲显存。首请求变快不能证明方案成立；连续请求变慢或空闲显存长期高占用应判定失败。
+Run at least three consecutive identical requests for this diagnostic. Record the encoder, Prepare DiT/H2D, Step 1, D2H, VAE, end-to-end latency, and idle memory between requests. Require stable results across requests and acceptable idle memory.
 
-## 实验模板
+## Experiment template
 
-占用 GPU 前先解析最终 config，检查 checkpoint、LoRA/adapter 和输入媒体路径。保留用户脚本的模型、task、config、prompt 和输入，仅按实验需要切换：
+Resolve the effective config and check checkpoint, LoRA or adapter, and media paths before using a GPU. Keep the user script's model, task, config, prompt, and inputs. Change only what the experiment requires.
 
 ```text
-启动 JSON: "warmup": true / false
+Startup JSON: "warmup": true / false
 --return_result_tensor
 CUDA_VISIBLE_DEVICES=<free GPU>
 ```
 
-每个目标模式至少完整运行一次内置 warmup 和正式请求。按用户指定的次数测试，需要统计稳定性时再增加样本。原配置不可运行时，替代配置或尺寸的结果单独标为 smoke test。排查 Dynamo 时在原推理命令上设置 `TORCH_LOGS=recompiles`，按各 rank 的 `Warmup cost` 区分阶段。提取：
+Complete built-in warmup and a formal request at least once per target mode. Follow the requested run count. Add samples when estimating stability. Label alternative configs or shapes as smoke tests when the original config cannot run. For Dynamo diagnostics, set `TORCH_LOGS=recompiles` on the original inference command and split events at each rank's `Warmup cost`.
 
 ```bash
 rg "Warmup|Recompiling function|Run Text Encoder|Run Image Encoder|Run VAE Encoder|Run VAE Decoder|Run Dit every step|Run DiT|infer_main cost|Save Image|RUN pipeline cost|Traceback|ERROR" <log>
 ```
 
-多阶段日志分别分组，不能把 Stage 1 和 Stage 2 的耗时混合平均。
+Group multistage logs by stage and compute timings separately for Stage 1 and Stage 2.
 
-开始前和运行中检查 GPU 占用。单次基准记录预热、正式请求各阶段和端到端，四卡记录采样的 rank。需要做 warmup/no-warmup 对照时，另外报告两组的首请求与启动总耗时，并核对频率、温度和保存/IO 口径。相同 seed 可用输出哈希、tensor 或合理容差验证状态隔离。lazy/no-warmup 若在同一 `load_transformer/offload_manager` 位置失败，归类为基础 lazy/offload 问题。
+Check GPU occupancy before and during runs. For a single-run benchmark, record warmup, formal stage timings, and end-to-end latency. Record the sampled rank for four-GPU runs. When comparing warmup and no-warmup, also report first-request and total startup latency for both groups, and check frequency, temperature, and save or I/O timing boundaries. Use output hashes, tensors, or reasonable tolerance with the same seed to verify isolation. If lazy runs with and without warmup fail at the same `load_transformer/offload_manager` location, classify the failure as a base lazy-load or offload issue.

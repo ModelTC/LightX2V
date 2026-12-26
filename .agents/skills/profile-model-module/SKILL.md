@@ -5,7 +5,7 @@ description: Profile real functions or modules in LightX2V models and explain th
 
 # Profile a Model Module
 
-Read the tool navigation and Profiler Agent Guide first. Use the README to choose the CLI or API. Choose the smallest scope that answers the question. This can be one synchronous function or module, or the same production call across ranks. [Tool navigation](../../../tools/AGENTS.md) · [Profiler Agent Guide](../../../tools/profile/AGENTS.md) · [README](../../../tools/profile/README.md)
+Follow the [Profiler Agent Guide](../../../tools/profile/AGENTS.md) and use the [profiler README](../../../tools/profile/README.md) to choose the CLI or API. Choose the smallest scope that answers the question. This can be one synchronous function or module, or the same production call across ranks.
 
 For host-only observation or standalone operation counts, use `--observe-only` or `--stats-only`, respectively, as described in the README. Both modes skip profiler startup. Use a clean or joint capture when you need a timeline.
 

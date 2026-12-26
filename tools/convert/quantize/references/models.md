@@ -1,6 +1,6 @@
 # Quantization by model
 
-[中文](models_zh.md) · [Quantize](../SKILL.md) · [Backend formats](backends.md)
+[Quantize](../SKILL.md) · [Backend formats](backends.md)
 
 Read only the matching component. Counts below are checks for the named presets. Derive the actual layer set from the selected revision, loader and checkpoint headers.
 

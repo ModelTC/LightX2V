@@ -1,7 +1,4 @@
 interface:
-  display_name: "去 AI 味代码审查"
-  short_description: "删掉过度防御、冗余校验和模板化代码，保留真实边界约束"
-  default_prompt: "使用 $remove-ai-code-smell 审查这段代码，删掉过度防御并保留真实边界。"
-
-policy:
-  allow_implicit_invocation: false
+  display_name: "Remove AI Code Smells"
+  short_description: "Remove over-defensive code while preserving real safety checks"
+  default_prompt: "Use $remove-ai-code-smell to simplify this code while preserving real algorithmic and safety boundaries."

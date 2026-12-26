@@ -5,7 +5,7 @@ description: Rename Wan2.1 DiT keys between Diffusers and LightX2V. Generate a s
 
 # Map checkpoint keys
 
-[中文](SKILL_ZH.md) · [Wan script](map_wan_dit_keys.py)
+[Wan script](map_wan_dit_keys.py)
 
 ## Wan2.1 DiT
 
