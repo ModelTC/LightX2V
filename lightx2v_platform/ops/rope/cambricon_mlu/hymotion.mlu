@@ -1,0 +1,52 @@
+#include <bang.h>
+#include <cnrt.h>
+#include <stdint.h>
+
+constexpr int HEAD_DIM = 64;
+constexpr int WIDTH = 20 * HEAD_DIM;
+constexpr int COEFF_WIDTH = 2 * HEAD_DIM;
+constexpr int TILE = 8;
+constexpr int TILE_ELEMENTS = 2 * TILE * WIDTH;
+
+__mlu_entry__ void pair_rope(const bfloat16_t* q, const bfloat16_t* k, const float* coeff,
+                             bfloat16_t* out_q, bfloat16_t* out_k, int tokens) {
+    __nram__ uint32_t raw[TILE_ELEMENTS / 2], flip[TILE_ELEMENTS / 2];
+    __nram__ float x[TILE_ELEMENTS], rotated[TILE_ELEMENTS], product[TILE_ELEMENTS];
+    __nram__ float table[TILE * COEFF_WIDTH];
+
+    for (int start = taskId * TILE; start < tokens; start += taskDim * TILE) {
+        const int rows = tokens - start < TILE ? tokens - start : TILE;
+        const int elements = rows * WIDTH;
+        const int offset = start * WIDTH;
+        const int bytes = elements * sizeof(bfloat16_t);
+        __memcpy(raw, q + offset, bytes, GDRAM2NRAM);
+        __memcpy(raw + elements / 2, k + offset, bytes, GDRAM2NRAM);
+        __memcpy(table, coeff + start * COEFF_WIDTH, rows * COEFF_WIDTH * sizeof(float), GDRAM2NRAM);
+
+        // Swapping the two BF16 halves gives each channel its rotary partner.
+        __bang_rol(flip, raw, 16, elements);
+        __bang_bfloat162float(x, (const bfloat16_t*)raw, elements * 2);
+        __bang_bfloat162float(rotated, (const bfloat16_t*)flip, elements * 2);
+        for (int i = 0; i < rows; ++i) {
+            const float* cosine = table + COEFF_WIDTH * i;
+            const float* signed_sine = cosine + HEAD_DIM;
+            const int q_pos = i * WIDTH;
+            const int k_pos = q_pos + elements;
+            __bang_cycle_mul(product + q_pos, x + q_pos, cosine, WIDTH, HEAD_DIM);
+            __bang_cycle_mul(product + k_pos, x + k_pos, cosine, WIDTH, HEAD_DIM);
+            __bang_cycle_mul(x + q_pos, rotated + q_pos, signed_sine, WIDTH, HEAD_DIM);
+            __bang_cycle_mul(x + k_pos, rotated + k_pos, signed_sine, WIDTH, HEAD_DIM);
+        }
+        __bang_add(rotated, product, x, elements * 2);
+        __bang_float2bfloat16_rn((bfloat16_t*)raw, rotated, elements * 2);
+        __memcpy(out_q + offset, raw, bytes, NRAM2GDRAM);
+        __memcpy(out_k + offset, raw + elements / 2, bytes, NRAM2GDRAM);
+    }
+}
+
+extern "C" int launch_pairs(const bfloat16_t* q, const bfloat16_t* k, const float* coeff,
+                            bfloat16_t* out_q, bfloat16_t* out_k, int tokens, cnrtQueue_t stream) {
+    cnrtDim3_t grid = {32, 1, 1};
+    pair_rope<<<grid, cnrtFuncTypeBlock, stream>>>(q, k, coeff, out_q, out_k, tokens);
+    return (int)cnrtGetLastError();
+}
