@@ -86,6 +86,11 @@ Repository = "https://github.com/ModelTC/LightX2V"
 [tool.setuptools]
 include-package-data = true
 
+[tool.setuptools.package-data]
+"lightx2v_platform.ops.sf3d.cambricon_mlu" = ["texture.mlu", "build.sh", "host/build.sh", "host/raster.cpp"]
+"lightx2v_platform.ops.sf3d.metax_cuda" = ["atlas.cpp", "build.sh"]
+"lightx2v.models.networks.sf3d" = ["LICENSE.md", "THIRD_PARTY_LICENSES.txt"]
+
 [tool.setuptools.packages.find]
 include = ["lightx2v*"]
 exclude = ["lightx2v_kernel*"]

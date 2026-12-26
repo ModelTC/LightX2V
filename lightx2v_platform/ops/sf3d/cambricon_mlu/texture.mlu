@@ -1,0 +1,45 @@
+#include <bang.h>
+#include <cnrt.h>
+#include <stdint.h>
+
+constexpr int kTile = 8192;
+constexpr int kTileBytes = kTile * sizeof(float);
+constexpr int kPixels = 1024 * 1024;
+
+// Planar FP32 input, one NumPy dither value per pixel, interleaved RGB output.
+__mlu_entry__ void pack_texture(const float* rgb, const float* noise, uint8_t* out, int pixels, int normal) {
+    __nram__ float values[3 * kTile], dither[kTile], mask[kTile], match[kTile];
+    __nram__ uint8_t planar[3 * kTile], packed[3 * kTile];
+    for (int offset = taskId * kTile; offset < pixels; offset += taskDim * kTile) {
+        __memcpy(values, rgb + offset, kTileBytes, GDRAM2NRAM, kTileBytes, pixels * sizeof(float), 2);
+        __memcpy(dither, noise + offset, kTileBytes, GDRAM2NRAM);
+        if (normal) {
+            __bang_eq_scalar(mask, values, 0.5f, kTile);
+            __bang_eq_scalar(match, values + kTile, 0.5f, kTile);
+            __bang_mul(mask, mask, match, kTile);
+            __bang_eq_scalar(match, values + 2 * kTile, 1.f, kTile);
+            __bang_mul(mask, mask, match, kTile);
+            __bang_mul(dither, dither, mask, kTile);
+        }
+
+        __bang_mul_scalar(values, values, 256.f, 3 * kTile);
+        for (int channel = 0; channel < 3; ++channel) {
+            __bang_add(values + channel * kTile, values + channel * kTile, dither, kTile);
+        }
+        __bang_maximum_scalar(values, values, 0.f, 3 * kTile);
+        __bang_minimum_scalar(values, values, 255.f, 3 * kTile);
+        __bang_float2uint8_tz(planar, values, 3 * kTile, 0);
+        __bang_transpose(packed, planar, 3, kTile);
+        __memcpy(out + 3 * offset, packed, 3 * kTile, NRAM2GDRAM);
+    }
+}
+
+extern "C" int sf_pack(const float* rgb, const float* noise, uint8_t* out,
+                       int pixels, int normal, cnrtQueue_t stream) {
+    if (pixels != kPixels) {
+        return -1;
+    }
+    cnrtDim3_t grid = {32, 1, 1};
+    pack_texture<<<grid, cnrtFuncTypeBlock, stream>>>(rgb, noise, out, pixels, normal);
+    return int(cnrtGetLastError());
+}
