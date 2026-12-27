@@ -44,9 +44,15 @@ class Magi2EulerScheduler:
         self.features[: self.begin] = self.embed[0, -1]
         self.features[seq.av_len : seq.valid] = self.embed[0, -1]
 
-    def step(self, model, seq, i):
+    def time_features(self, seq, i):
         self.features[self.begin : seq.video_len] = self.embed[0, i]
         self.features[seq.video_len : seq.av_len] = self.embed[1, i]
-        v, a = seq.predict(model, self.video, self.audio, self.features)
+        return self.features
+
+    def step(self, model, seq, i):
+        prediction = seq.predict(model, self.video, self.audio, self.time_features(seq, i))
+        self.update(i, *prediction)
+
+    def update(self, i, v, a):
         self.video[:, self.start :].sub_(v[:, self.start :] * self.dv[i])
         self.audio.sub_(a * self.da[i])

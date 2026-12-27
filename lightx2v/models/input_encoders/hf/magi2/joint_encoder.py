@@ -43,7 +43,7 @@ def _video(path, processor):
 
 
 class JointEncoder:
-    def __init__(self, path, device, offload):
+    def __init__(self, path, device, offload, devices=1):
         if transformers.__version__ != "5.17.0":
             raise RuntimeError("MAGI-2 requires transformers==5.17.0 for Qwen chat and video preprocessing")
         self.device = device
@@ -53,7 +53,16 @@ class JointEncoder:
         if (config.num_hidden_layers, config.hidden_size) != (64, 5120):
             raise ValueError("Expected Qwen3.5-27B for MAGI-2")
         self.host = {k: t.data for k, t in self._tensors()} if offload else {}
-        if not offload:
+        if devices > 1:
+            from accelerate import dispatch_model
+
+            # Keep vision and embeddings beside the VAEs. Split decoder layers across the remaining local devices.
+            if devices > getattr(torch, device.type).device_count():
+                raise ValueError("text_encoder_devices exceeds the local device count")
+            layout = {"visual": device, "language_model.embed_tokens": device, "language_model.rotary_emb": device, "language_model.norm": devices - 1}
+            layout.update({f"language_model.layers.{i}": 1 + i * (devices - 1) // config.num_hidden_layers for i in range(config.num_hidden_layers)})
+            self.model = dispatch_model(self.model, layout, main_device=device)
+        elif not offload:
             self.model.to(device)
 
     def _tensors(self):

@@ -18,8 +18,11 @@ class Magi2Conditions:
         self.device = device
         self.offload = config["vae_cpu_offload"]
         vae_device = "cpu" if self.offload else device
-        self.text = JointEncoder(config["text_encoder_ckpt"], device, config["text_encoder_cpu_offload"])
+        self.text = JointEncoder(config["text_encoder_ckpt"], device, config["text_encoder_cpu_offload"], config.get("text_encoder_devices", 1))
         self.wan = BaseWanVAE(vae_path=config["video_vae_ckpt"], device=device, cpu_offload=self.offload)
+        if config["video_decoder"] == "turbo":
+            # Only the Wan encoder is used for image and reference conditioning.
+            self.wan.decoder.to_empty(device="meta")
         if config["use_compile"]:
             self.wan.compile_encoder()
             if config["video_decoder"] == "wan":

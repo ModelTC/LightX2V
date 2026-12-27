@@ -448,12 +448,22 @@ def load_dit_weights_from_dir(
     return model.eval()
 
 
-def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, pin_memory):
+def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, pin_memory, block_range=None, weight_group=None):
     """Read the distributed MAGI-2 weights in their native order and precision."""
+    from .layers import GroupedLinear
+
     targets = model.state_dict()
     by_file = defaultdict(list)
     for source, path in read_weight_map(checkpoint_dir).items():
         name = _map_block_key(source)
+        if block_range is not None:
+            if name.startswith("blocks."):
+                _, index, key = name.split(".", 2)
+                if int(index) not in block_range:
+                    continue
+                name = f"blocks.{int(index) - block_range.start}.{key}"
+            elif name.startswith(("pre_adapter.", "post_adapter.")) and name not in targets:
+                continue
         by_file[path].append((source, name))
     loaded = set()
     for path, entries in sorted(by_file.items()):
@@ -462,6 +472,15 @@ def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, 
                 target = targets[name]
                 # Both the router and its experts are sliced by the same head interval.
                 rows = shard.row_range if ".moe_mlp." in name else None
+                if weight_group is not None and rows is None and target.dtype == torch.bfloat16 and target.ndim == 2:
+                    # Only the routed experts are already sharded. Gather the other linears on demand within one SP group.
+                    module = model.get_submodule(name.removesuffix(".weight"))
+                    if not isinstance(module, GroupedLinear) or target.size(0) % shard.ep_size:
+                        raise ValueError(f"Cannot shard {source} across {shard.ep_size} ranks")
+                    module.weight_group = weight_group
+                    count = target.size(0) // shard.ep_size
+                    rows = (shard.ep_rank * count, (shard.ep_rank + 1) * count)
+                    target = target[:count]
                 tensor = _read_rows(handle, source, row_range=rows)
                 if tensor.shape != target.shape or tensor.dtype != target.dtype:
                     raise ValueError(f"{source}: checkpoint {tensor.shape} {tensor.dtype}, expected {target.shape} {target.dtype}")

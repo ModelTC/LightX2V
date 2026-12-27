@@ -22,6 +22,7 @@ BASE_INPUTS = {
     "size": VIDEO["size"],
     "seconds": Argument(type=float, gt=0, input_info_default=10.0, help="Duration in seconds, rounded up to the VAE frame grid."),
     "infer_steps": Argument(type=int, gt=0, strict=True, input_info_default=16, help="Joint audio/video Euler steps."),
+    "num_samples": Argument(type=int, gt=0, strict=True, input_info_default=1, help="Independent pipeline samples with consecutive seeds."),
     "reference_groups": Argument(type=list[dict[str, str]], input_info_default=[], help="Ordered reference images, videos and audio tracks as a JSON list."),
 }
 

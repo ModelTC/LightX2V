@@ -155,12 +155,13 @@ def init_parallel(config):
         config["tensor_parallel"] = False
         config["seq_parallel"] = seq_p_size > 1
         config["cfg_parallel"] = bool(config.get("enable_cfg", False) and cfg_p_size > 1)
-        config["pipefusion_parallel"] = True
-        _validate_pipefusion_config(config)
-        from lightx2v.models.networks.flux2.infer.pipefusion import init_pipeline_parallel_state
+        config["pipefusion_parallel"] = not (config.get("model_cls") == "magi2" and "base_ckpt" in config)
+        if config["pipefusion_parallel"]:
+            _validate_pipefusion_config(config)
+            from lightx2v.models.networks.flux2.infer.pipefusion import init_pipeline_parallel_state
 
-        pp_group = config["device_mesh"].get_group(mesh_dim="pp")
-        init_pipeline_parallel_state(pp_group)
+            pp_group = config["device_mesh"].get_group(mesh_dim="pp")
+            init_pipeline_parallel_state(pp_group)
     else:
         # Keep the original CFG/SP dimensions without TP. With TP, omit unit
         # dimensions and place TP last so its ranks form contiguous groups.

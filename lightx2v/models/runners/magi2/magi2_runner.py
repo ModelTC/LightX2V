@@ -86,6 +86,19 @@ class _Magi2Runner(BaseRunner):
         self.global_rank, self.world_size = get_rank_and_world_size()
         self.is_main_process = self.global_rank == 0
 
+    def _save_video(self, path, frames, audio, fps):
+        t_mux = time.perf_counter()
+        _save_av_mp4(
+            frames_thwc=frames,
+            fps=fps,
+            audio_waveform=audio,
+            audio_sample_rate=self.sample_rate,
+            output_path=path,
+            video_codec_options=self.config.get("video_codec_options"),
+        )
+        self.record_output("video", path)
+        logger.info(f"[magi2] saved video to {path} (fps={fps}, av_mux={time.perf_counter() - t_mux:.2f}s)")
+
     def run_pipeline(self, input_info):
         self.input_info = input_info
         try:
@@ -104,18 +117,8 @@ class _Magi2Runner(BaseRunner):
                 return {"video": None, "audio": None}
 
             out_path = input_info.save_result_path
-            if self.is_main_process and out_path:
-                t_mux = time.perf_counter()
-                _save_av_mp4(
-                    frames_thwc=frames_thwc,
-                    fps=fps,
-                    audio_waveform=audio_waveform,
-                    audio_sample_rate=self.sample_rate,
-                    output_path=out_path,
-                    video_codec_options=self.config.get("video_codec_options"),
-                )
-                self.record_output("video", out_path)
-                logger.info(f"[magi2] saved video to {out_path} (fps={fps}, av_mux={time.perf_counter() - t_mux:.2f}s)")
+            if self.is_main_process and out_path and frames_thwc is not None:
+                self._save_video(out_path, frames_thwc, audio_waveform, fps)
             return {"video": None, "audio": None}
         finally:
             self.end_run()
@@ -126,9 +129,10 @@ class Magi2Runner(_Magi2Runner):
         from lightx2v.models.networks.magi2.model import Magi2Model
 
         torch.set_float32_matmul_precision("highest")
-        sp = (self.config.get("parallel") or {}).get("seq_p_size", 1)
-        if sp != self.world_size:
-            raise ValueError(f"MAGI-2 requires seq_p_size={self.world_size} for this launch, got {sp}")
+        parallel = self.config.get("parallel") or {}
+        sp, pp = parallel.get("seq_p_size", 1), parallel.get("pp_size", 1)
+        if sp * pp != self.world_size:
+            raise ValueError(f"MAGI-2 requires seq_p_size * pp_size = {self.world_size}, got {sp} * {pp}")
         group = self.config["device_mesh"].get_group("seq_p") if sp > 1 else None
         with sync_rank_errors("MAGI-2 model loading"):
             self.model = Magi2Model(self.config, self.device, group)
@@ -149,6 +153,9 @@ class Magi2Runner(_Magi2Runner):
             raise ValueError("MAGI-2 requires a prompt")
         height, width = info.size
         frames, audio_len = latent_lengths(info.seconds)
+        pipeline = self.model.pipeline
+        if info.num_samples > 1 and (not pipeline or info.return_result_tensor or not info.save_result_path):
+            raise ValueError("num_samples > 1 requires pipeline parallelism and a file output")
         image = info.image_path if info.task == "i2av" else None
         if info.task == "i2av" and not image:
             raise ValueError("MAGI-2 i2av requires image_path")
@@ -161,29 +168,40 @@ class Magi2Runner(_Magi2Runner):
         cond = data[0]
         with sync_rank_errors("MAGI-2 sampling inputs"):
             seq = Magi2Sequence((frames, height // 16, width // 16), audio_len, cond, self.model)
-            scheduler = Magi2EulerScheduler(seq, info.seed, info.infer_steps, cond["first_frame"])
-        for i in range(info.infer_steps):
-            scheduler.step(self.model, seq, i)
-            if self.is_main_process:
-                logger.info(f"[magi2] step {i + 1}/{info.infer_steps}")
+            schedulers = []
+            if not pipeline or pipeline.first:
+                schedulers = [Magi2EulerScheduler(seq, info.seed + n, info.infer_steps, cond["first_frame"]) for n in range(info.num_samples)]
+        if pipeline:
+            pipeline.run(self.model, seq, schedulers, info.infer_steps, info.num_samples)
+        else:
+            for i in range(info.infer_steps):
+                schedulers[0].step(self.model, seq, i)
+                if self.is_main_process:
+                    logger.info(f"[magi2] step {i + 1}/{info.infer_steps}")
         del seq
         clear_magi2_runtime_caches()
         frames_thwc = audio = None
         with sync_rank_errors("MAGI-2 decoding"):
             if self.is_main_process:
-                frames_thwc = self.conditions.decode_video(scheduler.video)
-                audio = self.conditions.decode_audio(scheduler.audio)
-                if not info.return_result_tensor:
-                    # Match FFmpeg -shortest by keeping complete AAC packets within the video duration.
-                    packets = int(len(frames_thwc) * self.sample_rate / VIDEO_FPS / 1024)
-                    audio = audio[:, : packets * 1024]
+                for n, scheduler in enumerate(schedulers):
+                    frames_thwc = self.conditions.decode_video(scheduler.video)
+                    audio = self.conditions.decode_audio(scheduler.audio)
+                    if not info.return_result_tensor:
+                        # Match FFmpeg -shortest by keeping complete AAC packets within the video duration.
+                        packets = int(len(frames_thwc) * self.sample_rate / VIDEO_FPS / 1024)
+                        audio = audio[:, : packets * 1024]
+                    if info.num_samples > 1:
+                        stem, suffix = os.path.splitext(info.save_result_path)
+                        path = f"{stem}_{n}{suffix}" if n else info.save_result_path
+                        self._save_video(path, frames_thwc, audio, VIDEO_FPS)
+                        frames_thwc = audio = None
         return frames_thwc, audio, VIDEO_FPS
 
     def warmup(self):
         if not self.config["warmup"]:
             return
         logger.info("[Warmup] Starting MAGI-2 startup warmup")
-        info = self.create_input_info({"task": "i2av", "prompt": "A golden retriever runs along a beach at sunset.", "seed": 0, "infer_steps": 1})
+        info = self.create_input_info({"task": "i2av", "prompt": "A golden retriever runs along a beach at sunset.", "seed": 0, "infer_steps": 1, "num_samples": 1})
         info.image_path = Image.new("RGB", tuple(reversed(info.size)))
         try:
             self._run_generation(info)

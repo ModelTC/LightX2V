@@ -1,0 +1,29 @@
+{
+  "model_variant": "base",
+  "cpu_offload": false,
+  "pin_cpu_memory": false,
+  "text_encoder_cpu_offload": false,
+  "text_encoder_devices": 8,
+  "vae_cpu_offload": false,
+  "video_decoder": "turbo",
+  "feature_caching": "NoCaching",
+  "use_compile": false,
+  "warmup": false,
+  "fused_ops": true,
+  "attention_backend": "fused",
+  "moe_backend": "grouped",
+  "moe_chunk_size": 65536,
+  "parallel": {
+    "seq_p_size": 8,
+    "seq_p_attn_type": "ulysses",
+    "pp_size": 2,
+    "pp_layer_counts": [19, 21],
+    "shard_linear": true
+  },
+  "request_defaults": {
+    "size": [720, 1280],
+    "seconds": 2.0,
+    "infer_steps": 16,
+    "seed": 42
+  }
+}

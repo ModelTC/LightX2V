@@ -115,8 +115,13 @@ class Magi2Sequence:
             self.x[start : start + len(rows), : rows.shape[1]].copy_(rows)
             start += len(rows)
 
-    def predict(self, model, video, audio, time_features):
+    def set_latents(self, video, audio):
         self.x[: self.video_len, :48].copy_(video.flatten(1).T)
         self.x[self.video_len : self.av_len].copy_(audio)
-        out = model(self, time_features)
+
+    def split_prediction(self, out):
         return out[: self.video_len, :48].T.reshape(48, *self.grid), out[self.video_len : self.av_len]
+
+    def predict(self, model, video, audio, time_features):
+        self.set_latents(video, audio)
+        return self.split_prediction(model(self, time_features))

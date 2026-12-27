@@ -24,6 +24,27 @@ bash scripts/magi2/run_magi2_i2av_8gpu.sh
 
 The examples use 16 steps and save 720p clips under `save_results/`. The text example requests one second and the first-frame example requests two. Set `--seconds` and `--size HEIGHT WIDTH`. Valid shapes are 720×1280, 1280×720, 832×1120, 1120×832, 960×960 and 640×1472. The output rounds up to 4n−2 frames including a repeated last frame, at 25 fps with 44.1 kHz stereo audio. MP4 output uses H.264 at CRF 17 with the medium preset and no B-frames. The audio track keeps complete AAC packets within the video duration. Set `video_decoder=wan` to use the original Wan decoder.
 
+### Resident inference on two 8-GPU hosts
+
+The release supports two hosts with eight 80 GB H100s each. Use matching code, weights and environments. The example uses PyTorch 2.11 `_grouped_mm`, Triton 3.6 tensor descriptors, FlashAttention 3 with `flash_attn_interface`, and Accelerate to distribute Qwen across the first host. Set `lightx2v_path` and `model_path` in the script. Run this command on each host with the address of the first host and the appropriate node rank.
+
+```bash
+export MASTER_ADDR=10.0.0.1 MASTER_PORT=29500
+export NODE_RANK=0  # 0 on the first host, 1 on the second
+bash scripts/magi2/run_magi2_pp_16gpu.sh
+```
+
+The [two-host config](../../configs/magi2/magi2_pp_16gpu.json) keeps SP8 and EP8 within each host. Only the pipeline boundaries exchange activations across hosts. The transformer, text encoder and VAEs stay on the devices. Each Euler step for one seed passes through both stages in order. Use `--num_samples 2` to interleave independent seeds with the same conditioning. The first sample uses the requested filename. Subsequent samples increment the seed and append `_1`, `_2` and so on before the extension. Multiple samples require file output and do not support `return_result_tensor`.
+
+Tune the example for a different memory or bandwidth budget.
+
+- `parallel.pp_size` times `parallel.seq_p_size` must equal the world size. Stage counts in `parallel.pp_layer_counts` must sum to 40. The example uses `[19, 21]` to leave room for conditioning and decoding on the first host.
+- `parallel.shard_linear=true` shards BF16 linear weights and gathers them within each stage on demand. Disable this on devices with enough memory if local bandwidth is limited. Experts remain sharded by head.
+- `moe_backend=grouped` uses the platform's grouped experts. `moe_chunk_size` limits tokens per local head. Smaller chunks reduce peak memory and 0 processes the full sequence. Select `torch` for the per-expert implementation.
+- `attention_backend=fused` uses the fused QKV, RoPE and attention path. `fused_ops` enables mHC and SwiGLU7 kernels. For a portable comparison, use `auto`, `false` and `moe_backend=torch`.
+
+For the release and Preview on a single MLU590 host, see the [MLU guide](../platforms/mlu/MAGI2.md).
+
 ### Server and references
 
 ```bash

@@ -721,12 +721,17 @@ class GroupedLinear(nn.Module):
         self.num_modality = num_modality
         self.out_features = out_features
         self.weight = nn.Parameter(torch.empty(num_modality * out_features, in_features, dtype=dtype))
+        self.weight_group = None
 
     def forward(self, x, sizes=None):
+        weights = self.weight
+        if self.weight_group is not None:
+            weights = x.new_empty((self.num_modality * self.out_features, self.weight.size(1)), dtype=self.weight.dtype)
+            dist.all_gather_into_tensor(weights, self.weight, group=self.weight_group)
         if self.num_modality == 1:
-            return F.linear(x, self.weight)
+            return F.linear(x, weights)
         out = x.new_empty(len(x), self.out_features)
-        for rows, result, weight in zip(x.split(sizes), out.split(sizes), self.weight.chunk(self.num_modality)):
+        for rows, result, weight in zip(x.split(sizes), out.split(sizes), weights.chunk(self.num_modality)):
             if len(rows):
                 torch.mm(rows, weight.t(), out=result)
         return out

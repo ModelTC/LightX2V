@@ -24,6 +24,27 @@ bash scripts/magi2/run_magi2_i2av_8gpu.sh
 
 输出在 `save_results/`。示例用 16 步生成 720p 音视频，文生示例请求 1 秒，图生示例请求 2 秒。可调整 `--seconds` 和 `--size 高 宽`。支持 720×1280、1280×720、832×1120、1120×832、960×960、640×1472。总帧数向上对齐为 4n−2，末帧复制一次，25 fps，44.1 kHz 双声道。保存 MP4 时使用 H.264（CRF 17、medium、无 B 帧），音轨保留视频时长内的完整 AAC 包。要使用原始 Wan 解码器，可设 `video_decoder=wan`。
 
+### 双机 16 卡常驻推理
+
+正式版可用两台各 8 张 H100 80 GB 的机器。两端准备相同代码、权重和环境。分组专家使用 PyTorch 2.11 的 `_grouped_mm` 和 Triton 3.6 的 TMA 接口，融合注意力使用提供 `flash_attn_interface` 的 FlashAttention 3。安装 `accelerate` 以便把 Qwen 分布到首台机器的 8 张卡上。修改脚本中的 `lightx2v_path` 和 `model_path`。两台机器各执行一次，填入首节点的可达地址和各自的节点编号。
+
+```bash
+export MASTER_ADDR=10.0.0.1 MASTER_PORT=29500
+export NODE_RANK=0  # 0 on the first host, 1 on the second
+bash scripts/magi2/run_magi2_pp_16gpu.sh
+```
+
+[双机配置](../../configs/magi2/magi2_pp_16gpu.json) 在每个节点内使用 SP8 和 EP8，只在流水线边界跨机传输。主干、文本编码器及 VAE 常驻设备。单样本在每个 Euler 步顺序通过两段。指定 `--num_samples 2` 可交错执行两个独立种子，复用同一份条件。第一个结果保留指定文件名，第二个在扩展名前加 `_1`，种子依次加 1。多样本需要指定输出文件，不支持 `return_result_tensor`。
+
+按设备显存和带宽调整 JSON 中的以下选项。
+
+- `parallel.pp_size` 乘以 `parallel.seq_p_size` 等于总卡数。各段的 `pp_layer_counts` 之和为 40。首段还负责条件编码和解码，示例使用 `[19, 21]`。
+- `parallel.shard_linear=true` 让同段设备分摊 BF16 线性权重，计算时在本段收集。显存充足且机内带宽有限时可关闭。专家权重始终按头分片。
+- `moe_backend=grouped` 使用平台分组专家。每个本地专家头一次最多处理 `moe_chunk_size` 个 token，0 表示整段处理。较小值可降低显存峰值。设为 `torch` 可使用逐专家实现。
+- `attention_backend=fused` 复用融合 QKV、RoPE 和注意力路径。`fused_ops` 控制 mHC 和 SwiGLU7。通用对照配置使用 `auto`、`false` 和 `moe_backend=torch`。
+
+MLU590 的单机正式版和 Preview 请参阅 [MLU 配置](../platforms/mlu/MAGI2.md)。
+
 ### 服务和参考素材
 
 ```bash

@@ -80,8 +80,20 @@ def _load_base_config(deployment: dict) -> dict:
     chunk = config.get("moe_chunk_size", 0)
     if type(chunk) is not int or chunk < 0:
         raise ValueError("moe_chunk_size must be a non-negative integer")
+    pp = parallel.get("pp_size", 1)
+    if type(pp) is not int or pp < 1:
+        raise ValueError("pp_size must be a positive integer")
+    if pp > 1 and config["cpu_offload"]:
+        raise ValueError("MAGI-2 pipeline parallelism requires cpu_offload=false")
+    if parallel.get("shard_linear") and (sp == 1 or config["cpu_offload"]):
+        raise ValueError("shard_linear requires resident weights and seq_p_size > 1")
+    devices = config.get("text_encoder_devices", 1)
+    if type(devices) is not int or devices < 1:
+        raise ValueError("text_encoder_devices must be a positive integer")
     if config.get("attention_backend", "auto") not in ("auto", "fused"):
         raise ValueError("attention_backend must be auto or fused")
+    if devices > 1 and config["text_encoder_cpu_offload"]:
+        raise ValueError("A distributed text encoder requires text_encoder_cpu_offload=false")
     if config["enable_cfg"] or parallel.get("cfg_p_size", 1) != 1 or parallel.get("tensor_p_size", 1) != 1:
         raise ValueError("MAGI-2 base does not use CFG or tensor parallelism")
     return config
