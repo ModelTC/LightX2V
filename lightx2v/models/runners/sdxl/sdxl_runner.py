@@ -45,7 +45,6 @@ class SDXLRunner(BaseRunner):
                 for index, picture in enumerate(pictures):
                     path = output if len(pictures) == 1 else output.with_name(f"{output.stem}_{index:03d}{output.suffix}")
                     self.model.ops.save_image(picture, path)
-                    self.record_output("image", path)
             if not input_info.return_result_tensor:
                 images = pictures[0] if len(pictures) == 1 else pictures
         else:
@@ -57,5 +56,4 @@ class SDXLRunner(BaseRunner):
                     np.save(path, images)
                 else:
                     torch.save(images.cpu(), path)
-                self.record_output(kind, path)
         return {key: images}
