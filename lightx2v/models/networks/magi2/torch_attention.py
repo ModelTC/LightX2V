@@ -1,4 +1,4 @@
-"""PyTorch attention for MAGI-2 Preview and Refiner."""
+"""PyTorch attention for MAGI-2."""
 
 import torch
 import torch.nn.functional as F
@@ -15,6 +15,24 @@ def _attend(q, k, v, out, scale, bias=None):
         query = q[start : start + rows].transpose(0, 1).unsqueeze(0)
         result = F.scaled_dot_product_attention(query, k, v, attn_mask=bias, scale=scale, enable_gqa=gqa)
         out[start : start + rows] = result[0].transpose(0, 1)
+
+
+def attention_with_lse(q, k, v):
+    """GQA with a bounded score matrix and the same output types as FlashAttention 2."""
+    seq, heads, dim = q.shape
+    groups = k.size(1)
+    rows = max(1, (16 * 1024 * 1024) // (heads * seq))
+    out = torch.empty_like(q)
+    lse = q.new_empty((seq, heads), dtype=torch.float32)
+    keys = k.permute(1, 2, 0).float()
+    values = v.transpose(0, 1).float()
+    for start in range(0, seq, rows):
+        query = q[start : start + rows].transpose(0, 1)
+        scores = (query.reshape(groups, -1, dim).float() @ keys) * dim**-0.5
+        lse[start : start + rows] = scores.logsumexp(-1).view(heads, -1).T
+        result = scores.softmax(-1) @ values
+        out[start : start + rows] = result.view(heads, -1, dim).transpose(0, 1)
+    return out, lse
 
 
 def sink_attention(q, k, v, sinks_local, used_tokens, softmax_scale):

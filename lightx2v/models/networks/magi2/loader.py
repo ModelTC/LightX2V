@@ -48,7 +48,7 @@ _MOE_GATE_RE = re.compile(r"^(.*)\.moe_mlp\.gate$")
 
 @dataclass(frozen=True)
 class Magi2ExpertShard:
-    """Head-major 1D EP slice specification for Preview DiT."""
+    """Head-major 1D EP slice specification for MAGI-2."""
 
     ep_size: int
     ep_rank: int
@@ -244,7 +244,7 @@ def _map_preview_key(source_name: str) -> str | None:
     return name
 
 
-def _map_refiner_key(source_name: str) -> str | None:
+def _map_block_key(source_name: str) -> str | None:
     if source_name.startswith("block.layers."):
         return "blocks." + source_name[len("block.layers.") :]
     return source_name
@@ -364,7 +364,7 @@ def load_dit_weights_from_dir(
 ) -> nn.Module:
     """Load MAGI-2 Preview or Refiner weights lazily per-unit with EP sharding and exact dtype/norm rules."""
     weight_map = read_weight_map(checkpoint_dir)
-    key_fn = _map_preview_key if is_preview else _map_refiner_key
+    key_fn = _map_preview_key if is_preview else _map_block_key
 
     units: dict[str, dict[str, list[tuple[str, str]]]] = defaultdict(lambda: defaultdict(list))
     dropped = 0
@@ -438,3 +438,29 @@ def load_dit_weights_from_dir(
     for param in model.parameters():
         param.requires_grad = False
     return model.eval()
+
+
+def load_magi2_weights(model, checkpoint_dir, shard, device, *, offload_blocks, pin_memory):
+    """Read the distributed MAGI-2 weights in their native order and precision."""
+    targets = model.state_dict()
+    by_file = defaultdict(list)
+    for source, path in read_weight_map(checkpoint_dir).items():
+        name = _map_block_key(source)
+        by_file[path].append((source, name))
+    loaded = set()
+    for path, entries in sorted(by_file.items()):
+        with safe_open(path, framework="pt") as handle:
+            for source, name in entries:
+                target = targets[name]
+                # Both the router and its experts are sliced by the same head interval.
+                rows = shard.row_range if ".moe_mlp." in name else None
+                tensor = _read_rows(handle, source, row_range=rows)
+                if tensor.shape != target.shape or tensor.dtype != target.dtype:
+                    raise ValueError(f"{source}: checkpoint {tensor.shape} {tensor.dtype}, expected {target.shape} {target.dtype}")
+                if not offload_blocks or not name.startswith("blocks."):
+                    tensor = tensor.to(device)
+                if pin_memory and tensor.device.type == "cpu":
+                    tensor = tensor.pin_memory()
+                assign_module_tensor(model, name, tensor)
+                loaded.add(name)
+    _assert_full_coverage(model, loaded)

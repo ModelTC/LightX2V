@@ -94,14 +94,15 @@ class Magi2FourierRope(nn.Module):
         self.bands = nn.Parameter(freq_bands(num_bands))
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
-        positions = coords[:, 0:3]
-        sizes = coords[:, 3:6]
-        refs = coords[:, 6:9]
+        positions, sizes, refs = coords[:, -9:].split(3, dim=1)
         scales = (refs - 1) / (sizes - 1)
         scales = torch.where((refs == 1) & (sizes == 1), torch.ones_like(scales), scales)
         centers = (sizes - 1) / 2
         centers = torch.cat([torch.zeros_like(centers[:, :1]), centers[:, 1:]], dim=1)
-        proj = (positions - centers).unsqueeze(-1) * scales.unsqueeze(-1) * self.bands
+        pos = (positions - centers) * scales
+        if coords.shape[1] == 10:
+            pos = torch.cat((coords[:, :1], pos), dim=1)
+        proj = pos.unsqueeze(-1) * self.bands
         return torch.cat((proj.sin(), proj.cos()), dim=1).flatten(1)
 
 
@@ -699,3 +700,108 @@ class Magi2RefinerBlock(nn.Module):
     ) -> torch.Tensor:
         x = x + self.attention(x, rope=rope, modality_ids=modality_ids, q_ranges=q_ranges, k_ranges=k_ranges)
         return x + self.mlp(x, modality_ids=modality_ids)
+
+
+class ForwardContext:
+    """A rank's stable modality order for grouped projections and inverse order for attention."""
+
+    def __init__(self, modality: torch.Tensor, valid: int):
+        self.perm = torch.argsort(modality, stable=True)
+        self.inv_perm = torch.argsort(self.perm)
+        self.sizes = torch.bincount(modality, minlength=3).tolist()
+        self.valid = valid
+
+
+class GroupedLinear(nn.Module):
+    def __init__(self, in_features, out_features, num_modality=1, dtype=torch.bfloat16):
+        super().__init__()
+        self.num_modality = num_modality
+        self.out_features = out_features
+        self.weight = nn.Parameter(torch.empty(num_modality * out_features, in_features, dtype=dtype))
+
+    def forward(self, x, sizes=None):
+        if self.num_modality == 1:
+            return F.linear(x, self.weight)
+        out = x.new_empty(len(x), self.out_features)
+        for rows, result, weight in zip(x.split(sizes), out.split(sizes), self.weight.chunk(self.num_modality)):
+            if len(rows):
+                torch.mm(rows, weight.t(), out=result)
+        return out
+
+
+def unscaled_rms(x, eps=1e-6):
+    x = x.float()
+    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+
+
+@torch.library.custom_op("lightx2v::magi2_round_bf16", mutates_args=())
+def _round_bf16(x: torch.Tensor) -> torch.Tensor:
+    return x.bfloat16()
+
+
+@_round_bf16.register_fake
+def _round_bf16_fake(x):
+    return torch.empty_like(x, dtype=torch.bfloat16)
+
+
+def _stream_cast(x, dtype):
+    # Inductor can elide a BF16 round trip before the next FP32 projection or reduction.
+    if torch.compiler.is_compiling() and dtype == torch.bfloat16:
+        return _round_bf16(x)
+    return x.to(dtype)
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim, num_modality=1, out_dtype=None, eps=1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(num_modality * dim, dtype=torch.float32))
+        self.num_modality = num_modality
+        self.out_dtype = out_dtype
+        self.eps = eps
+
+    def forward(self, x, sizes):
+        normed = unscaled_rms(x, self.eps)
+        dtype = self.out_dtype or x.dtype
+        if self.num_modality == 1:
+            return _stream_cast(normed * self.weight, dtype)
+        out = torch.empty_like(normed, dtype=normed.dtype if torch.compiler.is_compiling() else dtype)
+        for rows, result, weight in zip(normed.split(sizes), out.split(sizes), self.weight.chunk(self.num_modality)):
+            result.copy_(rows * weight)
+        return _stream_cast(out, dtype)
+
+
+def swiglu7_pair(gate, linear):
+    gate = gate.float().clamp(max=7.0)
+    return gate * torch.sigmoid(1.702 * gate) * (linear.float().clamp(-7.0, 7.0) + 1)
+
+
+def swiglu7(x):
+    return swiglu7_pair(*x.chunk(2, dim=-1))
+
+
+class HyperConnection(nn.Module):
+    """The released mHC projection already includes the training-time scale factors."""
+
+    def __init__(self, streams, width, num_modality):
+        super().__init__()
+        self.streams = streams
+        logits = 2 * streams + streams**2
+        self.proj = GroupedLinear(streams * width, logits, num_modality, dtype=torch.float32)
+        self.bias = nn.Parameter(torch.empty(logits, dtype=torch.float32))
+
+    def pre(self, s, ctx):
+        n = self.streams
+        logits = self.proj(unscaled_rms(s.flatten(1)), ctx.sizes) + self.bias
+        pre, post, residual = logits.split((n, n, n * n), dim=-1)
+        mix = residual.view(len(s), n, n).softmax(dim=-1) + 1e-12
+        for _ in range(20):
+            mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
+            mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
+        weights = _stream_cast(pre.sigmoid(), s.dtype)
+        x = torch.einsum("tn,tnc->tc", weights.float(), s.float())
+        return _stream_cast(2 * post.sigmoid(), s.dtype), _stream_cast(mix, s.dtype), _stream_cast(x, s.dtype)
+
+    @staticmethod
+    def post(s, out, post, mix):
+        spread = torch.einsum("tn,tc->tnc", post.float(), out.float())
+        return _stream_cast(torch.bmm(mix.float(), s.float()) + spread, s.dtype)

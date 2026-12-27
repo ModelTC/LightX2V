@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MAGI-2 multi-stage audio-video runner (Preview MoE DiT -> Refiner GQA DiT -> TurboVAE + AudioVAE)."""
+"""MAGI-2 and MAGI-2 Preview audio-video runners."""
 
 from __future__ import annotations
 
@@ -75,7 +75,134 @@ def _load_pil_images(image_path) -> list[Image.Image]:
 
 
 @RUNNER_REGISTER("magi2")
-class Magi2Runner(BaseRunner):
+def build_magi2_runner(config):
+    return Magi2Runner(config) if "base_ckpt" in config else Magi2PreviewRunner(config)
+
+
+class _Magi2Runner(BaseRunner):
+    def __init__(self, config):
+        super().__init__(config)
+        self.device = torch.device(AI_DEVICE, int(torch_device_module.current_device()))
+        self.global_rank, self.world_size = get_rank_and_world_size()
+        self.is_main_process = self.global_rank == 0
+
+    def run_pipeline(self, input_info):
+        self.input_info = input_info
+        try:
+            frames_thwc, audio_waveform, fps = self._run_generation(input_info)
+            if self.world_size > 1:
+                dist.barrier()
+
+            if input_info.return_result_tensor:
+                if self.is_main_process:
+                    return {
+                        "video": frames_thwc,
+                        "audio": audio_waveform,
+                        "fps": fps,
+                        "sampling_rate": self.sample_rate,
+                    }
+                return {"video": None, "audio": None}
+
+            out_path = input_info.save_result_path
+            if self.is_main_process and out_path:
+                t_mux = time.perf_counter()
+                _save_av_mp4(
+                    frames_thwc=frames_thwc,
+                    fps=fps,
+                    audio_waveform=audio_waveform,
+                    audio_sample_rate=self.sample_rate,
+                    output_path=out_path,
+                    video_codec_options=self.config.get("video_codec_options"),
+                )
+                self.record_output("video", out_path)
+                logger.info(f"[magi2] saved video to {out_path} (fps={fps}, av_mux={time.perf_counter() - t_mux:.2f}s)")
+            return {"video": None, "audio": None}
+        finally:
+            self.end_run()
+
+
+class Magi2Runner(_Magi2Runner):
+    def init_modules(self):
+        from lightx2v.models.networks.magi2.model import Magi2Model
+
+        torch.set_float32_matmul_precision("highest")
+        sp = (self.config.get("parallel") or {}).get("seq_p_size", 1)
+        if sp != self.world_size:
+            raise ValueError(f"MAGI-2 requires seq_p_size={self.world_size} for this launch, got {sp}")
+        group = self.config["device_mesh"].get_group("seq_p") if sp > 1 else None
+        with sync_rank_errors("MAGI-2 model loading"):
+            self.model = Magi2Model(self.config, self.device, group)
+            if self.is_main_process:
+                from .conditions import Magi2Conditions
+
+                self.conditions = Magi2Conditions(self.config, self.device)
+                self.sample_rate = self.conditions.sample_rate
+
+    @torch.no_grad()
+    def _run_generation(self, info):
+        from lightx2v.models.networks.magi2.sequence import VIDEO_FPS, Magi2Sequence
+        from lightx2v.models.schedulers.magi2.euler import Magi2EulerScheduler, latent_lengths
+
+        if tuple(info.size) not in ((720, 1280), (1280, 720), (832, 1120), (1120, 832), (960, 960), (640, 1472)):
+            raise ValueError("MAGI-2 size must be one of the six supported 720p shapes in [height, width] order")
+        if not info.prompt:
+            raise ValueError("MAGI-2 requires a prompt")
+        height, width = info.size
+        frames, audio_len = latent_lengths(info.seconds)
+        image = info.image_path if info.task == "i2av" else None
+        if info.task == "i2av" and not image:
+            raise ValueError("MAGI-2 i2av requires image_path")
+        data = [None]
+        with sync_rank_errors("MAGI-2 conditioning"):
+            if self.is_main_process:
+                data[0] = self.conditions.encode(info.prompt, image, info.reference_groups, height, width)
+        if self.world_size > 1:
+            dist.broadcast_object_list(data, src=0)
+        cond = data[0]
+        with sync_rank_errors("MAGI-2 sampling inputs"):
+            seq = Magi2Sequence((frames, height // 16, width // 16), audio_len, cond, self.model)
+            scheduler = Magi2EulerScheduler(seq, info.seed, info.infer_steps, cond["first_frame"])
+        for i in range(info.infer_steps):
+            scheduler.step(self.model, seq, i)
+            if self.is_main_process:
+                logger.info(f"[magi2] step {i + 1}/{info.infer_steps}")
+        del seq
+        frames_thwc = audio = None
+        with sync_rank_errors("MAGI-2 decoding"):
+            if self.is_main_process:
+                frames_thwc = self.conditions.decode_video(scheduler.video)
+                audio = self.conditions.decode_audio(scheduler.audio)
+                if not info.return_result_tensor:
+                    # Match FFmpeg -shortest by keeping complete AAC packets within the video duration.
+                    packets = int(len(frames_thwc) * self.sample_rate / VIDEO_FPS / 1024)
+                    audio = audio[:, : packets * 1024]
+        return frames_thwc, audio, VIDEO_FPS
+
+    def warmup(self):
+        if not self.config["warmup"]:
+            return
+        logger.info("[Warmup] Starting MAGI-2 startup warmup")
+        info = self.create_input_info({"task": "i2av", "prompt": "A golden retriever runs along a beach at sunset.", "seed": 0, "infer_steps": 1})
+        info.image_path = Image.new("RGB", tuple(reversed(info.size)))
+        try:
+            self._run_generation(info)
+        finally:
+            self.end_run()
+            torch_device_module.empty_cache()
+        logger.info("[Warmup] MAGI-2 warmup completed")
+
+    def end_run(self):
+        self.input_info = None
+        clear_magi2_runtime_caches()
+        super().end_run()
+
+    def close(self):
+        if hasattr(self, "model"):
+            self.model.close()
+        super().close()
+
+
+class Magi2PreviewRunner(_Magi2Runner):
     """Runner for sand-ai/MAGI-2-preview (T2AV and TI2V)."""
 
     _WARMUP_PROMPTS = (
@@ -86,10 +213,6 @@ class Magi2Runner(BaseRunner):
     def __init__(self, config: dict) -> None:
         super().__init__(config)
         torch.set_float32_matmul_precision("high")
-        self.device = torch.device(AI_DEVICE, int(torch_device_module.current_device()))
-        self.global_rank, self.world_size = get_rank_and_world_size()
-        self.is_main_process = self.global_rank == 0
-
         self.sp_group: dist.ProcessGroup | None = None
         self.ep_group: dist.ProcessGroup | None = None
         self.cfg_group: dist.ProcessGroup | None = None
@@ -169,6 +292,8 @@ class Magi2Runner(BaseRunner):
                 dtype=torch.float32,
                 cpu_offload=self.config["vae_cpu_offload"],
             )
+
+            self.sample_rate = self.audio_vae.sample_rate
 
         if self.config["use_turbo_vae"] and (self.is_main_process or self.config["vae_decode_parallel"]):
             self.turbo_vae = load_magi2_turbo_vae(
@@ -433,40 +558,6 @@ class Magi2Runner(BaseRunner):
 
         fps = float(MAGI2_REFINER_FPS if req_enable_refiner else MAGI2_PREVIEW_FPS)
         return frames_thwc, audio_waveform, fps
-
-    def run_pipeline(self, input_info):
-        self.input_info = input_info
-        try:
-            frames_thwc, audio_waveform, fps = self._run_generation(input_info)
-            if self.world_size > 1:
-                dist.barrier()
-
-            if input_info.return_result_tensor:
-                if self.is_main_process:
-                    return {
-                        "video": frames_thwc,
-                        "audio": audio_waveform,
-                        "fps": fps,
-                        "sampling_rate": self.audio_vae.sample_rate,
-                    }
-                return {"video": None, "audio": None}
-
-            out_path = input_info.save_result_path
-            if self.is_main_process and out_path:
-                t_mux = time.perf_counter()
-                _save_av_mp4(
-                    frames_thwc=frames_thwc,
-                    fps=fps,
-                    audio_waveform=audio_waveform,
-                    audio_sample_rate=self.audio_vae.sample_rate,
-                    output_path=out_path,
-                    video_codec_options=self.config.get("video_codec_options"),
-                )
-                self.record_output("video", out_path)
-                logger.info(f"[magi2] saved video to {out_path} (fps={fps}, av_mux={time.perf_counter() - t_mux:.2f}s)")
-            return {"video": None, "audio": None}
-        finally:
-            self.end_run()
 
     def clear_warmup_state(self) -> None:
         clear_magi2_runtime_caches()

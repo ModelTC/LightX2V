@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Request argument specifications for MAGI-2 T2AV and TI2V tasks."""
 
-from lightx2v.models.runners.request_args import VIDEO, Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import COMMON, PROMPT, VIDEO, Argument, MultiTaskSpec
 
 MAGI2_COMMON = {
     "infer_steps": Argument(type=int, gt=0, strict=True, input_info_default=100, help="Preview Stage 1 denoising steps."),
@@ -16,16 +16,27 @@ MAGI2_COMMON = {
     "preview_size": Argument(type=list[int], input_info_default=[512, 896], help="Stage 1 preview size [HEIGHT, WIDTH]."),
 }
 
-REQUEST = VIDEO | MAGI2_COMMON
+BASE_INPUTS = {
+    **COMMON,
+    "prompt": PROMPT["prompt"],
+    "size": VIDEO["size"],
+    "seconds": Argument(type=float, gt=0, input_info_default=10.0, help="Duration in seconds, rounded up to the VAE frame grid."),
+    "infer_steps": Argument(type=int, gt=0, strict=True, input_info_default=16, help="Joint audio/video Euler steps."),
+    "reference_groups": Argument(type=list[dict[str, str]], input_info_default=[], help="Ordered reference images, videos and audio tracks as a JSON list."),
+}
+
+
+class Magi2Spec(MultiTaskSpec):
+    def get_arguments(self, config, task):
+        inputs = BASE_INPUTS if "base_ckpt" in config else VIDEO | MAGI2_COMMON
+        return inputs | super().get_arguments(config, task)
+
 
 SPECS = {
-    "magi2": MultiTaskSpec(
+    "magi2": Magi2Spec(
         {
-            "t2av": REQUEST,
-            "i2av": dict(
-                REQUEST,
-                image_path=Argument(input_info_default="", help="Input conditioning image path for TI2V."),
-            ),
-        },
+            "t2av": {},
+            "i2av": {"image_path": Argument(input_info_default="", help="Input conditioning image path.")},
+        }
     ),
 }

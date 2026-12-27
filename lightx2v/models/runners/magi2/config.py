@@ -37,7 +37,56 @@ def _require_dir_or_file(path: str, label: str) -> str:
     return path
 
 
+def _load_base_config(deployment: dict) -> dict:
+    root = deployment["model_path"]
+    config = merge_config(
+        {
+            "model_cls": "magi2",
+            "base_ckpt": os.path.join(root, "base"),
+            "video_decoder": "turbo",
+            "video_codec_options": {"crf": "17", "preset": "medium", "bf": "0"},
+            "text_encoder_cpu_offload": True,
+            "vae_cpu_offload": True,
+            "cpu_offload": True,
+            "offload_granularity": "block",
+            "pin_cpu_memory": True,
+            "enable_cfg": False,
+            "use_compile": True,
+            "warmup": True,
+            "request_defaults": {"seed": 42, "size": [720, 1280]},
+        },
+        deployment,
+    )
+    if config["video_decoder"] not in ("turbo", "wan"):
+        raise ValueError("MAGI-2 video_decoder must be turbo or wan")
+    paths = {
+        "base_ckpt": config["base_ckpt"],
+        "text_encoder_ckpt": os.path.join(root, "text_encoder"),
+        "video_vae_ckpt": os.path.join(root, "vae", "Wan2.2_VAE.pth"),
+        "audio_vae_ckpt": os.path.join(root, "ear_vae"),
+        "audio_latent_stats_path": os.path.join(config["base_ckpt"], "audio_latent_stats.safetensors"),
+    }
+    if config["video_decoder"] == "turbo":
+        paths["turbo_vae_ckpt"] = os.path.join(root, "turbo_vae")
+    for key, path in paths.items():
+        config[key] = _require_dir_or_file(config.get(key) or path, key)
+
+    parallel = config.get("parallel") or {}
+    sp = parallel.get("seq_p_size", 1)
+    if sp not in (1, 2, 4, 8) or parallel.get("seq_p_attn_type", "ulysses") != "ulysses" or config.get("ep_size", sp) != sp:
+        raise ValueError("MAGI-2 uses the same Ulysses SP and EP group of 1, 2, 4 or 8 devices")
+    if config["enable_cfg"] or parallel.get("cfg_p_size", 1) != 1 or parallel.get("tensor_p_size", 1) != 1:
+        raise ValueError("MAGI-2 base does not use CFG or tensor parallelism")
+    return config
+
+
 def load_config(deployment_config: dict) -> dict:
+    variant = deployment_config.get("model_variant")
+    if variant not in (None, "base", "preview"):
+        raise ValueError("MAGI-2 model_variant must be base or preview")
+    if variant == "base" or (variant is None and os.path.isdir(os.path.join(deployment_config["model_path"], "base"))):
+        return _load_base_config(deployment_config)
+
     from lightx2v.models.networks.magi2.arch_config import Magi2RefinerArchConfig
     from lightx2v.models.networks.magi2.loader import load_magi2_resized_meta, resolve_preview_arch_config
 
