@@ -2,13 +2,6 @@ import torch
 
 from .utils.seq_p import pack_seq_p_tensor, unpack_seq_p_tensor, validate_quant_scheme
 
-try:
-    from .kernels import ulysses_layout
-except ModuleNotFoundError as exc:
-    if exc.name != "triton":
-        raise
-    ulysses_layout = None
-
 
 def _join_tokens(tensor, aux, aux_first):
     if aux is None or aux.shape[0] == 0:
@@ -128,10 +121,6 @@ class TorchUlyssesPrePost:
 class TritonUlyssesPrePost:
     """Fused Triton layout and FP8 communication-quantization backend."""
 
-    def __init__(self):
-        if ulysses_layout is None:
-            raise ModuleNotFoundError("Ulysses Triton pre/post requires Triton", name="triton")
-
     @staticmethod
     def _validate(q, k, v, quant_scheme):
         if q.shape != k.shape or q.shape != v.shape:
@@ -142,6 +131,8 @@ class TritonUlyssesPrePost:
 
     @classmethod
     def pack_qkv(cls, q, k, v, world_size, quant_scheme=None, qkv_fusion=True, head_index=None):
+        from .kernels import ulysses_layout
+
         cls._validate(q, k, v, quant_scheme)
         if quant_scheme == "fp8":
             payload, scale, _, _ = ulysses_layout.qkv_pre_fp8(q, k, v, world_size, head_index=head_index)
@@ -164,6 +155,8 @@ class TritonUlyssesPrePost:
         *,
         allow_strided=False,
     ):
+        from .kernels import ulysses_layout
+
         payload, scale = packed[0]
         if allow_strided and aux_k is None and scale is None:
             # [source rank, local token, Q/K/V, local head, channel]
@@ -195,6 +188,8 @@ class TritonUlyssesPrePost:
 
     @staticmethod
     def pack_attn(output, local_len, world_size, shard_heads, hidden_dims, quant_scheme=None):
+        from .kernels import ulysses_layout
+
         if quant_scheme == "fp4":
             raise ValueError("prepost_backend='triton' does not support FP4 communication.")
         if quant_scheme == "fp8":
@@ -204,6 +199,8 @@ class TritonUlyssesPrePost:
 
     @staticmethod
     def unpack_attn(packed, output_dtype, hidden_dims):
+        from .kernels import ulysses_layout
+
         payload, scale = packed[0]
         if scale is None:
             return ulysses_layout.attn_post(payload)
