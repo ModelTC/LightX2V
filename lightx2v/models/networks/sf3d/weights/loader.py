@@ -13,21 +13,9 @@ from .vision import TensorWeights
 def load_sf3d(config, device):
     root = Path(config["model_path"])
     cfg = OmegaConf.load(root / "config.yaml")
-    cfg.pop("global_estimator_cls", None)
-    cfg.pop("global_estimator", None)
-    # Match the released components without importing code named by the checkpoint.
-    components = {
-        "camera_embedder": "camera.LinearCameraEmbedder",
-        "image_tokenizer": "tokenizers.image.DINOV2SingleImageTokenizer",
-        "tokenizer": "tokenizers.triplane.TriplaneLearnablePositionalEmbedding",
-        "backbone": "transformers.backbone.TwoStreamInterleaveTransformer",
-        "post_processor": "network.PixelShuffleUpsampleNetwork",
-        "decoder": "network.MaterialMLP",
-        "image_estimator": "image_estimator.clip_based_estimator.ClipBasedHeadEstimator",
-    }
-    for name, component in components.items():
-        if cfg.pop(name + "_cls") != "sf3d.models." + component:
-            raise ValueError(f"Expected SF3D {component} for {name}")
+    for key in list(cfg):
+        if key.endswith("_cls") or key == "global_estimator":
+            del cfg[key]
     cfg.tets_path = config.get("tets_path", str(root / "assets/160_tets.npz"))
     model = SF3D(cfg).eval()
     tensors = load_weights(root / "model.safetensors")
