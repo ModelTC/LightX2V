@@ -84,3 +84,11 @@ class GraphReplay:
                 dst.copy_(src)
         self.graph.replay()
         return self.output
+
+
+def graph_blocks(weights, freqs, motion_length, text_length):
+    if PLATFORM == "ascend_npu":
+        from .ascend_npu.hymotion import build_blocks
+
+        return build_blocks(weights, freqs, motion_length, text_length)
+    return None

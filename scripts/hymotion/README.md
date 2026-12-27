@@ -101,7 +101,7 @@ Use a source checkout, the vendor runtime and the weight paths above. The defaul
 | --- | --- | --- |
 | MLU590 | `bash scripts/hymotion/build_rope.sh mlu` with cncc and CNRT | MLUGraph covers one transformer step including conditioning and projection |
 | MetaX C500 | `bash scripts/hymotion/build_rope.sh metax` with mxcc and MACA | CUDAGraph on MACA covers the 27 transformer blocks |
-| Ascend 910B2C | Uses torch_npu directly | NPUGraph covers the 27 blocks and output projection |
+| Ascend 910B2C | Uses torch_npu by default. For 360 motion and 128 text positions, source CANN and run `bash scripts/platforms/ascend_npu/build_hymotion.sh` to enable fused attention, Q/K normalization and rotation, adaptive normalization and gated residuals | NPUGraph covers the 27 blocks and output projection |
 
 ```bash
 # Choose mlu, metax or ascend_npu

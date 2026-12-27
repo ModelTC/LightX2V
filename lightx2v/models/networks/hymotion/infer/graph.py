@@ -3,10 +3,33 @@
 import torch
 
 from lightx2v.utils.registry_factory import ROPE_REGISTER
-from lightx2v_platform.ops.hymotion import GraphReplay
+from lightx2v_platform.ops.hymotion import GraphReplay, graph_blocks
 
-from .encoders import final_layer
+from .encoders import apply_mlp, final_layer
 from .hymotion_mmdit import joint_qk
+
+
+def fused_blocks(ops, weights, motion, text, adapter, mask):
+    for block in weights.double_blocks:
+        m_shift, m_scale, m_gate, m_ff_shift, m_ff_scale, m_ff_gate = block.motion_mod.linear(block.motion_mod.act(adapter)).chunk(6, dim=-1)
+        t_shift, t_scale, t_gate, t_ff_shift, t_ff_scale, t_ff_gate = block.text_mod.linear(block.text_mod.act(adapter)).chunk(6, dim=-1)
+        motion_qkv = block.motion_qkv(ops.adaptive(motion, m_shift, m_scale))
+        text_qkv = block.text_qkv(ops.adaptive(text, t_shift, t_scale))
+        attention = ops.attention(mask, (motion_qkv, block.motion_q_norm, block.motion_k_norm), (text_qkv, block.text_q_norm, block.text_k_norm))
+        motion_out, text_out = attention.split((motion.size(1), text.size(1)), dim=1)
+        motion = ops.residual(motion, block.motion_out_proj(motion_out), m_gate)
+        motion = ops.residual(motion, apply_mlp(block.motion_mlp, ops.adaptive(motion, m_ff_shift, m_ff_scale)), m_ff_gate)
+        text = ops.residual(text, block.text_out_proj(text_out), t_gate)
+        text = ops.residual(text, apply_mlp(block.text_mlp, ops.adaptive(text, t_ff_shift, t_ff_scale)), t_ff_gate)
+
+    x = torch.cat((motion, text), dim=1)
+    for block in weights.single_blocks:
+        shift, scale, gate = block.modulation.linear(block.modulation.act(adapter)).chunk(3, dim=-1)
+        projected = block.linear1(ops.adaptive(x, shift, scale))
+        attention = ops.attention(mask, (projected, block.q_norm, block.k_norm))
+        hidden = block.mlp_act(projected[:, :, 3 * block.feat_dim :])
+        x = ops.residual(x, block.linear2(torch.cat((attention, hidden), dim=2)), gate)
+    return x
 
 
 class HYMotionGraph:
@@ -21,6 +44,7 @@ class HYMotionGraph:
         self.rope = ROPE_REGISTER[self.backend.rope]()
         length = weights.train_frames + text_length
         self.freqs = self.rope.prepare_freqs((rotary.cos[:length], rotary.sin[:length]))
+        self.fused = graph_blocks(self.weights, self.freqs, weights.train_frames, text_length)
         # A single CFG sample pairs unconditional and conditional inputs.
         self.shapes = (
             (2, weights.train_frames, self.weights.motion_input_dim),
@@ -36,7 +60,10 @@ class HYMotionGraph:
         return self.rope.apply(q, k, self.freqs)
 
     def _blocks(self, motion, text, adapter, mask):
-        features = self.transformer.run_blocks(self.weights, motion, text, adapter, mask, self._rotate)
+        if self.fused is not None:
+            features = fused_blocks(self.fused, self.weights, motion, text, adapter, mask)
+        else:
+            features = self.transformer.run_blocks(self.weights, motion, text, adapter, mask, self._rotate)
         if self.backend.capture_projection:
             return final_layer(self.weights.final_layer, features[:, : motion.shape[1]], adapter)
         return features
@@ -55,6 +82,8 @@ class HYMotionGraph:
             return self.replay.run(self._step, args).clone()
 
         motion, text, adapter = self.transformer.prepare(weights, x, ctxt_input, vtxt_input, timesteps, ctxt_mask_temporal)
+        if self.fused is not None:
+            attn_mask = self.fused.blocked_positions(attn_mask)
         output = self.replay.run(self._blocks, (motion, text, adapter, attn_mask))
         if self.backend.capture_projection:
             return output.clone()

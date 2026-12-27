@@ -101,7 +101,7 @@ python scripts/hymotion/server/post_t2m.py
 | --- | --- | --- |
 | 寒武纪 MLU590 | 使用 cncc 和 CNRT 执行 `bash scripts/hymotion/build_rope.sh mlu` | MLUGraph 捕获一次 Transformer 推理，含条件编码及输出投影 |
 | 沐曦 C500 | 使用 mxcc 和 MACA 执行 `bash scripts/hymotion/build_rope.sh metax` | MACA 的 CUDAGraph 捕获 27 个 Transformer 块 |
-| 昇腾 910B2C | 直接使用 torch_npu | NPUGraph 捕获 27 个块及输出投影 |
+| 昇腾 910B2C | 默认使用 torch_npu。可选加载 CANN 环境后运行 `bash scripts/platforms/ascend_npu/build_hymotion.sh`，为 360 个动作位置和 128 个文本位置启用融合注意力、Q/K 归一化与旋转、自适应归一化和门控残差 | NPUGraph 捕获 27 个块及输出投影 |
 
 ```bash
 # device 取 mlu、metax 或 ascend_npu
