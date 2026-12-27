@@ -110,7 +110,7 @@ class Magi2RefinerModel(Magi2DiTBase):
         text_embeds: torch.Tensor,
         layout: Magi2SegmentLayout,
         coords: torch.Tensor,
-        timestep: torch.Tensor,
+        timestep: torch.Tensor | None,
         ref_patches: torch.Tensor | None = None,
         ref_special: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -121,7 +121,8 @@ class Magi2RefinerModel(Magi2DiTBase):
         def run_once() -> tuple[torch.Tensor, torch.Tensor | None]:
             arch = self.arch_config
             num_tail = int(layout.text_index.numel())
-            total = math.prod(layout.video_latent_thw) + num_tail
+            num_video = layout.video_index.numel()
+            total = num_video + num_tail
             padded_total = math.ceil(total / SEQ_BUCKET) * SEQ_BUCKET
             num_bucket_pad = padded_total - total
 
@@ -129,16 +130,16 @@ class Magi2RefinerModel(Magi2DiTBase):
             order, inverse = cached_block_scan_order(grid=grid0, device=video_latents.device)
             plan, row_range = local_row_range(padded_total, self.sp_group)
             lo = row_range[0] if row_range is not None else 0
-            idx_pos = torch.arange(lo, lo + plan.local_len, device=video_latents.device, dtype=torch.long)
-            orig_indices = order.index_select(0, idx_pos.clamp(max=order.numel() - 1))
-
+            orig_indices = order[lo : lo + plan.local_len]
+            if orig_indices.numel() < plan.local_len:
+                orig_indices = torch.cat((orig_indices, order[-1:].expand(plan.local_len - orig_indices.numel())))
+            video_rows = min(plan.local_len, max(0, num_video - lo)) if num_tail else plan.local_len
             rows, rope = self.pre_adapter.forward_indexed(
                 video=video_latents,
-                audio=None,
                 text=text_embeds,
-                layout=layout,
                 coords=coords,
                 orig_indices=orig_indices,
+                video_rows=video_rows,
             )
             modality_ids = layout.modality_ids.index_select(0, orig_indices)
             rows = rows.to(self.param_dtype)
@@ -152,9 +153,8 @@ class Magi2RefinerModel(Magi2DiTBase):
             q_ranges, k_ranges = cached_ffa_ranges(grid=grid, device=rows.device)
             rows = self._run_blocks(rows, (rope, modality_ids, q_ranges, k_ranges))
 
-            local_proj = self.post_adapter.project(rows, include_audio=False)
+            local_proj = self.post_adapter.project(rows, layout=layout, start=lo)
             projected = gather_packed_rows(local_proj, plan, self.sp_group)
-            projected = projected.narrow(0, 0, inverse.numel()).index_select(0, inverse)
-            return self.post_adapter(projected, layout=layout)
+            return projected.index_select(0, inverse[:num_video]), None
 
         return self._run_with_residency(run_once)

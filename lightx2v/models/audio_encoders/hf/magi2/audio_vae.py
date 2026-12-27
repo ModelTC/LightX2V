@@ -220,7 +220,7 @@ class Magi2AudioVAE(nn.Module):
         param = next(self.decoder.parameters())
         restore_cpu = False
         if self.cpu_offload and param.device.type == "cpu":
-            self.to(torch_device_module.current_device())
+            self.to(AI_DEVICE)
             param = next(self.decoder.parameters())
             restore_cpu = True
 

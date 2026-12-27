@@ -80,7 +80,8 @@ class Magi2PreviewModel(Magi2DiTBase):
         adapters_on_device = False
 
         if block_resident_gb > 0.0:
-            resident_blocks, adapters_on_device = self._select_block_offload_residency(block_resident_gb, param_dtype)
+            adapter_bytes, block_bytes = self._weight_sizes(param_dtype)
+            resident_blocks, adapters_on_device = self._select_block_offload_residency(block_resident_gb, adapter_bytes, block_bytes)
 
         if initially_on_cpu is None:
             initially_on_cpu = cpu_offload and not (adapters_on_device and len(resident_blocks) == len(self.blocks))
@@ -89,7 +90,7 @@ class Magi2PreviewModel(Magi2DiTBase):
         load_device = device if (not initially_on_cpu or use_hybrid) else torch.device("cpu")
 
         if block_resident_gb > 0.0:
-            self._log_block_offload_plan(block_resident_gb, param_dtype, resident_blocks, pin_cpu_weights=pin_cpu_weights)
+            self._log_block_offload_plan(block_resident_gb, adapter_bytes if adapters_on_device else 0, block_bytes, resident_blocks, pin_cpu_weights=pin_cpu_weights)
 
         load_dit_weights_from_dir(
             self,
@@ -116,11 +117,7 @@ class Magi2PreviewModel(Magi2DiTBase):
         )
         self._log_param_summary(f"preview (ep={shard.ep_size})", self)
 
-    def _select_block_offload_residency(self, budget_gb: float, param_dtype: torch.dtype) -> tuple[frozenset[int], bool]:
-        budget_bytes = int(budget_gb * (1024**3))
-        if budget_bytes <= 0:
-            return frozenset(), False
-
+    def _weight_sizes(self, param_dtype: torch.dtype) -> tuple[int, dict[int, int]]:
         fp32_names = _fp32_param_names(self)
 
         def _mod_bytes(prefix: str, mod: nn.Module) -> int:
@@ -132,6 +129,11 @@ class Magi2PreviewModel(Magi2DiTBase):
             return total
 
         adapter_bytes = _mod_bytes("pre_adapter", self.pre_adapter) + _mod_bytes("post_adapter", self.post_adapter)
+        block_bytes = {i: _mod_bytes(f"blocks.{i}", block) for i, block in enumerate(self.blocks)}
+        return adapter_bytes, block_bytes
+
+    def _select_block_offload_residency(self, budget_gb: float, adapter_bytes: int, block_bytes: dict[int, int]) -> tuple[frozenset[int], bool]:
+        budget_bytes = int(budget_gb * (1024**3))
         if adapter_bytes > budget_bytes:
             return frozenset(), False
 
@@ -140,9 +142,7 @@ class Magi2PreviewModel(Magi2DiTBase):
         mm_list = sorted(i for i in range(len(self.blocks)) if i in mm_set)
         main_list = sorted(i for i in range(len(self.blocks)) if i not in mm_set)
 
-        block_bytes = {i: _mod_bytes(f"blocks.{i}", block) for i, block in enumerate(self.blocks)}
         resident: set[int] = set()
-        slot_bytes = 0
 
         if mm_list:
             all_mm_bytes = sum(block_bytes[i] for i in mm_list)
@@ -152,7 +152,6 @@ class Magi2PreviewModel(Magi2DiTBase):
             else:
                 mm_slot = 2 * block_bytes[mm_list[0]]
                 if mm_slot <= remaining:
-                    slot_bytes += mm_slot
                     remaining -= mm_slot
                     for i in mm_list:
                         if block_bytes[i] <= remaining:
@@ -163,46 +162,32 @@ class Magi2PreviewModel(Magi2DiTBase):
             all_main_bytes = sum(block_bytes[i] for i in main_list)
             if all_main_bytes <= remaining:
                 resident.update(main_list)
-                remaining -= all_main_bytes
             else:
                 main_unit = block_bytes[main_list[0]]
                 main_slot = 2 * main_unit
                 if main_slot <= remaining:
-                    slot_bytes += main_slot
                     remaining -= main_slot
                     n_res = min(len(main_list), remaining // main_unit)
                     if n_res > 0:
                         for k in range(n_res):
                             resident.add(main_list[k * len(main_list) // n_res])
-                        remaining -= n_res * main_unit
 
         return frozenset(resident), True
 
     def _log_block_offload_plan(
         self,
         budget_gb: float,
-        param_dtype: torch.dtype,
+        adapter_bytes: int,
+        block_bytes: dict[int, int],
         resident: frozenset[int],
         *,
         pin_cpu_weights: bool,
     ) -> None:
-        fp32_names = _fp32_param_names(self)
-
-        def _mod_bytes(prefix: str, mod: nn.Module) -> int:
-            total = 0
-            for name, t in chain(mod.named_parameters(), mod.named_buffers()):
-                full = f"{prefix}.{name}"
-                elem_size = 4 if full in fp32_names else param_dtype.itemsize
-                total += t.numel() * elem_size
-            return total
-
-        adapter_bytes = _mod_bytes("pre_adapter", self.pre_adapter) + _mod_bytes("post_adapter", self.post_adapter)
-        block_bytes = {i: _mod_bytes(f"blocks.{i}", block) for i, block in enumerate(self.blocks)}
         mm_set = set(self.arch_config.mm_layers)
         mm_off = [i for i in range(len(self.blocks)) if i in mm_set and i not in resident]
         main_off = [i for i in range(len(self.blocks)) if i not in mm_set and i not in resident]
         slot_bytes = (2 * block_bytes[mm_off[0]] if mm_off else 0) + (2 * block_bytes[main_off[0]] if main_off else 0)
-        res_bytes = (adapter_bytes if resident or len(self.blocks) == 0 else 0) + sum(block_bytes[i] for i in resident)
+        res_bytes = adapter_bytes + sum(block_bytes[i] for i in resident)
         off_bytes = sum(block_bytes[i] for i in range(len(self.blocks)) if i not in resident)
         cpu_kind = "pinned CPU" if pin_cpu_weights else "CPU"
         logger.info(
@@ -276,7 +261,7 @@ class Magi2PreviewModel(Magi2DiTBase):
             streams = rows.reshape(rows.shape[0], self.arch_config.num_stream, self.arch_config.hidden_size)
             streams = self._run_blocks(streams, (rope, modality_ids, plan.orig_len))
             flat = streams.reshape(streams.shape[0], self.arch_config.residual_stream_dim)
-            local_proj = self.post_adapter.project(flat)
+            local_proj = self.post_adapter.project(flat, layout=layout, start=plan.sp_rank * plan.local_len)
             projected = gather_packed_rows(local_proj, plan, self.sp_group)
             return self.post_adapter(projected, layout=layout)
 

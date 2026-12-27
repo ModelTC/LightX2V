@@ -29,11 +29,10 @@ from lightx2v.models.networks.magi2.packing import (
 from lightx2v.models.networks.magi2.preview_model import Magi2PreviewModel
 from lightx2v.models.networks.magi2.refiner_model import Magi2RefinerModel
 from lightx2v.models.runners.base_runner import BaseRunner
-from lightx2v.models.runners.magi2.config import MAGI2_NEGATIVE_PROMPT
 from lightx2v.models.schedulers.magi2 import Magi2Scheduler, apply_guidance
 from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2_turbo_vae
 from lightx2v.utils.audio_io import Audio
-from lightx2v.utils.parallel import get_rank_and_world_size
+from lightx2v.utils.parallel import get_rank_and_world_size, sync_rank_errors
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, atomic_video_output, write_video_chunks
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -71,18 +70,8 @@ def _save_av_mp4(
 
 
 def _load_pil_images(image_path) -> list[Image.Image]:
-    if not image_path:
-        return []
-    if isinstance(image_path, Image.Image):
-        return [image_path.convert("RGB")]
-    if isinstance(image_path, str):
-        return [Image.open(image_path).convert("RGB")]
-    if isinstance(image_path, (list, tuple)):
-        out = []
-        for item in image_path:
-            out.append(item.convert("RGB") if isinstance(item, Image.Image) else Image.open(item).convert("RGB"))
-        return out
-    raise ValueError(f"Unsupported image_path type: {type(image_path)}")
+    images = image_path if isinstance(image_path, (list, tuple)) else [image_path]
+    return [item.convert("RGB") if isinstance(item, Image.Image) else Image.open(item).convert("RGB") for item in images]
 
 
 @RUNNER_REGISTER("magi2")
@@ -104,8 +93,8 @@ class Magi2Runner(BaseRunner):
         self.sp_group: dist.ProcessGroup | None = None
         self.ep_group: dist.ProcessGroup | None = None
         self.cfg_group: dist.ProcessGroup | None = None
-        self.cfg_p_size: int = 1
-        self.cfg_rank: int = 0
+        self.cfg_rank = 0
+        self.stage_offload = config["stage_offload"] and not config.get("cpu_offload", False)
 
         self.preview_model: Magi2PreviewModel | None = None
         self.refiner_model: Magi2RefinerModel | None = None
@@ -115,27 +104,16 @@ class Magi2Runner(BaseRunner):
         self.audio_vae = None
         self.scheduler: Magi2Scheduler | None = None
 
-    def get_output_extension(self, input_info) -> str:
-        return ".mp4"
-
     def _init_parallel_groups(self) -> None:
         mesh = self.config.get("device_mesh")
-        if mesh is not None and self.config.get("seq_parallel", False):
+        if self.config.get("seq_parallel", False):
             self.sp_group = mesh.get_group("seq_p")
-        elif self.world_size > 1:
-            self.sp_group = dist.group.WORLD
-
-        if mesh is not None and self.config.get("cfg_parallel", False):
+        if self.config.get("cfg_parallel", False):
             self.cfg_group = mesh.get_group("cfg_p")
-            self.cfg_p_size = dist.get_world_size(self.cfg_group)
             self.cfg_rank = dist.get_rank(self.cfg_group)
-        else:
-            self.cfg_group = None
-            self.cfg_p_size = 1
-            self.cfg_rank = 0
 
         sp_size = 1 if self.sp_group is None else dist.get_world_size(self.sp_group)
-        ep_size = int(self.config.get("ep_size", sp_size))
+        ep_size = self.config["ep_size"]
         if ep_size == 1:
             self.ep_group = None
         elif ep_size == sp_size:
@@ -147,7 +125,7 @@ class Magi2Runner(BaseRunner):
                 if self.global_rank in ep_ranks:
                     self.ep_group = pg_ep
 
-        logger.info(f"[magi2 rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
+        logger.info(f"[magi2 rank={self.global_rank}] topology: world={self.world_size}, cfg={self.world_size // sp_size}, sp={sp_size}, ep={ep_size}")
 
     def init_scheduler(self) -> None:
         self.scheduler = Magi2Scheduler(self.config)
@@ -161,7 +139,7 @@ class Magi2Runner(BaseRunner):
             sp_group=self.sp_group,
             ep_group=self.ep_group,
         )
-        if self.config.get("load_refiner", True):
+        if self.config["load_refiner"]:
             self.refiner_model = Magi2RefinerModel(
                 checkpoint_dir=self.config["refiner_ckpt"],
                 config=self.config,
@@ -174,32 +152,31 @@ class Magi2Runner(BaseRunner):
             checkpoint_dir=self.config["text_encoder_ckpt"],
             device=self.device,
             param_dtype=torch.bfloat16,
-            skip_layer=int(self.config.get("text_encoder_skip_layer", 2)),
-            max_length=int(self.config.get("text_encoder_max_length", 7000)),
-            cpu_offload=bool(self.config.get("text_encoder_cpu_offload", True)),
+            skip_layer=self.config["text_encoder_skip_layer"],
+            max_length=self.config["text_encoder_max_length"],
+            cpu_offload=self.config["text_encoder_cpu_offload"],
         )
 
-        # Rank 0 encodes TI2V conditioning images and audio latents; all ranks run TurboVAE when parallel decode is on.
         if self.is_main_process:
             self.image_vae = Magi2WanImageVAE(
                 vae_pth=self.config["video_vae_ckpt"],
                 device=self.device,
-                cpu_offload=bool(self.config.get("vae_cpu_offload", False) or self.config.get("use_turbo_vae", True)),
+                cpu_offload=self.config["vae_cpu_offload"] or self.config["use_turbo_vae"],
             )
             self.audio_vae = load_magi2_audio_vae(
                 component_path=self.config["audio_vae_ckpt"],
                 device=self.device,
                 dtype=torch.float32,
-                cpu_offload=bool(self.config.get("vae_cpu_offload", False)),
+                cpu_offload=self.config["vae_cpu_offload"],
             )
 
-        if self.config.get("use_turbo_vae", True) and (self.is_main_process or self.config.get("vae_decode_parallel", True)):
+        if self.config["use_turbo_vae"] and (self.is_main_process or self.config["vae_decode_parallel"]):
             self.turbo_vae = load_magi2_turbo_vae(
                 component_path=self.config["turbo_vae_ckpt"],
                 device=self.device,
                 param_dtype=torch.bfloat16,
-                cpu_offload=bool(self.config.get("vae_cpu_offload", False)),
-                use_compile=bool(self.config.get("use_compile", False)),
+                cpu_offload=self.config["vae_cpu_offload"],
+                use_compile=self.config["use_compile"],
             )
 
     def init_modules(self) -> None:
@@ -209,22 +186,20 @@ class Magi2Runner(BaseRunner):
 
     def _encode_ref_images(
         self,
-        images: list[Image.Image],
+        image_path,
         *,
         preview_height: int,
         preview_width: int,
     ) -> tuple[torch.Tensor | None, list[tuple[int, int]], list[int]]:
-        if not images:
+        if not image_path:
             return None, [], []
-        if self.is_main_process:
-            assert self.image_vae is not None
-            patches, latent_hw, counts = self.image_vae.encode_images(
-                images,
-                preview_height=preview_height,
-                preview_width=preview_width,
-            )
-        else:
-            patches, latent_hw, counts = None, [], []
+        with sync_rank_errors("MAGI-2 reference image encoding"):
+            if self.is_main_process:
+                patches, latent_hw, counts = self.image_vae.encode_images(
+                    _load_pil_images(image_path),
+                    preview_height=preview_height,
+                    preview_width=preview_width,
+                )
 
         if self.world_size > 1:
             meta = [tuple(patches.shape), latent_hw, counts] if self.is_main_process else [None, None, None]
@@ -263,132 +238,88 @@ class Magi2Runner(BaseRunner):
         )
         return layout, coords
 
+    def _gather_cfg(self, pred: torch.Tensor):
+        pair = pred.new_empty((2, *pred.shape))
+        dist.all_gather_into_tensor(pair, pred.contiguous(), group=self.cfg_group)
+        return pair.unbind(0)
+
     def _denoise_stage(
         self,
-        *,
         model,
-        steps: int,
-        video_scale: float,
-        audio_scale: float,
-        skimmed_scale: float | None,
-        layout_cond,
-        coords_cond: torch.Tensor,
-        prompt_embeds: torch.Tensor,
-        layout_uncond,
-        coords_uncond: torch.Tensor | None,
-        neg_embeds: torch.Tensor | None,
-        ref_patches: torch.Tensor | None,
-        ref_special: torch.Tensor | None,
-    ) -> None:
-        assert self.scheduler is not None
-        assert self.scheduler.timesteps is not None
-        use_guidance = neg_embeds is not None and (video_scale > 1.0 or audio_scale > 1.0)
-        extra_ref = {"ref_patches": ref_patches, "ref_special": ref_special} if ref_patches is not None else {}
+        prompt_embeds,
+        neg_embeds,
+        *,
+        video_scale,
+        audio_scale=1.0,
+        skimmed_scale=None,
+        ref_patches=None,
+        ref_special=None,
+        ref_latent_hw=(),
+        ref_patch_counts=(),
+    ):
+        scheduler = self.scheduler
+        audio_tokens = scheduler.audio_latents.shape[0] if scheduler.audio_latents is not None else 0
+        use_guidance = neg_embeds is not None and (video_scale > 1.0 or (audio_tokens > 0 and audio_scale > 1.0))
+        parallel_cfg = use_guidance and self.cfg_group is not None
+        branches = (prompt_embeds, neg_embeds) if use_guidance else (prompt_embeds,)
+        if parallel_cfg:
+            branches = (branches[self.cfg_rank],)
 
-        for step_idx in range(steps):
-            step_t = self.scheduler.timesteps[step_idx].to(self.device)
-            video = self.scheduler.video_latents
-            audio = self.scheduler.audio_latents
-            assert video is not None
+        inputs = []
+        for embeds in branches:
+            layout, coords = self._build_packed_inputs(
+                video_thw=scheduler.active_grid,
+                audio_tokens=audio_tokens,
+                text_tokens=embeds.shape[0],
+                ref_latent_hw=ref_latent_hw,
+                ref_patch_counts=ref_patch_counts,
+            )
+            inputs.append((embeds, layout, coords))
 
-            if not use_guidance:
-                t_cond = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
-                pred_v, pred_a = model(
-                    video_latents=video,
-                    audio_latents=audio,
-                    text_embeds=prompt_embeds,
-                    layout=layout_cond,
-                    coords=coords_cond,
-                    timestep=t_cond,
-                    **extra_ref,
-                )
-            elif self.cfg_group is not None and self.cfg_p_size == 2:
-                assert layout_uncond is not None and coords_uncond is not None and neg_embeds is not None
-                if self.cfg_rank == 0:
-                    t_local = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
-                    local_v, local_a = model(
-                        video_latents=video,
-                        audio_latents=audio,
-                        text_embeds=prompt_embeds,
-                        layout=layout_cond,
-                        coords=coords_cond,
-                        timestep=t_local,
-                        **extra_ref,
-                    )
+        def predict(branch, step_t):
+            embeds, layout, coords = branch
+            timestep = build_timesteps(layout=layout, video_t=step_t, audio_t=step_t) if model is self.preview_model else None
+            return model(
+                video_latents=scheduler.video_latents,
+                audio_latents=scheduler.audio_latents,
+                text_embeds=embeds,
+                layout=layout,
+                coords=coords,
+                timestep=timestep,
+                ref_patches=ref_patches,
+                ref_special=ref_special,
+            )
+
+        for step_t in scheduler.timesteps:
+            pred_v, pred_a = predict(inputs[0], step_t)
+            if use_guidance:
+                if parallel_cfg:
+                    pred_v, uncond_v = self._gather_cfg(pred_v)
+                    if pred_a is not None:
+                        pred_a, uncond_a = self._gather_cfg(pred_a)
                 else:
-                    t_local = build_timesteps(layout=layout_uncond, video_t=step_t, audio_t=step_t)
-                    local_v, local_a = model(
-                        video_latents=video,
-                        audio_latents=audio,
-                        text_embeds=neg_embeds,
-                        layout=layout_uncond,
-                        coords=coords_uncond,
-                        timestep=t_local,
-                        **extra_ref,
-                    )
-                v_pair = torch.empty((2, *local_v.shape), dtype=local_v.dtype, device=local_v.device)
-                dist.all_gather_into_tensor(v_pair, local_v.contiguous(), group=self.cfg_group)
-                cond_v, uncond_v = v_pair[0], v_pair[1]
-                if local_a is not None:
-                    a_pair = torch.empty((2, *local_a.shape), dtype=local_a.dtype, device=local_a.device)
-                    dist.all_gather_into_tensor(a_pair, local_a.contiguous(), group=self.cfg_group)
-                    cond_a, uncond_a = a_pair[0], a_pair[1]
-                else:
-                    cond_a, uncond_a = None, None
-                pred_v = apply_guidance(latent=video, cond=cond_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
-                pred_a = (
-                    apply_guidance(latent=audio, cond=cond_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale) if (cond_a is not None and uncond_a is not None) else cond_a
-                )
-            else:
-                t_c = build_timesteps(layout=layout_cond, video_t=step_t, audio_t=step_t)
-                cond_v, cond_a = model(
-                    video_latents=video,
-                    audio_latents=audio,
-                    text_embeds=prompt_embeds,
-                    layout=layout_cond,
-                    coords=coords_cond,
-                    timestep=t_c,
-                    **extra_ref,
-                )
-                assert layout_uncond is not None and coords_uncond is not None and neg_embeds is not None
-                t_u = build_timesteps(layout=layout_uncond, video_t=step_t, audio_t=step_t)
-                uncond_v, uncond_a = model(
-                    video_latents=video,
-                    audio_latents=audio,
-                    text_embeds=neg_embeds,
-                    layout=layout_uncond,
-                    coords=coords_uncond,
-                    timestep=t_u,
-                    **extra_ref,
-                )
-                pred_v = apply_guidance(latent=video, cond=cond_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
-                pred_a = (
-                    apply_guidance(latent=audio, cond=cond_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale) if (cond_a is not None and uncond_a is not None) else cond_a
-                )
+                    uncond_v, uncond_a = predict(inputs[1], step_t)
+                pred_v = apply_guidance(latent=scheduler.video_latents, cond=pred_v, uncond=uncond_v, guidance_scale=video_scale, skimmed_scale=skimmed_scale)
+                if pred_a is not None:
+                    pred_a = apply_guidance(latent=scheduler.audio_latents, cond=pred_a, uncond=uncond_a, guidance_scale=audio_scale, skimmed_scale=skimmed_scale)
+            scheduler.step(step_t, pred_v, pred_a)
 
-            self.scheduler.step(step_t, pred_v, pred_a)
-
-    def _run_generation(self, input_info, *, override_preview_steps: int | None = None, override_refiner_steps: int | None = None):
-        assert self.preview_model is not None and self.text_encoder is not None and self.scheduler is not None
-
-        size = list(getattr(input_info, "size", []) or [1088, 1920])
-        target_h, target_w = int(size[0]), int(size[1])
-        preview_size = list(getattr(input_info, "preview_size", None) or [512, 896])
-        preview_h, preview_w = int(preview_size[0]), int(preview_size[1])
-
-        req_enable_refiner = bool(getattr(input_info, "enable_refiner", True)) and (target_h, target_w) != (preview_h, preview_w)
+    def _run_generation(self, input_info):
+        target_h, target_w = input_info.size
+        preview_h, preview_w = input_info.preview_size
+        req_enable_refiner = input_info.enable_refiner and (target_h, target_w) != (preview_h, preview_w)
         if req_enable_refiner and self.refiner_model is None:
-            raise ValueError("enable_refiner=True requested, but Refiner weights were not loaded at startup (set load_refiner=true)")
-
-        images = _load_pil_images(getattr(input_info, "image_path", None))
-        prompt = str(getattr(input_info, "prompt", "") or "")
+            raise ValueError("enable_refiner=True requires load_refiner=true at startup")
+        prompt = input_info.prompt
         if not prompt.strip():
             raise ValueError("MAGI-2 requires a non-empty prompt")
-        if images:
+        if input_info.task == "i2av":
+            if not input_info.image_path:
+                raise ValueError("MAGI-2 i2av requires image_path")
             prompt = ensure_figure_phrase(prompt)
-
-        negative_prompt = str(getattr(input_info, "negative_prompt", "") or MAGI2_NEGATIVE_PROMPT)
-        use_guidance = bool(self.config.get("enable_cfg", True))
+        use_guidance = self.config["enable_cfg"] and (
+            input_info.guidance_scale > 1.0 or (input_info.generate_audio and input_info.audio_guidance_scale > 1.0) or (req_enable_refiner and input_info.refiner_guidance_scale > 1.0)
+        )
 
         torch_device_module.reset_peak_memory_stats(self.device)
         t_total_start = time.perf_counter()
@@ -401,161 +332,90 @@ class Magi2Runner(BaseRunner):
             timings[name] = dt
             return time.perf_counter()
 
-        # Ensure Refiner is offloaded to pinned CPU during Stage 1 when stage_offload is active.
         t0 = time.perf_counter()
-        if self.config.get("stage_offload", True) and self.refiner_model is not None and not self.config.get("cpu_offload", False):
+        if self.stage_offload and self.refiner_model is not None:
             self.refiner_model.offload_to_cpu()
 
         ref_patches, ref_latent_hw, ref_patch_counts = self._encode_ref_images(
-            images,
+            input_info.image_path if input_info.task == "i2av" else None,
             preview_height=preview_h,
             preview_width=preview_w,
         )
         prompt_embeds, neg_embeds, ref_special = self.text_encoder.encode(
             prompt=prompt,
-            negative_prompt=negative_prompt,
+            negative_prompt=input_info.negative_prompt,
             use_guidance=use_guidance,
             num_ref_images=len(ref_patch_counts),
         )
         t0 = _mark("text_encode", t0)
 
-        # Ensure Preview DiT is resident before Stage 1 (when not using per-forward cpu_offload).
-        if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
+        if self.stage_offload:
             self.preview_model.load_to_device()
-            torch_device_module.synchronize(self.device)
             swap_time += time.perf_counter() - t0
             t0 = time.perf_counter()
 
         preview_arch = self.preview_model.arch_config
         preview_thw = _latent_grid(height=preview_h, width=preview_w, frames=_MAGI2_BASE_FRAMES, vae_stride=preview_arch.vae_stride)
-        generate_audio = bool(getattr(input_info, "generate_audio", True))
         audio_latent_fps = float(self.config.get("audio_latent_fps", AUDIO_LATENT_FPS))
-        audio_tokens = round(MAGI2_CLIP_SECONDS * audio_latent_fps) if generate_audio else 0
+        audio_tokens = round(MAGI2_CLIP_SECONDS * audio_latent_fps) if input_info.generate_audio else 0
 
-        preview_steps = int(override_preview_steps if override_preview_steps is not None else getattr(input_info, "infer_steps", 100))
         self.scheduler.init_preview(
-            num_steps=preview_steps,
+            num_steps=input_info.infer_steps,
             preview_thw=preview_thw,
             video_channels=preview_arch.video_in_channels,
             audio_tokens=audio_tokens,
             audio_dim=AUDIO_LATENT_DIM,
             device=self.device,
-            seed=int(getattr(input_info, "seed", 42)),
+            seed=input_info.seed,
         )
 
-        layout_cond, coords_cond = self._build_packed_inputs(
-            video_thw=preview_thw,
-            audio_tokens=audio_tokens,
-            text_tokens=prompt_embeds.shape[0],
+        self._denoise_stage(
+            self.preview_model,
+            prompt_embeds,
+            neg_embeds,
+            video_scale=input_info.guidance_scale,
+            audio_scale=input_info.audio_guidance_scale,
+            skimmed_scale=input_info.skimmed_guidance_scale if input_info.use_skimmed_guidance else None,
+            ref_patches=ref_patches,
+            ref_special=ref_special,
             ref_latent_hw=ref_latent_hw,
             ref_patch_counts=ref_patch_counts,
         )
-        if neg_embeds is not None:
-            layout_uncond, coords_uncond = self._build_packed_inputs(
-                video_thw=preview_thw,
-                audio_tokens=audio_tokens,
-                text_tokens=neg_embeds.shape[0],
-                ref_latent_hw=ref_latent_hw,
-                ref_patch_counts=ref_patch_counts,
-            )
-        else:
-            layout_uncond, coords_uncond = None, None
-
-        skimmed_scale = float(getattr(input_info, "skimmed_guidance_scale", 3.0)) if getattr(input_info, "use_skimmed_guidance", False) else None
-        self._denoise_stage(
-            model=self.preview_model,
-            steps=preview_steps,
-            video_scale=float(getattr(input_info, "guidance_scale", 5.0)),
-            audio_scale=float(getattr(input_info, "audio_guidance_scale", 7.0)),
-            skimmed_scale=skimmed_scale,
-            layout_cond=layout_cond,
-            coords_cond=coords_cond,
-            prompt_embeds=prompt_embeds,
-            layout_uncond=layout_uncond,
-            coords_uncond=coords_uncond,
-            neg_embeds=neg_embeds,
-            ref_patches=ref_patches,
-            ref_special=ref_special,
-        )
         t0 = _mark("stage1_preview", t0)
 
-        # Stage 2: Refiner (1080p)
         if req_enable_refiner:
             clear_magi2_runtime_caches()
             torch_device_module.empty_cache()
             assert self.refiner_model is not None
-            if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
+            if self.stage_offload:
                 self.preview_model.offload_to_cpu()
                 self.refiner_model.load_to_device()
-                torch_device_module.synchronize(self.device)
                 swap_time += time.perf_counter() - t0
                 t0 = time.perf_counter()
             timings["stage_swap"] = swap_time
 
             refiner_arch = self.refiner_model.arch_config
             target_thw = _latent_grid(height=target_h, width=target_w, frames=_MAGI2_BASE_FRAMES, vae_stride=refiner_arch.vae_stride)
-            refiner_steps = int(override_refiner_steps if override_refiner_steps is not None else getattr(input_info, "refiner_steps", 5))
-            self.scheduler.prepare_refiner_handoff(target_thw=target_thw, num_steps=refiner_steps, device=self.device)
+            self.scheduler.prepare_refiner_handoff(target_thw=target_thw, num_steps=input_info.refiner_steps, device=self.device)
+            self._denoise_stage(self.refiner_model, prompt_embeds, neg_embeds, video_scale=input_info.refiner_guidance_scale)
 
-            ref_layout_c, ref_coords_c = self._build_packed_inputs(
-                video_thw=target_thw,
-                audio_tokens=0,
-                text_tokens=prompt_embeds.shape[0],
-            )
-            if neg_embeds is not None:
-                ref_layout_u, ref_coords_u = self._build_packed_inputs(
-                    video_thw=target_thw,
-                    audio_tokens=0,
-                    text_tokens=neg_embeds.shape[0],
-                )
-            else:
-                ref_layout_u, ref_coords_u = None, None
-
-            ref_scale = float(getattr(input_info, "refiner_guidance_scale", 2.0))
-            self._denoise_stage(
-                model=self.refiner_model,
-                steps=refiner_steps,
-                video_scale=ref_scale,
-                audio_scale=1.0,
-                skimmed_scale=None,
-                layout_cond=ref_layout_c,
-                coords_cond=ref_coords_c,
-                prompt_embeds=prompt_embeds,
-                layout_uncond=ref_layout_u,
-                coords_uncond=ref_coords_u,
-                neg_embeds=neg_embeds,
-                ref_patches=None,
-                ref_special=None,
-            )
-
-            if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
+            if self.stage_offload:
                 self.refiner_model.offload_to_cpu()
             t0 = _mark("stage2_refiner", t0)
 
-        use_turbo = bool(self.config.get("use_turbo_vae", True))
         clear_magi2_runtime_caches()
         torch_device_module.empty_cache()
 
-        # Decode Video + Audio
-        active_grid = self.scheduler.active_grid
-        assert active_grid is not None and self.scheduler.video_latents is not None
-        t_lat, h_lat, w_lat = active_grid
-        video_grid_5d = self.scheduler.video_latents.reshape(t_lat, h_lat, w_lat, -1).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
-
-        if use_turbo:
-            if not self.config.get("vae_decode_parallel", True) and not self.is_main_process:
-                frames_thwc = None
+        frames_thwc = None
+        if self.turbo_vae is not None or self.is_main_process:
+            t_lat, h_lat, w_lat = self.scheduler.active_grid
+            video_grid = self.scheduler.video_latents.reshape(t_lat, h_lat, w_lat, -1).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
+            if self.turbo_vae is not None:
+                frames_thwc = self.turbo_vae.decode_to_uint8(video_grid, parallel=self.config["vae_decode_parallel"])
             else:
-                assert self.turbo_vae is not None
-                frames_thwc = self.turbo_vae.decode_to_uint8(video_grid_5d, parallel=bool(self.config.get("vae_decode_parallel", True)))
-        else:
-            if not self.is_main_process:
-                frames_thwc = None
-            else:
-                if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
+                if self.stage_offload:
                     self.preview_model.offload_to_cpu()
-                assert self.image_vae is not None
-                frames_thwc = self.image_vae.decode_to_uint8(video_grid_5d)
+                frames_thwc = self.image_vae.decode_to_uint8(video_grid)
         t0 = _mark("video_decode", t0)
 
         audio_latents = self.scheduler.preview_audio_latents if req_enable_refiner else self.scheduler.audio_latents
@@ -581,7 +441,7 @@ class Magi2Runner(BaseRunner):
             if self.world_size > 1:
                 dist.barrier()
 
-            if getattr(input_info, "return_result_tensor", False):
+            if input_info.return_result_tensor:
                 if self.is_main_process:
                     return {
                         "video": frames_thwc,
@@ -591,7 +451,7 @@ class Magi2Runner(BaseRunner):
                     }
                 return {"video": None, "audio": None}
 
-            out_path = getattr(input_info, "save_result_path", None)
+            out_path = input_info.save_result_path
             if self.is_main_process and out_path:
                 t_mux = time.perf_counter()
                 _save_av_mp4(
@@ -610,53 +470,29 @@ class Magi2Runner(BaseRunner):
 
     def clear_warmup_state(self) -> None:
         clear_magi2_runtime_caches()
-        if self.scheduler is not None:
-            self.scheduler.clear()
-        self.input_info = None
+        self.end_run()
         torch_device_module.empty_cache()
 
     def warmup(self) -> None:
-        if not self.config.get("warmup", False):
+        if not self.config["warmup"]:
             return
         logger.info("[Warmup] Starting MAGI-2 startup warmup...")
-        req_defaults = self.config.get("request_defaults", {})
-        default_size = list(req_defaults.get("size", [1088, 1920]))
-        preview_size = list(req_defaults.get("preview_size", [512, 896]))
-        enable_refiner = bool(req_defaults.get("enable_refiner", True)) and (self.refiner_model is not None)
-
-        warmup_tasks = [t for t in self.supported_tasks if t in ("t2av", "i2av")]
-        if not warmup_tasks:
-            warmup_tasks = [self.supported_tasks[0]]
-
-        # Keep warmup short (2 preview steps + 1 refiner step) to trace compile/NCCL/VAE graphs cleanly.
-        for idx, task in enumerate(warmup_tasks):
-            req_data = {
-                "task": task,
-                "seed": 0,
-                "prompt": self._WARMUP_PROMPTS[idx % len(self._WARMUP_PROMPTS)],
-                "negative_prompt": MAGI2_NEGATIVE_PROMPT if self.config.get("enable_cfg", True) else "",
-                "size": default_size,
-                "preview_size": preview_size,
-                "enable_refiner": enable_refiner,
-                "generate_audio": bool(req_defaults.get("generate_audio", True)),
-                "return_result_tensor": True,
-            }
+        for task, prompt in zip(self.supported_tasks, self._WARMUP_PROMPTS, strict=True):
+            info = self.create_input_info({"task": task, "seed": 0, "prompt": prompt, "infer_steps": 2, "refiner_steps": 1})
+            if self.refiner_model is None:
+                info.enable_refiner = False
             if task == "i2av":
-                req_data["image_path"] = Image.new("RGB", (preview_size[1], preview_size[0]), color=0)
-
-            info = self.create_input_info(req_data)
+                height, width = info.preview_size
+                info.image_path = Image.new("RGB", (width, height))
             try:
-                self._run_generation(info, override_preview_steps=2, override_refiner_steps=1)
+                self._run_generation(info)
                 if self.world_size > 1:
                     dist.barrier()
             finally:
                 self.clear_warmup_state()
 
-        if self.config.get("stage_offload", True) and not self.config.get("cpu_offload", False):
-            if self.refiner_model is not None:
-                self.refiner_model.offload_to_cpu()
-            if self.preview_model is not None:
-                self.preview_model.load_to_device()
+        if self.stage_offload:
+            self.preview_model.load_to_device()
 
         logger.info("[Warmup] MAGI-2 warmup completed")
         self._maybe_freeze_gc()

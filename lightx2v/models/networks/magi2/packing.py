@@ -303,14 +303,13 @@ def cached_ffa_ranges(*, grid: Magi2BlockGrid, device: torch.device) -> tuple[to
     k_ranges = [torch.stack((starts[base + lo][inside], starts[base + hi + 1][inside]), dim=-1)]
 
     num_video, num_valid = grid.num_video_tokens, grid.num_valid_tokens
-    extra = []
     if num_valid > num_video:
-        extra.append(((0, num_video), (num_video, num_valid)))
+        # FFA merges keys only for identical query intervals. Keep video queries disjoint after merging.
+        q_ranges.append(torch.stack((starts[:-1], starts[1:]), dim=-1))
+        k_ranges.append(starts.new_tensor([num_video, num_valid]).expand(counts.numel(), 2))
     if grid.seq_len > num_video:
-        extra.append(((num_video, grid.seq_len), (0, num_valid)))
-    for (q0, q1), (k0, k1) in extra:
-        q_ranges.append(torch.tensor([[q0, q1]], dtype=torch.int32, device=device))
-        k_ranges.append(torch.tensor([[k0, k1]], dtype=torch.int32, device=device))
+        q_ranges.append(starts.new_tensor([[num_video, grid.seq_len]]))
+        k_ranges.append(starts.new_tensor([[0, num_valid]]))
 
     return torch.cat(q_ranges), torch.cat(k_ranges)
 

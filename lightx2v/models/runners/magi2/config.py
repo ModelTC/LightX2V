@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 
+from lightx2v.models.runners.magi2.request_spec import MAGI2_COMMON
 from lightx2v.utils.set_config import merge_config
 
 MAGI2_NEGATIVE_PROMPT = (
@@ -37,14 +38,10 @@ def _require_dir_or_file(path: str, label: str) -> str:
 
 
 def load_config(deployment_config: dict) -> dict:
-    import torch.distributed as dist
-
+    from lightx2v.models.networks.magi2.arch_config import Magi2RefinerArchConfig
     from lightx2v.models.networks.magi2.loader import load_magi2_resized_meta, resolve_preview_arch_config
 
-    model_path = deployment_config.get("model_path")
-    if not model_path:
-        raise ValueError("MAGI-2 requires model_path pointing to sand-ai/MAGI-2-preview")
-
+    model_path = deployment_config["model_path"]
     config = {
         "model_cls": "magi2",
         "load_refiner": True,
@@ -68,16 +65,7 @@ def load_config(deployment_config: dict) -> dict:
             "seed": 42,
             "negative_prompt": MAGI2_NEGATIVE_PROMPT,
             "size": [1088, 1920],
-            "preview_size": [512, 896],
-            "infer_steps": 100,
-            "refiner_steps": 5,
-            "guidance_scale": 5.0,
-            "audio_guidance_scale": 7.0,
-            "skimmed_guidance_scale": 3.0,
-            "use_skimmed_guidance": False,
-            "refiner_guidance_scale": 2.0,
-            "generate_audio": True,
-            "enable_refiner": True,
+            **{name: arg.input_info_default for name, arg in MAGI2_COMMON.items()},
         },
     }
     config = merge_config(config, deployment_config)
@@ -123,6 +111,8 @@ def load_config(deployment_config: dict) -> dict:
     cfg_p_size = int(parallel.get("cfg_p_size", 1))
     seq_p_size = int(parallel.get("seq_p_size", 1))
     tensor_p_size = int(parallel.get("tensor_p_size", 1))
+    if seq_p_size < 1 or parallel.get("seq_p_attn_type", "ulysses") != "ulysses":
+        raise ValueError("MAGI-2 requires a positive seq_p_size and Ulysses attention")
     if tensor_p_size != 1:
         raise ValueError(f"MAGI-2 uses Ulysses SP + MoE EP and requires tensor_p_size=1, got {tensor_p_size}")
     if cfg_p_size not in (1, 2):
@@ -137,9 +127,9 @@ def load_config(deployment_config: dict) -> dict:
         raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({preview_arch.num_attention_heads}) and num_query_groups ({preview_arch.num_query_groups})")
     config["ep_size"] = ep_size
 
-    if dist.is_initialized():
-        world = dist.get_world_size()
-        if cfg_p_size * seq_p_size != world:
-            raise ValueError(f"MAGI-2 world_size ({world}) must equal cfg_p_size ({cfg_p_size}) * seq_p_size ({seq_p_size})")
+    if config["load_refiner"]:
+        refiner = Magi2RefinerArchConfig()
+        if refiner.num_attention_heads % seq_p_size or refiner.num_query_groups % seq_p_size:
+            raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide Refiner attention heads ({refiner.num_attention_heads}) and query groups ({refiner.num_query_groups})")
 
     return config

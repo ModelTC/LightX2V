@@ -31,17 +31,14 @@ class _FamilyBlockPool:
     def __init__(
         self,
         *,
-        name: str,
         indices: list[int],
         blocks: nn.ModuleList,
         device: torch.device,
         load_stream,
         compute_stream,
     ) -> None:
-        self.name = name
-        self.indices = list(indices)
-        self.device = device
-        sample_block = blocks[self.indices[0]]
+        self.indices = indices
+        sample_block = blocks[indices[0]]
         self.slots = [NativeModuleBlockSlot(sample_block, device) for _ in range(2)]
         self.sources = {idx: NativeModuleBlockSource(blocks[idx]) for idx in self.indices}
         self.manager = EventSlotWeightAsyncStreamManager(
@@ -71,37 +68,11 @@ class _TwoFamilyBlockRunner:
         self.resident_indices = frozenset(resident_indices)
         self.load_stream = torch_device_module.Stream(device=device)
         self.compute_stream = torch_device_module.default_stream(device=device)
-        self.block_to_pool: dict[int, _FamilyBlockPool] = {}
-        self.pools: list[_FamilyBlockPool] = []
-
-        mm_list = sorted(i for i in range(self.num_blocks) if i in mm_indices and i not in self.resident_indices)
-        main_list = sorted(i for i in range(self.num_blocks) if i not in mm_indices and i not in self.resident_indices)
-
-        if mm_list:
-            pool_mm = _FamilyBlockPool(
-                name="mm",
-                indices=mm_list,
-                blocks=blocks,
-                device=device,
-                load_stream=self.load_stream,
-                compute_stream=self.compute_stream,
-            )
-            self.pools.append(pool_mm)
-            for idx in mm_list:
-                self.block_to_pool[idx] = pool_mm
-
-        if main_list:
-            pool_main = _FamilyBlockPool(
-                name="main",
-                indices=main_list,
-                blocks=blocks,
-                device=device,
-                load_stream=self.load_stream,
-                compute_stream=self.compute_stream,
-            )
-            self.pools.append(pool_main)
-            for idx in main_list:
-                self.block_to_pool[idx] = pool_main
+        self.pools = []
+        for mm in (True, False):
+            indices = [i for i in range(self.num_blocks) if (i in mm_indices) == mm and i not in self.resident_indices]
+            if indices:
+                self.pools.append(_FamilyBlockPool(indices=indices, blocks=blocks, device=device, load_stream=self.load_stream, compute_stream=self.compute_stream))
 
     def reset(self) -> None:
         self.compute_stream.synchronize()
@@ -164,7 +135,6 @@ class _PinnedStageSlab:
         *,
         names: tuple[str, ...] | list[str] | None,
         device: torch.device,
-        initially_on_cpu: bool,
     ) -> None:
         self.device = device
         tensors = module_tensors(module)
@@ -184,19 +154,11 @@ class _PinnedStageSlab:
         for name, off, nbytes, shape, dtype in self.specs:
             src = tensors[name].contiguous()
             cpu_view = self.cpu_slab[off : off + nbytes].view(dtype).view(shape)
-            if initially_on_cpu:
-                cpu_view.copy_(src, non_blocking=False)
-                assign_module_tensor(module, name, cpu_view)
-            else:
-                # GPU->pinned host DtoH before releasing GPU storage
-                cpu_view.copy_(src, non_blocking=False)
+            cpu_view.copy_(src)
             self.cpu_views[name] = cpu_view
-        self.gpu_slab: torch.Tensor | None = None
-        if not initially_on_cpu:
-            # First call happens during offload_to_cpu; immediately swap to CPU views.
-            self._bind_cpu_views(module)
+        self.bind_cpu_views(module)
 
-    def _bind_cpu_views(self, module: nn.Module) -> None:
+    def bind_cpu_views(self, module: nn.Module) -> None:
         for name, view in self.cpu_views.items():
             assign_module_tensor(module, name, view)
         self.gpu_slab = None
@@ -211,13 +173,6 @@ class _PinnedStageSlab:
             assign_module_tensor(module, name, gpu_view)
         self.gpu_slab = gpu_slab
         torch_device_module.synchronize(self.device)
-
-    def offload_to_cpu(self, module: nn.Module) -> None:
-        if self.gpu_slab is None:
-            return
-        torch_device_module.synchronize(self.device)
-        self._bind_cpu_views(module)
-        torch_device_module.empty_cache()
 
 
 class Magi2DiTBase(nn.Module, BaseTransformerInfer):
@@ -286,7 +241,6 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
                     self,
                     names=self._stage_offload_names,
                     device=device,
-                    initially_on_cpu=True,
                 )
 
     def _invalidate_module_caches(self) -> None:
@@ -336,10 +290,9 @@ class Magi2DiTBase(nn.Module, BaseTransformerInfer):
                     self,
                     names=self._stage_offload_names,
                     device=self.device,
-                    initially_on_cpu=False,
                 )
             else:
-                self._stage_slab.offload_to_cpu(self)
+                self._stage_slab.bind_cpu_views(self)
             self._invalidate_module_caches()
             self._on_gpu = False
             torch_device_module.empty_cache()

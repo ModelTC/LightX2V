@@ -66,27 +66,18 @@ def pool_figure_embedding(
     tokenizer,
     prompt_embeds: torch.Tensor,
     phrase: str = FIGURE_ONE,
+    offsets: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Pool token embeddings spanning `phrase` via tokenizer character offsets."""
-    width = prompt_embeds.shape[-1]
-    zero = prompt_embeds.new_zeros(width)
-    start_char = prompt.find(phrase)
-    if start_char < 0:
-        return zero
-    end_char = start_char + len(phrase)
-
-    encoded = tokenizer([prompt], return_tensors="pt", return_offsets_mapping=True, truncation=False)
-    offsets = encoded["offset_mapping"][0]
-    rows: list[int] = []
-    for index, (begin, end) in enumerate(offsets.tolist()):
-        if begin == 0 and end == 0 and index != 0:
-            continue
-        if max(begin, start_char) < min(end, end_char):
-            rows.append(index)
-    if not rows:
-        return zero
-    selection = torch.tensor(rows, device=prompt_embeds.device)
-    return prompt_embeds.index_select(0, selection).mean(dim=0)
+    """Pool embeddings for the part of a figure marker retained by the tokenizer."""
+    start = prompt.find(phrase)
+    if start >= 0:
+        if offsets is None:
+            offsets = tokenizer([prompt], return_tensors="pt", return_offsets_mapping=True, truncation=False)["offset_mapping"][0]
+        begin, end = offsets[: len(prompt_embeds)].unbind(-1)
+        rows = ((begin < start + len(phrase)) & (end > start) & (begin < end)).nonzero().flatten()
+        if rows.numel():
+            return prompt_embeds.index_select(0, rows.to(prompt_embeds.device)).mean(dim=0)
+    return prompt_embeds.new_zeros(prompt_embeds.shape[-1])
 
 
 def _read_text_weight_map(checkpoint_dir: str) -> dict[str, str]:
@@ -137,21 +128,14 @@ class Magi2Qwen35Encoder:
         self.is_distributed = world_size > 1
         self.is_src_rank = rank == 0
 
-        self.tokenizer = AutoTokenizer.from_pretrained(checkpoint_dir, padding_side="right")
-        _isolate_cjk_characters(self.tokenizer)
-        self.tokenizer_kwargs = {
-            "padding": "longest",
-            "truncation": True,
-            "max_length": self.max_length,
-            "return_tensors": "pt",
-        }
-
         self._neg_cache_key: str | None = None
         self._neg_cache_embed: torch.Tensor | None = None
         self.model: Qwen3_5TextModel | None = None
         self.active_layers: int = 0
 
         if self.is_src_rank:
+            self.tokenizer = AutoTokenizer.from_pretrained(checkpoint_dir, padding_side="right")
+            _isolate_cjk_characters(self.tokenizer)
             self._load_rank0_model(load_workers=load_workers)
 
     def _load_rank0_model(self, *, load_workers: int) -> None:
@@ -295,9 +279,9 @@ class Magi2Qwen35Encoder:
             torch_device_module.empty_cache()
 
     @torch.no_grad()
-    def _encode_single_rank0(self, prompt: str) -> torch.Tensor:
+    def _encode_single_rank0(self, prompt: str, num_ref_images: int = 0) -> torch.Tensor:
         assert self.model is not None
-        tokens = self.tokenizer([prompt], **self.tokenizer_kwargs)
+        tokens = self.tokenizer([prompt], truncation=True, max_length=self.max_length, return_tensors="pt", return_offsets_mapping=num_ref_images > 0)
         input_ids = tokens["input_ids"]
         attention_mask_cpu = tokens["attention_mask"]
         length = int(attention_mask_cpu.sum().item())
@@ -342,7 +326,13 @@ class Magi2Qwen35Encoder:
                     use_cache=False,
                 )
 
-        return hidden_states[0, :length].contiguous()
+        embeds = hidden_states[0, :length].contiguous()
+        if not num_ref_images:
+            return embeds
+        # Append the pooled rows to the existing prompt broadcast.
+        offsets = tokens["offset_mapping"][0]
+        figures = [pool_figure_embedding(prompt=prompt, tokenizer=self.tokenizer, prompt_embeds=embeds, phrase=f"<Figure {i + 1}>", offsets=offsets) for i in range(num_ref_images)]
+        return torch.cat((embeds, torch.stack(figures)))
 
     def _broadcast_tensor(self, tensor: torch.Tensor | None) -> torch.Tensor:
         if not self.is_distributed:
@@ -368,8 +358,11 @@ class Magi2Qwen35Encoder:
         num_ref_images: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Encode prompt (+ optional negative prompt & Figure pooling) and share with all ranks."""
-        pos_raw = self._encode_single_rank0(prompt) if self.is_src_rank else None
+        pos_raw = self._encode_single_rank0(prompt, num_ref_images) if self.is_src_rank else None
         prompt_embeds = self._broadcast_tensor(pos_raw)
+        ref_special = None
+        if num_ref_images:
+            prompt_embeds, ref_special = prompt_embeds[:-num_ref_images], prompt_embeds[-num_ref_images:]
 
         neg_embeds: torch.Tensor | None = None
         if use_guidance:
@@ -381,20 +374,5 @@ class Magi2Qwen35Encoder:
                 neg_embeds = self._broadcast_tensor(neg_raw)
                 self._neg_cache_key = neg_text
                 self._neg_cache_embed = neg_embeds
-
-        ref_special: torch.Tensor | None = None
-        if num_ref_images > 0:
-            ref_special = torch.stack(
-                [
-                    pool_figure_embedding(
-                        prompt=prompt,
-                        tokenizer=self.tokenizer,
-                        prompt_embeds=prompt_embeds,
-                        phrase=f"<Figure {index + 1}>",
-                    )
-                    for index in range(num_ref_images)
-                ],
-                dim=0,
-            )
 
         return prompt_embeds, neg_embeds, ref_special

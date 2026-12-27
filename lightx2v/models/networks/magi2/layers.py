@@ -169,33 +169,18 @@ class Magi2PreAdapter(nn.Module):
         self,
         *,
         video: torch.Tensor,
-        audio: torch.Tensor | None,
         text: torch.Tensor,
-        layout: Magi2SegmentLayout,
         coords: torch.Tensor,
         orig_indices: torch.Tensor,
+        video_rows: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        rows = torch.zeros(orig_indices.numel(), self.stream_dim, device=video.device, dtype=torch.float32)
-        video_tokens = int(layout.video_index.numel())
-        audio_tokens = int(layout.audio_index.numel())
-        text_tokens = int(layout.text_index.numel())
-
-        v_mask = orig_indices < video_tokens
-        if bool(v_mask.any()):
-            pos = v_mask.nonzero().flatten()
-            rows.index_copy_(0, pos, self.video_embedder(video.index_select(0, orig_indices.index_select(0, pos)).float()))
-        if audio is not None and audio_tokens > 0:
-            a_end = video_tokens + audio_tokens
-            a_mask = (orig_indices >= video_tokens) & (orig_indices < a_end)
-            if bool(a_mask.any()):
-                pos = a_mask.nonzero().flatten()
-                rows.index_copy_(0, pos, self.audio_embedder(audio.index_select(0, orig_indices.index_select(0, pos) - video_tokens).float()))
-        t_start = video_tokens + audio_tokens
-        t_end = t_start + text_tokens
-        t_mask = (orig_indices >= t_start) & (orig_indices < t_end)
-        if bool(t_mask.any()):
-            pos = t_mask.nonzero().flatten()
-            rows.index_copy_(0, pos, self.text_embedder(text.index_select(0, orig_indices.index_select(0, pos) - t_start).float()))
+        # Refiner scan order permutes video rows only, followed by text and repeated tail padding.
+        rows = torch.empty(orig_indices.numel(), self.stream_dim, device=video.device, dtype=torch.float32)
+        if video_rows:
+            rows[:video_rows] = self.video_embedder(video.index_select(0, orig_indices[:video_rows]).float())
+        if video_rows < orig_indices.numel():
+            text_indices = orig_indices[video_rows:] - video.shape[0]
+            rows[video_rows:] = self.text_embedder(text.index_select(0, text_indices).float())
         return rows, self.rope(coords.index_select(0, orig_indices))
 
 
@@ -208,18 +193,30 @@ class Magi2PostAdapter(nn.Module):
         self.final_linear_video = nn.Linear(stream_dim, config.video_in_channels, bias=False, dtype=torch.float32)
         self.final_linear_audio = nn.Linear(stream_dim, config.audio_in_channels, bias=False, dtype=torch.float32)
 
-    def project(self, rows: torch.Tensor, *, include_audio: bool = True) -> torch.Tensor:
-        rows = rows.float()
-        video = self.final_linear_video(self.final_norm_video(rows))
-        if not include_audio:
-            return video
-        audio = self.final_linear_audio(self.final_norm_audio(rows))
-        return torch.cat((video, audio), dim=1)
+    def project(self, rows: torch.Tensor, *, layout: Magi2SegmentLayout, start: int) -> torch.Tensor:
+        # Both layouts put generated video then audio before any text, references and padding.
+        video_end = layout.video_index.numel()
+        audio_end = video_end + layout.audio_index.numel()
+        n_video = min(len(rows), max(0, video_end - start))
+        n_av = min(len(rows), max(0, audio_end - start))
+        video_dim = self.final_linear_video.out_features
+        audio_dim = self.final_linear_audio.out_features
+        width = max(video_dim, audio_dim) if layout.audio_index.numel() else video_dim
+        projected = rows.new_zeros((len(rows), width), dtype=torch.float32)
+        # Keep the original GEMM row count. Slicing first changes audio rounding and later video steps.
+        if n_av:
+            x = rows.float()
+            if n_video:
+                projected[:n_video, :video_dim] = self.final_linear_video(self.final_norm_video(x))[:n_video]
+            if n_av > n_video:
+                projected[n_video:n_av, :audio_dim] = self.final_linear_audio(self.final_norm_audio(x))[n_video:n_av]
+        return projected
 
     def forward(self, projected: torch.Tensor, *, layout: Magi2SegmentLayout) -> tuple[torch.Tensor, torch.Tensor | None]:
-        num_video = self.final_linear_video.out_features
-        video = projected[:, :num_video].index_select(0, layout.video_index)
-        audio = projected[:, num_video:].index_select(0, layout.audio_index) if (projected.shape[1] > num_video and layout.audio_index.numel()) else None
+        video_end = layout.video_index.numel()
+        audio_end = video_end + layout.audio_index.numel()
+        video = projected[:video_end, : self.final_linear_video.out_features].contiguous()
+        audio = projected[video_end:audio_end, : self.final_linear_audio.out_features].contiguous() if audio_end > video_end else None
         return video, audio
 
 
@@ -458,9 +455,9 @@ class Magi2SinkAttentionModule(nn.Module):
         self.sp_rank = 0 if sp_group is None else dist.get_rank(sp_group)
         self.sinks = nn.Parameter(torch.zeros(sink_token_num, num_heads, dtype=torch.float32)) if sink_token_num else None
 
-    def local_sinks(self) -> torch.Tensor:
+    def local_sinks(self, device: torch.device) -> torch.Tensor:
         if self.sinks is None:
-            return torch.empty(0, dtype=torch.float32, device="cuda" if torch.cuda.is_available() else "cpu")
+            return torch.empty(0, dtype=torch.float32, device=device)
         sinks = self.sinks[0]
         if self.sp_size <= 1:
             return sinks
@@ -517,7 +514,7 @@ class Magi2PreviewAttention(nn.Module):
             self.k_norm.weight,
             rope,
             modality_ids,
-            self.attn.local_sinks(),
+            self.attn.local_sinks(x.device),
             used_tokens,
             self.num_modality,
             self.num_heads,
