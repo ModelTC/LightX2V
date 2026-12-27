@@ -11,7 +11,7 @@ SUPPORTED_SETTINGS = {
 }
 
 
-UNSUPPORTED_FEATURES = ("cpu_offload_numa", "use_cuda_graph", "dit_quantized", "enable_reuse")
+UNSUPPORTED_FEATURES = ("parallel", "cfg_parallel", "seq_parallel", "tensor_parallel", "cpu_offload_numa", "use_cuda_graph", "dit_quantized", "enable_reuse")
 
 
 def load_config(deployment_config):
@@ -27,7 +27,7 @@ def load_config(deployment_config):
         deployment_config,
     )
 
-    if config.get("hymotion_graph", False) and any(config.get(key, False) for key in ("use_compile", "cpu_offload", "parallel", "cfg_parallel")):
+    if config.get("hymotion_graph", False) and any(config.get(key, False) for key in ("use_compile", "cpu_offload")):
         raise ValueError("hymotion_graph requires a single device with resident weights and use_compile=false")
 
     unsupported = [key for key in UNSUPPORTED_FEATURES if config.get(key)]

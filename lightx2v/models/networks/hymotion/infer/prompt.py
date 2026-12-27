@@ -2,11 +2,8 @@
 """Native optional prompt rewriting and duration prediction."""
 
 import json
-import random
 import re
-import time
 
-import requests
 import torch
 
 
@@ -18,26 +15,13 @@ def _parse_response(text):
 
 
 class PromptRewriter:
-    def __init__(self, weights, host):
-        self.host = host
+    def __init__(self, weights):
         self.weights = weights
 
     @torch.no_grad()
     def rewrite_prompt_and_infer_time(self, text):
         prompt = REWRITE_AND_INFER_TIME_PROMPT_FORMAT.format(text)
         messages = [{"role": "user", "content": prompt}]
-        if self.host:
-            for attempt in range(20):
-                try:
-                    response = requests.post(
-                        self.host.rstrip("/") + "/chat/completions", headers={"Authorization": "Bearer EMPTY"}, json={"model": "Qwen3-30B-A3B-SFT", "messages": messages}, timeout=3600
-                    )
-                    response.raise_for_status()
-                    return _parse_response(response.json()["choices"][0]["message"]["content"])
-                except (requests.RequestException, ValueError, KeyError) as error:
-                    if attempt == 19:
-                        raise RuntimeError("Prompt rewriting failed after 20 attempts") from error
-                    time.sleep(min(2**attempt * (0.5 + random.random()), 1.0))
         full_prompt = self.weights.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = self.weights.tokenizer([full_prompt], return_tensors="pt").to(self.weights.model.device)
         output = self.weights.model.generate(**inputs, max_new_tokens=8192)

@@ -17,7 +17,6 @@ class HYMotionModel(BaseTransformerModel):
     def __init__(self, config, device):
         super().__init__(config["model_path"], config, device, model_type="hymotion")
         self.precision = getattr(PLATFORM_DEVICE_REGISTER[PLATFORM], "native_precision", nullcontext)
-        self.cfg_group = config["device_mesh"].get_group("cfg_p") if config.get("cfg_parallel", False) else None
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
@@ -70,4 +69,4 @@ class HYMotionModel(BaseTransformerModel):
                 vtxt, ctxt, length = self.pre_infer.infer(self.text_weights, texts)
                 hidden_state_dict = {"text_vec_raw": vtxt, "text_ctxt_raw": ctxt, "text_ctxt_raw_length": length}
             steps = self.weights.validation_steps if steps is None else steps
-            return generate_motion(self.weights, prompt, seeds, num_frames, steps, cfg_scale, hidden_state_dict, self.infer, self.post_infer, use_special_game_feat, self.cfg_group)
+            return generate_motion(self.weights, prompt, seeds, num_frames, steps, cfg_scale, hidden_state_dict, self.infer, self.post_infer, use_special_game_feat)

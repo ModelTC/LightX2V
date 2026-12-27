@@ -1,9 +1,7 @@
-"""Official NPZ metadata, browser visualization and FBX motion exports."""
+"""Export motion arrays, metadata and optional FBX files."""
 
 import json
 import time
-from html import escape
-from importlib.resources import files
 from pathlib import Path
 
 import numpy as np
@@ -38,36 +36,6 @@ def export_motion(result, text, original_text, output_dir, output_filename, outp
         np.savez_compressed(path, **arrays)
         smpl_data.append(smpl)
         npz_files.append(str(path))
-    frames = [
-        [
-            dict(
-                id=index,
-                gender=smpl["gender"],
-                Rh=smpl["Rh"][frame : frame + 1].tolist(),
-                Th=smpl["trans"][frame : frame + 1].tolist(),
-                poses=smpl["poses"][frame : frame + 1].tolist(),
-                shapes=smpl["betas"].tolist(),
-            )
-            for index, smpl in enumerate(smpl_data)
-        ]
-        for frame in range(result["rot6d"].shape[1])
-    ]
-    captions = "\n".join(f'<div class="caption-item">{escape(caption)}</div>' for caption in rewritten)
-    caption_html = (
-        f"""
-    <div class="caption-overlay">
-        <div class="motion-info" id="motion-info">
-            <div class="captions-section">
-                {captions}
-            </div>
-        </div>
-    </div>
-    """
-        if rewritten
-        else ""
-    )
-    template = files(__package__).joinpath("viewer.html").read_text(encoding="utf-8")
-    html = template.replace("{{ smpl_data_json }}", json.dumps(frames, ensure_ascii=False)).replace("{{ caption_html }}", caption_html)
     fbx_files = []
     if output_format == "fbx" and fbx_available:
         from .fbx import export_fbx
@@ -80,4 +48,4 @@ def export_motion(result, text, original_text, output_dir, output_filename, outp
             fbx_files.extend((str(path), str(text_path)))
     elif output_format == "fbx":
         logger.warning("FBX SDK or skeleton template is unavailable; returning the native dict/NPZ output")
-    return dict(motion=result, html=html, fbx_files=fbx_files, npz_files=npz_files, metadata_path=str(metadata_path))
+    return dict(motion=result, fbx_files=fbx_files, npz_files=npz_files, metadata_path=str(metadata_path))
