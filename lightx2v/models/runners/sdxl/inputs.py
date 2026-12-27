@@ -1,4 +1,4 @@
-"""Validate merged Python, CLI and service requests before loading text features."""
+"""Validate merged Python and CLI requests before loading text features."""
 
 from lightx2v.models.runners.request_args import create_request_model
 

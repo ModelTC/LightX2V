@@ -19,9 +19,11 @@ class SDXLRunner(BaseRunner):
         self.model = SDXLModel(self.config, torch.device(AI_DEVICE))
 
     def resolve_request_seed(self, request_data):
-        if request_data.get("generator") is not None and request_data.get("seed") is not None:
+        if request_data.get("generator") is None:
+            return request_data.get("seed", self.config["request_defaults"].get("seed"))
+        if request_data.get("seed") is not None:
             raise ValueError("Choose either seed or generator")
-        return None if request_data.get("generator") is not None else request_data.get("seed", self.config["request_defaults"].get("seed"))
+        return None
 
     def create_input_info(self, request_data):
         request = super().create_input_info(request_data)
@@ -39,7 +41,7 @@ class SDXLRunner(BaseRunner):
         output = Path(input_info.save_result_path) if input_info.save_result_path else None
         if output:
             output.parent.mkdir(parents=True, exist_ok=True)
-        if kind == "pil":
+        if kind == "pil" and (output or not input_info.return_result_tensor):
             pictures = VaeImageProcessor.numpy_to_pil(VaeImageProcessor.pt_to_numpy(images))
             if output:
                 for index, picture in enumerate(pictures):
@@ -47,13 +49,10 @@ class SDXLRunner(BaseRunner):
                     self.model.ops.save_image(picture, path)
             if not input_info.return_result_tensor:
                 images = pictures[0] if len(pictures) == 1 else pictures
-        else:
-            if kind == "np":
-                images = VaeImageProcessor.pt_to_numpy(images)
+        elif kind == "np":
+            images = VaeImageProcessor.pt_to_numpy(images)
             if output:
-                path = output.with_suffix(self.get_output_extension(input_info))
-                if kind == "np":
-                    np.save(path, images)
-                else:
-                    torch.save(images.cpu(), path)
+                np.save(output.with_suffix(self.get_output_extension(input_info)), images)
+        elif output:
+            torch.save(images.cpu(), output.with_suffix(self.get_output_extension(input_info)))
         return {key: images}
