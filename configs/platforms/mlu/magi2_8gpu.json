@@ -1,0 +1,24 @@
+{
+  "model_variant": "base",
+  "cpu_offload": true,
+  "offload_granularity": "block",
+  "pin_cpu_memory": true,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": true,
+  "video_decoder": "turbo",
+  "feature_caching": "NoCaching",
+  "use_compile": false,
+  "warmup": false,
+  "moe_backend": "grouped",
+  "moe_chunk_size": 16384,
+  "parallel": {
+    "seq_p_size": 8,
+    "seq_p_attn_type": "ulysses"
+  },
+  "request_defaults": {
+    "size": [720, 1280],
+    "seconds": 1.0,
+    "infer_steps": 16,
+    "seed": 42
+  }
+}

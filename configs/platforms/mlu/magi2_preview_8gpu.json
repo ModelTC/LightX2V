@@ -1,0 +1,25 @@
+{
+  "model_variant": "preview",
+  "stage_offload": true,
+  "magi2_resident_budget_gb": 24.0,
+  "text_encoder_cpu_offload": true,
+  "vae_decode_parallel": true,
+  "cpu_offload": false,
+  "enable_cfg": true,
+  "feature_caching": "NoCaching",
+  "use_compile": false,
+  "warmup": false,
+  "ep_size": 4,
+  "parallel": {
+    "cfg_p_size": 2,
+    "seq_p_size": 4,
+    "seq_p_attn_type": "ulysses"
+  },
+  "request_defaults": {
+    "size": [1088, 1920],
+    "preview_size": [512, 896],
+    "infer_steps": 100,
+    "refiner_steps": 5,
+    "seed": 42
+  }
+}

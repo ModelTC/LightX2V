@@ -4,8 +4,8 @@ from .utils.seq_p import pack_seq_p_tensor, unpack_seq_p_tensor, validate_quant_
 
 try:
     from .kernels import ulysses_layout
-except ModuleNotFoundError as exc:
-    if exc.name != "triton":
+except ImportError as exc:
+    if exc.name not in ("triton", "triton.language.extra.cuda"):
         raise
     ulysses_layout = None
 

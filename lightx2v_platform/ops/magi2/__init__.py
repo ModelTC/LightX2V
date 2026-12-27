@@ -37,5 +37,7 @@ def clear_buffers():
 
 if PLATFORM == "cuda" and find_spec("triton") is not None:
     from . import cuda as _backend
+elif PLATFORM == "cambricon_mlu" and find_spec("torch_mlu_ops") is not None and find_spec("triton") is not None:
+    from . import cambricon_mlu as _backend
 else:
     _backend = None

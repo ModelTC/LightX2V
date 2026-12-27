@@ -10,6 +10,8 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
+from functools import lru_cache
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -166,6 +168,12 @@ def infer_magi2_arch(shapes: dict[str, tuple[int, ...]]) -> dict[str, Any]:
     return arch
 
 
+@lru_cache(maxsize=1)
+def _checkpoint_arch(checkpoint_dir: str) -> MappingProxyType[str, Any]:
+    # Configuration and model validation read the same set of shard headers.
+    return MappingProxyType(infer_magi2_arch(checkpoint_shapes(checkpoint_dir)))
+
+
 def load_magi2_resized_meta(checkpoint_dir: str, config: dict | None = None) -> dict[str, Any]:
     """Read optional ``magi2_preview_resized.json`` metadata alongside a resized checkpoint."""
     candidates: list[str] = []
@@ -183,7 +191,7 @@ def load_magi2_resized_meta(checkpoint_dir: str, config: dict | None = None) -> 
 
 def resolve_preview_arch_config(checkpoint_dir: str, config: dict | None = None) -> Magi2PreviewArchConfig:
     """Resolve ``Magi2PreviewArchConfig`` from checkpoint tensor shapes and optional resized metadata."""
-    inferred = infer_magi2_arch(checkpoint_shapes(checkpoint_dir))
+    inferred = _checkpoint_arch(checkpoint_dir)
     valid_fields = {f.name for f in fields(Magi2PreviewArchConfig)}
     kwargs: dict[str, Any] = {k: v for k, v in inferred.items() if k in valid_fields}
 
@@ -221,7 +229,7 @@ def _as_tuple(value: Any) -> Any:
 
 def check_magi2_arch(arch_config: Magi2PreviewArchConfig | Magi2RefinerArchConfig, checkpoint_dir: str) -> None:
     """Validate architecture config against safetensors header shapes before allocating weights."""
-    inferred = infer_magi2_arch(checkpoint_shapes(checkpoint_dir))
+    inferred = _checkpoint_arch(checkpoint_dir)
     mismatched = [
         f"{field}: config {getattr(arch_config, field)!r}, checkpoint {value!r}"
         for field, value in inferred.items()
