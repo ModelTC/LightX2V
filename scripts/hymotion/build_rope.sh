@@ -4,7 +4,9 @@ cd "$(dirname "$0")/../../lightx2v_platform/ops/rope" || exit 1
 case "$1" in
     mlu)
         cncc -std=c++17 -O3 --bang-mlu-arch=mtp_592 -fPIC -shared \
-            cambricon_mlu/hymotion.mlu -o cambricon_mlu/hymotion_rope.so -lcnrt
+            cambricon_mlu/hymotion.mlu -o cambricon_mlu/hymotion_rope.so -lcnrt || exit 1
+        cncc -std=c++17 -O3 --bang-mlu-arch=mtp_592 -fPIC -shared \
+            ../hymotion_mlu/smoothing.mlu -o ../hymotion_mlu/libhymotion_smoothing.so -lcnrt
         ;;
     metax)
         maca="${MACA_PATH:-/opt/maca}"

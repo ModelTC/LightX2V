@@ -1,0 +1,105 @@
+#include <bang.h>
+#include <cnrt.h>
+#include <math.h>
+
+namespace {
+constexpr int kJoints = 22;
+constexpr int kTile = 128;
+constexpr int kHalo = 8 * kJoints;
+constexpr int kSpan = 320;  // round up kTile + kHalo to a vector boundary
+
+// Cyclic Jacobi for one symmetric 4x4 Markley matrix. Use the bounded
+// tangent formula to avoid cancellation for nearly diagonal matrices.
+__mlu_func__ bool principal(float a[4][4], float *out) {
+    float v[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+    for (int sweep = 0; sweep < 6; ++sweep) {
+        bool changed = false;
+        for (int p = 0; p < 3; ++p) {
+            for (int q = p + 1; q < 4; ++q) {
+                const float off = a[p][q];
+                if (fabsf(off) < 1e-8f) continue;
+                changed = true;
+                const float d = (a[q][q] - a[p][p]) * 0.5f;
+                const float r = sqrtf(d * d + off * off);
+                const float t = off / (d >= 0 ? d + r : d - r);
+                const float c = 1.f / sqrtf(1.f + t * t);
+                const float s = t * c;
+                a[p][p] -= t * off;
+                a[q][q] += t * off;
+                a[p][q] = a[q][p] = 0;
+                for (int i = 0; i < 4; ++i) {
+                    if (i != p && i != q) {
+                        const float x = a[i][p], y = a[i][q];
+                        a[i][p] = a[p][i] = c * x - s * y;
+                        a[i][q] = a[q][i] = s * x + c * y;
+                    }
+                    const float x = v[i][p], y = v[i][q];
+                    v[i][p] = c * x - s * y;
+                    v[i][q] = s * x + c * y;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    int best = 0;
+    for (int i = 1; i < 4; ++i)
+        if (a[i][i] > a[best][best]) best = i;
+    // Reject unresolved rotations and ill-conditioned principal axes.
+    for (int i = 0; i < 4; ++i) {
+        if (i != best && !(a[best][best] - a[i][i] > 0.01f)) return false;
+        for (int j = i + 1; j < 4; ++j)
+            if (!(fabsf(a[i][j]) < 1e-6f)) return false;
+    }
+    for (int i = 0; i < 4; ++i) out[i] = v[i][best];
+    return true;
+}
+
+// Input layout [4, batch, frames + 8, 22] with edge replication.
+// Adjacent frames share eight of nine outer products per joint.
+__mlu_entry__ void markley(const float *src, float *dst, int *retry, int batch, int count) {
+    __nram__ float quat[4][kSpan], outer[kSpan], term[kTile];
+    __nram__ float upper[10][kTile], result[kTile][4];
+    const int tiles = (count + kTile - 1) / kTile;
+    const int stride = count + kHalo;
+    const float weight[] = {0.000133830625f, 0.00443186162f, 0.0539911274f, 0.241971446f, 0.398943469f};
+    int failed = 0;
+    for (int block = taskId; block < batch * tiles; block += taskDim) {
+        const int b = block / tiles;
+        const int start = block % tiles * kTile;
+        const int n = count - start < kTile ? count - start : kTile;
+        for (int i = 0; i < 4; ++i) {
+            __bang_write_value(quat[i], kSpan, 0.f);
+            __memcpy(quat[i], src + (i * batch + b) * stride + start, (n + kHalo) * sizeof(float), GDRAM2NRAM);
+        }
+        int k = 0;
+        for (int i = 0; i < 4; ++i) {
+            for (int j = i; j < 4; ++j) {
+                __bang_mul(outer, quat[i], quat[j], kSpan);
+                __bang_mul_scalar(upper[k], outer + 4 * kJoints, weight[4], kTile);
+                for (int f = 0; f < 4; ++f) {
+                    __bang_add(term, outer + f * kJoints, outer + (8 - f) * kJoints, kTile);
+                    __bang_mul_scalar(term, term, weight[f], kTile);
+                    __bang_add(upper[k], upper[k], term, kTile);
+                }
+                ++k;
+            }
+        }
+        for (int lane = 0; lane < n; ++lane) {
+            float a[4][4];
+            int idx = 0;
+            for (int i = 0; i < 4; ++i)
+                for (int j = i; j < 4; ++j)
+                    a[i][j] = a[j][i] = upper[idx++][lane];
+            if (!principal(a, result[lane])) failed = 1;
+        }
+        __memcpy(dst + (b * count + start) * 4, result, n * 4 * sizeof(float), NRAM2GDRAM);
+    }
+    retry[taskId] = failed;
+}
+}  // namespace
+
+extern "C" int launch_markley(const float *src, float *dst, int *retry, int batch, int frames, cnrtQueue_t stream) {
+    cnrtDim3_t grid = {32, 1, 1};
+    markley<<<grid, cnrtFuncTypeBlock, stream>>>(src, dst, retry, batch, frames * kJoints);
+    return (int)cnrtGetLastError();
+}

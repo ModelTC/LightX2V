@@ -111,4 +111,6 @@ CONFIG_JSON=configs/hymotion/hymotion_graph.json bash scripts/platforms/$device/
 
 The first eligible step warms up and captures the graph. Each replay refreshes the inputs, including the joint attention mask. Interleaved rotation uses FP32 arithmetic and returns BF16. CFG and Euler updates stay outside the graph. Use a single serial inference stream with resident weights. Compilation, CPU offload and parallel execution are incompatible. Other input shapes, changes in input dtype or streams use the original implementation.
 
+The MLU590 build also compiles the nine-frame quaternion smoother. It computes the Markley average for 22 joints in FP32 outside graph replay. A small principal eigengap, lack of convergence or a missing kernel selects the original CPU path. Set `HYMOTION_MLU_SMOOTH=0` to disable smoothing acceleration independently.
+
 [Tencent-Hunyuan/HY-Motion-1.0](https://github.com/Tencent-Hunyuan/HY-Motion-1.0) · [Model license](../../lightx2v/models/networks/hymotion/LICENSE.txt)

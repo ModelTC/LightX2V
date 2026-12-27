@@ -8,6 +8,8 @@ from hymotion.utils.geometry import rotation_matrix_to_rot6d
 from scipy.signal import savgol_filter
 from torch import Tensor
 
+from lightx2v_platform.ops.hymotion import smooth_quaternions
+
 from .geometry import gaussian_kernel1d, matrix_to_quaternion, quaternion_to_matrix, rot6d_to_rotation_matrix, rotation_matrix_to_angle_axis, wavg_quaternion_markley
 
 LEFT_HAND_MEAN_AA = [
@@ -235,7 +237,13 @@ def smooth_with_savgol(input: torch.Tensor, window_length: int = 9, polyorder: i
 
 def smooth_rotation_6d(rotations: Tensor) -> Tensor:
     """Smooth every joint over the original nine-frame Gaussian window."""
-    quats = matrix_to_quaternion(rot6d_to_rotation_matrix(rotations)).cpu().numpy()
+    quats = matrix_to_quaternion(rot6d_to_rotation_matrix(rotations))
+    matrices = quaternion_to_matrix(smooth_quaternions(quats, _smooth_quaternions_cpu))
+    return rotation_matrix_to_rot6d(matrices).to(rotations.device)
+
+
+def _smooth_quaternions_cpu(quats: Tensor) -> Tensor:
+    quats = quats.cpu().numpy()
     radius = 4
     weights = gaussian_kernel1d(sigma=1.0, radius=radius)
     padded = np.pad(quats, ((0, 0), (radius, radius), (0, 0), (0, 0)), mode="edge")
@@ -245,8 +253,7 @@ def smooth_rotation_6d(rotations: Tensor) -> Tensor:
             for frame in range(quats.shape[1]):
                 window = padded[batch, frame : frame + len(weights), joint]
                 smoothed[batch, frame, joint] = wavg_quaternion_markley(window, weights)
-    matrices = quaternion_to_matrix(torch.from_numpy(smoothed))
-    return rotation_matrix_to_rot6d(matrices).to(rotations.device)
+    return torch.from_numpy(smoothed)
 
 
 def construct_smpl_data_dict(rot6d: Tensor, transl: Tensor) -> dict:

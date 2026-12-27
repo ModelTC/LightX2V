@@ -111,4 +111,6 @@ CONFIG_JSON=configs/hymotion/hymotion_graph.json bash scripts/platforms/$device/
 
 首次满足条件时预热并建图。后续逐步更新输入及联合注意力掩码。交错旋转使用 FP32 计算并返回 BF16。CFG 和 Euler 积分保留在图外。请使用单流串行推理、权重常驻模式，不能同时启用编译、CPU 卸载或并行。输入形状或精度变化、切换执行流时，使用普通推理。
 
+MLU590 的编译命令同时构建九帧四元数平滑内核。该内核在图外以 FP32 计算 22 个关节的 Markley 加权平均。主特征值间距过小、求解未收敛或未编译内核时，沿用 CPU 实现。设置 `HYMOTION_MLU_SMOOTH=0` 可单独关闭此优化。
+
 [Tencent-Hunyuan/HY-Motion-1.0](https://github.com/Tencent-Hunyuan/HY-Motion-1.0) · [模型许可证](../../lightx2v/models/networks/hymotion/LICENSE.txt)

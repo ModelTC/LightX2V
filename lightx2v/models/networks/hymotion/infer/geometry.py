@@ -2,8 +2,9 @@
 import numpy as np
 import torch
 import torch.nn.functional as F
-from hymotion.utils.geometry import standardize_quaternion
 from torch import Tensor
+
+from lightx2v_platform.ops.hymotion import standardize_quaternion
 
 
 def _sqrt_positive_part(x: Tensor) -> Tensor:

@@ -1,10 +1,29 @@
-"""Single-stream graph capture for the HY-Motion accelerator backends."""
+"""Quaternion standardization and graph capture for HY-Motion."""
 
 from dataclasses import dataclass
 
 import torch
 
 from lightx2v_platform.base.global_var import PLATFORM
+
+
+def standardize_quaternion(quaternions: torch.Tensor) -> torch.Tensor:
+    if quaternions.device.type == "mlu":
+        # MLU where can flip individual components when broadcasting a single sign per quaternion.
+        negative = (quaternions[..., :1] < 0).expand_as(quaternions).contiguous()
+        return torch.where(negative, -quaternions, quaternions)
+
+    from hymotion.utils.geometry import standardize_quaternion as _standardize_quaternion
+
+    return _standardize_quaternion(quaternions)
+
+
+def smooth_quaternions(quats, reference):
+    if quats.device.type == "mlu":
+        from .hymotion_mlu.smoothing import smooth_quaternions as mlu_smooth
+
+        return mlu_smooth(quats, reference)
+    return reference(quats)
 
 
 @dataclass(frozen=True)
