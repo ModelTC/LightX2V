@@ -6,8 +6,8 @@ import unittest
 from unittest import mock
 
 import torch
-from lightx2v_kernel_nvidia_triton import sage_attn2
-from lightx2v_kernel_nvidia_triton.sage_attn2 import balance
+from lightx2v_kernel.nvidia.triton import sage_attn2
+from lightx2v_kernel.nvidia.triton.sage_attn2 import balance
 
 
 class Sage2KernelTest(unittest.TestCase):
@@ -32,7 +32,7 @@ class Sage2KernelTest(unittest.TestCase):
             self.assertTrue(sage_attn2.is_supported(q, kv, kv, sinks))
 
     def test_gluon_tma_bindings(self):
-        from lightx2v_kernel_nvidia_triton.compat.gluon import tma_load, tma_store
+        from lightx2v_kernel.nvidia.triton.compat.gluon import tma_load, tma_store
         from triton.experimental.gluon.language.nvidia.hopper import tma
 
         if hasattr(tma, "async_load"):
@@ -43,7 +43,7 @@ class Sage2KernelTest(unittest.TestCase):
             self.assertIs(tma_store, tma.async_copy_shared_to_global)
 
     def test_main_and_splitk_cover_each_row_once(self):
-        from lightx2v_kernel_nvidia_triton.sage_attn2 import sm90
+        from lightx2v_kernel.nvidia.triton.sage_attn2 import sm90
 
         for start, end in [(0, 678119), (3072, 678119), (0, 3072), (0, 12672), (0, 12673), (0, 12672 + 4 * 192)]:
             pad = (end + 191) // 192 * 192
@@ -90,7 +90,7 @@ class Sage2KernelTest(unittest.TestCase):
                     self.assertEqual(cursor, end)
                     tail.__getitem__.assert_not_called()
                     combine.__getitem__.assert_not_called()
-                if (start, end) == (0, 678119):
+                if end == 678119:
                     self.assertEqual(end - cursor, 167)
 
     def test_wave_plan(self):
@@ -101,7 +101,7 @@ class Sage2KernelTest(unittest.TestCase):
         rng = random.Random(2)
         for _ in range(200):
             rates = [rng.uniform(4, 13) for _ in range(8)]
-            length = rng.randrange(300000, 1048577)
+            length = rng.randrange(1, 1_048_577)
             transfers, delta = balance.plan(rates, length)
             self.assertEqual((transfers, delta), balance.plan(rates, length))
             self.assertEqual(sum(delta), 0)

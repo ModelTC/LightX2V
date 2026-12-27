@@ -9,7 +9,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.version.h
 @pytest.mark.parametrize("name", ["Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q6_K", "Q8_0"])
 def test_packed_gguf(name):
     gguf = pytest.importorskip("gguf")
-    from lightx2v_kernel_nvidia_triton.gguf import gguf_dequantize
+    from lightx2v_kernel.nvidia.triton.gguf import gguf_dequantize
 
     torch.manual_seed(42)
     qtype = gguf.GGMLQuantizationType[name]

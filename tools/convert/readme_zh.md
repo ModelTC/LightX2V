@@ -413,7 +413,7 @@ python tools/convert/converter.py \
 
 量化每层 Q/K/V/out 和 FFN gate/up/down，共 224 个矩阵，保留其他参数的原始 dtype。
 推理使用`fp8-triton` 后端（权重 E4M3 per-channel、激活动态 per-token 量化）。
-在仓库根目录执行 `pip install -e lightx2v_kernel/nvidia/triton` 安装算子包。
+LightX2V 已包含 NVIDIA Triton 算子。
 
 从 `configs/qwen_image_21/qwen_image_21.json` 复制一份本地配置，加入以下字段即可使用普通 FP8 DiT 权重：
 

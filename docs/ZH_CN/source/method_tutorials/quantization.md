@@ -8,7 +8,7 @@ LightX2V 支持对 DIT、VAE、T5 和 CLIP 模型进行量化推理，通过降�
 
 ## 🔧 量化模式
 
-从仓库根目录执行 `pip install -e lightx2v_kernel/nvidia/triton`。该包独立提供普通 NVIDIA FP8 和 INT8 的激活量化、矩阵乘与融合反量化。无需编译 LightX2V CUDA 扩展，Triton 会在首次执行时即时编译。
+LightX2V 自带的 Triton 算子提供普通 NVIDIA FP8 和 INT8 的激活量化、矩阵乘与融合反量化。无需编译 LightX2V CUDA 扩展，Triton 会在首次执行时即时编译。
 
 普通 W8A8 配置采用「算子名-实现方式」命名。按权重类型选择 `fp8-triton` 或 `int8-triton`。要迁移相应的 RMSNorm 配置，将 `rms_type`、`rms_norm_type` 或 `t5_rms_norm_type` 设为 `rmsnorm-triton`。A100 上的 FP8 请求会在初始化时报错，请使用 `int8-triton` 和匹配的权重。下表列出目标硬件，实际性能需逐卡测量。
 
@@ -87,7 +87,7 @@ hf download lightx2v/Encoders-Lightx2v \
 
 #### MiniMax-H3 专用 FP8 累加模式
 
-H100 和 RTX 5090 可选择 `fp8-f16-accum`。H100 还可选择 `fp8-f32-accum`。两种专用模式均需要 NVIDIA Triton 包和匹配架构的 `lightx2v-kernel-nvidia-cuda`。参阅 [CUDA 扩展安装说明](https://github.com/ModelTC/LightX2V/tree/main/lightx2v_kernel/nvidia/cuda)。
+H100 和 RTX 5090 可选择 `fp8-f16-accum`。H100 还可选择 `fp8-f32-accum`。两种专用模式均需要内置的 Triton 算子和匹配架构的 `lightx2v-kernel-nvidia-cuda`。参阅 [CUDA 扩展安装说明](https://github.com/ModelTC/LightX2V/tree/main/lightx2v_kernel/nvidia/cuda)。
 请使用 `h3-fp8-f16-accum` 配置分别转换 DiT 和 Video VAE 解码器。转换工具将指定投影层的权重 qmax 设为 14，其他层保留普通 FP8，并将策略写入 safetensors 元数据。普通 FP8 权重不能直接用于专用模式。
 
 ```bash

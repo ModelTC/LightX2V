@@ -8,6 +8,7 @@ from functools import partial
 
 import torch
 import torch.distributed as dist
+from loguru import logger
 
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.magi2.arch_config import (
@@ -23,6 +24,7 @@ from lightx2v.models.networks.magi2.infer.module_io import (
 from lightx2v.models.networks.magi2.kernels import (
     get_gate_bf16x3,
     get_magi2_sage_attn2,
+    get_magi2_sage_attn2_sparse,
     magi2_ep_moe_overlapped_op,
     magi2_ffa_block_attn_qkv_op,
     magi2_fp8_split_op,
@@ -84,6 +86,15 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self.ep_quant_scheme = (config.get("parallel") or {}).get("ep_quant_scheme")
         self.fp8_qmax = config.get("dit_fp8_activation_qmax")
         self.share_moe_input_quant = config.get("share_moe_input_quant", False)
+        # Other architectures may use different GEMMs for fused and standalone FP8.
+        self.share_triton_fp8 = (
+            self.share_moe_input_quant
+            and config.get("dit_quant_scheme") == "fp8-triton"
+            and self.fp8_qmax is None
+            and not config.get("do_mm_calib", False)
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (9, 0)
+        )
         self.mm_indices = frozenset(arch.mm_layers)
         self.head_dim = arch.head_dim
         self.num_heads = arch.num_attention_heads
@@ -172,6 +183,8 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
             xq = xs = None
             if self.share_moe_input_quant and getattr(split, "fp8_activation_qmax", None) and split.fp8_accum_dtype == torch.float16 and not split.has_lora_branch:
                 moe_in, xq, xs = magi2_fp8_split_op(h, split.weight, split.weight_scale, split._get_actual_bias(), split.fp8_activation_qmax)
+            elif self.share_triton_fp8 and moe.fp8 and not split.has_lora_branch and split.infer_dtype == h.dtype:
+                moe_in, xq, xs = magi2_fp8_split_op(h, split.weight, split.weight_scale, split._get_actual_bias(), None)
             else:
                 moe_in = split.apply(h)
             return magi2_ep_moe_overlapped_op(
@@ -317,8 +330,21 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         if self.attn_type == "sage_attn2_triton" and (config.get("magi2_slot_graph") or config.get("compile_options", {}).get("triton.cudagraphs")):
             self.attn_type = "sage_attn2"
         self.sage2_load_balance = config.get("sage2_load_balance", True)
+        self.sage2_sparsity = config.get("sage2_sparsity", 0.8) if self.attn_type == "sage_attn2_sparse" else 0.8
         if self.attn_type in ("sage_attn2", "sage_attn2_triton"):
             get_magi2_sage_attn2()
+        elif self.attn_type == "sage_attn2_sparse":
+            # Fail locally before entering Ulysses collectives. No dense fallback or per-layer negotiation.
+            if (
+                self.sp_size != 8
+                or not torch.cuda.is_available()
+                or torch.cuda.get_device_capability() != (9, 0)
+                or torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count != 132
+            ):
+                raise RuntimeError("MAGI-2 sage_attn2_sparse requires a 132-SM Hopper GPU and SP=8")
+            get_magi2_sage_attn2_sparse()
+            if self.sp_rank == 0:
+                logger.info("[magi2] attention=sage_attn2_sparse, sage2_sparsity={}, sage2_load_balance=False", self.sage2_sparsity)
         self.mhc_sinkhorn_iters = arch.mhc_sinkhorn_iters
         self.mhc_eps = 1e-12
         self.mhc_rms_eps = 1e-6
@@ -373,6 +399,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             self.sp_head_chunk,
             self.scale_candidates,
             self.sage2_load_balance,
+            self.sage2_sparsity,
         )
         return attn_w.linear_proj.apply(out, modality_ids)
 

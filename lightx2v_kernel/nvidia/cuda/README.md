@@ -13,8 +13,8 @@ second binary.
 
 The GPU and binary must support the requested operator. On SM120, older wheels
 may provide NVFP4, MXFP4, MXFP6 with MXFP8 activations, and MXFP8 but lack FP8
-Conv3D. Missing Conv3D support does not block quantized GEMM. The standalone
-Triton package does not require a CUDA wheel.
+Conv3D. Missing Conv3D support does not block quantized GEMM. The Triton
+kernels included with LightX2V work without a CUDA wheel.
 
 ### Preparation
 ```

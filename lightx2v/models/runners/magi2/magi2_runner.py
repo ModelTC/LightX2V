@@ -336,14 +336,17 @@ class Magi2Runner(Magi2BaseRunner):
                 if self._is_video_decode_rank:
                     decoder = self.turbo_vae if video_decoder == "turbo" else self.video_vae
                     assert decoder is not None
-                    frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=bool(self.config.get("vae_decode_parallel", True)))
-
-                if frames_thwc is not None:
-                    if tail_frames(fps):
-                        frames_thwc = torch.cat([frames_thwc, frames_thwc[-1:]], dim=0)
-                    elif input_info.return_result_tensor and video_decoder == "turbo":
-                        # The decoder reuses its pinned output buffer on the next request.
-                        frames_thwc = frames_thwc.clone()
+                    parallel = bool(self.config.get("vae_decode_parallel", True))
+                    if video_decoder == "turbo" and self.config.get("magi2_direct_video_output", False):
+                        frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel, owned_output=True, repeat_last_frame=bool(tail_frames(fps)))
+                    else:
+                        frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel)
+                        if frames_thwc is not None:
+                            if tail_frames(fps):
+                                frames_thwc = torch.cat([frames_thwc, frames_thwc[-1:]], dim=0)
+                            elif input_info.return_result_tensor and video_decoder == "turbo":
+                                # The decoder reuses its pinned output buffer on the next request.
+                                frames_thwc = frames_thwc.clone()
 
             audio_waveform = None
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):

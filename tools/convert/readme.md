@@ -459,7 +459,7 @@ python tools/convert/converter.py \
 
 This quantizes the 224 block Q/K/V/out and FFN gate/up/down matrices while preserving other tensors and their dtypes.
 Inference uses the `fp8-triton` backend with per-channel E4M3 weights and dynamic per-token activation quantization.
-Install the NVIDIA Triton package from the repository root with `pip install -e lightx2v_kernel/nvidia/triton`.
+LightX2V includes the NVIDIA Triton kernels.
 
 Copy `configs/qwen_image_21/qwen_image_21.json` to a local config and add these fields for ordinary FP8 DiT weights:
 

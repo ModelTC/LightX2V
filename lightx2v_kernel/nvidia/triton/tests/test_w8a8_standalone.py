@@ -1,10 +1,10 @@
-"""Run with pytest after installing just the NVIDIA Triton wheel."""
+"""Exercise the in-tree Triton kernels without importing the CUDA extension."""
 
-import lightx2v_kernel_nvidia_triton as lx
+import lightx2v_kernel.nvidia.triton as lx
 import pytest
 import torch
-from lightx2v_kernel_nvidia_triton import hardware
-from lightx2v_kernel_nvidia_triton.w8a8 import dispatch
+from lightx2v_kernel.nvidia.triton import hardware
+from lightx2v_kernel.nvidia.triton.w8a8 import dispatch
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires NVIDIA GPU")
 

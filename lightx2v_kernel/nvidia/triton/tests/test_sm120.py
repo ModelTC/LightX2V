@@ -1,10 +1,10 @@
 """SM120 routing, numerical agreement, and CUDA Graph replay."""
 
-import lightx2v_kernel_nvidia_triton as lx
+import lightx2v_kernel.nvidia.triton as lx
 import pytest
 import torch
-from lightx2v_kernel_nvidia_triton import hardware
-from lightx2v_kernel_nvidia_triton.w8a8 import dispatch
+from lightx2v_kernel.nvidia.triton import hardware
+from lightx2v_kernel.nvidia.triton.w8a8 import dispatch
 
 sm120 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
@@ -50,7 +50,7 @@ def test_fp8_configs_and_bias():
 def test_fp8_pipeline_and_split_tail():
     if not dispatch._CAN_BIND:
         pytest.skip("requires compiled launcher binding")
-    from lightx2v_kernel_nvidia_triton.w8a8.gemm.sm120 import _boundaries
+    from lightx2v_kernel.nvidia.triton.w8a8.gemm.sm120 import _boundaries
 
     # Leave a partial wave and an odd number of K tiles. Select a grid
     # that exercises both the two-stream linear and the standalone reduction.

@@ -3,9 +3,11 @@
 # Adapted from SageAttention-gemini (sageattention/triton/
 # attn_qk_int8_sv_f8_sm90_gluon.py and attn_qk_int8_sv_f8_sm90.py).
 # Modified for MAGI-2: H100 SP8 only, fixed tiling, fused sinks, call-local scratch.
-"""Sage2 for Hopper. Three consumer warp groups share a 4-stage K/V TMA pipeline."""
+"""Sage2 for Hopper. Three consumer warp groups share a staged K/V TMA pipeline."""
 
 from __future__ import annotations
+
+import os
 
 import torch
 import triton
@@ -20,6 +22,17 @@ from triton.experimental.gluon.nvidia.hopper import TensorDescriptor as GlTD
 from triton.tools.tensor_descriptor import TensorDescriptor as StdTD
 
 from ..compat.gluon import tma_load
+
+# Older Gluon versions inspect attributes in all branches when hashing a JIT kernel.
+_allocate_mbarrier = getattr(mbarrier, "allocate_mbarrier", None)
+
+_TRITON_VERSION = tuple(map(int, triton.__version__.split(".")[:2]))
+# With 3.9, carrying the next K scale across iterations shortens the WGMMA
+# dependency chain. Older Gluon codegen performs better loading it in-place.
+_PREFETCH_K_SCALE = gl.constexpr(_TRITON_VERSION >= (3, 9))
+# H100, 8:1 GQA. Below this length the synchronization cost usually outweighs K/V reuse.
+_CLUSTER_MIN_TOKENS = 146_000
+_CLUSTER_OVERRIDE = {"0": False, "1": True}.get(os.getenv("LIGHTX2V_SAGE2_CLUSTER", "auto"))
 
 
 @triton.jit
@@ -60,10 +73,14 @@ def _quant_v_per_channel_fp8_kernel(
 ):
     blk = tl.program_id(0)
     t = blk.to(tl.int64) * BT + tl.arange(0, BT)
-    mask = t < kv_len
+    # QK accumulators own (2 * lane + {0, 1}) mod 8 columns per lane.
+    # FP8 MMA A owns (4 * lane + {0, 1, 2, 3}) mod 16. Rotate the middle
+    # three bits of each source token index, keeping both accesses contiguous.
+    src = (t & ~14) | ((t & 12) >> 1) | ((t & 2) << 2)
+    mask = src < kv_len
     d = tl.arange(0, D)
     v_sc = tl.load(V_scale_ptr + d)
-    vf = tl.load(V_ptr + t[:, None] * stride_vs + d[None, :], mask=mask[:, None], other=0.0).to(tl.float32)
+    vf = tl.load(V_ptr + src[:, None] * stride_vs + d[None, :], mask=mask[:, None], other=0.0).to(tl.float32)
     vq = (vf / v_sc[None, :]).to(tl.float8e4nv)
     tl.store(V_fp8_ptr + d[:, None] * v_pad_len + t[None, :], tl.trans(vq), mask=t[None, :] < v_pad_len)
 
@@ -131,6 +148,8 @@ def _sage2_sm90_triton_splitk_kernel(
         nm = -12582912.0 * sc - m_ij
         p = tl.math.exp2(qk_biased * sc[:, None] + nm[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
+        # Match the within-16 permutation in _quant_v_per_channel_fp8_kernel.
+        p = tl.reshape(tl.permute(tl.reshape(p, (BM, BN // 16, 2, 4, 2)), (0, 1, 3, 2, 4)), (BM, BN))
         pv_blk = tl.dot(p.to(tl.float8e4nv), tl.trans(v_tile), max_num_imprecise_acc=BN, out_dtype=tl.float32)
         acc = acc * alpha[:, None] + pv_blk
         m_i = m_ij
@@ -147,6 +166,8 @@ def _sage2_sm90_triton_splitk_kernel(
         alpha = tl.math.exp2(m_i - m_ij)
         p = tl.math.exp2(qk - m_ij[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
+        # Match the within-16 permutation in _quant_v_per_channel_fp8_kernel.
+        p = tl.reshape(tl.permute(tl.reshape(p, (BM, BN // 16, 2, 4, 2)), (0, 1, 3, 2, 4)), (BM, BN))
         pv_blk = tl.dot(p.to(tl.float8e4nv), tl.trans(v_tile), max_num_imprecise_acc=BN, out_dtype=tl.float32)
         acc = acc * alpha[:, None] + pv_blk
         m_i = m_ij
@@ -197,7 +218,8 @@ def _sage2_triton_splitk_combine_kernel(
         v = tl.load(LSE_part_ptr + sh_idx * seg_len + row)
         w = tl.math.exp2(v - lse_max)
         w_sum += w
-        o_p = tl.load(O_part_ptr + (sh_idx * seg_len + row) * D + offs_d)
+        # Empty Split-K partitions only wrote the sentinel LSE.
+        o_p = tl.load(O_part_ptr + (sh_idx * seg_len + row) * D + offs_d, mask=v > -1.0e29, other=0.0)
         acc += w * o_p
     scale = 1.0 / w_sum
     if HAS_SINKS:
@@ -253,34 +275,47 @@ def _gl_sage2_producer(
     k_smem,
     v_smem,
     q_ready,
-    k_ready,
-    k_empty,
-    v_ready,
-    v_empty,
+    kv_ready,
+    kv_empty,
     q_start,
     qo_pad_len,
     num_k_blks,
     BN: gl.constexpr,
     S: gl.constexpr,
+    CLUSTER: gl.constexpr,
 ):
+    M: gl.constexpr = 128 if CLUSTER else 64
     bm_id = gl.program_id(0)
     h_id = gl.program_id(1)
-    q_row0 = h_id * qo_pad_len + q_start + bm_id * 192
+    q_row0 = h_id * qo_pad_len + q_start + bm_id * (3 * M)
 
     for c in gl.static_range(3):
-        mbarrier.expect(q_ready.index(c), q_desc.block_type.nbytes)
-        tma_load(q_desc, [q_row0 + c * 64, 0], q_ready.index(c), q_smem.index(c))
+        mbarrier.expect(q_ready.index(c), 64 * 128)  # 64 rows of INT8 per CTA
+        tma_load(q_desc, [q_row0 + c * M, 0], q_ready.index(c), q_smem.index(c))
 
     for kb in range(num_k_blks):
         s = kb % S
         ph = ((kb // S) & 1) ^ 1
-        mbarrier.wait(k_empty.index(s), ph)
-        mbarrier.expect(k_ready.index(s), k_desc.block_type.nbytes)
-        tma_load(k_desc, [kb * BN, 0], k_ready.index(s), k_smem.index(s))
+        # A single barrier tracks both transfers. Consumers release the slot after PV.
+        mbarrier.wait(kv_empty.index(s), ph)
+        if CLUSTER:
+            mbarrier.expect(kv_ready.index(s), k_desc.block_type.nbytes + v_desc.block_type.nbytes, from_cta=0)
+            tma_load(k_desc, [kb * BN, 0], kv_ready.index(s), k_smem.index(s), multicast=True)
+            tma_load(v_desc, [0, kb * BN], kv_ready.index(s), v_smem.index(s), multicast=True)
+        else:
+            mbarrier.expect(kv_ready.index(s), k_desc.block_type.nbytes + v_desc.block_type.nbytes)
+            tma_load(k_desc, [kb * BN, 0], kv_ready.index(s), k_smem.index(s))
+            tma_load(v_desc, [0, kb * BN], kv_ready.index(s), v_smem.index(s))
 
-        mbarrier.wait(v_empty.index(s), ph)
-        mbarrier.expect(v_ready.index(s), v_desc.block_type.nbytes)
-        tma_load(v_desc, [0, kb * BN], v_ready.index(s), v_smem.index(s))
+
+@gluon.jit
+def _pack_probability(p, M: gl.constexpr, BN: gl.constexpr, dot_a_layout: gl.constexpr):
+    # Inverse map for the permuted V. Each lane already owns all four
+    # probabilities needed in each group of 16, so no shuffles are needed.
+    p = gl.reshape(p, (M, BN // 16, 2, 4, 2))
+    p = gl.permute(p, (0, 1, 3, 2, 4))
+    p = gl.reshape(p, (M, BN))
+    return gl.convert_layout(p.to(gl.float8e4nv), dot_a_layout)
 
 
 @gluon.jit
@@ -297,10 +332,8 @@ def _gl_sage2_consumer(
     k_smem,
     v_smem,
     q_ready,
-    k_ready,
-    k_empty,
-    v_ready,
-    v_empty,
+    kv_ready,
+    kv_empty,
     q_start,
     seg_len,
     qo_len_full,
@@ -311,11 +344,13 @@ def _gl_sage2_consumer(
     CID: gl.constexpr,
     BN: gl.constexpr,
     S: gl.constexpr,
+    CLUSTER: gl.constexpr,
 ):
+    M: gl.constexpr = 128 if CLUSTER else 64
     bm_id = gl.program_id(0)
     h_id = gl.program_id(1)
 
-    mma_layout: gl.constexpr = gl.NVMMADistributedLayout(version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, 128, 32])
+    mma_layout: gl.constexpr = gl.NVMMADistributedLayout(version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, 128, 32], cga_layout=[[1, 0]] if CLUSTER else [])
     dot_a_layout: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mma_layout, k_width=4)
     row_layout: gl.constexpr = gl.SliceLayout(1, mma_layout)
     col_layout: gl.constexpr = gl.SliceLayout(0, mma_layout)
@@ -323,30 +358,35 @@ def _gl_sage2_consumer(
     S_FP8_OFFSET: gl.constexpr = 8.8073549
     LN2: gl.constexpr = 0.6931471805599453
 
-    local_m = bm_id * 192 + CID * 64 + gl.arange(0, 64, layout=row_layout)
+    local_m = bm_id * (3 * M) + CID * M + gl.arange(0, M, layout=row_layout)
     global_m = q_start + local_m
     m_mask = local_m < seg_len
     q_sc = gl.load(Q_scale_ptr + h_id * qo_len_full + global_m, mask=m_mask, other=0.0)
 
     q_tile = q_smem.index(CID)
-    m_i = gl.full([64], -1.0e9, gl.float32, row_layout)
-    l_i = gl.zeros([64], gl.float32, row_layout)
-    acc_o = gl.zeros([64, 128], gl.float32, mma_layout)
+    m_i = gl.full([M], -1.0e9, gl.float32, row_layout)
+    l_i = gl.zeros([M], gl.float32, row_layout)
+    acc_o = gl.zeros([M, 128], gl.float32, mma_layout)
 
     mbarrier.wait(q_ready.index(CID), 0)
 
     # Branchless full-block hot loop: kb = 0 .. num_k_blks - 2
+    if _PREFETCH_K_SCALE:
+        k_sc = gl.load(K_scale_ptr)
     for kb in range(num_k_blks - 1):
         s = kb % S
         ph = (kb // S) & 1
 
-        mbarrier.wait(k_ready.index(s), ph)
-        zero_i32 = gl.zeros([64, BN], gl.int32, mma_layout)
-        qk = warpgroup_mma(q_tile, k_smem.index(s).permute((1, 0)), zero_i32, use_acc=False, is_async=False)
-        mbarrier.arrive(k_empty.index(s))
+        if _PREFETCH_K_SCALE:
+            sc = q_sc * k_sc
+            k_sc = gl.load(K_scale_ptr + kb + 1)
 
-        k_sc = gl.load(K_scale_ptr + kb)
-        sc = q_sc * k_sc
+        mbarrier.wait(kv_ready.index(s), ph)
+        zero_i32 = gl.zeros([M, BN], gl.int32, mma_layout)
+        qk = warpgroup_mma(q_tile, k_smem.index(s).permute((1, 0)), zero_i32, use_acc=False, is_async=False)
+
+        if not _PREFETCH_K_SCALE:
+            sc = q_sc * gl.load(K_scale_ptr + kb)
         mi = gl.max(qk, axis=1)
         m_cand = mi.to(gl.float32) * sc - S_FP8_OFFSET
         m_new = gl.maximum(m_i, m_cand)
@@ -356,10 +396,9 @@ def _gl_sage2_consumer(
         p = gl.exp2(qk_f * sc[:, None] + nm[:, None])
         l_i = l_i * alpha + gl.sum(p, axis=1)
         m_i = m_new
-        p_f8 = gl.convert_layout(p.to(gl.float8e4nv), dot_a_layout)
+        p_f8 = _pack_probability(p, M, BN, dot_a_layout)
 
-        mbarrier.wait(v_ready.index(s), ph)
-        zero_f32 = gl.zeros([64, 128], gl.float32, mma_layout)
+        zero_f32 = gl.zeros([M, 128], gl.float32, mma_layout)
         pv_blk = warpgroup_mma(
             p_f8,
             v_smem.index(s).permute((1, 0)),
@@ -368,20 +407,21 @@ def _gl_sage2_consumer(
             max_num_imprecise_acc=BN,
             is_async=False,
         )
-        mbarrier.arrive(v_empty.index(s))
+        mbarrier.arrive(kv_empty.index(s))
         acc_o = acc_o * alpha[:, None] + pv_blk
 
     # Last K-block with OOB masking
     kb_last = num_k_blks - 1
     s = kb_last % S
     ph = (kb_last // S) & 1
-    mbarrier.wait(k_ready.index(s), ph)
-    zero_i32 = gl.zeros([64, BN], gl.int32, mma_layout)
-    qk = warpgroup_mma(q_tile, k_smem.index(s).permute((1, 0)), zero_i32, use_acc=False, is_async=False)
-    mbarrier.arrive(k_empty.index(s))
-
-    k_sc = gl.load(K_scale_ptr + kb_last)
+    if not _PREFETCH_K_SCALE:
+        k_sc = gl.load(K_scale_ptr + kb_last)
     sc = q_sc * k_sc
+
+    mbarrier.wait(kv_ready.index(s), ph)
+    zero_i32 = gl.zeros([M, BN], gl.int32, mma_layout)
+    qk = warpgroup_mma(q_tile, k_smem.index(s).permute((1, 0)), zero_i32, use_acc=False, is_async=False)
+
     offs_n = kb_last * BN + gl.arange(0, BN, layout=col_layout)
     s_last = gl.where((offs_n < kv_len)[None, :], qk.to(gl.float32) * sc[:, None], -1.0e9)
     m_cand = gl.max(s_last, axis=1) - S_FP8_OFFSET
@@ -390,10 +430,9 @@ def _gl_sage2_consumer(
     p = gl.exp2(s_last - m_new[:, None])
     l_i = l_i * alpha + gl.sum(p, axis=1)
     m_i = m_new
-    p_f8 = gl.convert_layout(p.to(gl.float8e4nv), dot_a_layout)
+    p_f8 = _pack_probability(p, M, BN, dot_a_layout)
 
-    mbarrier.wait(v_ready.index(s), ph)
-    zero_f32 = gl.zeros([64, 128], gl.float32, mma_layout)
+    zero_f32 = gl.zeros([M, 128], gl.float32, mma_layout)
     pv_blk = warpgroup_mma(
         p_f8,
         v_smem.index(s).permute((1, 0)),
@@ -402,7 +441,7 @@ def _gl_sage2_consumer(
         max_num_imprecise_acc=BN,
         is_async=False,
     )
-    mbarrier.arrive(v_empty.index(s))
+    mbarrier.arrive(kv_empty.index(s))
     acc_o = acc_o * alpha[:, None] + pv_blk
 
     # Epilogue: fused Smooth-K LSE + Sink Sigmoid + V_scale + BF16 store
@@ -423,7 +462,9 @@ def _gl_sage2_consumer(
     gl.store(out_ptrs, out_val, mask=m_mask[:, None])
 
 
-@gluon.jit
+# Triton 3.9 emits a slower multicast loop when the sequence lengths are
+# multiples of 16. Reuse the general code for both lengths and keep pointer alignment.
+@gluon.jit(do_not_specialize_on_alignment=["qo_len_full", "kv_len"] if _TRITON_VERSION >= (3, 9) else None)
 def _sage2_sm90_gluon_3cons_kernel(
     q_desc,
     k_desc,
@@ -446,24 +487,30 @@ def _sage2_sm90_gluon_3cons_kernel(
     HAS_LC: gl.constexpr,
     BN: gl.constexpr,
     S: gl.constexpr,
+    CLUSTER: gl.constexpr,
 ):
-    q_smem = gl.allocate_shared_memory(gl.int8, [3, 64, 128], q_desc.layout)
+    M: gl.constexpr = 128 if CLUSTER else 64
+    q_smem = gl.allocate_shared_memory(gl.int8, [3, M, 128], q_desc.layout)
     k_smem = gl.allocate_shared_memory(gl.int8, [S, BN, 128], k_desc.layout)
     v_smem = gl.allocate_shared_memory(gl.float8e4nv, [S, 128, BN], v_desc.layout)
 
-    q_ready = gl.allocate_shared_memory(gl.int64, [3, 1], mbarrier.MBarrierLayout())
-    k_ready = gl.allocate_shared_memory(gl.int64, [S, 1], mbarrier.MBarrierLayout())
-    k_empty = gl.allocate_shared_memory(gl.int64, [S, 1], mbarrier.MBarrierLayout())
-    v_ready = gl.allocate_shared_memory(gl.int64, [S, 1], mbarrier.MBarrierLayout())
-    v_empty = gl.allocate_shared_memory(gl.int64, [S, 1], mbarrier.MBarrierLayout())
+    if CLUSTER:
+        # WGMMA consumes private rows of Q but both CTAs read identical K/V.
+        # Gluon doubles the count of a two_ctas barrier and routes all six
+        # consumer arrivals to CTA 0 before it reuses that pipeline slot.
+        q_ready = _allocate_mbarrier(batch=3)
+        kv_ready = _allocate_mbarrier(batch=S)
+        kv_empty = _allocate_mbarrier(batch=S, two_ctas=True)
+    else:
+        q_ready = gl.allocate_shared_memory(gl.int64, [3, 1], mbarrier.MBarrierLayout())
+        kv_ready = gl.allocate_shared_memory(gl.int64, [S, 1], mbarrier.MBarrierLayout())
+        kv_empty = gl.allocate_shared_memory(gl.int64, [S, 1], mbarrier.MBarrierLayout())
 
     for i in gl.static_range(3):
         mbarrier.init(q_ready.index(i), count=1)
     for i in gl.static_range(S):
-        mbarrier.init(k_ready.index(i), count=1)
-        mbarrier.init(k_empty.index(i), count=3)
-        mbarrier.init(v_ready.index(i), count=1)
-        mbarrier.init(v_empty.index(i), count=3)
+        mbarrier.init(kv_ready.index(i), count=1)
+        mbarrier.init(kv_empty.index(i), count=3)
 
     gl.warp_specialize(
         [
@@ -482,10 +529,8 @@ def _sage2_sm90_gluon_3cons_kernel(
                     k_smem,
                     v_smem,
                     q_ready,
-                    k_ready,
-                    k_empty,
-                    v_ready,
-                    v_empty,
+                    kv_ready,
+                    kv_empty,
                     q_start,
                     seg_len,
                     qo_len_full,
@@ -496,6 +541,7 @@ def _sage2_sm90_gluon_3cons_kernel(
                     0,
                     BN,
                     S,
+                    CLUSTER,
                 ),
             ),
             (
@@ -513,10 +559,8 @@ def _sage2_sm90_gluon_3cons_kernel(
                     k_smem,
                     v_smem,
                     q_ready,
-                    k_ready,
-                    k_empty,
-                    v_ready,
-                    v_empty,
+                    kv_ready,
+                    kv_empty,
                     q_start,
                     seg_len,
                     qo_len_full,
@@ -527,6 +571,7 @@ def _sage2_sm90_gluon_3cons_kernel(
                     1,
                     BN,
                     S,
+                    CLUSTER,
                 ),
             ),
             (
@@ -544,10 +589,8 @@ def _sage2_sm90_gluon_3cons_kernel(
                     k_smem,
                     v_smem,
                     q_ready,
-                    k_ready,
-                    k_empty,
-                    v_ready,
-                    v_empty,
+                    kv_ready,
+                    kv_empty,
                     q_start,
                     seg_len,
                     qo_len_full,
@@ -558,9 +601,10 @@ def _sage2_sm90_gluon_3cons_kernel(
                     2,
                     BN,
                     S,
+                    CLUSTER,
                 ),
             ),
-            (_gl_sage2_producer, (q_desc, k_desc, v_desc, q_smem, k_smem, v_smem, q_ready, k_ready, k_empty, v_ready, v_empty, q_start, qo_pad_len, num_k_blks, BN, S)),
+            (_gl_sage2_producer, (q_desc, k_desc, v_desc, q_smem, k_smem, v_smem, q_ready, kv_ready, kv_empty, q_start, qo_pad_len, num_k_blks, BN, S, CLUSTER)),
         ],
         [4, 4, 1],
         [160, 160, 24],
@@ -573,6 +617,8 @@ def prepare(
     v: torch.Tensor,
     sm_scale: float,
     sinks: torch.Tensor,
+    *,
+    km: torch.Tensor | None = None,
 ) -> dict:
     """Zero-copy fused Triton preparation for Hopper SM90 Gluon (BM=192, BN=128)."""
     assert q.ndim == 4 and q.size(0) == 1 and k.size(2) == 1 and q.size(3) == 128
@@ -583,7 +629,8 @@ def prepare(
 
     # Centering K changes the logits relative to the sink. Save dot(Q, mean(K))
     # in natural units for the epilogue, independently of the log2 softmax.
-    km = k.mean(dim=1, keepdim=True)
+    if km is None:
+        km = k.mean(dim=1, keepdim=True)
     qo_pad_len = ((qo_len + 191) // 192) * 192
     q_int8 = torch.empty((Hq, qo_pad_len, 128), dtype=torch.int8, device=device)
     q_scale = torch.empty((Hq, qo_len), dtype=torch.float32, device=device)
@@ -661,6 +708,8 @@ def launch_slice(
     out_slice: torch.Tensor,
     start: int,
     end: int,
+    *,
+    cluster: bool | None = _CLUSTER_OVERRIDE,
 ) -> None:
     """Launch Gluon 3-WG BM=192 Sage2 kernel on Q slice [start, end) + Split-K tail wave."""
     q_int8 = state["q_int8"]
@@ -684,22 +733,46 @@ def launch_slice(
     assert start % 192 == 0 and 0 <= start < end <= qo_len_full
     assert out_slice.shape == (1, end - start, Hq, 128)
     lay = gl.NVMMASharedLayout.get_default_for
-    q_desc = GlTD.from_tensor(q_int8.view(Hq * qo_pad_len, 128), [64, 128], lay([64, 128], gl.int8))
-    k_desc = GlTD.from_tensor(k_int8, [128, 128], lay([128, 128], gl.int8))
-    v_desc = GlTD.from_tensor(v_fp8, [128, 128], lay([128, 128], gl.float8e4nv))
+    # A WaveBalance helper gets only a Q prefix but still scans all valid K/V rows.
+    if cluster is None:
+        cluster = _TRITON_VERSION >= (3, 9) and kv_len >= _CLUSTER_MIN_TOKENS
+    elif cluster and _TRITON_VERSION < (3, 9):
+        raise RuntimeError("Sage2 SM90 cluster multicast requires Triton 3.9 or later")
 
-    # Use Split-K for up to four sparsely occupied Q blocks. Stop before
-    # the suffix so the main and tail kernels never write the same rows.
-    blocks = triton.cdiv(end - start, 192)
+    def descriptors(paired):
+        rows = 128 if paired else 64
+        q_cga = [[1, 0]] if paired else []
+        kv_cga = [[0, 0]] if paired else []
+        return (
+            GlTD.from_tensor(q_int8.view(Hq * qo_pad_len, 128), [rows, 128], lay([rows, 128], gl.int8, cga_layout=q_cga)),
+            GlTD.from_tensor(k_int8, [128, 128], lay([128, 128], gl.int8, cga_layout=kv_cga)),
+            GlTD.from_tensor(v_fp8, [128, 128], lay([128, 128], gl.float8e4nv, cga_layout=kv_cga)),
+        )
+
+    descs = {}
+    single_stages = 3 if _TRITON_VERSION >= (3, 9) else 5
+
+    # Anchor the Split-K tail to the original sequence. Recomputing it
+    # from end - start after a prefix transfer changes reduction order
+    # when an odd number of waves is sent to a helper.
+    blocks = triton.cdiv(end, 192)
     tail_blocks = (blocks % 33) % 16
     splitk_start = end
     if 1 <= tail_blocks <= 4:
-        splitk_start = start + (blocks - tail_blocks) * 192
+        splitk_start = max(start, (blocks - tail_blocks) * 192)
 
     def _launch_main(t0: int, t1: int):
         seg = t1 - t0
         o_sub = out_3d[t0 - start : t1 - start]
-        grid = (triton.cdiv(seg, 192), Hq)
+        # Use one CTA for an odd final batch, including transferred prefixes.
+        # This preserves the original 192-row padding and Split-K boundaries.
+        tiles = triton.cdiv(seg, 192)
+        paired = cluster and tiles % 2 == 0
+        if paired not in descs:
+            descs[paired] = descriptors(paired)
+        q_desc, k_desc, v_desc = descs[paired]
+        ctas = 2 if paired else 1
+        grid = (tiles // ctas, Hq)
         _sage2_sm90_gluon_3cons_kernel[grid](
             q_desc,
             k_desc,
@@ -721,7 +794,9 @@ def launch_slice(
             HAS_SINKS=True,
             HAS_LC=True,
             BN=128,
-            S=4,
+            S=4 if paired else single_stages,
+            CLUSTER=paired,
+            num_ctas=ctas,
             num_warps=4,
         )
 

@@ -18,7 +18,6 @@ from lightx2v_platform.ops.mm import w8a8
 from . import sage2_dispatch
 
 try:
-    from lightx2v_kernel_nvidia_triton.compat.gluon import tma_load, tma_store
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
     from triton.experimental.gluon.language.nvidia.hopper import (
@@ -29,6 +28,8 @@ try:
         warpgroup_mma_wait,
     )
     from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
+
+    from lightx2v_kernel.nvidia.triton.compat.gluon import tma_load, tma_store
 
     _HAS_GLUON = True
 except (ImportError, AttributeError):
@@ -1197,8 +1198,12 @@ def _magi2_mh_moe_ranked_fake(
 
 
 @torch.library.custom_op("lightx2v::magi2_fp8_split", mutates_args=())
-def magi2_fp8_split_op(h: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None, qmax: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def magi2_fp8_split_op(h: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None, qmax: float | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Expose the split projection and its reusable per-token quantization to Dynamo."""
+    if qmax is None:
+        xq, xs = w8a8.fp8_quantize(h)
+        return w8a8.fp8_scaled_mm(xq, weight, xs, scale, h.dtype, bias), xq, xs
+
     from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_linear
 
     return fp8_f16_accum_linear(h, weight, scale, bias, qmax, return_quantized=True)
@@ -1206,7 +1211,8 @@ def magi2_fp8_split_op(h: torch.Tensor, weight: torch.Tensor, scale: torch.Tenso
 
 @magi2_fp8_split_op.register_fake
 def _magi2_fp8_split_fake(h, weight, scale, bias, qmax):
-    return h.new_empty((h.shape[0], weight.shape[1])), h.new_empty(h.shape, dtype=torch.float8_e4m3fn), h.new_empty((h.shape[0],), dtype=torch.float32)
+    scale_shape = (h.shape[0], 1) if qmax is None else (h.shape[0],)
+    return h.new_empty((h.shape[0], weight.shape[1])), h.new_empty(h.shape, dtype=torch.float8_e4m3fn), h.new_empty(scale_shape, dtype=torch.float32)
 
 
 @torch.library.custom_op("lightx2v::magi2_ep_moe_overlapped", mutates_args=())
@@ -1263,6 +1269,9 @@ def magi2_ep_moe_overlapped_op(
     def _fc1(weight, scale, rows=slice(None)):
         if xq is None:
             return _fp8_linear(h_norm[rows], weight, scale, activation_qmax)
+        if activation_qmax is None:
+            # Quantization is per row, so modality runs can reuse exact slices.
+            return w8a8.fp8_scaled_mm(xq[rows], weight, xs[rows], scale, h_norm.dtype)
         from lightx2v.common.ops.mm.fp8_f16_accum import fp8_accum_gemm
 
         return fp8_accum_gemm()(xq[rows], weight, xs[rows], scale.float(), h_norm.dtype, None)
@@ -2548,6 +2557,13 @@ def get_magi2_sage_attn2():
     return ATTN_WEIGHT_REGISTER["sage_attn2"]()
 
 
+@lru_cache(maxsize=1)
+def get_magi2_sage_attn2_sparse():
+    from lightx2v_kernel.nvidia.triton.sage_attn2_sparse import sage_attn2_sparse
+
+    return sage_attn2_sparse
+
+
 def _run_sage_with_sinks(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2676,6 +2692,7 @@ def magi2_sink_attn_qkv_op(
     sp_head_chunk: int = 0,
     scale_candidates: int = 127,
     sage2_load_balance: bool = True,
+    sage2_sparsity: float = 0.8,
 ) -> torch.Tensor:
     sp_group = _get_process_group(sp_group_key)
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
@@ -2689,6 +2706,9 @@ def magi2_sink_attn_qkv_op(
         out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
+    elif attn_type == "sage_attn2_sparse":
+        _ensure_triton_allocator(q.device)
+        out = get_magi2_sage_attn2_sparse()(q, k, v, sinks_arg, used_tokens, softmax_scale, sparsity=sage2_sparsity)
     elif attn_type == "flashinfer_nvfp4":
         from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
 
@@ -2721,6 +2741,7 @@ def _magi2_sink_attn_qkv_fake(
     sp_head_chunk: int = 0,
     scale_candidates: int = 127,
     sage2_load_balance: bool = True,
+    sage2_sparsity: float = 0.8,
 ) -> torch.Tensor:
     return qkv.new_empty((qkv.shape[0], num_q * head_dim))
 

@@ -18,7 +18,7 @@
 
 - **操作系统**: Linux (Ubuntu 18.04+) 或 Windows 10/11
 - **Python**: 3.10 或更高版本
-- **PyTorch** 需要 2.11 及以上版本。独立 NVIDIA Triton 算子包需要 Triton 3.6 及以上版本。
+- **PyTorch** 需要 2.11 及以上版本。NVIDIA 算子需要 Triton 3.6 及以上版本。
 - **GPU**: 支持 CUDA 的 NVIDIA GPU；显存需求取决于模型与配置
 - **内存**: 需容纳所选模型及 CPU offload 缓冲区
 - **存储**: 至少 50GB 可用空间
@@ -67,7 +67,6 @@ docker run --gpus all -it --ipc=host --name lightx2v \
 
 ```bash
 pip install -v -e .
-pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 仓库目录中的模型和输出文件会保留在宿主机。退出容器后，可用 `docker start -ai lightx2v` 再次进入。
@@ -138,11 +137,10 @@ git clone https://github.com/thu-ml/SageAttention.git
 
 **普通 FP8 和 INT8**
 
-在仓库根目录安装独立的 NVIDIA Triton 算子包。该包也提供 RMSNorm。普通量化无需手动编译 CUDA 扩展，首次执行时 Triton 会即时编译。
+LightX2V 已包含用于 FP8、INT8 和 RMSNorm 的 NVIDIA Triton 算子。普通量化无需手动编译 CUDA 扩展，首次执行时 Triton 会即时编译。
 
 ```bash
-pip install -e lightx2v_kernel/nvidia/triton
-python -c "from lightx2v_kernel_nvidia_triton import fp8_linear, int8_linear"
+python -c "from lightx2v_kernel.nvidia.triton import fp8_linear, int8_linear"
 ```
 
 请按权重格式将量化模式设为 `fp8-triton` 或 `int8-triton`。A100 仅支持这两种模式中的 `int8-triton`，请求 FP8 会报错。指定专用累加模式时，另需安装匹配架构的 `lightx2v-kernel-nvidia-cuda`，详见[量化指南](../method_tutorials/quantization.md)。
@@ -157,7 +155,6 @@ git clone https://github.com/KONAKONA666/q8_kernels.git
 ```
 
 > 💡 **提示**:
-> - 仅当配置不使用 Triton 量化或 RMSNorm 等算子时才可跳过独立算子包。
 > - 量化模型可以从 [LightX2V HuggingFace](https://huggingface.co/lightx2v) 下载
 > - 更多量化相关信息请参考 [量化文档](../method_tutorials/quantization.md)
 
@@ -258,12 +255,11 @@ pip install --no-index --find-links . sageattention
 
 **普通 FP8 和 INT8**
 
-如需试用 Windows 路径，先确认当前环境已安装兼容的 PyTorch 2.11+ 和 `triton-windows` 3.6+。由于 Windows 包的发行名与 Linux 不同，先检查导入，再从仓库根目录安装算子包。此路径尚未在 Windows 实机验证。
+如需试用 Windows 路径，先确认当前环境已安装兼容的 PyTorch 2.11+ 和 `triton-windows` 3.6+。在仓库根目录检查以下导入。此路径尚未在 Windows 实机验证。
 
 ```bat
 python -c "import torch, triton; print(torch.__version__, triton.__version__)"
-pip install --no-deps -e lightx2v_kernel/nvidia/triton
-python -c "from lightx2v_kernel_nvidia_triton import fp8_linear, int8_linear"
+python -c "from lightx2v_kernel.nvidia.triton import fp8_linear, int8_linear"
 ```
 
 **可选的 Q8 Kernels**

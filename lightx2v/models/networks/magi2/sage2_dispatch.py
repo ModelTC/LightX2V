@@ -15,7 +15,7 @@ def clear_sessions():
 
 def _local_backend(q, k, v, sinks):
     try:
-        from lightx2v_kernel_nvidia_triton import sage_attn2
+        from lightx2v_kernel.nvidia.triton import sage_attn2
     except ImportError:
         # Older kernel wheels do not include the optional SM90 implementation.
         return None
@@ -24,7 +24,7 @@ def _local_backend(q, k, v, sinks):
 
 def get_backend(q, k, v, sinks, used, group, load_balance):
     """Return the agreed kernel and optional scheduler, or the original Sage2 path."""
-    if not (300_000 <= used <= 1_048_576) or group is None or not q.is_cuda:
+    if not (0 < used <= 1_048_576) or group is None or not q.is_cuda:
         return None, None
     if not dist.is_initialized() or dist.get_world_size(group) != 8 or dist.get_backend(group) != "nccl" or torch.cuda.is_current_stream_capturing():
         return None, None

@@ -515,9 +515,53 @@ class Magi2TurboVAE(nn.Module):
         torch._dynamo.mark_dynamic(z_win, 4)
         return self._compiled_decoders[is_first_chunk](z_win)
 
+    def _collect_frames(
+        self,
+        chunks: list[torch.Tensor],
+        num_sample_frames: int,
+        num_padding: int,
+        *,
+        owned_output: bool,
+        repeat_last_frame: bool,
+    ) -> torch.Tensor:
+        """Concatenate the device windows once, then transfer the complete clip to the host."""
+        if owned_output:
+            # Only the last window contains padding. Trim it before selecting
+            # the last valid frame for the 25 fps preset.
+            last_count = num_sample_frames - sum(chunk.size(0) for chunk in chunks[:-1])
+            if not 0 < last_count <= chunks[-1].size(0):
+                raise RuntimeError("MAGI-2 TurboVAE decoded an unexpected number of frames")
+            last = chunks[-1][:last_count]
+            parts = [*chunks[:-1], last]
+            if repeat_last_frame:
+                parts.append(last[-1:])
+            frames = torch.cat(parts, dim=0)
+            # The pinned allocator can recycle storage once the caller releases
+            # its result. Never retain or overwrite a live response.
+            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=True)
+        else:
+            frames = torch.cat(chunks, dim=0)
+            if num_padding:
+                frames = frames[: -num_padding * self.temporal_compression_ratio]
+            frames = frames[:num_sample_frames]
+            needed = frames.numel()
+            if self._pinned_host_buf is None or self._pinned_host_buf.numel() < needed:
+                self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=True)
+            host_frames = self._pinned_host_buf[:needed].view(frames.shape)
+        return host_frames.copy_(frames, non_blocking=False)
+
     @torch.no_grad()
-    def decode_to_uint8(self, grid_5d: torch.Tensor, *, parallel: bool = True) -> torch.Tensor | None:
-        """Decode `(1, 48, T_lat, H_lat, W_lat)` latents into uint8 `(F, H, W, 3)` CPU tensor on rank 0."""
+    def decode_to_uint8(
+        self,
+        grid_5d: torch.Tensor,
+        *,
+        parallel: bool = True,
+        owned_output: bool = False,
+        repeat_last_frame: bool = False,
+    ) -> torch.Tensor | None:
+        """Decode to CPU uint8 THWC on rank 0. Use owned_output to retain frames across requests."""
+        if repeat_last_frame and not owned_output:
+            raise ValueError("repeat_last_frame requires owned_output=True")
         orig_t = grid_5d.shape[2]
         num_sample_frames = (orig_t - 1) * self.temporal_compression_ratio + 1
 
@@ -541,7 +585,6 @@ class Magi2TurboVAE(nn.Module):
                 for start, stop, is_first, tl, tr in specs:
                     out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
                     chunks.append(_to_thwc_uint8_gpu(out[:, :, tl:tr]))
-                frames = torch.cat(chunks, dim=0)
             else:
                 local_chunks: dict[int, torch.Tensor] = {}
                 for win_idx, (start, stop, is_first, tl, tr) in enumerate(specs):
@@ -587,17 +630,9 @@ class Magi2TurboVAE(nn.Module):
                         req.wait()
                 if rank != 0:
                     return None
-                frames = torch.cat(ordered, dim=0)
+                chunks = ordered
 
-            if num_padding:
-                frames = frames[: -num_padding * self.temporal_compression_ratio]
-            frames = frames[:num_sample_frames]
-            needed = frames.numel()
-            if self._pinned_host_buf is None or self._pinned_host_buf.numel() < needed:
-                self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=True)
-            host_frames = self._pinned_host_buf[:needed].view(frames.shape)
-            host_frames.copy_(frames, non_blocking=False)
-            return host_frames
+            return self._collect_frames(chunks, num_sample_frames, num_padding, owned_output=owned_output, repeat_last_frame=repeat_last_frame)
         finally:
             if restore_cpu:
                 self.to("cpu")

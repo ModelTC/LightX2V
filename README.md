@@ -137,8 +137,6 @@ We recommend the [Docker environment](https://lightx2v-en.readthedocs.io/en/late
 ```bash
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
-# NVIDIA Triton kernels for FP8/INT8 and RMSNorm
-pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 <details>
@@ -150,15 +148,12 @@ Run these commands in a prepared Python environment. The service example uses sc
 
 ```bash
 pip install -v git+https://github.com/ModelTC/LightX2V.git
-# NVIDIA Triton kernels for FP8/INT8 and RMSNorm
-pip install "git+https://github.com/ModelTC/LightX2V.git#subdirectory=lightx2v_kernel/nvidia/triton"
 ```
 
 #### Installation from Source (Repository Root)
 
 ```bash
 uv pip install -v . # or: pip install -v .
-uv pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 See the [environment setup guide](https://lightx2v-en.readthedocs.io/en/latest/getting_started/quickstart.html#step-4-install-attention-operators) for attention and quantization kernel installation.

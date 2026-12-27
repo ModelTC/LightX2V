@@ -31,6 +31,7 @@ classifiers = [
 ]
 
 dependencies = [
+    "packaging",
     "numpy",
     "scipy",
     "torch>=2.11",
@@ -39,16 +40,21 @@ dependencies = [
     "diffusers",
     "transformers",
     "tokenizers",
+    "huggingface-hub",
+    "regex",
     "tqdm",
     "accelerate",
     "safetensors",
     "opencv-python",
+    "Pillow",
     "pillow-heif>=1.0",
     "imageio",
     "imageio-ffmpeg",
+    "soundfile",
     "einops",
     "loguru",
     "omegaconf",
+    "PyYAML",
     "peft",
     "swanlab",
     "qtorch",
@@ -59,18 +65,17 @@ dependencies = [
     "prometheus-client",
     "gguf",
     "fastapi",
+    "starlette",
     "python-multipart>=0.0.18",
     "uvicorn",
-    "PyJWT",
+    "httpx",
     "requests",
-    "aio-pika",
-    "asyncpg>=0.27.0",
-    "aioboto3>=12.0.0",
-    "alibabacloud_dypnsapi20170525==1.2.2",
-    "redis==6.4.0",
-    "tos",
+    "boto3",
     "decord",
     "av>=17",
+    "pyzmq",
+    "jsonschema",
+    "pymongo",
     "torchada>=0.1.10",
 ]
 
@@ -88,7 +93,12 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 include = ["lightx2v*"]
-exclude = ["lightx2v_kernel*"]
+exclude = [
+    "lightx2v_kernel.apple*",
+    "lightx2v_kernel.intel_xpu*",
+    "lightx2v_kernel.nvidia.cuda*",
+    "lightx2v_kernel.nvidia.triton.tests*",
+]
 
 [tool.ruff]
 exclude = [

@@ -137,8 +137,6 @@ pre-commit run --all-files
 ```bash
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
-# NVIDIA Triton 算子，供 FP8、INT8 和 RMSNorm 使用
-pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 <details>
@@ -150,15 +148,12 @@ pip install -e lightx2v_kernel/nvidia/triton
 
 ```bash
 pip install -v git+https://github.com/ModelTC/LightX2V.git
-# NVIDIA Triton 算子，供 FP8、INT8 和 RMSNorm 使用
-pip install "git+https://github.com/ModelTC/LightX2V.git#subdirectory=lightx2v_kernel/nvidia/triton"
 ```
 
 #### 从源码安装（仓库根目录）
 
 ```bash
 uv pip install -v . # 或：pip install -v .
-uv pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 注意力与量化算子安装见 [环境准备指南](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/getting_started/quickstart.html#id9)。

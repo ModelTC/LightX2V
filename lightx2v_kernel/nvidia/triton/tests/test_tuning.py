@@ -1,8 +1,8 @@
 import pytest
 import torch
-from lightx2v_kernel_nvidia_triton import int8_linear, int8_quantize
-from lightx2v_kernel_nvidia_triton.w8a8 import dispatch
-from lightx2v_kernel_nvidia_triton.w8a8.tuning import _bucket_presets, _read, _save, _save_offline, load_cache, tune_linear
+from lightx2v_kernel.nvidia.triton import int8_linear, int8_quantize
+from lightx2v_kernel.nvidia.triton.w8a8 import dispatch
+from lightx2v_kernel.nvidia.triton.w8a8.tuning import _bucket_presets, _read, _save, _save_offline, load_cache, tune_linear
 from triton.runtime.errors import OutOfResources
 
 
