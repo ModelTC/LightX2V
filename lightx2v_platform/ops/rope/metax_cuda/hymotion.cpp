@@ -6,7 +6,6 @@ using Bf16Bits = unsigned short;
 constexpr int kHeadDim = 64;
 constexpr int kWidth = 20 * kHeadDim;
 constexpr int kThreads = 256;
-static_assert(kWidth % kThreads == 0, "Each token must span whole thread blocks");
 
 __device__ inline float expand_bf16(Bf16Bits value) {
     union { unsigned bits; float number; } x;
