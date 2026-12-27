@@ -7,7 +7,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.utils.weak import WeakTensorKeyDictionary
 
-from lightx2v_platform.ops.magi2 import ROUTE_NORM_EPS, SWIGLU7_ALPHA, SWIGLU7_LIMIT, clear_buffers, get_backend, staging_buffer
+from lightx2v_platform.ops.magi2 import ROUTE_NORM_EPS, SWIGLU7_ALPHA, SWIGLU7_LIMIT, clear_buffers, get_op, staging_buffer
 
 from . import torch_attention
 
@@ -65,9 +65,9 @@ def _swiglu7_torch(x):
 
 @torch.library.custom_op("lightx2v::magi2_swiglu7_interleaved", mutates_args=())
 def magi2_swiglu7_interleaved_op(x: torch.Tensor) -> torch.Tensor:
-    backend = get_backend(x)
-    if backend is not None and x.numel():
-        return backend.swiglu7(x)
+    op = get_op(x, "swiglu7")
+    if op is not None and x.numel():
+        return op(x)
     return _swiglu7_torch(x)
 
 
@@ -134,6 +134,9 @@ def _mh_moe_torch_fallback(
     if route_norm and top_k > 1:
         topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
     topk_weights = topk_weights * route_scale
+    op = get_op(tokens, "grouped_moe_interleaved")
+    if op is not None:
+        return op(tokens, topk_ids, topk_weights, w13, w2)
 
     out = torch.zeros((num_heads, num_tokens, head_dim), dtype=torch.float32, device=tokens.device)
     for h in range(num_heads):
@@ -211,9 +214,9 @@ def magi2_ep_moe_overlapped_op(
     if ep_size > 1 and overlap_ep:
         dispatch.wait()
 
-    backend = get_backend(owned)
+    op = get_op(owned, "ranked_moe")
     args = (owned, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func)
-    moe_out = backend.ranked_moe(*args) if backend is not None else None
+    moe_out = op(*args) if op is not None else None
     if moe_out is None:
         moe_out = _mh_moe_torch_fallback(*args, local_num_heads, num_experts)
 
@@ -304,9 +307,9 @@ def magi2_mhc_pre_norm_fused_op(
     k_dim = num_stream * hidden
     w_phi_pad = _get_mhc_w_phi_pad(mhc_norm_weight, phi_fused, mhc_num_modality)
     runs = ((0, tokens, 0),) if mhc_num_modality == 1 else cached_modality_runs(modality_ids)
-    backend = get_backend(streams)
-    if backend is not None:
-        result = backend.mhc_pre_norm(streams, w_phi_pad, alpha_pre, bias_pre, matmul_scale, mhc_eps, out_norm_weight, out_norm_eps, modality_ids, runs, out_num_modality)
+    op = get_op(streams, "mhc_pre_norm")
+    if op is not None:
+        result = op(streams, w_phi_pad, alpha_pre, bias_pre, matmul_scale, mhc_eps, out_norm_weight, out_norm_eps, modality_ids, runs, out_num_modality)
         if result is not None:
             return result
 
@@ -372,9 +375,9 @@ def magi2_mhc_sinkhorn_mix_output_op(
     eps: float,
 ) -> torch.Tensor:
     tokens, num_stream, hidden = streams.shape
-    backend = get_backend(streams)
-    if backend is not None:
-        result = backend.mhc_mix_output(streams, block_out, h_post, h_res, alpha_post, bias_post, alpha_res, bias_res, matmul_scale, sinkhorn_iters, eps)
+    op = get_op(streams, "mhc_mix_output")
+    if op is not None:
+        result = op(streams, block_out, h_post, h_res, alpha_post, bias_post, alpha_res, bias_res, matmul_scale, sinkhorn_iters, eps)
         if result is not None:
             return result
     post = 2.0 * torch.sigmoid(alpha_post * matmul_scale * h_post + bias_post)
@@ -494,10 +497,10 @@ def _fused_qknorm_rope_sp_prep(
     seq_local = qkv.shape[0]
     local_q, local_kv = num_q // sp_size, num_kv // sp_size
     shape = (sp_size, seq_local, local_q + 2 * local_kv, head_dim)
-    backend = get_backend(qkv)
-    if backend is not None or sp_size > 1:
+    op = get_op(qkv, "pack_qkv")
+    if op is not None or sp_size > 1:
         send = staging_buffer(("qkv_send", id(sp_group)), shape, qkv.dtype, qkv.device)
-    packed = backend is not None and backend.pack_qkv(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, send)
+    packed = op is not None and op(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, send)
     if not packed:
         q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size == 1:
@@ -510,7 +513,7 @@ def _fused_qknorm_rope_sp_prep(
         recv = staging_buffer(("qkv_recv", id(sp_group)), shape, qkv.dtype, qkv.device)
         dist.all_to_all_single(recv, send, group=sp_group)
     if packed:
-        return backend.unpack_qkv(recv, local_q, local_kv)
+        return get_op(qkv, "unpack_qkv")(recv, local_q, local_kv)
     return tuple(part.contiguous() for part in recv.flatten(0, 1).split((local_q, local_kv, local_kv), dim=1))
 
 
@@ -527,9 +530,9 @@ def _fused_sp_out_gate(
         send = recv
         recv = staging_buffer(("o_recv", id(sp_group)), send.shape, out.dtype, out.device)
         dist.all_to_all_single(recv, send, group=sp_group)
-    backend = get_backend(out)
-    if backend is not None and head_dim == 128:
-        return backend.out_gate(recv, gate)
+    op = get_op(out, "out_gate")
+    if op is not None and head_dim == 128:
+        return op(recv, gate)
     local = recv.transpose(0, 1).reshape(seq_local, sp_size * local_h, head_dim)
     return (local.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).flatten(1).to(out.dtype)
 
@@ -555,9 +558,9 @@ def magi2_fa3_sink_attn_qkv_op(
     sp_group = _get_process_group(sp_group_key)
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group)
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
-    backend = get_backend(q)
+    op = get_op(q, "sink_attention")
     args = (q, k, v, sinks_arg, used_tokens, softmax_scale)
-    out = backend.sink_attention(*args) if backend is not None else None
+    out = op(*args) if op is not None else None
     if out is None:
         out = torch_attention.sink_attention(*args)
     return _fused_sp_out_gate(out, gate, sp_group)
@@ -604,9 +607,9 @@ def magi2_ffa_block_attn_qkv_op(
 ) -> torch.Tensor:
     sp_group = _get_process_group(sp_group_key)
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group)
-    backend = get_backend(q)
+    op = get_op(q, "block_attention")
     args = (q, k, v, q_ranges, k_ranges, softmax_scale)
-    out = backend.block_attention(*args) if backend is not None else None
+    out = op(*args) if op is not None else None
     if out is None:
         out = torch_attention.block_attention(*args)
     return _fused_sp_out_gate(out, gate, sp_group)

@@ -14,9 +14,9 @@ ROUTE_NORM_EPS = 1e-12
 _BUFFERS = {}
 
 
-def get_backend(tensor):
+def get_op(tensor, name):
     if tensor.device.type == AI_DEVICE:
-        return _backend
+        return getattr(_backend, name, None)
     return None
 
 

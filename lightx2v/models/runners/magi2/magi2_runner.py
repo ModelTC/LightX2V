@@ -167,6 +167,7 @@ class Magi2Runner(_Magi2Runner):
             if self.is_main_process:
                 logger.info(f"[magi2] step {i + 1}/{info.infer_steps}")
         del seq
+        clear_magi2_runtime_caches()
         frames_thwc = audio = None
         with sync_rank_errors("MAGI-2 decoding"):
             if self.is_main_process:

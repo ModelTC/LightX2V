@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 from torch.utils.weak import WeakTensorKeyDictionary
+from triton.language.extra.cuda import libdevice
 
 from . import ROUTE_NORM_EPS, SWIGLU7_ALPHA, SWIGLU7_LIMIT, staging_buffer
 
@@ -57,21 +58,22 @@ def _ensure_triton_allocator(device: torch.device) -> int:
 
 
 @triton.jit
-def _swiglu7_interleaved_kernel(x_ptr, out_ptr, n_rows, half_cols: tl.constexpr, alpha, limit, BLOCK_C: tl.constexpr):
+def _swiglu7_kernel(x_ptr, out_ptr, n_rows, half_cols: tl.constexpr, alpha, limit, INTERLEAVED: tl.constexpr, BLOCK_C: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     col_block = tl.program_id(1) * BLOCK_C
     offs = col_block + tl.arange(0, BLOCK_C)
     mask = offs < half_cols
-    base_in = row * (2 * half_cols) + 2 * offs
+    base_in = row * (2 * half_cols) + (2 * offs if INTERLEAVED else offs)
     g = tl.load(x_ptr + base_in, mask=mask, other=0.0).to(tl.float32)
-    u = tl.load(x_ptr + base_in + 1, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(x_ptr + base_in + (1 if INTERLEAVED else half_cols), mask=mask, other=0.0).to(tl.float32)
     g = tl.minimum(g, limit)
     u = tl.minimum(tl.maximum(u, -limit), limit)
-    val = g * tl.sigmoid(alpha * g) * (u + 1.0)
+    sigmoid = tl.sigmoid(alpha * g) if INTERLEAVED else tl.div_rn(1.0, 1.0 + libdevice.exp(-alpha * g))
+    val = g * sigmoid * (u + 1.0)
     tl.store(out_ptr + row * half_cols + offs, val.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-def swiglu7(x):
+def swiglu7(x, interleaved=True):
     if not x.is_contiguous():
         x = x.contiguous()
     out_shape = (*x.shape[:-1], x.shape[-1] // 2)
@@ -79,11 +81,12 @@ def swiglu7(x):
     half_cols = out_shape[-1]
     n_rows = x.numel() // x.shape[-1]
     block_c = min(1024, triton.next_power_of_2(half_cols))
-    _swiglu7_interleaved_kernel[(n_rows, triton.cdiv(half_cols, block_c))](
+    _swiglu7_kernel[(n_rows, triton.cdiv(half_cols, block_c))](
         x,
         out,
         n_rows,
         half_cols=half_cols,
+        INTERLEAVED=interleaved,
         alpha=SWIGLU7_ALPHA,
         limit=SWIGLU7_LIMIT,
         BLOCK_C=block_c,
@@ -1253,3 +1256,70 @@ def block_attention(q, k, v, q_ranges, k_ranges, softmax_scale):
         auto_range_merge=True,
     )
     return out
+
+
+def grouped_moe(x, ids, probs, gate_up, down, chunk_size):
+    from .cuda_moe import grouped_moe as run
+
+    return run(x, ids, probs, gate_up, down, chunk_size)
+
+
+@triton.jit
+def _rms_kernel(src, dst, eps, width: tl.constexpr, BLOCK: tl.constexpr):
+    cols = tl.arange(0, BLOCK)
+    offset = tl.program_id(0).to(tl.int64) * width + cols
+    x = tl.load(src + offset, cols < width, other=0.0).to(tl.float32)
+    scale = tl.rsqrt(tl.sum(x * x, 0) * (1.0 / width) + eps)
+    tl.store(dst + offset, x * scale, cols < width)
+
+
+def unscaled_rms(x, eps):
+    rows, width = x.shape
+    out = torch.empty(x.shape, device=x.device, dtype=torch.float32)
+    _rms_kernel[(rows,)](x.contiguous(), out, eps, width, triton.next_power_of_2(width), num_warps=8, enable_fp_fusion=False)
+    return out
+
+
+@triton.jit
+def _residual_kernel(src, dst, n_rows, BLOCK: tl.constexpr):
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    off = rows[:, None] * 16 + tl.arange(0, 16)[None, :]
+    x = tl.load(src + off, mask=rows[:, None] < n_rows, other=0.0)
+    x = tl.reshape(x, (BLOCK, 4, 4))
+    for _ in tl.static_range(20):
+        # Match the reduction order of the strided column and contiguous row sums.
+        even, odd = tl.split(tl.reshape(tl.permute(x, (0, 2, 1)), (BLOCK, 4, 2, 2)))
+        a, c = tl.split(even)
+        b, d = tl.split(odd)
+        x = tl.div_rn(x, (a + b + c + d)[:, None, :] + 1e-12)
+        even, odd = tl.split(tl.reshape(x, (BLOCK, 4, 2, 2)))
+        x = tl.div_rn(x, (tl.sum(even, 2) + tl.sum(odd, 2))[:, :, None] + 1e-12)
+    tl.store(dst + off, tl.reshape(x, (BLOCK, 16)), mask=rows[:, None] < n_rows)
+
+
+@triton.jit
+def _mix_input_kernel(src, gates, dst, width: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.full((BLOCK,), 0.0, tl.float32)
+    for j in tl.static_range(4):
+        weight = tl.load(gates + row * 4 + j).to(tl.float32)
+        v = tl.load(src + (row * 4 + j) * width + cols, cols < width, other=0.0)
+        x += weight * v.to(tl.float32)
+    tl.store(dst + row * width + cols, x, cols < width)
+
+
+def mix_streams(s, gates, residual):
+    n, _, width = s.shape
+    mix = s.new_empty((n, 4, 4))
+    _residual_kernel[(triton.cdiv(n, 64),)](residual, mix, n, 64)
+    x = s.new_empty((n, width))
+    _mix_input_kernel[(n, triton.cdiv(width, 1024))](s, gates, x, width, 1024)
+    return mix, x
+
+
+def merge_streams(s, block_out, post, mix):
+    n, streams, width = s.shape
+    output = torch.empty_like(s)
+    _mhc_mix_output_kernel[(n, triton.cdiv(width, 512))](s, block_out, post, mix, output, width, streams, 512)
+    return output

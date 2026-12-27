@@ -15,13 +15,14 @@ class DenseMLP(nn.Module):
     def __init__(self, arch):
         super().__init__()
         h, f = arch.hidden_size, arch.intermediate_size
+        self.fused = arch.fused_ops
         self.pre_norm = RMSNorm(h, 3)
         self.gate_up_proj = GroupedLinear(h, 2 * f, 3)
         self.down_proj = GroupedLinear(f, h, 3)
 
     def forward(self, x, ctx):
         h = self.pre_norm(x, ctx.sizes)
-        h = swiglu7(self.gate_up_proj(h, ctx.sizes)).to(x.dtype)
+        h = swiglu7(self.gate_up_proj(h, ctx.sizes), self.fused).to(x.dtype)
         return self.down_proj(h, ctx.sizes)
 
 
@@ -31,8 +32,8 @@ class Magi2Block(nn.Module):
         dense = layer_idx in arch.mm_layers
         modalities = 3 if dense else 1
         self.streams = arch.num_stream
-        self.mhc_attn = HyperConnection(self.streams, arch.hidden_size, modalities)
-        self.mhc_mlp = HyperConnection(self.streams, arch.hidden_size, modalities)
+        self.mhc_attn = HyperConnection(self.streams, arch.hidden_size, modalities, arch.fused_ops)
+        self.mhc_mlp = HyperConnection(self.streams, arch.hidden_size, modalities, arch.fused_ops)
         self.attention = Attention(arch, modalities, sp_group)
         self.mlp = DenseMLP(arch) if dense else MoELayer(arch, sp_group)
 
@@ -84,7 +85,12 @@ class PostAdapter(nn.Module):
 class Magi2Model(Magi2DiTBase):
     def __init__(self, config, device, sp_group):
         super().__init__()
-        arch = Magi2ArchConfig()
+        arch = Magi2ArchConfig(
+            moe_backend=config.get("moe_backend", "torch"),
+            moe_chunk_size=config.get("moe_chunk_size", 0),
+            fused_ops=config.get("fused_ops", False),
+            attention_backend=config.get("attention_backend", "auto"),
+        )
         shard = Magi2ExpertShard.from_group(ep_group=sp_group, num_heads=arch.num_heads, num_experts=arch.num_experts)
         if arch.num_heads_kv % shard.ep_size:
             raise ValueError(f"MAGI-2 SP size {shard.ep_size} must divide {arch.num_heads_kv} KV heads")

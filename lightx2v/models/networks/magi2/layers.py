@@ -10,6 +10,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.weak import WeakTensorKeyDictionary
 
+from lightx2v_platform.ops.magi2 import get_op
+
 from .arch_config import Magi2PreviewArchConfig, Magi2RefinerArchConfig
 from .kernels import (
     magi2_ep_moe_overlapped_op,
@@ -706,6 +708,7 @@ class ForwardContext:
     """A rank's stable modality order for grouped projections and inverse order for attention."""
 
     def __init__(self, modality: torch.Tensor, valid: int):
+        self.modality = modality
         self.perm = torch.argsort(modality, stable=True)
         self.inv_perm = torch.argsort(self.perm)
         self.sizes = torch.bincount(modality, minlength=3).tolist()
@@ -729,7 +732,10 @@ class GroupedLinear(nn.Module):
         return out
 
 
-def unscaled_rms(x, eps=1e-6):
+def unscaled_rms(x, eps=1e-6, *, fused=False):
+    op = get_op(x, "unscaled_rms") if fused else None
+    if op is not None:
+        return op(x, eps)
     x = x.float()
     return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
 
@@ -775,15 +781,19 @@ def swiglu7_pair(gate, linear):
     return gate * torch.sigmoid(1.702 * gate) * (linear.float().clamp(-7.0, 7.0) + 1)
 
 
-def swiglu7(x):
+def swiglu7(x, fused=False):
+    op = get_op(x, "swiglu7") if fused else None
+    if op is not None:
+        return op(x, interleaved=False)
     return swiglu7_pair(*x.chunk(2, dim=-1))
 
 
 class HyperConnection(nn.Module):
     """The released mHC projection already includes the training-time scale factors."""
 
-    def __init__(self, streams, width, num_modality):
+    def __init__(self, streams, width, num_modality, fused=False):
         super().__init__()
+        self.fused = fused
         self.streams = streams
         logits = 2 * streams + streams**2
         self.proj = GroupedLinear(streams * width, logits, num_modality, dtype=torch.float32)
@@ -791,17 +801,23 @@ class HyperConnection(nn.Module):
 
     def pre(self, s, ctx):
         n = self.streams
-        logits = self.proj(unscaled_rms(s.flatten(1)), ctx.sizes) + self.bias
+        logits = self.proj(unscaled_rms(s.flatten(1), fused=self.fused), ctx.sizes) + self.bias
         pre, post, residual = logits.split((n, n, n * n), dim=-1)
         mix = residual.view(len(s), n, n).softmax(dim=-1) + 1e-12
-        for _ in range(20):
-            mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
-            mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
         weights = _stream_cast(pre.sigmoid(), s.dtype)
-        x = torch.einsum("tn,tnc->tc", weights.float(), s.float())
+        op = get_op(s, "mix_streams") if self.fused else None
+        if op is not None:
+            mix, x = op(s, weights, mix)
+        else:
+            for _ in range(20):
+                mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
+                mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
+            x = torch.einsum("tn,tnc->tc", weights.float(), s.float())
         return _stream_cast(2 * post.sigmoid(), s.dtype), _stream_cast(mix, s.dtype), _stream_cast(x, s.dtype)
 
-    @staticmethod
-    def post(s, out, post, mix):
+    def post(self, s, out, post, mix):
+        op = get_op(s, "merge_streams") if self.fused else None
+        if op is not None:
+            return op(s, out, post, mix)
         spread = torch.einsum("tn,tc->tnc", post.float(), out.float())
         return _stream_cast(torch.bmm(mix.float(), s.float()) + spread, s.dtype)

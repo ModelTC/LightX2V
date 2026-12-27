@@ -75,6 +75,13 @@ def _load_base_config(deployment: dict) -> dict:
     sp = parallel.get("seq_p_size", 1)
     if sp not in (1, 2, 4, 8) or parallel.get("seq_p_attn_type", "ulysses") != "ulysses" or config.get("ep_size", sp) != sp:
         raise ValueError("MAGI-2 uses the same Ulysses SP and EP group of 1, 2, 4 or 8 devices")
+    if config.get("moe_backend", "torch") not in ("torch", "grouped"):
+        raise ValueError("moe_backend must be torch or grouped")
+    chunk = config.get("moe_chunk_size", 0)
+    if type(chunk) is not int or chunk < 0:
+        raise ValueError("moe_chunk_size must be a non-negative integer")
+    if config.get("attention_backend", "auto") not in ("auto", "fused"):
+        raise ValueError("attention_backend must be auto or fused")
     if config["enable_cfg"] or parallel.get("cfg_p_size", 1) != 1 or parallel.get("tensor_p_size", 1) != 1:
         raise ValueError("MAGI-2 base does not use CFG or tensor parallelism")
     return config

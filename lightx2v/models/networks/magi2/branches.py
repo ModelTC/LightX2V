@@ -6,11 +6,11 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
-from lightx2v_platform.ops.magi2 import ROUTE_NORM_EPS
+from lightx2v_platform.ops.magi2 import ROUTE_NORM_EPS, get_op
 from lightx2v_platform.ops.magi2.attention import flash_attention
 
 from . import torch_attention
-from .kernels import _get_process_group, register_process_group
+from .kernels import _get_process_group, magi2_fa3_sink_attn_qkv_op, register_process_group
 from .layers import GroupedLinear, RMSNorm, swiglu7, swiglu7_pair
 
 
@@ -71,6 +71,9 @@ class Attention(nn.Module):
         heads, kv_heads = arch.num_heads_q, arch.num_heads_kv
         self.qkv_sizes = (heads * dim, kv_heads * dim, kv_heads * dim)
         self.dim = dim
+        self.heads = heads
+        self.kv_heads = kv_heads
+        self.backend = arch.attention_backend
         self.group_key = register_process_group(sp_group)
         size = dist.get_world_size(sp_group) if sp_group is not None else 1
         rank = dist.get_rank(sp_group) if sp_group is not None else 0
@@ -88,14 +91,35 @@ class Attention(nn.Module):
     def forward(self, x, rope, ctx):
         x = self.pre_norm(x, ctx.sizes)
         gate = self.linear_g(x.float(), ctx.sizes)
-        q, k, v = self.linear_qkv(x, ctx.sizes).split(self.qkv_sizes, dim=-1)
+        qkv = self.linear_qkv(x, ctx.sizes)
+        sinks = self.sinks.narrow(0, self.head_start, self.local_heads)
         # Projections use modality order. RoPE and padding use sequence order.
+        if self.backend == "fused":
+            out = magi2_fa3_sink_attn_qkv_op(
+                qkv[ctx.inv_perm],
+                gate[ctx.inv_perm],
+                self.q_norm.weight,
+                self.k_norm.weight,
+                rope,
+                ctx.modality,
+                sinks,
+                ctx.valid,
+                self.q_norm.num_modality,
+                self.heads,
+                self.kv_heads,
+                self.dim,
+                self.q_norm.eps,
+                self.dim**-0.5,
+                self.group_key,
+            )
+            return self.linear_proj(out[ctx.perm], ctx.sizes)
+
+        q, k, v = qkv.split(self.qkv_sizes, dim=-1)
         q = self.q_norm(q.unflatten(-1, (-1, self.dim)), ctx.sizes)
         k = self.k_norm(k.unflatten(-1, (-1, self.dim)), ctx.sizes)
         q = _rotate(q[ctx.inv_perm], rope)
         k = _rotate(k[ctx.inv_perm], rope)
         v = v.unflatten(-1, (-1, self.dim))[ctx.inv_perm]
-        sinks = self.sinks.narrow(0, self.head_start, self.local_heads)
         out = _sink_attention(q, k, v, sinks, ctx.valid, self.group_key)
         gated = out[ctx.perm].float() * gate.sigmoid().unsqueeze(-1)
         return self.linear_proj(gated.flatten(1).bfloat16(), ctx.sizes)
@@ -111,10 +135,17 @@ def _route(x, router, bias, top_k, scale):
 
 
 @torch.library.custom_op("lightx2v::magi2_routed_experts", mutates_args=())
-def _routed_experts(x: torch.Tensor, router: torch.Tensor, bias: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, top_k: int, scale: float, group_key: int) -> torch.Tensor:
+def _routed_experts(
+    x: torch.Tensor, router: torch.Tensor, bias: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, top_k: int, scale: float, group_key: int, backend: str = "torch", chunk_size: int = 0
+) -> torch.Tensor:
     group = _get_process_group(group_key)
     x = _to_heads(x, group)
     probs, ids = _route(x, router, bias, top_k, scale)
+    if backend == "grouped":
+        grouped_moe = get_op(x, "grouped_moe")
+        if grouped_moe is None:
+            raise RuntimeError(f"Grouped MAGI-2 experts are unavailable on {x.device}")
+        return _to_rows(grouped_moe(x, ids, probs, gate_up, down, chunk_size), group)
     experts = gate_up.size(0) // x.size(1)
     out = torch.zeros_like(x, dtype=torch.float32)
     for head in range(x.size(1)):
@@ -139,7 +170,7 @@ def _routed_experts(x: torch.Tensor, router: torch.Tensor, bias: torch.Tensor, g
 
 
 @_routed_experts.register_fake
-def _routed_experts_fake(x, router, bias, gate_up, down, top_k, scale, group_key):
+def _routed_experts_fake(x, router, bias, gate_up, down, top_k, scale, group_key, backend="torch", chunk_size=0):
     return torch.empty_like(x)
 
 
@@ -151,6 +182,8 @@ class MultiHeadMoE(nn.Module):
         self.heads = arch.num_heads
         self.top_k = arch.top_k
         self.scale = arch.route_scale
+        self.backend = arch.moe_backend
+        self.chunk_size = arch.moe_chunk_size
         experts = (self.heads // size) * arch.num_experts
         dim, mid = width // self.heads, arch.expert_intermediate_size
         self.router = nn.Linear(dim, experts, bias=False, dtype=torch.float32)
@@ -159,7 +192,9 @@ class MultiHeadMoE(nn.Module):
         self.W_down = nn.Parameter(torch.empty(experts, dim, mid, dtype=torch.bfloat16))
 
     def forward(self, x):
-        out = _routed_experts(x.unflatten(-1, (self.heads, -1)), self.router.weight, self.router.expert_bias, self.W_gate_up, self.W_down, self.top_k, self.scale, self.group_key)
+        out = _routed_experts(
+            x.unflatten(-1, (self.heads, -1)), self.router.weight, self.router.expert_bias, self.W_gate_up, self.W_down, self.top_k, self.scale, self.group_key, self.backend, self.chunk_size
+        )
         return out.flatten(1)
 
 
@@ -182,6 +217,7 @@ class MoELayer(nn.Module):
         shared = arch.shared_expert_intermediate_size
         specific = arch.modality_specific_expert_intermediate_size
         self.pre_norm = RMSNorm(hidden, 3)
+        self.fused = arch.fused_ops
         self.split_linear = GroupedLinear(hidden, width)
         self.merge_linear = GroupedLinear(width, hidden)
         self.moe_mlp = MultiHeadMoE(arch, width, sp_group)
@@ -193,8 +229,8 @@ class MoELayer(nn.Module):
     def forward(self, x, ctx):
         x = self.pre_norm(x, ctx.sizes)
         routed = self.merge_linear(self.moe_mlp(self.split_linear(x)))
-        shared = self.shared_down_proj(swiglu7(self.shared_gate_up_proj(x)).to(x.dtype))
-        specific = swiglu7(self.modality_gate_up_proj(x, ctx.sizes)).to(x.dtype)
+        shared = self.shared_down_proj(swiglu7(self.shared_gate_up_proj(x), self.fused).to(x.dtype))
+        specific = swiglu7(self.modality_gate_up_proj(x, ctx.sizes), self.fused).to(x.dtype)
         specific = self.modality_down_proj(specific, ctx.sizes)
         if torch.compiler.is_compiling():
             return _expert_sum(routed, shared, specific)

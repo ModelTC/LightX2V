@@ -29,6 +29,10 @@ class Magi2ArchConfig:
     expert_intermediate_size: int = 2048
     shared_expert_intermediate_size: int = 2048
     modality_specific_expert_intermediate_size: int = 2048
+    moe_backend: str = "torch"
+    moe_chunk_size: int = 0
+    fused_ops: bool = False
+    attention_backend: str = "auto"
 
     @property
     def residual_stream_dim(self) -> int:
