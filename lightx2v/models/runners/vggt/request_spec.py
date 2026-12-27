@@ -6,7 +6,7 @@ SPECS = {
         {
             "recon": dict(
                 COMMON,
-                input_path=Argument(type=str | list[str], input_info_default="", help="Image file, image directory, or ordered list of server-local image files."),
+                input_path=Argument(type=str | list[str], input_info_default="", help="Image file, image directory, or ordered list of image paths."),
                 prediction_mode=Argument(input_info_default="Depthmap and Camera Branch", choices=["Pointmap Branch", "Depthmap and Camera Branch"], help="GLB reconstruction branch."),
                 preprocess_mode=Argument(input_info_default="crop", choices=["crop", "pad", "square"], help="Official image preprocessing mode."),
                 query_points=Argument(type=list[list[float]] | list[list[list[float]]], help="Tracking queries [N,2] or [B,N,2] in preprocessed image pixel coordinates."),

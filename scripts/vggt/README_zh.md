@@ -4,7 +4,7 @@
 
 VGGT-1B 对同一场景的一张或多张图片进行编码，聚合各视图的特征，预测相机参数、深度和三维点。提供第一张图片中的查询点，还可以跟踪这些点在其他视图中的位置。
 
-在 LightX2V 仓库根目录执行命令行推理或启动 HTTP 服务。
+在 LightX2V 仓库根目录执行以下命令。
 
 ## 环境与权重
 
@@ -29,11 +29,11 @@ SAVE_RESULT_PATH="$PWD/save_results/vggt/reconstruction.npz" \
   CUDA_VISIBLE_DEVICES=0 bash scripts/vggt/run_vggt.sh
 ```
 
-结果保存在 `save_results/vggt/reconstruction.npz`，包含相机参数、深度和三维点图。可通过 `SEED` 设置请求种子，默认为 `42`。
+结果保存在 `save_results/vggt/reconstruction.npz`，包含相机参数、深度和三维点图。可通过 `SEED` 设置随机种子，默认为 `42`。
 
 ### 多平台运行
 
-在其他平台上运行时，请按下表替换示例中的脚本路径和设备可见性变量。启动 HTTP 服务时，设置 `PLATFORM` 和设备可见性变量。
+在其他平台上运行时，请按下表替换示例中的脚本路径和设备可见性变量。
 
 | 平台 | 运行环境 | 命令行脚本 | `PLATFORM` | 设备可见性变量 |
 | --- | --- | --- | --- | --- |
@@ -92,32 +92,6 @@ SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
 | `--show_cam` / `--no-show_cam` | 开启 | 显示或隐藏相机模型 |
 | `--mask_sky` | 关闭 | 使用天空分割模型过滤 GLB 中的天空点 |
 
-## HTTP 服务
-
-在第一个终端启动服务。`HOST` 和 `PORT` 默认分别为 `0.0.0.0` 和 `8000`。
-
-```bash
-MODEL_PATH="$PWD/weights/vggt" CUDA_VISIBLE_DEVICES=0 bash scripts/vggt/server/start_server.sh
-```
-
-在另一个终端提交任务。输入路径必须能从服务端访问，输出路径相对于服务端输出目录。
-
-```bash
-python scripts/vggt/server/post_reconstruction.py \
-  --url http://localhost:8000 --input_path /path/on/server/images \
-  --save_result_path vggt/reconstruction.npz --seed 42
-```
-
-将 `POST /v1/tasks/` 返回的 `task_id` 填入下方，先查询状态，等状态变为 `completed` 后再执行下载命令。
-
-```bash
-TASK_ID="your-task-id"
-curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/status"
-curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
-```
-
-点跟踪时向客户端传入 `--query_points`。导出场景时使用 `--save_result_path vggt/scene.glb`，下载时将文件名改为 `scene.glb`。
-
 ## 进阶功能
 
 ### 天空过滤
@@ -132,11 +106,9 @@ SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
   --mask_sky --skyseg_model_path weights/skyseg/skyseg.onnx
 ```
 
-使用 HTTP 服务时，给 `start_server.sh` 传入 `--skyseg_model_path weights/skyseg/skyseg.onnx`，客户端提交请求时传入 `--mask_sky`。
-
 ### 可选的平台加速
 
-以下内核按需编译。请在启动推理或 HTTP 服务的同一终端中设置对应的环境变量，使用可信共享库的绝对路径。未设置时使用平台自带的算子。
+以下内核按需编译。请在启动推理的同一终端中设置对应的环境变量，使用可信共享库的绝对路径。未设置时使用平台自带的算子。
 
 **MLU590** 可使用二维 RoPE 内核。按 [MLU 编译说明](../../lightx2v_kernel/cambricon_mlu/vggt/README.md) 使用 `cncc` 编译并设置 `LIGHTX2V_VGGT_MLU_KERNEL`。
 

@@ -4,7 +4,7 @@
 
 VGGT-1B encodes one or more views of a scene and combines their features to predict camera parameters, depth and 3D points. Supply points in the first view to track them across the other views.
 
-Run the CLI or start the HTTP service from the LightX2V repository root.
+Run the following commands from the LightX2V repository root.
 
 ## Environment and weights
 
@@ -29,11 +29,11 @@ SAVE_RESULT_PATH="$PWD/save_results/vggt/reconstruction.npz" \
   CUDA_VISIBLE_DEVICES=0 bash scripts/vggt/run_vggt.sh
 ```
 
-The example saves camera parameters, depth and point maps to `save_results/vggt/reconstruction.npz`. Set `SEED` to change the request seed (default `42`).
+The example saves camera parameters, depth and point maps to `save_results/vggt/reconstruction.npz`. Set `SEED` to change the random seed (default `42`).
 
 ### Platform launchers
 
-For another device, use the corresponding script and device variable below. For HTTP, set `PLATFORM` and the device variable before starting the server.
+For another device, use the corresponding script and device variable below.
 
 | Platform | Runtime | CLI script | `PLATFORM` | Device visibility |
 | --- | --- | --- | --- | --- |
@@ -92,32 +92,6 @@ These options only affect GLB export. The NPZ keeps unfiltered predictions.
 | `--show_cam` / `--no-show_cam` | On | Include or hide camera meshes |
 | `--mask_sky` | Off | Filter sky points from the GLB scene using a sky segmentation model |
 
-## HTTP service
-
-Start the server in one terminal. `HOST` and `PORT` default to `0.0.0.0` and `8000`.
-
-```bash
-MODEL_PATH="$PWD/weights/vggt" CUDA_VISIBLE_DEVICES=0 bash scripts/vggt/server/start_server.sh
-```
-
-In another terminal, submit a path the server can read. The output path is relative to the server's output directory.
-
-```bash
-python scripts/vggt/server/post_reconstruction.py \
-  --url http://localhost:8000 --input_path /path/on/server/images \
-  --save_result_path vggt/reconstruction.npz --seed 42
-```
-
-Copy the `task_id` returned by `POST /v1/tasks/`. Check the status and run the download command once it is `completed`.
-
-```bash
-TASK_ID="your-task-id"
-curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/status"
-curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o reconstruction.npz
-```
-
-For tracking, pass `--query_points` to the client. For a GLB scene, use `--save_result_path vggt/scene.glb` and download the result as `scene.glb`.
-
 ## Advanced features
 
 ### Sky filtering
@@ -132,11 +106,9 @@ SAVE_RESULT_PATH="$PWD/save_results/vggt/scene.glb" \
   --mask_sky --skyseg_model_path weights/skyseg/skyseg.onnx
 ```
 
-For HTTP, pass `--skyseg_model_path weights/skyseg/skyseg.onnx` to `start_server.sh` and `--mask_sky` to the client.
-
 ### Optional platform acceleration
 
-Build only the kernels you need. Set the variables in the terminal that launches inference or the HTTP server. Use absolute paths to trusted shared libraries. With these variables unset, VGGT uses the platform's built-in operations.
+Build only the kernels you need. Set the variables in the terminal that launches inference. Use absolute paths to trusted shared libraries. With these variables unset, VGGT uses the platform's built-in operations.
 
 **MLU590** supports a 2D RoPE kernel. Follow the [MLU build instructions](../../lightx2v_kernel/cambricon_mlu/vggt/README.md) to compile it with `cncc` and set `LIGHTX2V_VGGT_MLU_KERNEL`.
 
