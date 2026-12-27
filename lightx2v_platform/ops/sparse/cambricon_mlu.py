@@ -31,14 +31,7 @@ class Trellis2Decoder(GridDecoder):
         from lightx2v.common.ops.sparse.basic import SparseTensor
 
         mask = subdivision.feats
-        if (
-            x.coords.device.type != "mlu"
-            or x.coords.dtype != torch.int32
-            or mask.shape != (len(x.coords), 8)
-            or mask.dtype != torch.bool
-            or not 0 < len(mask) < 2**28
-            or torch.is_grad_enabled()
-        ):
+        if x.coords.device.type != "mlu" or x.coords.dtype != torch.int32 or mask.shape != (len(x.coords), 8) or mask.dtype != torch.bool or not 0 < len(mask) < 2**28 or torch.is_grad_enabled():
             return None
         # Reuse one int32 mapping across residual and decoder branches.
         # The per-request plan owns the coordinates and masks until decoding ends.
