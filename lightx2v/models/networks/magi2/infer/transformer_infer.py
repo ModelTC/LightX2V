@@ -373,6 +373,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         rope: torch.Tensor,
         modality_ids: torch.Tensor,
         used_tokens: int,
+        sparse_blocks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qkv = attn_w.linear_qkv.apply(x, modality_ids)
         gate = attn_w.linear_g.apply(x, modality_ids)
@@ -400,6 +401,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             self.scale_candidates,
             self.sage2_load_balance,
             self.sage2_sparsity,
+            sparse_blocks,
         )
         return attn_w.linear_proj.apply(out, modality_ids)
 
@@ -410,6 +412,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         rope: torch.Tensor,
         modality_ids: torch.Tensor,
         used_tokens: int,
+        sparse_blocks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         attn_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
             streams,
@@ -422,7 +425,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             block.num_modality,
             block.attention.num_modality,
         )
-        attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens)
+        attn_out = self._infer_attention(block.attention, attn_in, rope, modality_ids, used_tokens, sparse_blocks)
         streams = self._mix(streams, attn_out, h_post, h_res)
         del attn_in, attn_out
 
@@ -459,6 +462,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
                 pre_infer_out.rope,
                 pre_infer_out.modality_ids,
                 pre_infer_out.used_tokens,
+                pre_infer_out.sparse_blocks,
             )
         return streams
 

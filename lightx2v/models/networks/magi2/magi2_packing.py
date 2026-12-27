@@ -245,6 +245,10 @@ class Magi2OfficialSequence:
         chunks += [(MAGI2_MODALITY_VIDEO, flatten_video_tokens(v)) for v in refs.videos]
 
         sizes = [self.V, self.A, self.L] + [rows.shape[0] for _, rows in chunks]
+        # These global boundaries survive the sequence-to-head exchange. Local
+        # modality IDs cannot distinguish a reference image from generated video.
+        self.segment_lengths = tuple(sizes)
+        self.sparse_blocks: torch.Tensor | None = None
         self.valid = sum(sizes)
         self.total = math.ceil(self.valid / sp_size) * sp_size
         pad = self.total - self.valid

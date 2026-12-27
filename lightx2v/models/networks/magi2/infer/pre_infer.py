@@ -132,7 +132,11 @@ class Magi2PreInfer:
         rows[:, : time_features_local.shape[1]] = time_features_local.float()
         streams = rows.reshape(rows.shape[0], self.arch.num_stream, self.arch.hidden_size)
         rope = self._rope(seq.local_coords)
-        return Magi2PreInferOut(streams=streams, rope=rope, modality_ids=modality, used_tokens=seq.valid)
+        if self.config.get("attn_type") == "sage_attn2_sparse" and seq.sparse_blocks is None:
+            from lightx2v_kernel.nvidia.triton.sage_attn2_sparse import protected_blocks
+
+            seq.sparse_blocks = protected_blocks(seq.segment_lengths, self.config.get("sage2_sparsity", 0.8), seq.device)
+        return Magi2PreInferOut(streams=streams, rope=rope, modality_ids=modality, used_tokens=seq.valid, sparse_blocks=seq.sparse_blocks)
 
 
 class Magi2PreviewPreInfer:

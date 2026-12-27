@@ -16,6 +16,7 @@ class Magi2PreInferOut:
     rope: torch.Tensor
     modality_ids: torch.Tensor
     used_tokens: int
+    sparse_blocks: torch.Tensor | None = None
 
 
 @dataclass

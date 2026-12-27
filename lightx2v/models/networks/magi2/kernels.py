@@ -2693,6 +2693,7 @@ def magi2_sink_attn_qkv_op(
     scale_candidates: int = 127,
     sage2_load_balance: bool = True,
     sage2_sparsity: float = 0.8,
+    sparse_blocks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     sp_group = _get_process_group(sp_group_key)
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
@@ -2708,7 +2709,7 @@ def magi2_sink_attn_qkv_op(
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
     elif attn_type == "sage_attn2_sparse":
         _ensure_triton_allocator(q.device)
-        out = get_magi2_sage_attn2_sparse()(q, k, v, sinks_arg, used_tokens, softmax_scale, sparsity=sage2_sparsity)
+        out = get_magi2_sage_attn2_sparse()(q, k, v, sinks_arg, used_tokens, softmax_scale, sparsity=sage2_sparsity, protected=sparse_blocks)
     elif attn_type == "flashinfer_nvfp4":
         from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
 
@@ -2742,6 +2743,7 @@ def _magi2_sink_attn_qkv_fake(
     scale_candidates: int = 127,
     sage2_load_balance: bool = True,
     sage2_sparsity: float = 0.8,
+    sparse_blocks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return qkv.new_empty((qkv.shape[0], num_q * head_dim))
 

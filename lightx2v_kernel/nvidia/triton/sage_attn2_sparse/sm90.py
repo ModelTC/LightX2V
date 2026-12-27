@@ -14,7 +14,7 @@ from triton.experimental.gluon.language.nvidia.hopper import mbarrier, warpgroup
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from ..compat.gluon import tma_load
-from ..sage_attn2.sm90 import _pack_probability
+from ..sage_attn2.sm90 import _PREFETCH_K_SCALE, _pack_probability
 
 
 @gluon.jit
@@ -28,7 +28,7 @@ def _sparse_producer(q_desc, k_desc, v_desc, q_smem, k_smem, v_smem, q_ready, kv
 
     for i in range(keep):
         # Pipeline phases follow the compact list, not the original sequence positions.
-        col = gl.load(ids + i) * 128
+        col = gl.load(ids + i).to(gl.int32) * 128
         slot = i % STAGES
         mbarrier.wait(kv_empty.index(slot), ((i // STAGES) & 1) ^ 1)
         mbarrier.expect(kv_ready.index(slot), k_desc.block_type.nbytes + v_desc.block_type.nbytes)
@@ -40,6 +40,7 @@ def _sparse_producer(q_desc, k_desc, v_desc, q_smem, k_smem, v_smem, q_ready, kv
 def _sparse_consumer(
     Q_scale_ptr,
     scales,
+    correction,
     V_scale_ptr,
     LC_ptr,
     Sinks_ptr,
@@ -85,12 +86,22 @@ def _sparse_consumer(
     # Scales are gathered once outside the three consumer groups. This
     # removes the dependent (index -> scale) global load in the hot loop.
     K_scale_ptr = scales + (h_id * (q_pad // 192) + bm_id) * keep
-    k_sc = gl.load(K_scale_ptr)
+    # IDs are sorted by physical tile. At the transition to conditioning,
+    # shifting the running base-2 maximum scales the previous numerator and
+    # denominator together. The sink remains in the original logit units.
+    correction_base = correction + (h_id * (q_pad // 192) + bm_id) * 2
+    boundary = gl.load(correction_base).to(gl.int32)
+    bias = gl.load(correction_base + 1)
+    if _PREFETCH_K_SCALE:
+        k_sc = gl.load(K_scale_ptr)
     for kb in range(keep - 1):
         s = kb % S
         ph = (kb // S) & 1
-        sc = q_sc * k_sc
-        k_sc = gl.load(K_scale_ptr + kb + 1)
+        if _PREFETCH_K_SCALE:
+            sc = q_sc * k_sc
+            k_sc = gl.load(K_scale_ptr + kb + 1)
+        else:
+            sc = q_sc * gl.load(K_scale_ptr + kb)
 
         mbarrier.wait(kv_ready.index(s), ph)
         zero_i32 = gl.zeros([M, BN], gl.int32, mma_layout)
@@ -98,6 +109,7 @@ def _sparse_consumer(
 
         mi = gl.max(qk, axis=1)
         m_cand = mi.to(gl.float32) * sc - S_FP8_OFFSET
+        m_i += gl.where(kb == boundary, bias, 0.0)
         m_new = gl.maximum(m_i, m_cand)
         alpha = gl.exp2(m_i - m_new)
         nm = -12582912.0 * sc - m_new
@@ -123,6 +135,8 @@ def _sparse_consumer(
     # Only this iteration may contain padding, even at keep == 1.
     s = (keep - 1) % S
     ph = ((keep - 1) // S) & 1
+    if not _PREFETCH_K_SCALE:
+        k_sc = gl.load(K_scale_ptr + keep - 1)
     sc = q_sc * k_sc
     mbarrier.wait(kv_ready.index(s), ph)
     zero_i32 = gl.zeros([M, BN], gl.int32, mma_layout)
@@ -130,6 +144,7 @@ def _sparse_consumer(
 
     offs_n = ((length - 1) // BN) * BN + gl.arange(0, BN, layout=col_layout)
     s_last = gl.where((offs_n < length)[None, :], qk.to(gl.float32) * sc[:, None], -1.0e9)
+    m_i += gl.where(keep - 1 == boundary, bias, 0.0)
     m_cand = gl.max(s_last, axis=1) - S_FP8_OFFSET
     m_new = gl.maximum(m_i, m_cand)
     alpha = gl.exp2(m_i - m_new)
@@ -172,6 +187,7 @@ def _sage2_sparse_sm90(
     ids,
     q_scale,
     scales,
+    correction,
     v_scale,
     lc,
     sinks,
@@ -197,9 +213,9 @@ def _sage2_sparse_sm90(
 
     gl.warp_specialize(
         [
-            (_sparse_consumer, (q_scale, scales, v_scale, lc, sinks, out, stride_os, stride_oh, q_smem, k_smem, v_smem, q_ready, kv_ready, kv_empty, length, q_pad, keep, S, 0)),
-            (_sparse_consumer, (q_scale, scales, v_scale, lc, sinks, out, stride_os, stride_oh, q_smem, k_smem, v_smem, q_ready, kv_ready, kv_empty, length, q_pad, keep, S, 1)),
-            (_sparse_consumer, (q_scale, scales, v_scale, lc, sinks, out, stride_os, stride_oh, q_smem, k_smem, v_smem, q_ready, kv_ready, kv_empty, length, q_pad, keep, S, 2)),
+            (_sparse_consumer, (q_scale, scales, correction, v_scale, lc, sinks, out, stride_os, stride_oh, q_smem, k_smem, v_smem, q_ready, kv_ready, kv_empty, length, q_pad, keep, S, 0)),
+            (_sparse_consumer, (q_scale, scales, correction, v_scale, lc, sinks, out, stride_os, stride_oh, q_smem, k_smem, v_smem, q_ready, kv_ready, kv_empty, length, q_pad, keep, S, 1)),
+            (_sparse_consumer, (q_scale, scales, correction, v_scale, lc, sinks, out, stride_os, stride_oh, q_smem, k_smem, v_smem, q_ready, kv_ready, kv_empty, length, q_pad, keep, S, 2)),
             (_sparse_producer, (q_desc, k_desc, v_desc, q_smem, k_smem, v_smem, q_ready, kv_ready, kv_empty, ids, q_pad, keep, S)),
         ],
         [4, 4, 1],
@@ -211,17 +227,14 @@ def _sage2_sparse_sm90(
 _STAGES = 6 if tuple(map(int, triton.__version__.split(".")[:2])) >= (3, 9) else 4
 
 
-def launch_sparse(state: dict, ids: torch.Tensor, out: torch.Tensor) -> None:
+def launch_sparse(state: dict, ids: torch.Tensor, out: torch.Tensor, scales: torch.Tensor, correction: torch.Tensor) -> None:
     """Launch directly over selected blocks, without materializing per-token masks."""
     heads, tiles, keep = ids.shape
     q_pad = state["qo_pad_len"]
-    if (heads, tiles) != (state["Hq"], q_pad // 192) or keep < 1 or ids.dtype != torch.int32 or not ids.is_contiguous():
-        raise ValueError("Expected contiguous int32 block indices [heads, ceil(tokens / 192), keep]")
     layout = gl.NVMMASharedLayout.get_default_for
     q = TensorDescriptor.from_tensor(state["q_int8"].view(-1, 128), [64, 128], layout([64, 128], gl.int8))
     k = TensorDescriptor.from_tensor(state["k_int8"], [128, 128], layout([128, 128], gl.int8))
     v = TensorDescriptor.from_tensor(state["v_fp8"], [128, 128], layout([128, 128], gl.float8e4nv))
-    scales = torch.index_select(state["k_scale"], 0, ids.view(-1))
     _sage2_sparse_sm90[(tiles, heads)](
         q,
         k,
@@ -229,6 +242,7 @@ def launch_sparse(state: dict, ids: torch.Tensor, out: torch.Tensor) -> None:
         ids,
         state["q_scale"],
         scales,
+        correction,
         state["v_scale"],
         state["lse_correction"],
         state["sinks_f32"],

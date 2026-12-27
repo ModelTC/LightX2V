@@ -19,11 +19,12 @@ torch_device_module = getattr(torch, AI_DEVICE)
 class _SlotGraphs:
     """Capture compute only. Slot prefetch and its ready/free events stay on the host."""
 
-    def __init__(self, streams, rope, ids, used):
+    def __init__(self, streams, rope, ids, used, sparse_blocks):
         self.state = torch.empty_like(streams)
         self.rope = torch.empty_like(rope)
         self.ids = ids
         self.used = used
+        self.sparse_blocks = sparse_blocks
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs = {}
         self.warmed = set()
@@ -32,14 +33,14 @@ class _SlotGraphs:
         key = id(slot)
         if key not in self.warmed:
             self.warmed.add(key)
-            return infer.run_block(idx, slot, state, self.rope, self.ids, self.used)
+            return infer.run_block(idx, slot, state, self.rope, self.ids, self.used, self.sparse_blocks)
         if state is not self.state:
             self.state.copy_(state)
         if key not in self.graphs:
             graph = torch.cuda.CUDAGraph()
             # Scratch is shared across serial replays. No graph output escapes the pool.
             with torch.cuda.graph(graph, pool=self.pool):
-                self.state.copy_(infer.run_block(idx, slot, self.state, self.rope, self.ids, self.used))
+                self.state.copy_(infer.run_block(idx, slot, self.state, self.rope, self.ids, self.used, self.sparse_blocks))
             self.graphs[key] = graph
         self.graphs[key].replay()
         return self.state
@@ -172,13 +173,13 @@ class Magi2OffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2Transformer
                 raise ValueError("magi2_slot_graph requires token_chunk_size >= local token count or disabled chunking")
             # A new sequence can change the modality runs even with identical shapes.
             graphs = self._slot_graphs
-            if graphs is None or graphs.ids is not ids or graphs.used != used:
-                self._slot_graphs = _SlotGraphs(streams, rope, ids, used)
+            if graphs is None or graphs.ids is not ids or graphs.used != used or graphs.sparse_blocks is not pre_infer_out.sparse_blocks:
+                self._slot_graphs = _SlotGraphs(streams, rope, ids, used, pre_infer_out.sparse_blocks)
             self._slot_graphs.rope.copy_(rope)
         return self._run_two_family_offload(
             block_weights,
             pre_infer_out.streams,
-            (pre_infer_out.rope, pre_infer_out.modality_ids, pre_infer_out.used_tokens),
+            (pre_infer_out.rope, pre_infer_out.modality_ids, pre_infer_out.used_tokens, pre_infer_out.sparse_blocks),
         )
 
 
