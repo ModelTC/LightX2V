@@ -12,7 +12,7 @@ SPECS = {
         {
             "i23d": dict(
                 COMMON,
-                image_path=Argument(input_info_default="", help="Server-local RGB or RGBA image."),
+                image_path=Argument(input_info_default="", help="Path to an RGB or RGBA image."),
                 pipeline_type=Argument(choices=["512", "1024", "1024_cascade", "1536_cascade"], help="Generation mode; defaults to the local pipeline.json."),
                 max_num_tokens=Argument(type=int, input_info_default=49152, gt=0, help="Cascade token budget; resolution falls back in 128-pixel increments, down to 1024."),
                 preprocess_image=Argument(type=bool, input_info_default=True, help="Remove background and crop the foreground before encoding."),

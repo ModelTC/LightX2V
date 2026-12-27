@@ -4,7 +4,7 @@
 
 TRELLIS.2 从单张 RGB 或 RGBA 图片中提取并编码前景，依次生成稀疏结构、形状和纹理，解码得到三角网格与 PBR 材质体素。
 
-在 LightX2V 仓库根目录执行命令行推理或启动 HTTP 服务。
+在 LightX2V 仓库根目录执行以下命令。
 
 ## 环境与权重
 
@@ -12,7 +12,7 @@ TRELLIS.2 从单张 RGB 或 RGBA 图片中提取并编码前景，依次生成�
 
 按 [LightX2V 安装指南](../../docs/ZH_CN/source/getting_started/quickstart.md) 准备环境，使用 `python -m pip install -e .` 安装仓库。设备需支持 BF16，PyTorch 和 torchvision 需匹配平台运行环境。
 
-所有平台都需要 TRELLIS.2 的 Python 模块。首次使用时下载源码，在每个启动推理或 HTTP 服务的终端中设置 `PYTHONPATH`。
+所有平台都需要 TRELLIS.2 的 Python 模块。首次使用时下载源码，在每个启动推理的终端中设置 `PYTHONPATH`。
 
 ```bash
 git clone https://github.com/microsoft/TRELLIS.2.git ../TRELLIS.2
@@ -48,7 +48,7 @@ hf download ZhengPeng7/BiRefNet --local-dir weights/trellis2/rembg
 
 DINOv3 使用社区副本。请遵循各组件的许可条款。Transformers 会执行 BiRefNet 的模型代码，请从可信来源下载并将 Python 文件与权重放在一起。
 
-`MODEL_PATH` 默认为 `weights/trellis2`，包含 `pipeline.json`、`ckpts/`、`base/ckpts/`、`dinov3/` 和 `rembg/`。每个 checkpoint 的 JSON 和 safetensors 文件需放在一起。若分开存储组件，在启动推理或服务时使用 `--base_model_path`、`--dino_model_path` 或 `--rembg_model_path` 指定目录。
+`MODEL_PATH` 默认为 `weights/trellis2`，包含 `pipeline.json`、`ckpts/`、`base/ckpts/`、`dinov3/` 和 `rembg/`。每个 checkpoint 的 JSON 和 safetensors 文件需放在一起。若分开存储组件，在启动推理时使用 `--base_model_path`、`--dino_model_path` 或 `--rembg_model_path` 指定目录。
 
 ## 基础推理
 
@@ -66,7 +66,7 @@ SAVE_RESULT_PATH="$PWD/save_results/trellis2/result.npz" \
 
 ### 多平台运行
 
-在其他平台上运行时，请按下表替换示例中的脚本路径和设备可见性变量。启动 HTTP 服务时，设置 `PLATFORM` 和设备可见性变量。
+在其他平台上运行时，请按下表替换示例中的脚本路径和设备可见性变量。
 
 | 平台 | 运行环境 | 命令行脚本 | `PLATFORM` | 设备可见性变量 |
 | --- | --- | --- | --- | --- |
@@ -125,30 +125,6 @@ SAVE_RESULT_PATH="$PWD/save_results/trellis2/result.glb" \
 
 `--decimation_target` 设置目标三角面数，`--texture_size` 设置纹理尺寸。添加 `--remesh` 可在烘焙前重建网格拓扑。这些选项仅影响 GLB 导出。即使种子相同，简化和烘焙也可能产生不同的 GLB 文件。要保留简化前的几何与材质体素，请使用 NPZ。
 
-## HTTP 服务
-
-在第一个终端启动服务。`HOST` 和 `PORT` 默认分别为 `0.0.0.0` 和 `8000`。
-
-```bash
-MODEL_PATH="$PWD/weights/trellis2" CUDA_VISIBLE_DEVICES=0 bash scripts/trellis2/server/start_server.sh
-```
-
-在另一个终端提交任务。输入路径必须能从服务端访问，输出路径相对于服务端输出目录。
-
-```bash
-python scripts/trellis2/server/post_reconstruction.py \
-  --url http://localhost:8000 --image_path /path/on/server/object.png --pipeline_type 512 \
-  --save_result_path trellis2/result.npz --seed 42
-```
-
-将 `POST /v1/tasks/` 返回的 `task_id` 填入下方，先查询状态，等状态变为 `completed` 后再执行下载命令。
-
-```bash
-TASK_ID="your-task-id"
-curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/status"
-curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o result.npz
-```
-
 ## 进阶功能
 
 ### 预处理与采样
@@ -159,7 +135,7 @@ curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o result.npz
 
 ### 512 模式推理加速
 
-Ascend、MLU 和 MetaX 在 `512` 模式下默认启用采样与解码优化。在启动推理或服务时传入 `--no-trellis2_optimize` 可关闭这些优化。
+Ascend、MLU 和 MetaX 在 `512` 模式下默认启用采样与解码优化。在启动推理时传入 `--no-trellis2_optimize` 可关闭这些优化。
 
 Ascend 无需额外编译。MLU590 和沐曦 C500 可从仓库根目录运行对应平台的命令，编译可选内核。缺少对应动态库时使用 PyTorch 实现。MLU 网格补洞仍需安装上文所列扩展。
 

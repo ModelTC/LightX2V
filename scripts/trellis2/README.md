@@ -4,7 +4,7 @@
 
 TRELLIS.2 removes the background from a single RGB or RGBA image and encodes the foreground. It samples a sparse structure, shape and texture in sequence, then decodes them into a mesh and PBR material voxels.
 
-Run the CLI or start the HTTP service from the LightX2V repository root.
+Run the following commands from the LightX2V repository root.
 
 ## Environment and weights
 
@@ -12,7 +12,7 @@ Run the CLI or start the HTTP service from the LightX2V repository root.
 
 Follow the [LightX2V installation guide](../../docs/EN/source/getting_started/quickstart.md) and install the repository with `python -m pip install -e .`. Use a BF16-capable device and compatible PyTorch and torchvision builds.
 
-All platforms use the TRELLIS.2 Python modules. Clone the source once and set `PYTHONPATH` in each shell that runs inference or starts the HTTP server.
+All platforms use the TRELLIS.2 Python modules. Clone the source once and set `PYTHONPATH` in each shell that runs inference.
 
 ```bash
 git clone https://github.com/microsoft/TRELLIS.2.git ../TRELLIS.2
@@ -48,7 +48,7 @@ hf download ZhengPeng7/BiRefNet --local-dir weights/trellis2/rembg
 
 The DINOv3 download is a community copy. Follow each component's license. Transformers runs the BiRefNet model code, so use a trusted source and keep the Python files alongside the weights.
 
-`MODEL_PATH` defaults to `weights/trellis2`, which contains `pipeline.json`, `ckpts/`, `base/ckpts/`, `dinov3/` and `rembg/`. Keep the JSON and safetensors files for each checkpoint together. To use separate directories, pass `--base_model_path`, `--dino_model_path` or `--rembg_model_path` at CLI or server startup.
+`MODEL_PATH` defaults to `weights/trellis2`, which contains `pipeline.json`, `ckpts/`, `base/ckpts/`, `dinov3/` and `rembg/`. Keep the JSON and safetensors files for each checkpoint together. To use separate directories, pass `--base_model_path`, `--dino_model_path` or `--rembg_model_path` on the command line.
 
 ## Basic inference
 
@@ -66,7 +66,7 @@ The example writes `save_results/trellis2/result.npz` on all supported platforms
 
 ### Platform launchers
 
-For another device, use the corresponding script and device variable below. For HTTP, set `PLATFORM` and the device variable before starting the server.
+For another device, use the corresponding script and device variable below.
 
 | Platform | Runtime | CLI script | `PLATFORM` | Device visibility |
 | --- | --- | --- | --- | --- |
@@ -125,30 +125,6 @@ SAVE_RESULT_PATH="$PWD/save_results/trellis2/result.glb" \
 
 `--decimation_target` sets the target triangle count and `--texture_size` sets the texture resolution. Add `--remesh` to rebuild the mesh topology before baking. These options only affect GLB export. Simplification and baking can yield different GLB files even with the same seed. Use NPZ to keep the original geometry and material voxels.
 
-## HTTP service
-
-Start the server in one terminal. `HOST` and `PORT` default to `0.0.0.0` and `8000`.
-
-```bash
-MODEL_PATH="$PWD/weights/trellis2" CUDA_VISIBLE_DEVICES=0 bash scripts/trellis2/server/start_server.sh
-```
-
-In another terminal, submit a path the server can read. The output path is relative to the server's output directory.
-
-```bash
-python scripts/trellis2/server/post_reconstruction.py \
-  --url http://localhost:8000 --image_path /path/on/server/object.png --pipeline_type 512 \
-  --save_result_path trellis2/result.npz --seed 42
-```
-
-Copy the `task_id` returned by `POST /v1/tasks/`. Check the status and run the download command once it is `completed`.
-
-```bash
-TASK_ID="your-task-id"
-curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/status"
-curl --fail "http://localhost:8000/v1/tasks/${TASK_ID}/result" -o result.npz
-```
-
 ## Advanced features
 
 ### Preprocessing and sampling
@@ -159,7 +135,7 @@ Pass sampler settings as JSON with `--sparse_structure_sampler_params`, `--shape
 
 ### Acceleration for 512 inference
 
-Ascend, MLU and MetaX enable sampler and decoder optimizations by default in `512` mode. To disable them, pass `--no-trellis2_optimize` when launching inference or starting the server.
+Ascend, MLU and MetaX enable sampler and decoder optimizations by default in `512` mode. To disable them, pass `--no-trellis2_optimize` when launching inference.
 
 Ascend needs no additional build. MLU590 and MetaX C500 can optionally use native kernels. Run only the command for your device from the repository root. Without the corresponding shared library these operations use PyTorch. MLU mesh hole filling still requires the extension listed above.
 

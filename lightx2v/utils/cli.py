@@ -8,8 +8,8 @@ from lightx2v.models.runners.request_args import create_request_model
 from lightx2v.utils.set_config import build_startup_config
 
 
-def add_startup_arguments(parser, *, model_cls=None, argv=None, required=True):
-    """Share model startup options between inference and server entry points."""
+def _startup_parser(*, argv=None, model_cls=None, add_help=True, required=True):
+    parser = argparse.ArgumentParser(add_help=add_help, allow_abbrev=False)
     if model_cls is None:
         selector = argparse.ArgumentParser(add_help=False)
         selector.add_argument("--model_cls")
@@ -24,11 +24,6 @@ def add_startup_arguments(parser, *, model_cls=None, argv=None, required=True):
     if entry is not None:
         for name, argument in entry.startup_arguments.items():
             argument.add_to(parser, name)
-
-
-def _startup_parser(*, argv=None, model_cls=None, add_help=True, required=True):
-    parser = argparse.ArgumentParser(add_help=add_help, allow_abbrev=False)
-    add_startup_arguments(parser, model_cls=model_cls, argv=argv, required=required)
     return parser
 
 
