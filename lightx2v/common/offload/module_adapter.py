@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import weakref
+from contextlib import ExitStack, contextmanager
 from itertools import chain
 
 import torch
@@ -36,6 +37,12 @@ class ModuleCPUWeights:
     def __init__(self, module):
         self._module = weakref.ref(module)
         self.sources = {name: tensor.detach() for name, tensor in module_tensors(module).items()}
+        # Compile wrappers can change qualified names after binding. Keep the
+        # actual leaf owners so restore also works on wrapped modules.
+        self._bindings = {}
+        for name in self.sources:
+            path, _, leaf = name.rpartition(".")
+            self._bindings[name] = (weakref.ref(module.get_submodule(path)), leaf)
         if any(t.device.type != "cpu" for t in self.sources.values()):
             raise ValueError("ModuleCPUWeights requires materialized CPU tensors")
 
@@ -46,17 +53,38 @@ class ModuleCPUWeights:
             raise RuntimeError("The native module has already been released")
         return module
 
+    def _assign(self, name, tensor):
+        parent, leaf = self._bindings[name]
+        module = parent()
+        if module is None:
+            raise RuntimeError(f"The module owning {name} has already been released")
+        assign_module_tensor(module, leaf, tensor)
+
     def activate(self, prefixes, device):
-        module = self.module
         child_prefixes = tuple(prefix + "." for prefix in prefixes)
         for name, source in self.sources.items():
             if name in prefixes or name.startswith(child_prefixes):
-                assign_module_tensor(module, name, source.to(device, non_blocking=source.is_pinned()))
+                self._assign(name, source.to(device, non_blocking=source.is_pinned()))
 
     def restore(self):
-        module = self.module
         for name, source in self.sources.items():
-            assign_module_tensor(module, name, source)
+            self._assign(name, source)
+
+
+@contextmanager
+def temporary_device_weights(*modules: nn.Module, device: torch.device | str, enabled: bool):
+    """Run immutable modules on device, then rebind their original CPU tensors."""
+    if not enabled:
+        yield
+        return
+
+    with ExitStack() as stack:
+        for module in modules:
+            sources = getattr(module, "_cpu_weight_sources", None) or ModuleCPUWeights(module)
+            # A transfer can fail after moving only part of the module.
+            stack.callback(sources.restore)
+            module.to(device)
+        yield
 
 
 class NativeModuleBlockSlot:

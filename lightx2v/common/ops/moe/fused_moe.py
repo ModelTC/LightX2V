@@ -11,10 +11,9 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 
+from lightx2v.common import workload_stats
 from lightx2v.common.modules.weight_module import WeightModule
 from lightx2v.common.ops.compute_stats import routed_matmul_flops
-from lightx2v.utils import workload_stats
-from lightx2v.utils.core_op_stats import CoreOpStatistics
 from lightx2v.utils.registry_factory import FUSED_MOE_REGISTER
 
 try:
@@ -103,7 +102,7 @@ if _TRITON_AVAILABLE:
         tl.store(output + token_idx * hidden_size + hidden_idx, accumulator, mask=hidden_mask)
 
 
-class FusedMoETemplate(CoreOpStatistics, WeightModule, metaclass=ABCMeta):
+class FusedMoETemplate(workload_stats.CoreOpStatistics, WeightModule, metaclass=ABCMeta):
     compute_family = "moe"
 
     def route_matmul_shapes(self):
@@ -983,8 +982,6 @@ class TorchGroupedMMFusedMoE(_TorchFusedMoE):
     ) -> torch.Tensor:
         if not hasattr(torch, "_grouped_mm"):
             raise RuntimeError("this PyTorch build does not provide torch._grouped_mm")
-        if not permuted_input.is_cuda:
-            raise ValueError("torch_grouped_mm requires CUDA tensors")
 
         offsets = counts.cumsum(0, dtype=torch.int32)
         projected = torch._grouped_mm(

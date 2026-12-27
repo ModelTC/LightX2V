@@ -1,7 +1,7 @@
 import torch
 
 from lightx2v.models.networks.wan.weights.transformer_weights import WanTransformerWeights, _mm_weight, _rms_weight
-from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER, LN_WEIGHT_REGISTER, ROPE_REGISTER
+from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER, LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, ROPE_REGISTER
 
 
 class TBDubTransformerWeights(WanTransformerWeights):
@@ -13,6 +13,9 @@ class TBDubTransformerWeights(WanTransformerWeights):
 
     def __init__(self, config, lazy_load_path=None, lora_path=None):
         super().__init__(config, lazy_load_path=lazy_load_path, lora_path=lora_path)
+        if config.get("tbdub_projection_scheme"):
+            linear = MM_WEIGHT_REGISTER[config["tbdub_projection_scheme"]]
+            self.add_module("head", linear("head.head.weight", "head.head.bias"))
         block_sets = [self.blocks]
         for name in ("offload_block_cuda_buffers", "offload_block_cpu_buffers"):
             buffers = getattr(self, name, None)

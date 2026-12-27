@@ -12,12 +12,11 @@
   "dit_release_block_offload_buffers": true,
   "vae_cpu_offload": true,
   "video_vae_offload_granularity": "block",
+  "vae_decode_parallel": true,
   "attn_type": "sage_attn2",
-  "rms_type": "sgl-kernel",
+  "rms_type": "rmsnorm-triton",
   "rope_type": "minimax_h3_triton_rope",
   "feature_caching": "NoCaching",
-  "use_compile": false,
-  "vae_use_compile": false,
   "video_flow_shift": 12,
   "audio_flow_shift": 3,
   "vae_spatial_scale_factor": 16,
@@ -26,18 +25,13 @@
   "text_encoder_shared_cpu_weights": true,
   "video_vae_shared_cpu_weights": true,
   "parallel": {
-    "seq_p_size": 8,
-    "seq_p_attn_type": "ulysses"
+    "seq_p_size": 8
   },
-  "vae_decode_parallel": true,
   "shared_cpu_weight_backend": "sysv",
   "shared_cpu_weight_strict_numa": true,
   "shared_cpu_weight_register_chunk_mb": 128,
   "request_defaults": {
     "num_frames": 124,
-    "size": [
-      544,
-      960
-    ]
+    "size": [544, 960]
   }
 }

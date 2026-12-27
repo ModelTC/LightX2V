@@ -16,6 +16,6 @@
         "tune_max_num_tokens": 8192
     },
     "dit_original_ckpt": "/path/to/hunyuan3d/model.fp8.safetensors",
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "rms_norm_type": "torch"
 }

@@ -53,8 +53,8 @@ def _validate_config(config):
         raise ValueError("mix_steps must be an integer in [1, 8]")
     if type(mix_alpha) not in (int, float) or not 0 <= mix_alpha <= 1:
         raise ValueError("mix_alpha must be a number in [0, 1]")
-    if config.get("dit_quantized") and (config.get("dit_quant_scheme") != "fp8-sgl" or not config.get("dit_quantized_ckpt") or not config.get("premerge_lora")):
-        raise ValueError("LongCat FP8 requires dit_quant_scheme=fp8-sgl, dit_quantized_ckpt and premerge_lora=true")
+    if config.get("dit_quantized") and (config.get("dit_quant_scheme") != "fp8-triton" or not config.get("dit_quantized_ckpt") or not config.get("premerge_lora")):
+        raise ValueError("LongCat FP8 requires dit_quant_scheme=fp8-triton, dit_quantized_ckpt and premerge_lora=true")
     for key in ("enable_cfg", "t5_quantized", "cpu_offload", "lazy_load", "unload_modules", "lora_configs", "model_variant"):
         if config.get(key):
             raise ValueError(f"LongCat-Video-Avatar distillation does not support {key}")

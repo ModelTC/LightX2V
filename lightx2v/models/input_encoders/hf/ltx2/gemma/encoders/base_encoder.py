@@ -201,8 +201,8 @@ def _pad_inputs_for_attention_alignment(
 
 
 def module_ops_from_gemma_root(gemma_root: str) -> tuple[ModuleOps, ...]:
-    tokenizer_root = str(find_matching_file(gemma_root, "tokenizer.model").parent)
-    processor_root = str(find_matching_file(gemma_root, "preprocessor_config.json").parent)
+    tokenizer_root = find_matching_file(gemma_root, "tokenizer.model").parent
+    processor_root = find_matching_file(gemma_root, "preprocessor_config.json").parent
 
     def load_tokenizer(module: GemmaTextEncoder) -> GemmaTextEncoder:
         module.tokenizer = LTXVGemmaTokenizer(tokenizer_root, 1024)

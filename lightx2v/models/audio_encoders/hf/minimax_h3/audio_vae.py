@@ -496,6 +496,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         *,
         device: str | torch.device | None = None,
         cpu_offload: bool = False,
+        cpu_weight_store: str | None = None,
     ) -> "MiniMaxH3AudioVAE":
         vae_dir = _component_dir(model_path, "audio_vae")
         with (vae_dir / "config.json").open("r", encoding="utf-8") as handle:
@@ -511,8 +512,12 @@ class MiniMaxH3AudioVAE(nn.Module):
                 key_mapping[name.removesuffix("parametrizations.weight.original0") + "weight_g"] = name
             elif name.endswith(".parametrizations.weight.original1"):
                 key_mapping[name.removesuffix("parametrizations.weight.original1") + "weight_v"] = name
-        model.load_report = load_safetensors_subset(model, vae_dir, key_mapping=key_mapping)
+        model.load_report = load_safetensors_subset(model, vae_dir, key_mapping=key_mapping, cpu_weight_store=cpu_weight_store)
         model.eval().requires_grad_(False)
+        if cpu_weight_store:
+            from lightx2v.common.offload.module_adapter import ModuleCPUWeights
+
+            model._cpu_weight_sources = ModuleCPUWeights(model)
         if not cpu_offload:
             model.to(model.execution_device)
         return model
@@ -562,7 +567,10 @@ class MiniMaxH3AudioVAE(nn.Module):
         return device
 
     def offload(self) -> None:
-        self.to("cpu")
+        if (sources := getattr(self, "_cpu_weight_sources", None)) is not None:
+            sources.restore()
+        else:
+            self.to("cpu")
         _empty_device_cache(self.execution_device)
         gc.collect()
 

@@ -11,16 +11,15 @@
   "vae_cpu_offload": false,
   "vae_decode_parallel": true,
   "attn_type": "sage_attn2",
-  "rms_type": "sgl-kernel",
+  "rms_type": "rmsnorm-triton",
   "rope_type": "minimax_h3_triton_rope",
   "feature_caching": "NoCaching",
-  "use_compile": false,
   "video_flow_shift": 6.0,
   "audio_flow_shift": 3.0,
   "scheduler_type": "euler",
   "vae_spatial_scale_factor": 16,
   "dit_quantized": true,
-  "dit_quant_scheme": "int8-sgl",
+  "dit_quant_scheme": "int8-triton",
   "dit_quantized_ckpt": "/path/to/minimax_h3_int8.safetensors",
   "lora_configs": [
     {
@@ -30,8 +29,7 @@
     }
   ],
   "parallel": {
-    "seq_p_size": 4,
-    "seq_p_attn_type": "ulysses"
+    "seq_p_size": 4
   },
   "request_defaults": {
     "num_frames": 362,

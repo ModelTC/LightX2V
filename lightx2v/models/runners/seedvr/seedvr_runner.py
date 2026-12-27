@@ -9,9 +9,8 @@ SeedVR is a video super-resolution model that uses:
 
 import gc
 import os
-import shutil
 import subprocess
-import tempfile
+from contextlib import ExitStack, contextmanager, nullcontext
 
 import imageio_ffmpeg as ffmpeg
 import numpy as np
@@ -22,6 +21,7 @@ from einops import rearrange
 from loguru import logger
 from torch import Tensor
 
+from lightx2v.common.request import SRState
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.seedvr.scheduler import SeedVRScheduler
 from lightx2v.models.video_encoders.hf.seedvr import attn_video_vae_v3_s8_c16_t4_inflation_sd3_init
@@ -30,10 +30,10 @@ from lightx2v.models.video_encoders.hf.seedvr.common.distributed.advanced import
 from lightx2v.models.video_encoders.hf.seedvr.common.distributed.ops import set_sequence_parallel_a2a_backend
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
-from lightx2v.utils.input_info import SRState
+from lightx2v.utils.parallel import sync_rank_errors
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import mux_audio_from_video, save_to_video, wan_vae_to_comfy
+from lightx2v.utils.video_io import atomic_video_output, mux_audio_from_video, normalize_vae_frames_, resolve_video_pixel_format, save_to_video
 from lightx2v.utils.video_recorder import VideoRecorder
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -41,50 +41,14 @@ from lightx2v_platform.base.global_var import AI_DEVICE
 class SeedVRVideoRecorder(VideoRecorder):
     """High-quality local-file recorder for SeedVR super-resolution output."""
 
-    def start_ffmpeg_process_local(self):
-        crf = str(self.config_crf) if hasattr(self, "config_crf") else "16"
-        preset = str(self.config_preset) if hasattr(self, "config_preset") else "medium"
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-color_range",
-            "pc",
-            "-colorspace",
-            "rgb",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "iec61966-2-1",
-            "-r",
-            str(self.fps),
-            "-s",
-            f"{self.width}x{self.height}",
-            "-i",
-            f"tcp://127.0.0.1:{self.video_port}",
-            "-c:v",
-            "libx264",
-            "-preset",
-            preset,
-            "-crf",
-            crf,
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            self.livestream_url,
-            "-y",
-            "-loglevel",
-            self.ffmpeg_log_level,
-        ]
-        try:
-            self.ffmpeg_process = subprocess.Popen(ffmpeg_cmd)
-            logger.info(f"SeedVR FFmpeg file encoder started with PID: {self.ffmpeg_process.pid}, preset={preset}, crf={crf}")
-            logger.info(f"FFmpeg command: {' '.join(ffmpeg_cmd)}")
-        except Exception as e:
-            logger.error(f"Failed to start SeedVR FFmpeg file encoder: {e}")
+    def __init__(self, path, fps, config):
+        super().__init__(path, fps)
+        self.crf = int(config.get("video_crf", 16))
+        self.preset = config.get("video_preset", "medium")
+
+    def _local_output_options(self):
+        pixel_format = resolve_video_pixel_format(self.width, self.height)
+        return ["-pix_fmt", pixel_format, "-preset", self.preset, "-crf", str(self.crf), "-movflags", "+faststart"]
 
 
 def _get_read_video():
@@ -159,7 +123,6 @@ class SeedVRRunner(DefaultRunner):
         self.run_input_encoder = self._run_input_encoder_local_sr
         self.text_encoder_output = None
 
-        self._seedvr_sp_group = None
         self._seedvr_sp_size = 1
         self._seedvr_sp_rank = 0
         if self.config.get("seq_parallel", False):
@@ -174,14 +137,14 @@ class SeedVRRunner(DefaultRunner):
             if not parallel.get("vae_parallel", True):
                 raise ValueError("SeedVR sequence parallel requires parallel.vae_parallel=true")
 
-            self._seedvr_sp_group = self.config.get("device_mesh").get_group(mesh_dim="seq_p")
-            self._seedvr_sp_size = dist.get_world_size(self._seedvr_sp_group)
-            self._seedvr_sp_rank = dist.get_rank(self._seedvr_sp_group)
+            sp_group = self.config["device_mesh"].get_group(mesh_dim="seq_p")
+            self._seedvr_sp_size = dist.get_world_size(sp_group)
+            self._seedvr_sp_rank = dist.get_rank(sp_group)
             heads = 24 if self.config.get("model_size") == "7b" else 20
             if heads % self._seedvr_sp_size != 0:
                 raise ValueError(f"SeedVR attention heads ({heads}) must be divisible by seq_p_size ({self._seedvr_sp_size})")
             self.config.setdefault("load_from_rank0", True)
-            set_sequence_parallel_group(self._seedvr_sp_group)
+            set_sequence_parallel_group(sp_group)
             set_sequence_parallel_a2a_backend("round_robin" if seq_p_attn_type == "ulysses-4090" else "torch")
             logger.info(
                 f"[SeedVRRunner] sequence parallel enabled: rank={self._seedvr_sp_rank}/{self._seedvr_sp_size}, "
@@ -227,10 +190,10 @@ class SeedVRRunner(DefaultRunner):
         overlap = int(self.config.get("sr_overlap", 1))
         if seg_len <= 0:
             return None, 0
-        if overlap >= seg_len:
-            overlap = max(seg_len - 1, 0)
-            logger.warning(f"[SeedVRRunner] sr_overlap >= sr_segment_length, clamp to {overlap}")
-        return seg_len, overlap
+        clamped_overlap = min(max(overlap, 0), seg_len - 1)
+        if clamped_overlap != overlap:
+            logger.warning("[SeedVRRunner] Clamping sr_overlap from {} to {} for segment length {}", overlap, clamped_overlap, seg_len)
+        return seg_len, clamped_overlap
 
     def set_output_fps(self, fps):
         if fps is None:
@@ -280,9 +243,6 @@ class SeedVRRunner(DefaultRunner):
         return total_frames, fps_for_seek, pts
 
     def _build_sr_segments(self, total_frames, seg_len, overlap):
-        if total_frames <= seg_len:
-            return [(0, total_frames)]
-        step = max(seg_len - overlap, 1)
         segments = []
         start = 0
         while start < total_frames:
@@ -291,8 +251,6 @@ class SeedVRRunner(DefaultRunner):
             if end >= total_frames:
                 break
             start = end - overlap
-            if start < 0:
-                start = 0
         return segments
 
     def _read_video_segment_torchcodec(self, video_path, start_idx, end_idx):
@@ -380,68 +338,48 @@ class SeedVRRunner(DefaultRunner):
         return self.model.scheduler.latents
 
     def run_main(self):
-        raw_video = self._run_sr_single_segment()
-        if self._seedvr_sp_size > 1:
+        self.gen_video_final = self._run_sr_single_segment()
+        with self._segment_output():
             if self._seedvr_sp_rank == 0:
-                self.gen_video_final = raw_video
-                result = self.process_images_after_vae_decoder()
-            else:
-                result = {"video": None}
-            dist.barrier(group=self._seedvr_sp_group)
-            return result
-
-        self.gen_video_final = raw_video
-        return self.process_images_after_vae_decoder()
+                return self.process_images_after_vae_decoder()
+            return {"video": None}
 
     def end_run(self):
         self._input = None
         super().end_run()
 
-    def _save_sr_segment_video(self, raw_video, output_path, fps):
-        video = wan_vae_to_comfy(raw_video).float().clamp(0.0, 1.0)
-        save_to_video(video, output_path, fps=fps, method="ffmpeg")
-        del video
+    @contextmanager
+    def _segment_output(self):
+        """Release decoded tensors and propagate output failures before ranks advance."""
+        with sync_rank_errors("SeedVR output") if self._seedvr_sp_size > 1 else nullcontext():
+            try:
+                yield
+            finally:
+                self.gen_video = self.gen_video_final = None
 
-    def _stream_sr_segment_video(self, raw_video, video_recorder, segment_idx, segment_count):
-        if raw_video is None:
-            raise RuntimeError(f"SeedVR rank 0 produced no output for segment {segment_idx + 1}.")
-        video = wan_vae_to_comfy(raw_video).float().clamp_(0.0, 1.0).cpu()
-        logger.info(f"[SeedVRRunner] stream save segment {segment_idx + 1}/{segment_count}: frames={video.shape[0]}, size={video.shape[2]}x{video.shape[1]}")
-        video_recorder.pub_video(video)
-        del video
+    @contextmanager
+    def _segment_writer(self, path, video_path):
+        fps = float(self.get_output_fps())
+        with atomic_video_output(path) as output:
+            if self.config.get("stream_save_video", True):
+                with SeedVRVideoRecorder(output, fps, self.config) as recorder:
+                    yield lambda frames: recorder.pub_video(frames.cpu())
+            else:
+                segments = []
 
-    def _concat_sr_segment_videos(self, segment_paths, output_path):
-        os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-        if len(segment_paths) == 1:
-            shutil.move(segment_paths[0], output_path)
-            return
+                def write_segment(frames):
+                    segment = output.parent / f"segment_{len(segments):05d}.mp4"
+                    save_to_video(frames, segment, fps=fps, method="ffmpeg")
+                    segments.append(f"file '{segment.name}'\n")
 
-        concat_path = os.path.join(os.path.dirname(output_path) or ".", f".{os.path.basename(output_path)}.concat.txt")
-        try:
-            with open(concat_path, "w", encoding="utf-8") as f:
-                for path in segment_paths:
-                    escaped = os.path.abspath(path).replace("\\", "\\\\").replace("'", "\\'")
-                    f.write(f"file '{escaped}'\n")
-
-            command = [
-                ffmpeg.get_ffmpeg_exe(),
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                concat_path,
-                "-c",
-                "copy",
-                output_path,
-            ]
-            process = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
-            if process.returncode != 0:
-                raise RuntimeError(f"FFmpeg concat failed: {process.stderr.strip()}")
-        finally:
-            if os.path.exists(concat_path):
-                os.remove(concat_path)
+                yield write_segment
+                manifest = output.with_name("segments.txt")
+                manifest.write_text("".join(segments), encoding="utf-8")
+                command = [ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-f", "concat", "-i", manifest, "-c", "copy", output]
+                process = subprocess.run(command, capture_output=True, text=True)
+                if process.returncode:
+                    raise RuntimeError(f"FFmpeg concat failed: {process.stderr.strip()}")
+            mux_audio_from_video(video_path, output)
 
     def _cut_videos(self, videos, sp_size):
         t = videos.size(1)
@@ -791,7 +729,7 @@ class SeedVRRunner(DefaultRunner):
             total_frames, fps, pts = self._probe_video_torchcodec(video_path)
             self._sr_video_backend = "torchcodec"
 
-        if total_frames <= seg_len or total_frames == 0:
+        if total_frames <= seg_len:
             self.inputs = self.run_input_encoder()
             return self.run_main()
 
@@ -803,98 +741,54 @@ class SeedVRRunner(DefaultRunner):
         original_save_path = self.input_info.save_result_path
         original_return_tensor = self.input_info.return_result_tensor
         file_output = bool(original_save_path) and not bool(original_return_tensor)
-        stream_file_output = file_output and bool(self.config.get("stream_save_video", True))
         is_sp_root = self._seedvr_sp_rank == 0
-        raw_segments = [] if (not file_output and is_sp_root) else None
-        segment_paths = []
-        tmp_dir = None
-        video_recorder = None
+        raw_segments = []
         try:
-            if file_output and is_sp_root:
-                output_dir = os.path.dirname(original_save_path) or "."
-                os.makedirs(output_dir, exist_ok=True)
-                if stream_file_output:
-                    video_recorder = SeedVRVideoRecorder(
-                        livestream_url=original_save_path,
-                        fps=float(self.get_output_fps()),
-                    )
-                    video_recorder.config_crf = int(self.config.get("video_crf", 16))
-                    video_recorder.config_preset = str(self.config.get("video_preset", "medium"))
-                    logger.info(f"[SeedVRRunner] segment stream writer initialized: {original_save_path}")
-                else:
-                    tmp_dir = tempfile.mkdtemp(prefix=f".{os.path.basename(original_save_path)}.segments.", dir=output_dir)
-            else:
+            if not (file_output and is_sp_root):
                 self.input_info.save_result_path = ""
                 self.input_info.return_result_tensor = True
 
-            for idx, (start_idx, end_idx) in enumerate(segments):
-                with ProfilingContext4DebugL1(f"Segment {idx + 1}/{len(segments)} [{start_idx}:{end_idx}]"):
-                    self._sr_segment = (start_idx, end_idx)
-                    self.inputs = self.run_input_encoder()
-                    raw = self._run_sr_single_segment()
-                    if overlap > 0 and idx > 0 and raw is not None:
-                        raw = raw[:, :, overlap:, :, :]
-
-                    if file_output:
-                        if is_sp_root:
-                            if stream_file_output:
-                                self._stream_sr_segment_video(raw, video_recorder, idx, len(segments))
-                            else:
-                                segment_path = os.path.join(tmp_dir, f"segment_{idx:05d}.mp4")
-                                self._save_sr_segment_video(raw, segment_path, fps=self.get_output_fps())
-                                segment_paths.append(segment_path)
-                        if raw is not None:
+            with ExitStack() as files:
+                for idx, (start_idx, end_idx) in enumerate(segments):
+                    with ProfilingContext4DebugL1(f"Segment {idx + 1}/{len(segments)} [{start_idx}:{end_idx}]"):
+                        self._sr_segment = (start_idx, end_idx)
+                        self.inputs = self.run_input_encoder()
+                        raw = self._run_sr_single_segment()
+                        with self._segment_output():
+                            if is_sp_root:
+                                if raw is None:
+                                    raise RuntimeError(f"SeedVR rank 0 produced no output for segment {idx + 1}.")
+                                if idx > 0 and overlap:
+                                    raw = raw[:, :, overlap:, :, :]
+                                if not file_output:
+                                    raw_segments.append(raw)
+                                    continue
+                                if idx == 0:
+                                    write_segment = files.enter_context(self._segment_writer(original_save_path, video_path))
+                                write_segment(normalize_vae_frames_(raw).float())
+                                if idx == len(segments) - 1:
+                                    # Finish encoding and publish before peers report success.
+                                    files.close()
+                        if file_output:
                             del raw
-                        self.gen_video = None
-                        self.gen_video_final = None
-                        torch.cuda.empty_cache()
-                        gc.collect()
-                    elif is_sp_root:
-                        raw_segments.append(raw)
-
-                    if self._seedvr_sp_size > 1:
-                        dist.barrier(group=self._seedvr_sp_group)
+                            torch.cuda.empty_cache()
+                            gc.collect()
 
             if file_output:
                 if is_sp_root:
-                    if stream_file_output:
-                        if video_recorder is None or video_recorder.width is None:
-                            raise RuntimeError("SeedVR produced no video segments to stream.")
-                        video_recorder.stop(wait=False)
-                        video_recorder = None
-                        if not os.path.isfile(original_save_path) or os.path.getsize(original_save_path) == 0:
-                            raise RuntimeError(f"SeedVR stream writer did not produce a video: {original_save_path}")
-                    else:
-                        if not segment_paths:
-                            raise RuntimeError("SeedVR produced no video segments to save.")
-                        self._concat_sr_segment_videos(segment_paths, original_save_path)
-                    input_video_path = self.input_info.video_path
-                    if input_video_path:
-                        mux_audio_from_video(input_video_path, original_save_path)
-                    logger.info(f"✅ Video saved successfully to: {original_save_path} ✅")
-                    result = {"video": None, "save_result_path": original_save_path}
-                else:
-                    result = {"video": None}
-                if self._seedvr_sp_size > 1:
-                    dist.barrier(group=self._seedvr_sp_group)
-                return result
+                    logger.info("Video saved to {}", original_save_path)
+                    return {"video": None, "save_result_path": original_save_path}
+                return {"video": None}
         finally:
-            # Critical: restore per-request output mode even when cancelled/interrupted.
             self._sr_segment = None
             self._sr_video_backend = None
             self.input_info.save_result_path = original_save_path
             self.input_info.return_result_tensor = original_return_tensor
-            if video_recorder is not None:
-                video_recorder.stop(wait=False)
-            if tmp_dir is not None and os.path.isdir(tmp_dir):
-                shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        if is_sp_root:
+        with self._segment_output():
+            if not is_sp_root:
+                return {"video": None}
             self.gen_video_final = torch.cat(raw_segments, dim=2)
             result = self.process_images_after_vae_decoder()
             self.end_run()
-        else:
-            result = {"video": None}
-        if self._seedvr_sp_size > 1:
-            dist.barrier(group=self._seedvr_sp_group)
-        return result
+            return result

@@ -17,39 +17,16 @@ from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.s2v.s2v_scheduler import WanS2VScheduler
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import is_main_process, save_to_video
+from lightx2v.utils.video_io import atomic_video_output, save_to_video, write_muxed_mp4
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 try:
     from decord import VideoReader
 except ImportError:
     VideoReader = None
-
-
-def merge_video_audio(video_path: str, audio_path: str):
-    tmp_path = video_path + ".tmp.mp4"
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        video_path,
-        "-i",
-        audio_path,
-        "-c:v",
-        "copy",
-        "-c:a",
-        "copy",
-        "-shortest",
-        tmp_path,
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if res.returncode != 0:
-        # Fallback to aac re-encoding if stream copy fails (e.g., for WAV inputs)
-        cmd[9] = "aac"
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    os.replace(tmp_path, video_path)
 
 
 @RUNNER_REGISTER("wan2.2_s2v")
@@ -98,13 +75,13 @@ class WanS2VRunner(WanRunner):
 
     def _vae_encode(self, video):
         video = video.to(device=AI_DEVICE, dtype=self.vae_encoder.dtype)
-        with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+        with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
             return self.vae_encoder.encode(video)
 
     def _vae_encode_pose_cond(self, video):
         """Align Wan2.2 load_pose_cond: bf16 pixels in, fp32 VAE autocast, float latent out."""
         video = video.to(device=AI_DEVICE, dtype=self.param_dtype)
-        with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+        with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
             latents = [self.vae_encoder.model.encode(u.unsqueeze(0), self.vae_encoder.scale).float().squeeze(0) for u in video]
         return torch.stack(latents)
 
@@ -267,7 +244,7 @@ class WanS2VRunner(WanRunner):
             if offload:
                 self.vae_encoder.to_cuda()
 
-            with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+            with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
                 ref_latents = self.vae_encoder.encode(inputs["ref_pixel_values"]).unsqueeze(0)
                 motion_latents = self.vae_encoder.encode(inputs["motion_latents"]).unsqueeze(0)
             if offload:
@@ -351,7 +328,7 @@ class WanS2VRunner(WanRunner):
                     with ProfilingContext4DebugL1("Run VAE Encoder (motion update)"):
                         if offload:
                             self.vae_encoder.to_cuda()
-                        with torch.amp.autocast(str(AI_DEVICE), dtype=self.vae_encoder.dtype):
+                        with torch.amp.autocast(AI_DEVICE, dtype=self.vae_encoder.dtype):
                             motion_latents = self.vae_encoder.encode(videos_last_frames).unsqueeze(0)
                         if offload:
                             self.vae_encoder.to_cpu()
@@ -374,15 +351,12 @@ class WanS2VRunner(WanRunner):
             return {"video": self.gen_video_final}
         if self.input_info.save_result_path is not None and is_main_process():
             out_path = self.input_info.save_result_path
-            os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
             save_to_video(self.gen_video_final, out_path, fps=self.config["fps"], method="ffmpeg")
-            audio_path = getattr(self.input_info, "audio_path", None)
-            if audio_path and os.path.isfile(audio_path):
-                try:
-                    merge_video_audio(out_path, audio_path)
-                    logger.info(f"Muxed audio from {audio_path}")
-                except Exception as exc:
-                    logger.warning(f"Audio mux failed: {exc}")
+            try:
+                with atomic_video_output(out_path) as temporary:
+                    write_muxed_mp4(out_path, self.input_info.audio_path, temporary, audio_map=None)
+            except subprocess.CalledProcessError as exc:
+                logger.warning("Failed to add driving audio, keeping silent video: {}", exc.stderr.decode(errors="replace"))
             logger.info(f"Video saved to {out_path}")
         return {"video": None}
 

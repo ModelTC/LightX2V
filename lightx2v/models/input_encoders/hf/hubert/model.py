@@ -67,6 +67,7 @@ class HubertAudioEncoder:
         audio_feat_window_size=0,
         vid_fps=25,
         layer_indices=(9, 10, 11, 12),
+        fp8=False,
     ):
         self.model_path = Path(model_path)
         with (self.model_path / "config.json").open() as handle:
@@ -89,7 +90,7 @@ class HubertAudioEncoder:
         self.computation_device = torch.device(device if device is not None else AI_DEVICE)
         self.cpu_offload = cpu_offload
         self.device = torch.device("cpu") if cpu_offload else self.computation_device
-        self.weights = load_hubert_weights(self.model_path, self.config, max(layer_indices), self.device)
+        self.weights = load_hubert_weights(self.model_path, self.config, max(layer_indices), self.device, fp8=fp8)
         self.infer = HubertInfer(self.config, self.layer_indices)
 
     def _validate_config(self, processor_config, layer_indices):

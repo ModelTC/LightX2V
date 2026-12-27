@@ -5,7 +5,9 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from lightx2v.models.networks.minimax_h3.infer.module_io import MiniMaxH3PreInferOutput
+from lightx2v.models.networks.minimax_h3.parallel import packed_row_slice
 from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 
 
 def timestep_embedding(timesteps: torch.Tensor, embedding_dim: int = 256) -> torch.Tensor:
@@ -39,18 +41,32 @@ class MiniMaxH3PreInfer:
         self.inv_freq = None
         self.freq_dim = int(config.get("freq_dim", 256))
         self.use_adaln_cache = bool(config.get("use_adaln_cache", False))
+        self._cu_seqlens_cache = {}
 
     def set_scheduler(self, scheduler):
         self.scheduler = scheduler
 
-    def _attention(self, weights, hidden_states):
+    def _cu_seqlens(self, hidden_states, backend_key):
+        attn_type = self.config.get(backend_key, self.config.get("attn_type", "flash_attn3"))
+        if attn_type in ("flash_attn3", "sage_attn2", "torch_sdpa"):
+            return None
+        backend = ATTN_WEIGHT_REGISTER[attn_type]
+        device = hidden_states.device if getattr(backend, "cu_seqlens_on_device", True) else torch.device("cpu")
+        length = hidden_states.shape[0]
+        # Keep only the latest shape for each of the text and DiT sequences.
+        cached = self._cu_seqlens_cache.get(backend_key)
+        if cached is None or cached[0] != length or cached[1].device != device:
+            cached = (length, torch.tensor((0, length), dtype=torch.int32, device=device))
+            self._cu_seqlens_cache[backend_key] = cached
+        return cached[1]
+
+    def _attention(self, weights, hidden_states, cu_seqlens):
         q = weights.to_q.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
         k = weights.to_k.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
         v = weights.to_v.apply(hidden_states).unflatten(-1, (self.num_heads, self.head_dim))
         q = weights.norm_q.apply(q)
         k = weights.norm_k.apply(k)
         seq_len = q.shape[0]
-        cu_seqlens = torch.tensor((0, seq_len), dtype=torch.int32, device=q.device)
         out = weights.calculate.apply(
             q=q,
             k=k,
@@ -69,8 +85,9 @@ class MiniMaxH3PreInfer:
         return weights.out_proj.apply(value * F.silu(gate))
 
     def _refine_text(self, weights, text_embeds):
+        cu_seqlens = self._cu_seqlens(text_embeds, "refiner_attn_type")
         for block in weights.refiner_blocks:
-            text_embeds = text_embeds + self._attention(block.attn, block.norm1.apply(text_embeds))
+            text_embeds = text_embeds + self._attention(block.attn, block.norm1.apply(text_embeds), cu_seqlens)
             text_embeds = text_embeds + self._ff(block.ff, block.norm2.apply(text_embeds))
         return weights.refiner_final_norm.apply(text_embeds)
 
@@ -92,6 +109,10 @@ class MiniMaxH3PreInfer:
     def prepare_rope(self):
         return self._rotary_embedding(self.scheduler.layout.position_ids)
 
+    def prepare_text(self, weights, prompt_embeds):
+        projected = weights.context_embedder.apply(prompt_embeds.to(GET_DTYPE()))
+        return self._refine_text(weights, projected)
+
     def prepare_inputs(self, weights, prompt_embeds):
         layout = self.scheduler.layout
         bulk_dtype = GET_DTYPE()
@@ -100,9 +121,7 @@ class MiniMaxH3PreInfer:
         audio_embeds = self.project_audio(weights)
         hidden_states = video_embeds.new_zeros((layout.sequence_length, self.hidden_size))
         if layout.text_indices.numel():
-            text_embeds = weights.context_embedder.apply(prompt_embeds.to(bulk_dtype))
-            text_embeds = self._refine_text(weights, text_embeds)
-            hidden_states.index_copy_(0, layout.text_indices, text_embeds)
+            hidden_states.index_copy_(0, layout.text_indices, self.prepare_text(weights, prompt_embeds))
         hidden_states.index_copy_(0, layout.audio_indices, audio_embeds)
         hidden_states.index_copy_(0, layout.video_indices, video_embeds)
         return hidden_states, self.prepare_rope()
@@ -122,6 +141,7 @@ class MiniMaxH3PreInfer:
 
         return MiniMaxH3PreInferOutput(
             hidden_states=hidden_states,
+            cu_seqlens=None if self.config.get("seq_parallel", False) else self._cu_seqlens(hidden_states, "attn_type"),
             temb=temb,
             timestep_indices=timestep_indices,
             adaln_indices=adaln_indices,
@@ -130,3 +150,59 @@ class MiniMaxH3PreInfer:
             audio_indices=layout.audio_indices,
             text_indices=layout.text_indices,
         )
+
+
+class MiniMaxH3AVPreInfer(MiniMaxH3PreInfer):
+    """The AV denoising loop keeps the same prompt and positions for every step."""
+
+    def _input_shard(self):
+        cpu, layout = self.scheduler.layout_cpu, self.scheduler.layout
+        group = self.config["device_mesh"].get_group(mesh_dim="seq_p")
+        rows = packed_row_slice(layout.sequence_length, group)
+        bounds = torch.tensor([rows.start, rows.stop], device="cpu")
+
+        def local_indices(cpu_indices, indices):
+            # Each modality stays ordered even when reference rows interleave.
+            start, stop = torch.searchsorted(cpu_indices, bounds).tolist()
+            source = slice(start, stop)
+            return source, indices[source] - rows.start
+
+        video = local_indices(cpu.video_indices, layout.video_indices)
+        audio = local_indices(cpu.audio_indices, layout.audio_indices)
+        text = local_indices(cpu.text_indices, layout.text_indices)
+        return rows.stop - rows.start, video, audio, text
+
+    def prepare_inputs(self, weights, prompt_embeds):
+        if not self.config.get("seq_parallel", False):
+            return super().prepare_inputs(weights, prompt_embeds)
+        scheduler = self.scheduler
+        if scheduler.input_shard is None:
+            scheduler.input_shard = self._input_shard()
+        length, video, audio, text = scheduler.input_shard
+        dtype = GET_DTYPE()
+        video_source, video_rows = video
+        # A complete video shard is already in packed order, without padding.
+        if video_rows.numel() == length:
+            return weights.proj_in.apply(scheduler.video_latents[video_source].float()).to(dtype), self.prepare_rope()
+
+        hidden = scheduler.video_latents.new_zeros((length, self.hidden_size), dtype=dtype)
+        for (source, target), latents, projection in (
+            (video, scheduler.video_latents, weights.proj_in),
+            (audio, scheduler.audio_latents, weights.audio_proj_in),
+        ):
+            if target.numel():
+                hidden.index_copy_(0, target, projection.apply(latents[source].float()).to(dtype))
+        source, target = text
+        if target.numel():
+            hidden.index_copy_(0, target, self.prepare_text(weights, prompt_embeds)[source])
+        return hidden, self.prepare_rope()
+
+    def prepare_text(self, weights, prompt_embeds):
+        if self.scheduler.refined_text_embeds is None:
+            self.scheduler.refined_text_embeds = super().prepare_text(weights, prompt_embeds)
+        return self.scheduler.refined_text_embeds
+
+    def prepare_rope(self):
+        if self.scheduler.rotary_emb is None:
+            self.scheduler.rotary_emb = super().prepare_rope()
+        return self.scheduler.rotary_emb

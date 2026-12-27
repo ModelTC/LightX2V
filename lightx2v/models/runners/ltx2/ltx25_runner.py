@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+
 import torch
-import torch.distributed as dist
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.ltx2.duration_head import LTX25DurationPredictor
 from lightx2v.models.input_encoders.hf.ltx2.model import LTX25TextEncoder
 from lightx2v.models.networks.ltx2.ltx25_model import LTX25Model
+from lightx2v.models.networks.ltx2.media import encode_video_ltx25
 from lightx2v.models.runners.ltx2.ltx2_runner import LTX2Runner, _ltx2_resolve_pixel_frame_indices
 from lightx2v.models.schedulers.ltx2.ltx25_scheduler import LTX25Scheduler
 from lightx2v.models.video_encoders.hf.ltx2.model import LTX25AudioVAE, LTX25VideoVAE
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.ltx2_media_io import encode_video_ltx25
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -150,10 +152,6 @@ class LTX25Runner(LTX2Runner):
             )
 
     def _run_input_encoder_local_t2av(self):
-        self._clear_ltx2_reference_audio_state()
-        self._clear_ltx2_reference_video_state()
-        self.video_denoise_mask = None
-        self.initial_video_latent = None
         self.prepare_stage1_size()
         text_encoder_output = self.run_text_encoder(self.input_info)
         num_frames = self._resolve_num_frames(text_encoder_output)
@@ -163,9 +161,6 @@ class LTX25Runner(LTX2Runner):
         return {"text_encoder_output": text_encoder_output, "image_encoder_output": None}
 
     def _run_input_encoder_local_i2av(self):
-        self._clear_ltx2_reference_audio_state()
-        self._clear_ltx2_reference_video_state()
-        self._validate_i2av_input_fields()
         self.prepare_stage1_size()
         text_encoder_output = self.run_text_encoder(self.input_info)
         num_frames = self._resolve_num_frames(text_encoder_output)
@@ -192,16 +187,16 @@ class LTX25Runner(LTX2Runner):
             return {"video": self.gen_video_final, "audio": self.gen_audio_final}
         if self.input_info.save_result_path is None:
             return {"video": None}
-        if not dist.is_initialized() or dist.get_rank() == 0:
-            encode_video_ltx25(
-                video=self.gen_video_final,
-                fps=int(self.config.get("fps", 24)),
-                audio=self.gen_audio_final,
-                output_path=self.input_info.save_result_path,
-                video_chunks_number=1,
-                crf=int(self.config.get("output_video_crf", 19)),
-                preset=self.config.get("output_video_preset", "veryfast"),
-            )
+        if is_main_process():
+            with closing(self.gen_video_final) as video:
+                encode_video_ltx25(
+                    video=video,
+                    fps=self.config["fps"],
+                    audio=self.gen_audio_final,
+                    output_path=self.input_info.save_result_path,
+                    crf=int(self.config.get("output_video_crf", 19)),
+                    preset=self.config.get("output_video_preset", "veryfast"),
+                )
             logger.info(f"LTX-2.5 video saved to: {self.input_info.save_result_path}")
         return {"video": None}
 

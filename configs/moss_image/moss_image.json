@@ -1,0 +1,10 @@
+{
+  "infer_steps": 50,
+  "sample_guide_scale": 3.0,
+  "uncond_skip_layers": [22],
+  "attn_type": "torch_sdpa",
+  "cpu_offload": false,
+  "use_compile": true,
+  "warmup": true,
+  "request_defaults": {"size": [1024, 1024]}
+}

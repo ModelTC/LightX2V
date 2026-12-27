@@ -83,6 +83,8 @@ class TorchUlyssesPrePost:
         world_size,
         aux_first,
         head_index=None,
+        *,
+        allow_strided=False,
     ):
         hidden_dims = q.shape[-1]
         q_shard_heads = q.shape[1] // world_size
@@ -92,8 +94,9 @@ class TorchUlyssesPrePost:
 
         if len(packed) == 1:
             qkv = unpack_seq_p_tensor(packed[0], q.dtype, hidden_dims)
-            qkv = qkv.reshape(-1, 3, q_shard_heads, hidden_dims)
-            global_q, global_k, global_v = qkv.unbind(dim=1)
+            global_q, global_k, global_v = qkv.flatten(0, 1).unbind(1)
+            if allow_strided and aux_k is None and packed[0][1] is None:
+                return global_q, global_k, global_v
         else:
             global_q = unpack_seq_p_tensor(packed[0], q.dtype, hidden_dims).reshape(-1, q_shard_heads, hidden_dims)
             global_k = unpack_seq_p_tensor(packed[1], k.dtype, hidden_dims).reshape(-1, kv_shard_heads, hidden_dims)
@@ -158,8 +161,14 @@ class TritonUlyssesPrePost:
         world_size,
         aux_first,
         head_index=None,
+        *,
+        allow_strided=False,
     ):
         payload, scale = packed[0]
+        if allow_strided and aux_k is None and scale is None:
+            # [source rank, local token, Q/K/V, local head, channel]
+            return payload.flatten(0, 1).unbind(1)
+
         aux_len = 0 if aux_k is None else aux_k.shape[0]
         q_source = q if aux_q is None else aux_q
         k_source = k if aux_k is None else aux_k

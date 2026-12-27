@@ -9,7 +9,7 @@
     "cpu_offload": false,
     "dit_quantized": true,
     "dit_quantized_ckpt": "/path/to/Wan2.1-I2V-14B-480P-Lightx2v/fp8",
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "feature_caching": "Tea",
     "coefficients": [
         [2.57151496e05, -3.54229917e04, 1.40286849e03, -1.35890334e01, 1.32517977e-01],

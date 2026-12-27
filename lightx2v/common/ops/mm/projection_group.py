@@ -7,10 +7,9 @@ inputs, adapters or reloaded weights use those original module operations.
 
 import torch
 
-from lightx2v.common.ops.mm.fp8_f16_accum import cutlass_scaled_fp8_mm_f16_accum, fp8_f16_accum_mm_available
-from lightx2v.common.ops.mm.mm_weight import MMWeightWfp8channelAfp8channelF16Accum, MMWeightWfp8channelAfp8channeldynamicSgl, MMWeightWint8ConvRot
-from lightx2v.common.ops.mm.sgl_kernel import sgl_fp8_per_token_quant, sgl_fp8_scaled_mm, sgl_kernel
-from lightx2v.common.ops.mm.triton_kernels import fp8_quantize_range_triton
+from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_available
+from lightx2v.common.ops.mm.mm_weight import MMWeightWfp8channelAfp8channelF16Accum, MMWeightWfp8channelAfp8channeldynamic, MMWeightWint8ConvRot, MMWeightWint8channelAint8channeldynamic
+from lightx2v_platform.ops.mm import w8a8
 
 try:
     import comfy_kitchen
@@ -196,8 +195,8 @@ class ConvRotProjectionGroup:
         return tuple(convrot_projection_mm(quantized, weight, input_scale, scale, bias, self.infer_dtype) for weight, scale, bias in zip(self.weights, self.scales, self.biases))
 
 
-class FP8ProjectionGroup:
-    """Share FP8 input quantization, optionally combining projections into one GEMM.
+class _W8A8ProjectionGroup:
+    """Share W8A8 input quantization, optionally combining projections into one GEMM.
 
     Packed outputs are views of one allocation. Consumers must respect their
     row stride instead of copying them back to contiguous tensors. Original
@@ -205,10 +204,8 @@ class FP8ProjectionGroup:
     """
 
     @classmethod
-    def from_modules(cls, modules, packed=False):
-        if sgl_kernel is None:
-            return None
-        return cls._from_modules(modules, packed, MMWeightWfp8channelAfp8channeldynamicSgl)
+    def from_modules(cls, modules, packed=False, offload_buffers=False):
+        return cls._from_modules(modules, packed, cls.weight_type, offload_buffers=offload_buffers)
 
     @classmethod
     def _from_modules(cls, modules, packed, weight_type, offload_buffers=False):
@@ -232,7 +229,7 @@ class FP8ProjectionGroup:
             if module.lazy_load or module.create_cpu_buffer or module.create_cuda_buffer != offload_buffers:
                 return None
             weight, scale, bias = getattr(module, weight_attr, None), getattr(module, scale_attr, None), getattr(module, bias_attr, None)
-            if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.device != device or weight.dtype != torch.float8_e4m3fn:
+            if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.device != device or weight.dtype != cls.weight_type.weight_dtype:
                 return None
             if weight.shape[0] != input_dim or weight.stride() != (1, input_dim) or module.infer_dtype != infer_dtype:
                 return None
@@ -266,7 +263,7 @@ class FP8ProjectionGroup:
             # FP8 cat is not available on every supported PyTorch version.
             # Reinterpret bytes to preserve the original FP8 encodings exactly.
             stored_weights = [weight.t().view(torch.uint8) for weight in self.weights]
-            self.packed_weight = torch.cat(stored_weights, dim=0).view(torch.float8_e4m3fn).t()
+            self.packed_weight = torch.cat(stored_weights, dim=0).view(self.weights[0].dtype).t()
             self.packed_scale = torch.cat([scale.reshape(-1, 1) for scale in self.scales], dim=0)
             self.packed_bias = torch.cat(self.biases, dim=0) if self.biases[0] is not None else None
             weights = self.packed_weight.split(self.output_dims, dim=1)
@@ -315,10 +312,20 @@ class FP8ProjectionGroup:
         return tuple(self.matmul(quantized, weight, input_scale, scale, bias) for weight, scale, bias in zip(self.weights, self.scales, self.biases))
 
     def quantize(self, x):
-        return sgl_fp8_per_token_quant(x)
+        return self.modules[0].act_quant_func(x)
 
     def matmul(self, quantized, weight, input_scale, weight_scale, bias):
-        return sgl_fp8_scaled_mm(quantized, weight, input_scale, weight_scale, self.infer_dtype, bias)
+        return self.scaled_mm(quantized, weight, input_scale, weight_scale, self.infer_dtype, bias)
+
+
+class FP8ProjectionGroup(_W8A8ProjectionGroup):
+    weight_type = MMWeightWfp8channelAfp8channeldynamic
+    scaled_mm = staticmethod(w8a8.fp8_scaled_mm)
+
+
+class INT8ProjectionGroup(_W8A8ProjectionGroup):
+    weight_type = MMWeightWint8channelAint8channeldynamic
+    scaled_mm = staticmethod(w8a8.int8_scaled_mm)
 
 
 class FP8F16AccumProjectionGroup(FP8ProjectionGroup):
@@ -342,7 +349,7 @@ class FP8F16AccumProjectionGroup(FP8ProjectionGroup):
         self.activation_qmax = modules[0].fp8_activation_qmax
 
     def quantize(self, x):
-        return fp8_quantize_range_triton(x, self.activation_qmax)
+        return w8a8.fp8_quantize(x, qmax=self.activation_qmax, eps=1e-8)
 
     def matmul(self, quantized, weight, input_scale, weight_scale, bias):
-        return cutlass_scaled_fp8_mm_f16_accum(quantized, weight, input_scale, weight_scale, self.infer_dtype, bias)
+        return self.modules[0].fp8_gemm(quantized, weight, input_scale, weight_scale, self.infer_dtype, bias)

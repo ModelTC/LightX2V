@@ -2,8 +2,18 @@
 
 import hashlib
 from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
 
 import torch
+
+
+@dataclass
+class ImageUpload:
+    sources: list[BytesIO]
+    digests: tuple[bytes, ...]
+    prefetch_vision: bool
+    prefetch_vae: bool
 
 
 @dataclass
@@ -16,6 +26,7 @@ class ReferenceEntry:
     device: torch.device
     latents: tuple[list[torch.Tensor], list[torch.Tensor]]
     geometry: list[tuple[int, int, int, int]]
+    image_digests: tuple[bytes, ...] | None
 
 
 def reference_key(references):
@@ -40,13 +51,22 @@ class MiniMaxH3ReferenceCache:
     def clear(self):
         self.entry = None
 
-    def get(self, references, *, prompt):
+    def read_images(self, paths: list[str], prompt: str) -> ImageUpload:
+        # Uploaded paths change every request. Compare encoded bytes only to
+        # schedule the transfer. get() still checks prepared RGB and audio.
+        images = [BytesIO(Path(path).read_bytes()) for path in paths]
+        digests = tuple(hashlib.sha256(image.getbuffer()).digest() for image in images)
+        images_changed = self.entry is None or digests != self.entry.image_digests
+        return ImageUpload(images, digests, prefetch_vision=images_changed or prompt != self.entry.prompt, prefetch_vae=images_changed)
+
+    def get(self, references, *, prompt, image_digests):
+        key = reference_key(references)
         entry = self.entry
-        if entry is None:
-            return None
-        if entry.key != reference_key(references):
+        if entry is None or entry.key != key:
             self.clear()
-            return None
+            return key, None, None
+        # Different uploads can decode to the same pixels. Remember the latest encoding.
+        entry.image_digests = image_digests
         # Both tasks cache the complete global encoding. A changed prompt can
         # reuse the reference latents, but needs a new global text encoding.
         text = None
@@ -55,14 +75,15 @@ class MiniMaxH3ReferenceCache:
         for ref, values in zip(references, entry.geometry):
             ref.num_latent_frames, ref.latent_height, ref.latent_width, ref.num_audio_latents = values
         # A request must not be able to mutate the persistent CPU tensors.
-        return text, tuple([value.clone() for value in values] for values in entry.latents)
+        return key, text, tuple([value.clone() for value in values] for values in entry.latents)
 
-    def store(self, references, text, latents, *, prompt):
+    def store(self, key, references, text, latents, *, prompt, image_digests):
         video, audio = latents
         # Cache VAE conditions before the scheduler adds seed-dependent noise.
         cpu_latents = ([value.detach().to("cpu", copy=True) for value in video], [value.detach().to("cpu", copy=True) for value in audio])
         self.entry = ReferenceEntry(
-            key=reference_key(references),
+            image_digests=image_digests,
+            key=key,
             prompt=prompt,
             text={name: value.detach().to("cpu", copy=True) for name, value in text.items()},
             device=text["prompt_embeds"].device,

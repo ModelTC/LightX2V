@@ -32,10 +32,6 @@
     "ar_decode_use_fused_qk_rms_norm": true,
     "ar_decode_use_compact_moe_router": true,
     "ar_decode_overlap_shared_expert": true,
-    "enable_ar_custom_all_reduce": true,
-    "ar_custom_all_reduce_max_size_bytes": 8388608,
-    "ar_custom_all_reduce_skip_p2p_check": true,
-    "ar_custom_all_reduce_graph_mode": "workspace",
     "enable_ar_cuda_graph": true,
     "ar_cuda_graph_kv_bucket_size": 128,
     "parallel": {

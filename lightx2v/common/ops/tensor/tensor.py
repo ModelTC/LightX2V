@@ -6,7 +6,7 @@ import torch
 from safetensors import safe_open
 
 from lightx2v.common.offload.block_layout import BlockLoadContext
-from lightx2v.common.offload.shared_weight_map import consume_weight
+from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
 from lightx2v.utils.envs import *
 from lightx2v.utils.registry_factory import TENSOR_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -90,7 +90,9 @@ class DefaultTensor:
             self.tensor = self._get_tensor(use_infer_dtype=True).to(AI_DEVICE, non_blocking=non_blocking)
 
     def to_cpu(self, non_blocking=False):
-        if hasattr(self, "pin_tensor"):
+        if is_store_tensor(getattr(self, "pin_tensor", None)):
+            self.tensor = self.pin_tensor
+        elif hasattr(self, "pin_tensor"):
             self.tensor = self.pin_tensor.copy_(self.tensor, non_blocking=non_blocking).cpu()
         else:
             self.tensor = self.tensor.to("cpu", non_blocking=non_blocking)

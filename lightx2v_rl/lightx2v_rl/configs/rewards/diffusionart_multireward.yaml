@@ -1,0 +1,7 @@
+reward:
+  multireward: true
+  multireward_endpoint: http://127.0.0.1:8791
+  timeout_seconds: 600
+sampling:
+  prompts_per_rollout: 48
+  samples_per_prompt: 24

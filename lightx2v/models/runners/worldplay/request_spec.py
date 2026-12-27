@@ -1,6 +1,5 @@
 from lightx2v.models.runners.hunyuan_video.request_spec import HUNYUAN_VIDEO15
-from lightx2v.models.runners.request_args import VIDEO
-from lightx2v.utils.request_spec import Argument, RequestSpec
+from lightx2v.models.runners.request_args import VIDEO, Argument, RequestSpec
 
 WORLDPLAY = RequestSpec(
     {

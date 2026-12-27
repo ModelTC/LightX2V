@@ -102,29 +102,9 @@ class DreamZeroModel(WanModel):
         weight_dict = super()._load_ckpt(unified_dtype, sensitive_layer)
         return {self._strip_dreamzero_prefix(key): tensor for key, tensor in weight_dict.items() if self._keep_dreamzero_key(key)}
 
-    def _load_dummy_ckpt(self, unified_dtype, sensitive_layer):
-        ckpt_path = self.config.get("dit_original_ckpt") or self.model_path
-        index_path = os.path.join(ckpt_path, "model.safetensors.index.json") if os.path.isdir(ckpt_path) else ""
-        if not os.path.exists(index_path):
-            return super()._load_dummy_ckpt(unified_dtype, sensitive_layer)
-
-        dummy_device = str(self.device)
-        with open(index_path, "r") as f:
-            index = json.load(f)
-        file_to_keys = {}
-        for key, filename in index["weight_map"].items():
-            if self._keep_dreamzero_key(key):
-                file_to_keys.setdefault(os.path.join(ckpt_path, filename), []).append(key)
-
-        weight_dict = {}
-        for file_path, keys in file_to_keys.items():
-            tensors_meta = self._read_safetensors_metadata(file_path)
-            for key in keys:
-                meta = tensors_meta[key]
-                stripped_key = self._strip_dreamzero_prefix(key)
-                dtype = GET_DTYPE() if unified_dtype or all(s not in stripped_key for s in sensitive_layer) else GET_SENSITIVE_DTYPE()
-                weight_dict[stripped_key] = torch.randn(meta["shape"], dtype=dtype, device=dummy_device)
-        return weight_dict
+    def _read_safetensors_metadata(self, file_path):
+        metadata = super()._read_safetensors_metadata(file_path)
+        return {self._strip_dreamzero_prefix(key): meta for key, meta in metadata.items() if self._keep_dreamzero_key(key)}
 
     @torch.no_grad()
     def _infer_once(self, inputs, infer_condition=True, update_cache=False, cache_name="pos", shared_pre_infer_out=None):

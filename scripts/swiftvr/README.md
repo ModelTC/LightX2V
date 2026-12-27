@@ -8,14 +8,15 @@ SwiftVR supports image and video restoration and super-resolution. Both use `--m
 
 ## 1. Model Download and Conversion
 
-After setting up the environment, download and convert the official weights from [H-oliday/SwiftVR](https://huggingface.co/H-oliday/SwiftVR), running these commands from the LightX2V repository root:
+Download the [official SwiftVR weights](https://huggingface.co/H-oliday/SwiftVR) from the repository root.
 
 ```bash
 hf download H-oliday/SwiftVR --local-dir /path/to/SwiftVR
-python tools/convert/examples/convert_swiftvr.py \
-  --source /path/to/SwiftVR \
-  --output /path/to/SwiftVR_lightx2v
 ```
+
+Give the [weight mapping Skill](../../tools/convert/map_keys/SKILL.md) the source implementation path and this task.
+
+> Compare SwiftVR inference with the LightX2V SwiftVR loader and both checkpoint layouts. Generate and run a standalone script to convert `/path/to/SwiftVR` into `/path/to/SwiftVR_lightx2v`. Preserve REAE, prompt embeddings and transformer configuration. Check DiT keys, dtypes, values and native loading.
 
 ## 2. Environment Setup
 

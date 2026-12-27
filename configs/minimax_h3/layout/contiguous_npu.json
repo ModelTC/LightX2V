@@ -13,7 +13,6 @@
   "rms_type": "npu_rms_norm",
   "rope_type": "minimax_h3_npu_rope",
   "feature_caching": "NoCaching",
-  "use_compile": false,
   "video_flow_shift": 12.0,
   "audio_flow_shift": 3.0,
   "vae_spatial_scale_factor": 16,
@@ -22,9 +21,6 @@
   "cpu_offload_block_contiguous": true,
   "request_defaults": {
     "num_frames": 124,
-    "size": [
-      768,
-      1344
-    ]
+    "size": [768, 1344]
   }
 }

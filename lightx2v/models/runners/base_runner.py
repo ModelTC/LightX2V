@@ -8,11 +8,10 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
+from lightx2v.common.request import InputInfo, Output, build_input_info_type
 from lightx2v.models.runners.registry import get_model_spec
 from lightx2v.models.runners.request_args import COMMON
-from lightx2v.utils.input_info import InputInfo, build_input_info_type
-from lightx2v.utils.outputs import Output
-from lightx2v.utils.utils import seed_all
+from lightx2v.utils.envs import seed_all
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -110,6 +109,9 @@ class BaseRunner(ABC):
         input_info.update(self.config, copy_nested=True)
         input_info.update(self.config.get("request_defaults", {}), copy_nested=True)
         input_info.update(request_data)
+
+        if isinstance(input_info.save_result_path, (str, os.PathLike)):
+            input_info.save_result_path = os.path.expanduser(input_info.save_result_path)
 
         if "aspect_ratio" in request_data and "size" not in request_data:
             input_info.size = []

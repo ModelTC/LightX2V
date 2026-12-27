@@ -1,21 +1,10 @@
-from typing import Protocol, TypeVar
-
 import torch
 from einops import rearrange
 
+from lightx2v.models.networks.ltx2.checkpoint import ModelConfigurator
 from lightx2v.models.video_encoders.hf.ltx2.upsampler.pixel_shuffle import PixelShuffleND
 from lightx2v.models.video_encoders.hf.ltx2.upsampler.res_block import ResBlock
 from lightx2v.models.video_encoders.hf.ltx2.upsampler.spatial_rational_resampler import SpatialRationalResampler
-from lightx2v.utils.ltx2_utils import *
-
-ModelType = TypeVar("ModelType")
-
-
-class ModelConfigurator(Protocol[ModelType]):
-    """Protocol for model loader classes that instantiates models from a configuration dictionary."""
-
-    @classmethod
-    def from_config(cls, config: dict) -> ModelType: ...
 
 
 class LatentUpsampler(torch.nn.Module):

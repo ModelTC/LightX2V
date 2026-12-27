@@ -8,5 +8,5 @@
     "enable_cfg": true,
     "use_magi_compile": true,
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-sgl"
+    "dit_quant_scheme": "fp8-triton"
 }

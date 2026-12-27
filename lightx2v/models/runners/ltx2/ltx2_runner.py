@@ -4,52 +4,28 @@ from contextlib import closing
 from math import gcd as _gcd
 
 import torch
-import torch.distributed as dist
 
+from lightx2v.common.request import AudioVideoState, get_input_value
 from lightx2v.models.input_encoders.hf.ltx2.model import LTX2TextEncoder
 from lightx2v.models.networks.lora_adapter import LoraAdapter
+from lightx2v.models.networks.ltx2.media import load_image_conditioning, load_video_conditioning
 from lightx2v.models.networks.ltx2.model import LTX2Model
+from lightx2v.models.runners.config import align_num_frames
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.ltx2.scheduler import LTX2Scheduler
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.audio_vae import encode_audio
-from lightx2v.models.video_encoders.hf.ltx2.audio_vae.ops import Audio
 from lightx2v.models.video_encoders.hf.ltx2.model import LTX2AudioVAE, LTX2Upsampler, LTX2VideoVAE
 from lightx2v.models.video_encoders.hf.ltx2.video_vae import TilingConfig, get_video_chunks_number
 from lightx2v.server.metrics import monitor_cli
+from lightx2v.utils.audio_io import Audio, decode_audio_from_file
 from lightx2v.utils.envs import *
-from lightx2v.utils.input_info import AudioVideoState, align_num_frames
-from lightx2v.utils.ltx2_media_io import decode_audio_from_file, load_image_conditioning, load_video_conditioning
-from lightx2v.utils.ltx2_media_io import encode_video as save_video
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import mux_audio_from_video
+from lightx2v.utils.video_io import encode_video, mux_audio_from_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
-
-
-def _ltx2_audio_to_stereo(audio: Audio) -> Audio:
-    waveform = audio.waveform
-    if waveform.dim() == 3:
-        if waveform.shape[1] == 1:
-            waveform = waveform.expand(waveform.shape[0], 2, waveform.shape[2]).contiguous()
-        elif waveform.shape[1] > 2:
-            waveform = waveform[:, :2, :].contiguous()
-    elif waveform.dim() == 2:
-        if waveform.shape[0] == 1:
-            waveform = waveform.expand(2, waveform.shape[1]).contiguous()
-        elif waveform.shape[0] > 2:
-            waveform = waveform[:2, :].contiguous()
-    return Audio(waveform=waveform, sampling_rate=audio.sampling_rate)
-
-
-def _ltx2_normalize_image_strengths(image_strength, n: int) -> list[float]:
-    if len(image_strength) == 1:
-        return [float(image_strength[0])] * n
-    if len(image_strength) != n:
-        raise ValueError(f"i2av image_strength: expected 1 or {n} values, got length {len(image_strength)}")
-    return [float(x) for x in image_strength]
 
 
 def _ltx2_resolve_pixel_frame_indices(image_frame_indices, n: int, num_frames: int) -> list[int]:
@@ -59,16 +35,8 @@ def _ltx2_resolve_pixel_frame_indices(image_frame_indices, n: int, num_frames: i
         if num_frames <= 1:
             return [0] * n
         return [round(i * (num_frames - 1) / (n - 1)) for i in range(n)]
-    if len(image_frame_indices) != n:
-        raise ValueError(f"i2av image_frame_indices: expected {n} indices (one per image), got {len(image_frame_indices)}")
     hi = num_frames - 1
     return [max(0, min(hi, int(x))) for x in image_frame_indices]
-
-
-def _ltx2_pixel_to_latent_frame_idx(pixel_frame_idx: int, temporal_scale: int) -> int:
-    if pixel_frame_idx == 0:
-        return 0
-    return (pixel_frame_idx - 1) // temporal_scale + 1
 
 
 def _ltx2_resize_video_denoise_mask_for_stage2(mask: torch.Tensor, target_h: int, target_w: int) -> torch.Tensor:
@@ -205,10 +173,7 @@ class LTX2Runner(DefaultRunner):
             num_frames=get_input_value(self.config, "num_frames"),
         )
         self.input_info.video_latent_shape, self.input_info.audio_latent_shape = self.get_latent_shape_with_target_hw()
-        self.video_denoise_mask = None
-        self.initial_video_latent = None
-        self._i2av_guiding_keyframe_meta = None
-        self._i2av_first_frame_meta = None
+        self._reset_conditioning()
 
         prompt = self.input_info.prompt
         if prompt not in text_encoder_cache:
@@ -230,19 +195,14 @@ class LTX2Runner(DefaultRunner):
 
     def clear_warmup_state(self):
         self.model.scheduler.clear()
-        for name in (
-            "video_denoise_mask",
-            "initial_video_latent",
-            "audio_denoise_mask",
-            "initial_audio_latent",
-            "_i2av_guiding_keyframe_meta",
-            "_i2av_first_frame_meta",
-        ):
-            setattr(self, name, None)
+        self._reset_conditioning()
         self.input_info = None
         self.__dict__.pop("inputs", None)
 
     def run_input_encoder(self):
+        self._reset_conditioning()
+        if self.input_info.task != "t2av":
+            self._validate_i2av_input_fields()
         encoder = {
             "t2av": self._run_input_encoder_local_t2av,
             "i2av": self._run_input_encoder_local_i2av,
@@ -262,7 +222,7 @@ class LTX2Runner(DefaultRunner):
         if self.config.get("use_upsampler", False):
             self.upsampler = self.load_upsampler()
 
-    def load_transformer(self, use_distilled_lora=False):
+    def load_transformer(self):
         ltx2_model_kwargs = {
             "model_path": self.config["model_path"],
             "config": self.config,
@@ -271,7 +231,8 @@ class LTX2Runner(DefaultRunner):
         model = self.transformer_model_class(**ltx2_model_kwargs)
         lora_configs = self.config.get("lora_configs")
         if lora_configs:
-            lora_adapter = LoraAdapter(model, model_prefix="model.diffusion_model.")
+            # The shared loader strips one leading namespace, including "model.".
+            lora_adapter = LoraAdapter(model, key_mapping_rules=[(r"^(?:(?:model\.)?diffusion_model\.)?", "model.diffusion_model.")])
             lora_adapter.apply_lora(lora_configs)
         return model
 
@@ -402,18 +363,19 @@ class LTX2Runner(DefaultRunner):
             height, width = self.input_info.size
             self.input_info.size = [height // 2, width // 2]
 
-    def _clear_ltx2_reference_audio_state(self) -> None:
-        """Avoid leaking ltx2_s2v audio conditioning into t2av/i2av runs on a reused runner."""
+    def _reset_conditioning(self):
+        """Clear request-specific inputs before encoding a new task."""
+        self.initial_video_latent = None
+        self.video_denoise_mask = None
+        self._i2av_first_frame_path = None
+        self._i2av_guiding_keyframes = []
+        self._ref_video_latent = None
         self.initial_audio_latent = None
         self.audio_denoise_mask = None
         self._ltx2_s2v_mux_audio = None
 
     @ProfilingContext4DebugL2("Run Encoders")
     def _run_input_encoder_local_t2av(self):
-        self._clear_ltx2_reference_audio_state()
-        self._clear_ltx2_reference_video_state()
-        self.video_denoise_mask = None
-        self.initial_video_latent = None
         self.prepare_stage1_size()
         self.input_info.video_latent_shape, self.input_info.audio_latent_shape = self.get_latent_shape_with_target_hw()  # Important: set latent_shape in input_info
         text_encoder_output = self.run_text_encoder(self.input_info)
@@ -426,19 +388,13 @@ class LTX2Runner(DefaultRunner):
     def _validate_i2av_input_fields(self) -> None:
         info = self.input_info
         n = len(info.image_path)
-        if n == 0:
-            return
-        st, fi = info.image_strength, info.image_frame_indices
-        if len(st) not in (1, n):
-            raise ValueError(f"i2av image_strength: need 1 or {n} values, got {len(st)}")
-        if fi and len(fi) != n:
-            raise ValueError(f"i2av image_frame_indices: need {n} indices, got {len(fi)}")
+        if n and len(info.image_strength) not in (1, n):
+            raise ValueError(f"i2av image_strength: need 1 or {n} values, got {len(info.image_strength)}")
+        if info.image_frame_indices and len(info.image_frame_indices) != n:
+            raise ValueError(f"i2av image_frame_indices: need {n} indices, got {len(info.image_frame_indices)}")
 
     @ProfilingContext4DebugL2("Run Encoders")
     def _run_input_encoder_local_i2av(self):
-        self._clear_ltx2_reference_audio_state()
-        self._clear_ltx2_reference_video_state()
-        self._validate_i2av_input_fields()
         self.prepare_stage1_size()
         self.input_info.video_latent_shape, self.input_info.audio_latent_shape = self.get_latent_shape_with_target_hw()
         text_encoder_output = self.run_text_encoder(self.input_info)
@@ -448,11 +404,6 @@ class LTX2Runner(DefaultRunner):
         return {
             "text_encoder_output": text_encoder_output,
         }
-
-    def _clear_ltx2_reference_video_state(self):
-        """Avoid leaking reference-video latents into non-v2av runs on a reused runner,
-        and avoid re-appending reference tokens in stage-2 upsampling."""
-        self._ref_video_latent = None
 
     def _get_ref_downscale_factor(self) -> float:
         """Read IC-LoRA reference-video downscale factor.
@@ -534,8 +485,6 @@ class LTX2Runner(DefaultRunner):
         """
         LTX-2.3 IC-LoRA video-to-audio-video.
         """
-        self._clear_ltx2_reference_audio_state()
-        self._validate_i2av_input_fields()
         self._override_size_from_ref_video()
         if not self.input_info.size:
             self.input_info.size = get_input_value(self.config, "size")
@@ -611,11 +560,6 @@ class LTX2Runner(DefaultRunner):
         # Optional image conditioning (character image / keyframes).
         if self.input_info.image_path:
             self.video_denoise_mask, self.initial_video_latent = self.run_vae_encoder()
-        else:
-            self.video_denoise_mask = None
-            self.initial_video_latent = None
-            self._i2av_guiding_keyframe_meta = None
-            self._i2av_first_frame_meta = None
 
         ref_strength = float(
             getattr(self.input_info, "reference_video_strength", None)
@@ -635,31 +579,32 @@ class LTX2Runner(DefaultRunner):
     @ProfilingContext4DebugL2("Run Encoders")
     def _run_input_encoder_local_ltx2_s2v(self):
         """Reference audio (frozen in latent) + optional reference images; mux original waveform when saving."""
-        self._clear_ltx2_reference_video_state()
-        self._validate_i2av_input_fields()
         self.prepare_stage1_size()
         self.input_info.video_latent_shape, self.input_info.audio_latent_shape = self.get_latent_shape_with_target_hw()
 
-        ap = (getattr(self.input_info, "audio_path", None) or "").strip()
-        if not ap:
+        audio_path = (self.input_info.audio_path or "").strip()
+        if not audio_path:
             raise ValueError("ltx2_s2v requires a non-empty audio_path.")
 
         num_frames = self.input_info.num_frames or get_input_value(self.config, "num_frames", 1)
         fps = float(self.config["fps"])
         max_duration = num_frames / fps
 
-        enc_device = next(self.audio_vae.encoder.parameters()).device
-        use_real_mel_spectrogram = self.config.get("use_real_mel_spectrogram", False)
-        decoded = decode_audio_from_file(ap, enc_device, 0.0, max_duration)
+        decoded = decode_audio_from_file(audio_path, max_duration=max_duration)
         if decoded is None:
-            raise ValueError(f"ltx2_s2v: failed to decode audio from {ap!r}.")
-        decoded = _ltx2_audio_to_stereo(decoded)
+            raise ValueError(f"ltx2_s2v: failed to decode audio from {audio_path!r}.")
+        waveform = decoded.waveform
+        if waveform.shape[0] == 1:
+            waveform = waveform.expand(2, -1).contiguous()
+        elif waveform.shape[0] > 2:
+            waveform = waveform[:2].contiguous()
+        self._ltx2_s2v_mux_audio = Audio(waveform, decoded.sampling_rate)
 
         with torch.no_grad(), self.audio_vae.active_encoder() as encoder:
             encoded = encode_audio(
-                decoded,
+                Audio(waveform.unsqueeze(0), decoded.sampling_rate),
                 encoder,
-                use_real_mel_spectrogram=use_real_mel_spectrogram,
+                use_real_mel_spectrogram=self.config.get("use_real_mel_spectrogram", False),
             )
         if encoded.dim() == 4:
             encoded = encoded.squeeze(0)
@@ -688,26 +633,28 @@ class LTX2Runner(DefaultRunner):
             device=AI_DEVICE,
         )
 
-        w = decoded.waveform.float()
-        if w.dim() == 3:
-            w = w.squeeze(0)
-        if w.shape[0] == 1:
-            w = w.expand(2, w.shape[1]).contiguous()
-        self._ltx2_s2v_mux_audio = Audio(waveform=w.cpu(), sampling_rate=int(decoded.sampling_rate))
-
         text_encoder_output = self.run_text_encoder(self.input_info)
 
-        if len(self.input_info.image_path) == 0:
-            self.video_denoise_mask = None
-            self.initial_video_latent = None
-            self._i2av_guiding_keyframe_meta = None
-        else:
+        if self.input_info.image_path:
             self.video_denoise_mask, self.initial_video_latent = self.run_vae_encoder()
 
         self.maybe_empty_cache()
         return {
             "text_encoder_output": text_encoder_output,
         }
+
+    def _encode_conditioning_image(self, path):
+        height, width = self.input_info.size
+        image = load_image_conditioning(
+            image_path=path,
+            height=height,
+            width=width,
+            dtype=GET_DTYPE(),
+            device=AI_DEVICE,
+            crf=int(self.config.get("image_conditioning_crf", 33)),
+        )
+        with torch.no_grad():
+            return self.video_vae.encode(image).squeeze(0)
 
     @ProfilingContext4DebugL1(
         "Run VAE Encoder",
@@ -716,151 +663,39 @@ class LTX2Runner(DefaultRunner):
         metrics_labels=["LTX2Runner"],
     )
     def run_vae_encoder(self):
-        """
-        Prepare image conditioning by loading images and encoding them to latents.
-
-        Returns:
-            tuple: (video_denoise_mask, initial_video_latent)
-                - video_denoise_mask: Mask indicating which frames to denoise (unpatchified, shape [1, F, H, W])
-                - initial_video_latent: Initial latent with conditioned frames (unpatchified, shape [C, F, H, W])
-        """
-        # Get latent shape
-        C, F, H, W = self.input_info.video_latent_shape
-
-        target_height = self.input_info.size[0]
-        target_width = self.input_info.size[1]
-        # Initialize denoise mask (1 = denoise, 0 = keep original)
-        # Shape: [1, F, H, W]
-        video_denoise_mask = torch.ones(
-            1,
-            F,
-            H,
-            W,
-            dtype=torch.float32,
-            device=AI_DEVICE,
-        )
-
-        # Initialize initial latent as zeros
-        initial_video_latent = torch.zeros(
-            C,
-            F,
-            H,
-            W,
-            dtype=GET_DTYPE(),
-            device=AI_DEVICE,
-        )
+        """Set the first-frame latent and defer other keyframes to scheduler setup."""
+        shape = self.input_info.video_latent_shape
+        video_denoise_mask = torch.ones((1, *shape[1:]), dtype=torch.float32, device=AI_DEVICE)
+        initial_video_latent = torch.zeros(shape, dtype=GET_DTYPE(), device=AI_DEVICE)
 
         image_paths = self.input_info.image_path
         n = len(image_paths)
         if n == 0:
-            if self.input_info.task == "i2av":
-                logger.warning("i2av: image_path is empty, skipping image conditioning")
-            else:
-                logger.info("ltx2_s2v: image_path empty, audio-only conditioning")
-            self._i2av_guiding_keyframe_meta = None
-            self._i2av_first_frame_meta = None
+            logger.warning("i2av: image_path is empty, skipping image conditioning")
             return video_denoise_mask, initial_video_latent
 
         num_frames = self.input_info.num_frames or get_input_value(self.config, "num_frames", 1)
-        strengths = _ltx2_normalize_image_strengths(self.input_info.image_strength, n)
-        raw_frame_idx = getattr(self.input_info, "image_frame_indices", None)
-        pixel_frame_indices = _ltx2_resolve_pixel_frame_indices(raw_frame_idx, n, num_frames)
-        temporal_scale = int(self.config["vae_scale_factors"][0])
+        strengths = [float(value) for value in self.input_info.image_strength]
+        if len(strengths) == 1:
+            strengths = strengths * n
+        pixel_frame_indices = _ltx2_resolve_pixel_frame_indices(self.input_info.image_frame_indices, n, num_frames)
 
-        guiding_keyframe_meta: list[tuple[str, int, float]] = []
-        self._i2av_first_frame_meta = None
-
-        for i, image_path in enumerate(image_paths):
-            strength = strengths[i]
-            pixel_frame_idx = pixel_frame_indices[i]
-            logger.info(f"  📷 Loading image: {image_path} pixel_frame={pixel_frame_idx} strength={strength} ({i + 1}/{n})")
-
-            # Load and preprocess image
-            image = load_image_conditioning(
-                image_path=image_path,
-                height=target_height,
-                width=target_width,
-                dtype=GET_DTYPE(),
-                device=AI_DEVICE,
-                crf=int(self.config.get("image_conditioning_crf", 33)),
-            )
-
-            with torch.no_grad():
-                encoded_latent = self.video_vae.encode(image)
-
-            encoded_latent = encoded_latent.squeeze(0)
-
-            # Pixel frame 0 → write into the latent time slot; other frames → guiding tokens appended in the scheduler.
-            if pixel_frame_idx != 0:
-                guiding_keyframe_meta.append((image_path, pixel_frame_idx, strength))
+        for path, pixel_idx, strength in zip(image_paths, pixel_frame_indices, strengths):
+            if pixel_idx != 0:
+                self._i2av_guiding_keyframes.append((path, pixel_idx, strength))
                 continue
-            self._i2av_first_frame_meta = (image_path, strength)
-
-            # Get the latent frame index by converting pixel frame to latent frame
-            # For LTX2, temporal compression is 8x, so latent_frame_idx = (frame_idx - 1) // 8 + 1 for frame_idx > 0
-            # or 0 for frame_idx == 0
-            latent_frame_idx = _ltx2_pixel_to_latent_frame_idx(pixel_frame_idx, temporal_scale)
-
-            if latent_frame_idx >= F:
-                logger.warning(f"⚠️  Latent frame index {latent_frame_idx} out of range [0, {F - 1}], skipping")
-                continue
-
-            # Set the latent at the specified frame
-            # encoded_latent shape: [C, 1, H_latent, W_latent]
-            initial_video_latent[:, latent_frame_idx : latent_frame_idx + 1, :, :] = encoded_latent
-
-            # Update denoise mask based on strength
-            # strength = 1.0 means keep original (don't denoise)
-            # strength = 0.0 means fully denoise
-            video_denoise_mask[:, latent_frame_idx, :, :] = 1.0 - strength
-
-            logger.info(f"  ✓ Encoded image to latent frame {latent_frame_idx}")
-        self._i2av_guiding_keyframe_meta = guiding_keyframe_meta
-
-        logger.info(f"✓ Image conditioning prepared successfully")
+            self._i2av_first_frame_path = path
+            initial_video_latent[:, :1] = self._encode_conditioning_image(path)
+            video_denoise_mask[:, 0] = 1.0 - strength
 
         return video_denoise_mask, initial_video_latent
 
-    def _build_i2av_video_guiding_latents(self):
-        """Encode guiding keyframe images at current size for scheduler.append (stage 1 / 2)."""
-        meta = getattr(self, "_i2av_guiding_keyframe_meta", None)
-        if not meta:
-            return None
-        th, tw = self.input_info.size[0], self.input_info.size[1]
-        out = []
-        for path, pixel_idx, strength in meta:
-            image = load_image_conditioning(
-                image_path=path,
-                height=th,
-                width=tw,
-                dtype=GET_DTYPE(),
-                device=AI_DEVICE,
-                crf=int(self.config.get("image_conditioning_crf", 33)),
-            )
-            with torch.no_grad():
-                enc = self.video_vae.encode(image).squeeze(0)
-            out.append((enc, pixel_idx, strength))
-        return out
-
     def _build_i2av_video_clean_latent(self, base_latent):
         """Replace stage-2 frame zero with a final-resolution VAE encoding."""
-        meta = getattr(self, "_i2av_first_frame_meta", None)
-        if meta is None:
+        if self._i2av_first_frame_path is None:
             return None
 
-        path, _strength = meta
-        th, tw = self.input_info.size[0], self.input_info.size[1]
-        image = load_image_conditioning(
-            image_path=path,
-            height=th,
-            width=tw,
-            dtype=GET_DTYPE(),
-            device=AI_DEVICE,
-            crf=int(self.config.get("image_conditioning_crf", 33)),
-        )
-        with torch.no_grad():
-            encoded = self.video_vae.encode(image).squeeze(0)
-
+        encoded = self._encode_conditioning_image(self._i2av_first_frame_path)
         clean_latent = base_latent.clone()
         if encoded.shape != clean_latent[:, :1].shape:
             raise ValueError(f"Stage-2 frame-zero conditioning shape must match the upsampled latent: {tuple(encoded.shape)} != {tuple(clean_latent[:, :1].shape)}")
@@ -913,13 +748,9 @@ class LTX2Runner(DefaultRunner):
             v_latent.unsqueeze(0).to(GET_DTYPE()),
             generator=self.model.scheduler.generator,
         )
-        # S2V preserves the conditioning audio in the final artifact. Decoding
-        # the generated audio latent here would be discarded by
-        # end_run_segment/process_images_after_vae_decoder, so avoid that
-        # unnecessary decoder/vocoder work.
-        mux_audio = getattr(self, "_ltx2_s2v_mux_audio", None)
-        if self.input_info.task == "ltx2_s2v" and mux_audio is not None:
-            audio = mux_audio
+        # S2V keeps the conditioning audio and skips the audio decoder and vocoder.
+        if self.input_info.task == "ltx2_s2v":
+            audio = self._ltx2_s2v_mux_audio
         else:
             audio = self.audio_vae.decode(a_latent.unsqueeze(0).to(GET_DTYPE()))
 
@@ -954,24 +785,17 @@ class LTX2Runner(DefaultRunner):
         self.input_info.video_latent_shape, self.input_info.audio_latent_shape = self.get_latent_shape_with_target_hw()
         _, _, stage2_h, stage2_w = self.input_info.video_latent_shape
         stage2_video_denoise_mask = None
-        if hasattr(self, "video_denoise_mask") and self.video_denoise_mask is not None:
+        if self.video_denoise_mask is not None:
             stage2_video_denoise_mask = _ltx2_resize_video_denoise_mask_for_stage2(self.video_denoise_mask, stage2_h, stage2_w)
 
-        # Drop the reference-video latent before stage-2 so IC-LoRA reference tokens are
-        # not appended twice (stage-1 already attached them; stage-2 only refines).
-        self._clear_ltx2_reference_video_state()
-
-        # Prepare scheduler using the shared method
-        stage2_audio_mask = getattr(self, "audio_denoise_mask", None)
-
-        stage2_clean_video_latent = self._build_i2av_video_clean_latent(upsampled_v_latent)
+        # IC-LoRA reference tokens only belong to stage 1.
+        self._ref_video_latent = None
         self._prepare_scheduler(
-            initial_video_latent=upsampled_v_latent,  # Use upsampled video latent
-            clean_video_latent=stage2_clean_video_latent,
-            initial_audio_latent=a_latent,  # Keep audio from stage 1 (aligned with distilled.py:183)
-            video_denoise_mask=stage2_video_denoise_mask,  # Keep keyframe constraints in stage 2
-            audio_denoise_mask=stage2_audio_mask,
-            noise_scale=upsample_distilled_sigmas[0].item(),  # Use first sigma as noise_scale (aligned with distilled.py:181)
+            initial_video_latent=upsampled_v_latent,
+            clean_video_latent=self._build_i2av_video_clean_latent(upsampled_v_latent),
+            initial_audio_latent=a_latent,
+            video_denoise_mask=stage2_video_denoise_mask,
+            noise_scale=upsample_distilled_sigmas[0].item(),
         )
         if prepare_only:
             return None
@@ -985,24 +809,14 @@ class LTX2Runner(DefaultRunner):
 
     def _prepare_scheduler(
         self,
+        *,
         initial_video_latent=None,
         clean_video_latent=None,
         initial_audio_latent=None,
         video_denoise_mask=None,
-        audio_denoise_mask=None,
         noise_scale=None,
     ):
-        """
-        Prepare scheduler with given latents and masks.
-
-        Args:
-            initial_video_latent: Base video latent to noise, such as stage-1 output after upsampling.
-            clean_video_latent: Clean video latent after applying image conditioning.
-            initial_audio_latent: Initial audio latent. If None, uses self.initial_audio_latent when set.
-            video_denoise_mask: Video denoise mask. If None, uses self.video_denoise_mask.
-            audio_denoise_mask: Audio denoise mask (0 = frozen). If None, uses self.audio_denoise_mask when set.
-            noise_scale: Noise scale for scheduler. If None, not passed to scheduler.
-        """
+        """Stage 2 supplies its own video conditioning at the upsampled resolution."""
         prepare_kwargs = {
             "seed": self.input_info.seed,
             "video_latent_shape": self.input_info.video_latent_shape,
@@ -1010,48 +824,28 @@ class LTX2Runner(DefaultRunner):
         }
         if initial_video_latent is not None:
             prepare_kwargs["initial_video_latent"] = initial_video_latent
+        else:
+            clean_video_latent = self.initial_video_latent
+            video_denoise_mask = self.video_denoise_mask
+
         if clean_video_latent is not None:
             prepare_kwargs["clean_video_latent"] = clean_video_latent
-        elif initial_video_latent is None and self.initial_video_latent is not None:
-            prepare_kwargs["clean_video_latent"] = self.initial_video_latent
-
-        ia = initial_audio_latent
-        if ia is None and getattr(self, "initial_audio_latent", None) is not None:
-            ia = self.initial_audio_latent
-        if ia is not None:
-            prepare_kwargs["initial_audio_latent"] = ia
-
-        adm = audio_denoise_mask
-        if adm is None and getattr(self, "audio_denoise_mask", None) is not None:
-            adm = self.audio_denoise_mask
-        if adm is not None:
-            prepare_kwargs["audio_denoise_mask"] = adm
-
         if video_denoise_mask is not None:
-            # Explicitly provided mask (not None)
             prepare_kwargs["video_denoise_mask"] = video_denoise_mask
-        elif hasattr(self, "video_denoise_mask") and self.video_denoise_mask is not None:
-            # video_denoise_mask was not explicitly provided, check if we should use self.video_denoise_mask
-            # Only use self.video_denoise_mask if we're in Stage 1 (not Stage 2 upsampler)
-            # Stage 2 passes explicit initial_video_latent (high-res), so mask should match high-res
-            # Stage 1 uses self.initial_video_latent (low-res), so mask matches low-res
-            if initial_video_latent is None or initial_video_latent is self.initial_video_latent:
-                # Stage 1: use the mask (low-res matches low-res latent)
-                prepare_kwargs["video_denoise_mask"] = self.video_denoise_mask
-            # Stage 2: don't pass mask, let scheduler create a full mask (all 1s) matching the high-res latent
-        # If video_denoise_mask is explicitly None and no self.video_denoise_mask exists,
-        # scheduler will create a full mask (all 1s) matching the latent shape
-
+        if initial_audio_latent is None:
+            initial_audio_latent = self.initial_audio_latent
+        if initial_audio_latent is not None:
+            prepare_kwargs["initial_audio_latent"] = initial_audio_latent
+        if self.audio_denoise_mask is not None:
+            prepare_kwargs["audio_denoise_mask"] = self.audio_denoise_mask
         if noise_scale is not None:
             prepare_kwargs["noise_scale"] = noise_scale
 
-        vg = self._build_i2av_video_guiding_latents()
-        if vg:
-            prepare_kwargs["video_guiding_latents"] = vg
-
-        ref_video_latent = getattr(self, "_ref_video_latent", None)
-        if ref_video_latent is not None:
-            prepare_kwargs["reference_video_latent"] = ref_video_latent
+        if self._i2av_guiding_keyframes:
+            # Each stage needs keyframes encoded at its own resolution.
+            prepare_kwargs["video_guiding_latents"] = [(self._encode_conditioning_image(path), index, strength) for path, index, strength in self._i2av_guiding_keyframes]
+        if self._ref_video_latent is not None:
+            prepare_kwargs["reference_video_latent"] = self._ref_video_latent
 
         self.model.scheduler.prepare(**prepare_kwargs)
 
@@ -1103,27 +897,21 @@ class LTX2Runner(DefaultRunner):
     def end_run_segment(self, segment_idx=None):
         self.gen_video_final = self.gen_video
         self.gen_audio_final = self.gen_audio
-        mux = getattr(self, "_ltx2_s2v_mux_audio", None)
-        if self.input_info.task == "ltx2_s2v" and mux is not None:
-            self.gen_audio_final = mux
 
     def process_images_after_vae_decoder(self):
         if self.input_info.return_result_tensor:
             return {"video": self.gen_video_final, "audio": self.gen_audio_final}
         elif self.input_info.save_result_path is not None:
-            if not dist.is_initialized() or dist.get_rank() == 0:
+            if is_main_process():
                 logger.info(f"🎬 Start to save video 🎬")
-                save_audio = self.gen_audio_final
-                if self.input_info.task == "ltx2_s2v" and getattr(self, "_ltx2_s2v_mux_audio", None) is not None:
-                    save_audio = self._ltx2_s2v_mux_audio
                 out_path = self.input_info.save_result_path
                 num_frames = self.input_info.num_frames or get_input_value(self.config, "num_frames")
                 tiling = TilingConfig.default() if self.config.get("use_tiling_vae", False) else None
                 with closing(self.gen_video_final) as video:
-                    save_video(
+                    encode_video(
                         video=video,
-                        fps=self.config.get("fps", 24),
-                        audio=save_audio,
+                        fps=self.config["fps"],
+                        audio=self.gen_audio_final,
                         output_path=out_path,
                         video_chunks_number=get_video_chunks_number(num_frames, tiling),
                     )

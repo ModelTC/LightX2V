@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import COMMON, VIDEO, VIDEO_OUTPUT
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import COMMON, VIDEO, VIDEO_OUTPUT, Argument, MultiTaskSpec
 
 SPECS = {
     "taomate_h3": MultiTaskSpec(

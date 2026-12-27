@@ -444,10 +444,6 @@ class MMRegistryContract:
 
 MM_REGISTRY_CONTRACTS = (
     MMRegistryContract("Default", "bf16", None, None, "torch", ("lightx2v",)),
-    MMRegistryContract("fp8-vllm", "fp8_e4m3_per_channel", "fp8_e4m3", "n", "vllm", ("lightx2v", "vllm")),
-    MMRegistryContract("int8-vllm", "int8_per_channel", "int8", "n", "vllm", ("lightx2v", "vllm")),
-    MMRegistryContract("fp8-sgl", "fp8_e4m3_per_channel", "fp8_e4m3", "n", "sgl_kernel", ("lightx2v", "sgl_kernel")),
-    MMRegistryContract("int8-sgl", "int8_per_channel", "int8", "n", "sgl_kernel", ("lightx2v", "sgl_kernel", "vllm")),
     MMRegistryContract("fp8-torchao", "fp8_e4m3_per_channel", "fp8_e4m3", "n_by_1", "torchao", ("lightx2v", "torchao")),
     MMRegistryContract("int8-torchao", "int8_per_channel", "int8", "n_by_1", "torchao", ("lightx2v", "torchao")),
     MMRegistryContract(
@@ -468,8 +464,8 @@ MM_REGISTRY_CONTRACTS = (
         ("lightx2v", "q8_kernels"),
         ("lightx2v.common.ops.mm.mm_weight:q8_linear",),
     ),
-    MMRegistryContract("fp8-triton", "fp8_e4m3_per_channel", "fp8_e4m3", "n", "triton", ("lightx2v", "triton")),
-    MMRegistryContract("int8-triton", "int8_per_channel", "int8", "n", "triton", ("lightx2v", "triton")),
+    MMRegistryContract("fp8-triton", "fp8_e4m3_per_channel", "fp8_e4m3", "n", "triton", ("lightx2v", "triton", "lightx2v_kernel_nvidia_triton")),
+    MMRegistryContract("int8-triton", "int8_per_channel", "int8", "n", "triton", ("lightx2v", "triton", "lightx2v_kernel_nvidia_triton")),
 )
 
 

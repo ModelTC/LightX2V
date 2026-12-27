@@ -9,6 +9,7 @@ from PIL import Image
 from loguru import logger
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from lightx2v.common.request import ImageState, get_input_value
 from lightx2v.models.input_encoders.hf.minimax_h3_image import MiniMaxH3ImageTextEncoder
 from lightx2v.models.input_encoders.hf.minimax_h3_image.preprocess import get_image_canvas_size, image_to_tensor, prepare_reference_images
 from lightx2v.models.networks.minimax_h3_image.model import MiniMaxH3ImageModel
@@ -16,13 +17,11 @@ from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.minimax_h3_image import MiniMaxH3ImageScheduler
 from lightx2v.models.video_encoders.hf.minimax_h3_image import MiniMaxH3ImageVAE
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.envs import GET_RECORDER_MODE
+from lightx2v.utils.envs import GET_RECORDER_MODE, seed_all
 from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, seed_all
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -34,6 +33,11 @@ class MiniMaxH3ImageRunner(DefaultRunner):
         "A cinematic photograph of a mountain lake.",
         "A wide cinematic photograph of a quiet mountain lake at dawn. A wooden rowboat rests beside a weathered dock in the foreground, with small ripples reflecting a pale orange sky. Across the water, a dark pine forest rises toward snow-covered peaks. Thin layers of mist drift between the trees and the shore. Soft morning light catches the reeds and smooth stones at the edge of the lake.",
     )
+
+    def close(self):
+        super().close()
+        for encoder in getattr(self, "text_encoders", None) or ():
+            encoder.unload_text_encoder()
 
     def __init__(self, config):
         if config.get("enable_cfg", False) or config.get("cfg_parallel", False):

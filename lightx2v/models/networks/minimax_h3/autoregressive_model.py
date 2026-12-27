@@ -6,10 +6,8 @@ the request/cache lifecycle; each model keeps its own KV and RoPE semantics.
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 
 from lightx2v.common.kvcache.manager import KVCacheManager
-from lightx2v.models.networks.minimax_h3.infer.module_io import MiniMaxH3SequenceParallelState
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -86,21 +84,3 @@ class H3AutoregressiveModel:
         cache = manager.get_self_attn_kv_cache(self.kv_cache_name)
         self.scheduler.cache = cache
         return cache
-
-    def _seq_parallel_pre_process(self, pre):
-        """Pad and shard all H3 rows before causal Ulysses attention."""
-        size, rank = dist.get_world_size(self.seq_p_group), dist.get_rank(self.seq_p_group)
-        padding = (-pre.hidden_states.shape[0]) % size
-        hidden = F.pad(pre.hidden_states, (0, 0, 0, padding))
-        pre.sequence_parallel_state = MiniMaxH3SequenceParallelState(
-            aux_length=0,
-            main_shard_length=hidden.shape[0] // size,
-            timestep_indices=pre.timestep_indices,
-            adaln_indices=pre.adaln_indices,
-            rotary_emb=pre.rotary_emb,
-            valid_seq_len=pre.valid_sequence_length,
-        )
-        pre.hidden_states = hidden.chunk(size)[rank].contiguous()
-        pre.timestep_indices = F.pad(pre.timestep_indices, (0, padding)).chunk(size)[rank].contiguous()
-        pre.adaln_indices = F.pad(pre.adaln_indices, (0, padding)).chunk(size)[rank].contiguous()
-        return pre

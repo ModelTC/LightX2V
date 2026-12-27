@@ -23,9 +23,9 @@
         250
     ],
     "dit_quantized": true,
-    "dit_quant_scheme": "int8-vllm",
+    "dit_quant_scheme": "int8-triton",
     "t5_quantized": true,
-    "t5_quant_scheme": "int8",
+    "t5_quant_scheme": "int8-triton",
     "request_defaults": {
         "num_frames": 81,
         "size": [720, 1280]

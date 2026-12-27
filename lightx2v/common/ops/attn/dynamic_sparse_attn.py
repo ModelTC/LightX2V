@@ -3,9 +3,10 @@ from functools import partial
 import torch
 from loguru import logger
 
-from lightx2v.utils import workload_stats
+from lightx2v.common import workload_stats
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 
+from .compute_stats import from_sparsity
 from .template import AttnWeightTemplate
 
 try:
@@ -57,7 +58,7 @@ def dynamic_sparse_sage2(
     lut, valid_block_num = block_map_incremental_lut_triton(sparse_map)
     out = sage2_block_sparse_attn(q, k, v, lut, valid_block_num, block_q, block_k, arch)
     if workload_stats.enabled("attention"):
-        workload_stats.record_sparse_attn(q, k, v, sparse_map, block_q, block_k, topk_ratio, arch)
+        workload_stats.record_sparse_attn(q, k, v, sparse_map, block_q, block_k, topk_ratio, arch, operator="dynamic_sparse_sage2")
     return out
 
 
@@ -89,7 +90,7 @@ class DynamicSparseAttnWeight(AttnWeightTemplate):
             return facts
         q, k, v = (arguments[name] for name in ("q", "k", "v"))
         # Use the sparsity that initialized the production router; avoid a keep-to-sparsity-to-keep rounding cycle.
-        facts = self.compute_sparse_stats_from_sparsity(q, k, v, self.sparsity_ratio, self.BLKQ, self.BLKK, min_blocks=0 if self.operator == "triton_ar" else 1, layout="SHD")
+        facts = from_sparsity(q, k, v, self.sparsity_ratio, self.BLKQ, self.BLKK, min_blocks=0 if self.operator == "triton_ar" else 1, layout="SHD")
         facts["shape"] = {"q": list(q.shape), "k": list(k.shape), "v": list(v.shape), "layout": "SHD"}
         facts["sparse"].update(method="SLA", backend=self.operator)
         return facts

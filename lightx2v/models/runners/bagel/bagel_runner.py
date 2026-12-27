@@ -1,12 +1,9 @@
 import gc
-import os
 
-import cv2
 import torch
-import torch.distributed as dist
-from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import ImageState
 from lightx2v.models.networks.bagel.model import BagelModel
 from lightx2v.models.runners.bagel.i2i_utils import load_bagel_i2i_input_image, resize_pil_to_shape, resolve_bagel_i2i_image_shape
 from lightx2v.models.runners.bagel.t2i_utils import get_bagel_latent_downsample, resolve_bagel_t2i_image_shape
@@ -15,17 +12,13 @@ from lightx2v.models.schedulers.bagel.scheduler import BagelScheduler
 from lightx2v.models.video_encoders.hf.bagel.vae import BagelVae
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
-from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.image_io import resolve_image_output_path
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
-
-
-def _has_save_path(input_info):
-    return bool(getattr(input_info, "save_result_path", None))
 
 
 @RUNNER_REGISTER("bagel")
@@ -150,44 +143,9 @@ class BagelRunner(DefaultRunner):
             "latent_downsample": get_bagel_latent_downsample(self.config),
             "latent_channel": self.config["vae_config"]["z_channels"],
             "latent_patch_size": self.config["latent_patch_size"],
-            "return_result_tensor": bool(getattr(self.input_info, "return_result_tensor", False)),
+            "return_result_tensor": self.input_info.return_result_tensor,
             "save_result_path": self.input_info.save_result_path,
         }
-
-    def _save_images(self, images, input_info, log_prefix="Image saved"):
-        if dist.is_initialized() and dist.get_rank() != 0:
-            return
-        if input_info.return_result_tensor:
-            return
-        if not _has_save_path(input_info):
-            return
-
-        image_prefix, image_suffix = os.path.splitext(input_info.save_result_path)
-        image_suffix = image_suffix.lstrip(".") or "png"
-        images = images[0] if isinstance(images[0], list) else images[:1]
-        method = self.config.get("save_image_method", "opencv")
-        for idx, image in enumerate(images):
-            out_path = f"{image_prefix}_{idx:05d}.{image_suffix}" if len(images) > 1 else f"{image_prefix}.{image_suffix}"
-            with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {out_path}", time_unit="ms"):
-                pixels = image.detach().cpu().numpy()
-                image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-                save_image(image, out_path, method)
-            self.record_output("image", out_path)
-            logger.info(f"{log_prefix}: {out_path}")
-
-    def _finalize_pipeline_outputs(self, input_info, images, latents=None, generator=None):
-        if latents is not None:
-            del latents
-        if generator is not None:
-            del generator
-        torch_device_module.empty_cache()
-        gc.collect()
-
-        if input_info.return_result_tensor:
-            return {"images": images}
-        if _has_save_path(input_info):
-            return {"images": None}
-        return {"images": images}
 
     def run_pipeline(self, input_info):
         self.input_info = input_info
@@ -204,7 +162,14 @@ class BagelRunner(DefaultRunner):
         latents, generator = self.run_dit()
         decode_info = self._build_decode_info(image_shape)
         images = self.run_vae_decoder(latents, decode_info)
+        del latents, generator
         self.end_run()
 
-        self._save_images(images, input_info)
-        return self._finalize_pipeline_outputs(input_info, images, latents=latents, generator=generator)
+        if input_info.return_result_tensor or not input_info.save_result_path:
+            return {"images": images}
+        if is_main_process():
+            path = resolve_image_output_path(input_info.save_result_path)
+            self.save_image_tensor(images[0], path, channels_first=False)
+            self.record_output("image", path)
+            logger.info(f"Image saved: {path}")
+        return {"images": None}

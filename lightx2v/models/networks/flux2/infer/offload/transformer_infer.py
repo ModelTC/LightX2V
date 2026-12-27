@@ -96,8 +96,6 @@ class Flux2OffloadTransformerInfer(Flux2TransformerInfer):
         hidden_states = pre_infer_out.hidden_states
         encoder_hidden_states = pre_infer_out.encoder_hidden_states
         timestep = pre_infer_out.timestep
-        image_rotary_emb = pre_infer_out.image_rotary_emb
-        image_rotary_positions = pre_infer_out.image_rotary_positions
 
         num_txt_tokens = encoder_hidden_states.shape[0]
         timestep_act = F.silu(timestep)
@@ -123,8 +121,7 @@ class Flux2OffloadTransformerInfer(Flux2TransformerInfer):
                     encoder_hidden_states,
                     double_stream_mod_img,
                     double_stream_mod_txt,
-                    image_rotary_emb,
-                    image_rotary_positions,
+                    pre_infer_out,
                 )
 
         self._run_event_block_stage(
@@ -146,8 +143,7 @@ class Flux2OffloadTransformerInfer(Flux2TransformerInfer):
                     hidden_states,
                     None,
                     single_stream_mod,
-                    image_rotary_emb,
-                    image_rotary_positions,
+                    pre_infer_out,
                     num_txt_tokens=num_txt_tokens,
                 )
 
@@ -171,8 +167,6 @@ class Flux2OffloadTransformerInfer(Flux2TransformerInfer):
         hidden_states = pre_infer_out.hidden_states
         encoder_hidden_states = pre_infer_out.encoder_hidden_states
         timestep = pre_infer_out.timestep
-        image_rotary_emb = pre_infer_out.image_rotary_emb
-        image_rotary_positions = pre_infer_out.image_rotary_positions
 
         num_txt_tokens = encoder_hidden_states.shape[0]
         timestep_act = F.silu(timestep)
@@ -197,8 +191,7 @@ class Flux2OffloadTransformerInfer(Flux2TransformerInfer):
                     encoder_hidden_states,
                     double_stream_mod_img,
                     double_stream_mod_txt,
-                    image_rotary_emb,
-                    image_rotary_positions,
+                    pre_infer_out,
                 )
 
             self.offload_manager_double.swap_blocks()
@@ -220,8 +213,7 @@ class Flux2OffloadTransformerInfer(Flux2TransformerInfer):
                     hidden_states,
                     None,
                     single_stream_mod,
-                    image_rotary_emb,
-                    image_rotary_positions,
+                    pre_infer_out,
                     num_txt_tokens=num_txt_tokens,
                 )
 

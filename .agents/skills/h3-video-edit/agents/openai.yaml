@@ -1,0 +1,4 @@
+interface:
+  display_name: "H3 Reference Video Prompts"
+  short_description: "Write H3 prompts for swaps, motion transfer and creative remakes"
+  default_prompt: "Use $h3-video-edit to write English prompts for a two-person outfit change. Replace both faces from the opening frame and track each outfit through the transition."

@@ -9,6 +9,7 @@ from loguru import logger
 
 from lightx2v.models.networks.minimax_h3.infer.offload import MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
+from lightx2v.utils.parallel import is_main_process
 
 
 class MiniMaxH3TransformerInferMagCaching(MiniMaxH3TransformerInfer):
@@ -94,13 +95,14 @@ class MiniMaxH3TransformerInferMagCaching(MiniMaxH3TransformerInfer):
 
     def _calibration_stats(self, residual, pre_infer_out):
         # Accumulate in chunks to avoid materializing two full FP32 copies of
-        # the long joint sequence. Count replicated SP prefix rows only once.
+        # the long joint sequence.
         state = pre_infer_out.sequence_parallel_state
-        start = state.aux_length if state is not None and dist.get_rank(self.seq_p_group) != 0 else 0
+        length = state.local_valid_len if state is not None else residual.shape[0]
         totals = torch.zeros(4, dtype=torch.float64, device=residual.device)
-        for offset in range(start, residual.shape[0], 1024):
-            current = residual[offset : offset + 1024].float()
-            previous = self.residual_cache[offset : offset + 1024].to(device=residual.device, dtype=torch.float32)
+        for offset in range(0, length, 1024):
+            rows = slice(offset, min(offset + 1024, length))
+            current = residual[rows].float()
+            previous = self.residual_cache[rows].to(device=residual.device, dtype=torch.float32)
             current_norm = current.norm(dim=-1)
             previous_norm = previous.norm(dim=-1)
             ratios = current_norm / previous_norm.clamp_min(1e-8)
@@ -117,7 +119,7 @@ class MiniMaxH3TransformerInferMagCaching(MiniMaxH3TransformerInfer):
     def clear(self):
         try:
             if self.enable_magcache_calibration and len(self.norm_ratio) == self.scheduler.infer_steps:
-                if not dist.is_initialized() or dist.get_rank() == 0:
+                if is_main_process():
                     output_dir = Path(self.config.get("magcache_calibration_dir", ".")).expanduser()
                     output_dir.mkdir(parents=True, exist_ok=True)
                     for name, values in (("mag_ratio", self.norm_ratio), ("mag_std", self.norm_std), ("cos_dis", self.cos_dis)):

@@ -2,6 +2,8 @@
 
 import torch
 
+from lightx2v.common.offload.shared_weight_map import is_store_tensor
+
 
 class FusedQKVStorage:
     def __init__(self, sources, target):
@@ -28,12 +30,20 @@ class FusedQKVStorage:
         offset = first.storage_offset()
         shared = True
         for tensor in native:
-            shared &= tensor.is_contiguous() and tensor.untyped_storage().data_ptr() == first.untyped_storage().data_ptr() and tensor.storage_offset() == offset
+            shared &= (
+                tensor.dtype == first.dtype
+                and tensor.shape[1:] == first.shape[1:]
+                and tensor.is_contiguous()
+                and tensor.untyped_storage().data_ptr() == first.untyped_storage().data_ptr()
+                and tensor.storage_offset() == offset
+            )
             offset += tensor.numel()
         shape = (sum(tensor.shape[0] for tensor in native), *first.shape[1:])
         if shared:
             # Also recognizes slices of an existing offload CUDA buffer.
             joined = first.as_strided(shape, first.stride())
+        elif any(is_store_tensor(tensor) for tensor in native):
+            raise ValueError("Store-backed Q/K/V must be adjacent; preload with use_fused_qkv enabled")
         else:
             joined = torch.empty(shape, dtype=first.dtype, device=first.device, pin_memory=first.device.type == "cpu" and first.is_pinned())
             torch.cat(native, dim=0, out=joined)
@@ -59,6 +69,9 @@ class FusedQKVStorage:
                     self._bind(attr, self._join(tensors, dim), dim)
                 else:
                     setattr(self.target, attr, None)
+        # Fused ConvRot rotates the shared input once for all three projections.
+        if hasattr(self.sources[0], "_convrot_groupsize"):
+            self.target._convrot_groupsize = self.sources[0]._convrot_groupsize
         self.target.bias = None
         self.target.has_lora_branch = False
 
@@ -73,7 +86,7 @@ class FusedQKVStorage:
             if tensor is None and pinned is None:
                 continue
             if device == "cpu" and pinned is not None:
-                if tensor is not None and tensor.data_ptr() != pinned.data_ptr():
+                if not is_store_tensor(pinned) and tensor is not None and tensor.data_ptr() != pinned.data_ptr():
                     pinned.copy_(tensor, non_blocking=non_blocking)
                 moved = pinned
             else:

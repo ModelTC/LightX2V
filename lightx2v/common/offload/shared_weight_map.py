@@ -79,6 +79,11 @@ class PinnedWeightViewMap(Mapping[str, _ValueT], Generic[_ValueT]):
 SharedWeightViewMap = PinnedWeightViewMap
 
 
+def is_store_tensor(tensor):
+    """Views, including transposes and fused projections, share the storage marker."""
+    return tensor is not None and tensor.device.type == "cpu" and hasattr(tensor.untyped_storage(), "_lightx2v_weight_store_shmid")
+
+
 def consume_weight(
     weight_mapping: MutableMapping[str, _ValueT] | SharedWeightViewMap[_ValueT],
     key: str,

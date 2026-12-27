@@ -1,5 +1,22 @@
 # YuE2 end-to-end audio inference
 
+## Apple Silicon (MPS)
+
+From the repository root, activate an arm64 LightX2V environment with MPS-enabled PyTorch and the model dependencies. Prepare the weights as described below. Run sample 1 with the CLI, or start the HTTP service and submit the same sample with the client below. Install the yue2-infer decoder and place YuE2-Vae alongside YuE2-3B.
+
+```bash
+export PLATFORM=mps
+export MODEL_PATH="/path/to/models/YuE2-3B"
+bash scripts/yue2/run_yue2.sh 1
+bash scripts/yue2/server/start_server.sh
+```
+
+In another terminal with the same environment:
+
+```bash
+python scripts/yue2/server/post_t2a.py --function-id 1 --output yue2.flac
+```
+
 The environment is assumed to be ready. Scripts use the active `python` / `torchrun`. All 13 functions share one data directory and one `run_yue2.sh`; select the function with the first argument.
 
 Run the commands below from the LightX2V repository root. Before running, set `lightx2v_path` and `model_path` at the top of the launch script to your actual locations. Sample data defaults to `assets/inputs/yue2` inside the repository.

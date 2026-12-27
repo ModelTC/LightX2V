@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 from lightx2v_rl.rewards.common import (
     DEFAULT_WEIGHTS,
     PROTOCOL_VERSION,
+    allows_float_rgb,
     encode_request,
     resolve_source_fps,
     validate_metrics,
@@ -84,18 +85,19 @@ def compute_score(
     source_fps=16.0,
     timeout_seconds=1800.0,
     video_layout="TCHW",
+    hps_iteration=0.0,
 ):
     """Score one uint8 video using its text prompt in reward_model.ground_truth.
 
     Returns upstream's scalar ``score``, plus every weighted and raw metric for
     logging. The trainer's optional per-reward estimator consumes the raw fields.
     """
-    payload, weights = _prepare_score_request(solution_image, ground_truth, extra_info, weights, aggregation, source_fps, video_layout)
+    payload, weights = _prepare_score_request(solution_image, ground_truth, extra_info, weights, aggregation, source_fps, video_layout, hps_iteration)
     result = _request(endpoint, "/score", payload=payload, timeout_seconds=timeout_seconds)
     return _parse_score_response(result, weights, aggregation)
 
 
-def _prepare_score_request(solution_image, ground_truth, extra_info, weights, aggregation, source_fps, video_layout):
+def normalize_score_weights(weights):
     weights = DEFAULT_WEIGHTS if weights is None else weights
     if not isinstance(weights, Mapping):
         raise ValueError("weights must map supported reward names to finite weights")
@@ -103,10 +105,25 @@ def _prepare_score_request(solution_image, ground_truth, extra_info, weights, ag
     weights = {name: float(weights[name]) for name in metrics}
     if any(not math.isfinite(weight) for weight in weights.values()) or not any(weights.values()):
         raise ValueError("Reward weights must be finite, with at least one nonzero weight")
+    return weights
+
+
+def _prepare_score_request(solution_image, ground_truth, extra_info, weights, aggregation, source_fps, video_layout, hps_iteration=0.0):
+    weights = normalize_score_weights(weights)
     if aggregation not in {"mean", "sum"}:
         raise ValueError("aggregation must be mean or sum")
-    video = video_to_tchw(solution_image, video_layout)
-    payload = encode_request(video, ground_truth, metrics, resolve_source_fps(extra_info, source_fps))
+    context = extra_info if isinstance(extra_info, Mapping) and allows_float_rgb(weights, True) else {}
+    evaluation = context.get("evaluation", False)
+    video = video_to_tchw(solution_image, video_layout, allow_float=allows_float_rgb(weights, evaluation))
+    payload = encode_request(
+        video,
+        ground_truth,
+        weights,
+        resolve_source_fps(extra_info, source_fps),
+        hps_iteration=hps_iteration,
+        annotations=context.get("metadata") if "geneval" in weights else None,
+        evaluation=evaluation,
+    )
     return payload, weights
 
 
@@ -132,6 +149,7 @@ async def compute_score_async(
     source_fps=16.0,
     timeout_seconds=1800.0,
     video_layout="TCHW",
+    hps_iteration=0.0,
 ):
     """Async transport with the same NPZ protocol and score semantics as Wan."""
     from lightx2v_rl.rewards.async_http import post_json
@@ -145,6 +163,7 @@ async def compute_score_async(
         aggregation,
         source_fps,
         video_layout,
+        hps_iteration,
     )
     result = await post_json(session, endpoint, "/score", payload=payload, content_type="application/x-npz", timeout_seconds=timeout_seconds)
     return _parse_score_response(result, weights, aggregation)

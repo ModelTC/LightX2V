@@ -162,8 +162,8 @@ class DistAttention(Attention):
 
 
 class MemEffAttention(Attention):
-    def forward(self, x: Tensor, attn_bias=None, pos=None) -> Tensor:
+    def forward(self, x: Tensor, attn_bias=None, pos=None, rope_cache=None) -> Tensor:
         assert pos is None
         if attn_bias is not None:
             raise AssertionError("xFormers is required for using nested tensors")
-        return super().forward(x)
+        return super().forward(x, rope_cache=rope_cache)

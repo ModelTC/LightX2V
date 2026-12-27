@@ -1,10 +1,25 @@
 #!/usr/bin/env bash
-# Install the legacy reward stack without touching .venv-rl.
+# Install the selected reward stack in its own virtual environment.
 set -euo pipefail
 
 RL_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RL_MODULE_DIR="$(cd -- "$RL_SCRIPT_DIR/../.." && pwd)"
-RL_REWARD_ENV="$RL_MODULE_DIR/.venv-reward"
+case "${1:-legacy}" in
+    legacy)
+        RL_REWARD_ENV="$RL_MODULE_DIR/.venv-reward"
+        RL_REWARD_REQUIREMENTS=reward
+        RL_REWARD_TRANSFORMERS=4.51.3
+        ;;
+    hpsv3_plus_plus)
+        RL_REWARD_ENV="$RL_MODULE_DIR/.venv-hpsv3-plus-plus"
+        RL_REWARD_REQUIREMENTS=hpsv3_plus_plus
+        RL_REWARD_TRANSFORMERS=4.57.0
+        ;;
+    *)
+        printf 'Usage: %s [legacy|hpsv3_plus_plus]\n' "$0" >&2
+        exit 2
+        ;;
+esac
 RL_REWARD_PYTHON="$RL_REWARD_ENV/bin/python"
 cd "$RL_MODULE_DIR"
 
@@ -30,7 +45,7 @@ from pathlib import Path
 expected = Path(sys.argv[1]).resolve()
 if (not (expected / 'pyvenv.cfg').is_file() or Path(sys.prefix).resolve() != expected
         or sys.prefix == sys.base_prefix or expected == Path(sys.argv[2]).resolve()):
-    raise SystemExit('Refusing to install HPSv3 outside its isolated reward virtual environment.')
+    raise SystemExit('Refusing to install outside the selected isolated reward environment.')
 PY_ENV
 
 if command -v uv >/dev/null 2>&1; then
@@ -47,19 +62,17 @@ else
 fi
 
 reward_pip torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
-reward_pip -r "$RL_MODULE_DIR/requirements/reward.txt"
+reward_pip -r "$RL_MODULE_DIR/requirements/$RL_REWARD_REQUIREMENTS.txt"
 reward_pip --no-deps -e "$RL_MODULE_DIR"
 
-"$RL_REWARD_PYTHON" - <<'PY'
+"$RL_REWARD_PYTHON" - "$RL_REWARD_TRANSFORMERS" <<'PY'
 import sys
-import peft
 import torch
 import transformers
 print("Reward Python:", sys.executable)
 print("Torch:", torch.__version__, "CUDA runtime:", torch.version.cuda)
-print("Transformers:", transformers.__version__, "PEFT:", peft.__version__)
-assert transformers.__version__ == "4.51.3"
-assert peft.__version__ == "0.17.0"
+print("Transformers:", transformers.__version__)
+assert transformers.__version__ == sys.argv[1]
 PY
 
 printf '\nReward environment ready: %s\n' "$RL_REWARD_ENV"

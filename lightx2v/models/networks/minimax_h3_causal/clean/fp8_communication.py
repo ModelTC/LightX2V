@@ -91,6 +91,7 @@ class FP8QKV(NamedTuple):
         scale_offset, stride = fp8_packet_layout(local_length * 3 * heads, dim)
         shape = (size * local_length, heads, dim)
         outputs = tuple(torch.empty(shape, device=self.data.device, dtype=self.dtype) for _ in range(3))
+        output_stride = outputs[0].stride()
         total_rows = shape[0] * heads
         kernels._qkv_post_fp8_kernel[(triton.cdiv(total_rows, 16),)](
             self.data.view(torch.float8_e4m3fn),
@@ -103,7 +104,9 @@ class FP8QKV(NamedTuple):
             size,
             heads,
             dim,
-            heads * size,
+            output_stride,
+            output_stride,
+            output_stride,
             0,
             heads,
             stride,
@@ -123,7 +126,7 @@ def exchange_output_fp8(value: torch.Tensor, group_name: str, size: int) -> torc
 
     from lightx2v.common.ops.attn.kernels import ulysses_layout as kernels
 
-    kernels._check_cuda_contiguous(value)
+    kernels._check_cuda_layout(value)
     length, shard_heads, dim = value.shape
     kernels._check_hidden_dims(dim, "packed attention fp8 path")
     # Match the tail padding applied before sequence sharding, without a copy.

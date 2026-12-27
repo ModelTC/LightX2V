@@ -2,8 +2,7 @@
 
 FP8 (RDNA4 / gfx1201) drives torch._scaled_mm; INT8 (RDNA3 / gfx1100) drives
 torch._int_mm. Both quantize the released BF16 checkpoint on load, so no
-pre-quantized checkpoint and no aiter build are required. CUTLASS / sgl / vLLM
-FP8 kernels are CUDA-only, which is why these platform-native paths exist.
+pre-quantized checkpoint and no aiter build are required.
 """
 
 import torch
@@ -24,8 +23,7 @@ def _gcn_arch():
 class MMWeightWfp8channelAfp8channeldynamicRocm(MMWeightQuantTemplate):
     """W-fp8-e4m3-channel-sym / A-fp8-e4m3-token-dynamic via torch._scaled_mm.
 
-    MIOpen/CUTLASS/sgl FP8 kernels are unavailable on ROCm gfx1201 (RDNA4), but
-    torch._scaled_mm drives a working FP8 GEMM there. Weights are quantized from
+    Uses torch._scaled_mm on ROCm gfx1201 (RDNA4). Weights are quantized from
     the released BF16 checkpoint on load (no pre-quantized checkpoint needed).
     """
 

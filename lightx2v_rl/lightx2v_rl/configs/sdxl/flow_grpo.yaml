@@ -1,0 +1,9 @@
+inherits: diffusionart
+algorithm: flow_grpo
+sampling:
+  noise_level: 0.8
+training:
+  learning_rate: 0.0001
+  ratio_clip: 0.00001
+  adv_clip: 5.0
+  output_dir: lightx2v_rl/outputs/sdxl_${algorithm}_pickscore

@@ -83,7 +83,7 @@ RL_HEALTH_URLS=()
 cleanup() {
     local status=$? pid deadline alive
     trap - EXIT INT TERM
-    # setsid gives every child its own process group, including vLLM descendants.
+    # setsid gives every child its own process group, including any subprocesses.
     for pid in "${RL_CHILD_PIDS[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
     deadline=$((SECONDS + 10))
     while (( SECONDS < deadline )); do

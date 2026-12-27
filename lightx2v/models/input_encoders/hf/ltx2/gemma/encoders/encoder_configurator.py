@@ -14,7 +14,8 @@ from lightx2v.models.input_encoders.hf.ltx2.gemma.feature_extractor import (
     FeatureExtractorV1,
     FeatureExtractorV2,
 )
-from lightx2v.models.input_encoders.hf.ltx2.utils import KeyValueOperationResult, ModelConfigurator, ModuleOps, SDOps
+from lightx2v.models.input_encoders.hf.ltx2.utils import ModuleOps
+from lightx2v.models.networks.ltx2.checkpoint import KeyValueOperationResult, ModelConfigurator, SDOps
 
 
 class GemmaTextEncoderConfigurator(ModelConfigurator[GemmaTextEncoder]):
@@ -92,8 +93,8 @@ def _create_feature_extractor(
     )
 
 
-AV_GEMMA_TEXT_ENCODER_KEY_OPS = (
-    SDOps("AV_GEMMA_TEXT_ENCODER_KEY_OPS")
+EMBEDDINGS_PROCESSOR_KEY_OPS = (
+    SDOps("EMBEDDINGS_PROCESSOR_KEY_OPS")
     # 1. Map the feature extractor (V1: aggregate_embed inside feature_extractor)
     .with_matching(prefix="text_embedding_projection.aggregate_embed.")
     .with_replacement("text_embedding_projection.aggregate_embed.", "feature_extractor.aggregate_embed.")
@@ -107,6 +108,10 @@ AV_GEMMA_TEXT_ENCODER_KEY_OPS = (
     .with_replacement("model.diffusion_model.video_embeddings_connector.", "embeddings_processor.video_connector.")
     .with_matching(prefix="model.diffusion_model.audio_embeddings_connector.")
     .with_replacement("model.diffusion_model.audio_embeddings_connector.", "embeddings_processor.audio_connector.")
+)
+
+AV_GEMMA_TEXT_ENCODER_KEY_OPS = (
+    EMBEDDINGS_PROCESSOR_KEY_OPS
     # 3. Map language model layers (note the double .model prefix)
     .with_matching(prefix="language_model.model.")
     .with_replacement("language_model.model.", "model.model.language_model.")

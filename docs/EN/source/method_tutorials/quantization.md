@@ -8,13 +8,16 @@ LightX2V supports quantized inference for DIT, VAE, T5, and CLIP models, reducin
 
 ## 🔧 Quantization Modes
 
+Run `pip install -e lightx2v_kernel/nvidia/triton` from the repository root. This package provides activation quantization, matrix multiplication, and fused dequantization for standard FP8 and INT8 on NVIDIA GPUs. Triton compiles on first use. No manual LightX2V CUDA extension build is required.
+
+For standard W8A8, use the `kernel-implementation` naming convention. Select `fp8-triton` or `int8-triton` to match the weights. To migrate RMSNorm, set the relevant `rms_type`, `rms_norm_type`, or `t5_rms_norm_type` to `rmsnorm-triton`. A100 rejects FP8 during initialization. Select `int8-triton` with matching weights on A100. The table lists hardware targets. Measure performance on each device.
+
 | Quantization Mode | Weight Quantization | Activation Quantization | Compute Kernel | Supported Hardware |
 |--------------|----------|----------|----------|----------|
-| `fp8-vllm` | FP8 channel symmetric | FP8 channel dynamic symmetric | [VLLM](https://github.com/vllm-project/vllm) | H100/H200/H800, RTX 40 series, etc. |
-| `int8-vllm` | INT8 channel symmetric | INT8 channel dynamic symmetric | [VLLM](https://github.com/vllm-project/vllm) | A100/A800, RTX 30/40 series, etc.  |
-| `fp8-sgl` | FP8 channel symmetric | FP8 channel dynamic symmetric | [SGL](https://github.com/sgl-project/sglang/tree/main/sgl-kernel) | H100/H200/H800, RTX 40 series, etc. |
-| `fp8-f16-accum` | FP8 channel symmetric | FP8 row-wise dynamic symmetric | CUTLASS FP16 accumulation | RTX 5090 (SM120) |
-| `int8-sgl` | INT8 channel symmetric | INT8 channel dynamic symmetric | [SGL](https://github.com/sgl-project/sglang/tree/main/sgl-kernel) | A100/A800, RTX 30/40 series, etc.  |
+| `fp8-triton` | FP8 E4M3 per output channel | Dynamic per-token FP8 | Triton with FP32 accumulation | H100, RTX 5090, L40S, RTX 4090 |
+| `int8-triton` | INT8 per output channel | Dynamic per-token INT8 | Triton with INT32 accumulation | H100, RTX 5090, L40S, RTX 4090, A100 |
+| `fp8-f16-accum` | FP8 per output channel | Dynamic per-token FP8 | CUTLASS with FP16 accumulation | H100 (SM90), RTX 5090 (SM120) |
+| `fp8-f32-accum` | FP8 per output channel | Dynamic per-token FP8 | CUTLASS with FP32 accumulation | H100 (SM90) |
 | `fp8-q8f` | FP8 channel symmetric | FP8 channel dynamic symmetric | [Q8-Kernels](https://github.com/KONAKONA666/q8_kernels) | RTX 40 series, L40S, etc. |
 | `int8-q8f` | INT8 channel symmetric | INT8 channel dynamic symmetric | [Q8-Kernels](https://github.com/KONAKONA666/q8_kernels) | RTX 40 series, L40S, etc. |
 | `int8-torchao` | INT8 channel symmetric | INT8 channel dynamic symmetric | [TorchAO](https://github.com/pytorch/ao) | A100/A800, RTX 30/40 series, etc. |
@@ -58,7 +61,7 @@ hf download lightx2v/Encoders-Lightx2v \
 
 ### Method 2: Self-Quantize Models
 
-For detailed quantization tool usage, refer to: [Model Conversion Documentation](https://github.com/ModelTC/lightx2v/tree/main/tools/convert/readme_zh.md)
+Use the [quantization Skill](https://github.com/ModelTC/lightx2v/blob/main/tools/convert/quantize/SKILL.md) for Wan2.1 DiT, MiniMax-H3 DiT, video VAE decoder and text encoder scripts. It also covers generating scripts for other models.
 
 ---
 
@@ -68,54 +71,40 @@ For detailed quantization tool usage, refer to: [Model Conversion Documentation]
 
 #### Supported Quantization Modes
 
-DIT quantization modes (`dit_quant_scheme`) support: `fp8-vllm`, `int8-vllm`, `fp8-sgl`, `fp8-f16-accum`, `int8-sgl`, `fp8-q8f`, `int8-q8f`, `int8-torchao`, `int4-g128-marlin`, `fp8-b128-deepgemm`
+Use `fp8-triton` or `int8-triton` for standard `dit_quant_scheme` configurations. Depending on the model and checkpoint, other options include `fp8-f16-accum`, `fp8-f32-accum`, `fp8-q8f`, `int8-q8f`, `int8-torchao`, `int4-g128-marlin`, and `fp8-b128-deepgemm`.
 
 #### Configuration Example
 
 ```json
 {
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "dit_quantized_ckpt": "/path/to/dit_quantized_model"
 }
 ```
 
 > 💡 **Tip**: When there's only one DIT model in the script's `model_path`, `dit_quantized_ckpt` doesn't need to be specified separately.
 
-#### MiniMax-H3 FP8 with FP16 Accumulation
+#### MiniMax-H3 dedicated FP8 accumulation modes
 
-On RTX 5090, MiniMax-H3 can use FP8 inputs with FP16 accumulation through `fp8-f16-accum`. Convert
-the weights with the `h3-fp8-f16-accum` profile; regular `fp8-sgl` checkpoints are not compatible.
-DiT and Video VAE decoder are converted separately. The profile selects the qmax-14 projections,
-keeps standard FP8 quantization for the remaining layers, and records the policy in safetensors
-metadata.
+H100 and RTX 5090 can use `fp8-f16-accum`. H100 also supports `fp8-f32-accum`. Both modes require the NVIDIA Triton package and an architecture-matched `lightx2v-kernel-nvidia-cuda` build. See the [CUDA extension instructions](https://github.com/ModelTC/LightX2V/tree/main/lightx2v_kernel/nvidia/cuda).
+
+Both accumulation modes use the checkpoints produced below. Start from the original floating-point DiT weights and run this command from the repository root. Use `transformer_ref` for the reference variant.
 
 ```bash
-python tools/convert/converter.py \
-    --source /path/to/MiniMax-H3/transformer \
-    --output /path/to/h3_quantized \
-    --output_name minimax_h3_dit_fp8_f16_accum \
-    --output_ext .safetensors \
-    --model_type h3 \
-    --device cuda \
-    --quantized \
-    --bits 8 \
-    --linear_type fp8 \
-    --quantization_profile h3-fp8-f16-accum \
-    --single_file
+python tools/convert/quantize/quantize_minimax_h3_dit.py \
+  --source /path/to/MiniMax-H3/transformer --linear_type fp8-f16-accum \
+  --output /path/to/minimax_h3_dit_fp8_f16_accum.safetensors
+```
 
-python tools/convert/converter.py \
-    --source /path/to/MiniMax-H3/vae \
-    --output /path/to/h3_quantized \
-    --output_name minimax_h3_video_vae_fp8_f16_accum \
-    --output_ext .safetensors \
-    --model_type h3_video_vae_decoder \
-    --device cuda \
-    --quantized \
-    --bits 8 \
-    --linear_type fp8 \
-    --quantization_profile h3-fp8-f16-accum \
-    --single_file
+The script sets weight qmax to 14 for 300 attention and FFN projections and 448 for 50 AdaLN projections. It writes the `h3-fp8-f16-accum` profile to the safetensors metadata. Standard `fp8-triton` checkpoints are incompatible with this profile.
+
+For the configuration below, quantize the decoder from the original video VAE. The output keeps the encoder unchanged. For `video_vae_quant_scheme=fp8-triton`, use `--linear_type fp8` instead.
+
+```bash
+python tools/convert/quantize/quantize_minimax_h3_vae.py \
+  --source /path/to/MiniMax-H3/vae --linear_type fp8-f16-accum \
+  --output /path/to/minimax_h3_video_vae_fp8_f16_accum.safetensors
 ```
 
 ```json
@@ -136,17 +125,7 @@ levels. In the validated MiniMax-H3 workload, DiT produced non-finite FFN-out va
 error with qmax 14. The current H3 policy therefore fixes activation qmax to 7 for DiT and 14 for
 Video VAE, avoiding mismatches between runtime configuration and checkpoint conversion.
 
-The kernel is enabled only for DiT Q/K/V, attention output, and FFN projections, and for Video VAE
-packed QKV, attention output, and FFN projections. It falls back to `fp8-sgl` when the extension is
-unavailable or the device is not SM120. DiT tensor parallel also currently uses the `fp8-sgl` fallback.
-Initialization logs report the effective scope or fallback reason. All other pipeline settings are
-independent of this quantization mode.
-
-The kernel automatically tunes its CUTLASS tile and swizzle for each exact GEMM shape. The first use
-of an unseen shape benchmarks the built-in candidates in C++ and keeps the winner in a process-local
-C++ cache; later calls in the same process perform only a cache lookup. Enabling `warmup` moves the
-tuning cost out of the first request when warmup covers the production shapes. A restarted process
-tunes its shapes again and does not write to the user's cache directory.
+Dedicated accumulation applies to DiT Q/K/V, attention output, and FFN projections and to the Video VAE decoder’s packed QKV, attention output, and FFN projections. Standard AdaLN projections and the decoder’s `proj_out` use Triton FP8. Initialization fails if the requested mode is unavailable on the device or in the installed extension.
 
 ### MiniMax-H3 Video VAE Encoder Conv3D
 
@@ -167,29 +146,9 @@ FP32 accumulation uses the standard full E4M3 range and does not require a named
 the checkpoint profile because weight and activation quantization must share its validated qmax constraint. It is the
 more aggressive mode and should be qualified for output quality before deployment.
 
-The converter starts from a runtime-compatible combined H3 Video VAE FP8 checkpoint. Its Decoder Linear weights
-and scales must already be FP8 and FP32, with FP16 biases. In this source checkpoint, all Encoder tensors retain the
-original FP32 dtype. The converter validates but does not modify the Decoder. It quantizes 27 of the 33 Encoder Conv3D
-weights; the remaining six sensitive weights and all Encoder biases stay FP32. It does not convert a BF16 Decoder.
-Use the same Encoder FP8 mode for conversion and runtime execution. Decoder tensors and metadata are preserved,
-so `video_vae_quant_scheme` must match the source Decoder (`fp8-sgl` or `fp8-f16-accum`). The example below starts
-from an FP8-F16 Decoder checkpoint meeting the dtype requirements above and adds Encoder qmax-21 quantization;
-it does not change the Decoder's qmax-14 policy:
+For the two CUTLASS modes, use a separate script on the output of `quantize_minimax_h3_vae.py`. Preserve the decoder weights, FP32 scales, FP16 biases and checkpoint metadata. Quantize only the 27 Conv3D weights selected by the encoder policy. Keep the other six weights and all encoder biases in FP32. Match `video_vae_quant_scheme` to the decoder and `vae_encoder_conv_mode` to the encoder conversion.
 
-```bash
-python tools/convert/converter.py \
-    --source /path/to/minimax_h3_video_vae_fp8_f16_accum.safetensors \
-    --output /path/to/h3_quantized \
-    --output_name minimax_h3_video_vae_fp8_f16_accum_encoder_conv_q21 \
-    --output_ext .safetensors \
-    --model_type h3_video_vae_encoder \
-    --vae_encoder_conv_mode cutlass_fp8_f16_accum \
-    --device cuda \
-    --quantized \
-    --bits 8 \
-    --linear_type fp8 \
-    --single_file
-```
+> Use the quantization Skill to generate a script that reads `minimax_h3_video_vae_fp8_f16_accum.safetensors`. Apply the `cutlass_fp8_f16_accum` encoder Conv3D policy and preserve decoder tensors and metadata. Save `minimax_h3_video_vae_fp8_f16_accum_encoder_conv_q21.safetensors`.
 
 Add the matching mode and checkpoint to the complete startup JSON selected by `--config_json`,
 or by Python `create_generator(config_json=...)`:
@@ -206,25 +165,32 @@ or by Python `create_generator(config_json=...)`:
 These settings are loaded once with the VAE and apply to subsequent requests. Keep `model_variant` as the
 startup weight selection (`fl2av` or `ref2av`); choose `task` within that variant in each request. Request
 overrides continue to use `size=[height, width]`, `num_frames`, and `save_result_path`; `fps`, compile,
-warmup, and `vae_encoder_conv_mode` remain startup settings. The conversion command above is an offline
-weight-conversion tool, so its output arguments describe a checkpoint rather than an inference result.
+warmup, and `vae_encoder_conv_mode` remain startup settings.
 
-FP8 Conv3D currently supports SM120 only and requires a `lightx2v_kernel_nvidia` (or compatible legacy `lightx2v_kernel`) wheel built from a revision containing the
-FP8 Conv3D operator. A new Conv3D shape is tuned automatically on first use and its winner is reused by later calls in
-the same process; no separate offline tuning step is required.
+FP8 Conv3D requires SM120 and a `lightx2v-kernel-nvidia-cuda` build containing the operator. It tunes a new Conv3D shape on first use and reuses the result within the process.
+
+### MiniMax-H3 Text Encoder
+
+Start with the indexed BF16 `text_encoder` directory. The script exports Qwen3-VL language layers 0–49 with FP8 projections and BF16 embeddings and norms. In the [FP8 text encoder preset](https://github.com/ModelTC/LightX2V/blob/main/configs/minimax_h3/fp8/minimax_h3_encoder_fp8.json), set `text_encoder_quantized_ckpt` to the output path.
+
+```bash
+python tools/convert/quantize/quantize_minimax_h3_text.py \
+  --source /path/to/MiniMax-H3/text_encoder \
+  --output /path/to/minimax_h3_text_encoder_fp8.safetensors
+```
 
 ### T5 Model Quantization
 
 #### Supported Quantization Modes
 
-T5 quantization modes (`t5_quant_scheme`) support: `int8-vllm`, `fp8-sgl`, `int8-q8f`, `fp8-q8f`, `int8-torchao`
+T5 quantization modes (`t5_quant_scheme`) support: `int8-triton`, `fp8-triton`, `int8-q8f`, `fp8-q8f`, `int8-torchao`
 
 #### Configuration Example
 
 ```json
 {
     "t5_quantized": true,
-    "t5_quant_scheme": "fp8-sgl",
+    "t5_quant_scheme": "fp8-triton",
     "t5_quantized_ckpt": "/path/to/t5_quantized_model"
 }
 ```
@@ -235,14 +201,14 @@ T5 quantization modes (`t5_quant_scheme`) support: `int8-vllm`, `fp8-sgl`, `int8
 
 #### Supported Quantization Modes
 
-CLIP quantization modes (`clip_quant_scheme`) support: `int8-vllm`, `fp8-sgl`, `int8-q8f`, `fp8-q8f`, `int8-torchao`
+CLIP quantization modes (`clip_quant_scheme`) support: `int8-triton`, `fp8-triton`, `int8-q8f`, `fp8-q8f`, `int8-torchao`
 
 #### Configuration Example
 
 ```json
 {
     "clip_quantized": true,
-    "clip_quant_scheme": "fp8-sgl",
+    "clip_quant_scheme": "fp8-triton",
     "clip_quantized_ckpt": "/path/to/clip_quantized_model"
 }
 ```
@@ -269,7 +235,7 @@ If memory is insufficient, you can combine parameter offloading to further reduc
 - [Quantization Inference Scripts](https://github.com/ModelTC/LightX2V/tree/main/scripts/quantization)
 
 ### Tool Documentation
-- [Quantization Tool Documentation](https://github.com/ModelTC/lightx2v/tree/main/tools/convert/readme_zh.md)
+- [Quantization Skill](https://github.com/ModelTC/lightx2v/blob/main/tools/convert/quantize/SKILL.md)
 - [LightCompress Quantization Documentation](https://github.com/ModelTC/llmc/blob/main/docs/zh_cn/source/backend/lightx2v.md)
 
 ### Model Repositories

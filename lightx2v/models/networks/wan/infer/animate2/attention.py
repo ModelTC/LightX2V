@@ -9,10 +9,11 @@ from lightx2v.common.ops.attn.template import AttnWeightTemplate
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 
 
-def partition_attention(q, k, v, backend, *, origin_len, origin_area, log_scale=0.0):
+def partition_attention(q, k, v, backend, *, origin_len, origin_area, reference_frame_tokens=None, log_scale=0.0):
     from lightx2v.common.ops.attn.ring_attn import _merge_attention_blocks
 
-    area, valid_q, valid_ref, total_q, total_ref = animate2_token_layout(origin_len, origin_area)
+    area, valid_q, valid_ref, total_q, total_ref = animate2_token_layout(origin_len, origin_area, reference_frame_tokens)
+    reference_area = area if reference_frame_tokens is None else reference_frame_tokens
     if math.isnan(log_scale) or log_scale == math.inf:
         raise ValueError("Expected finite log_scale or -inf")
     if q.ndim != 3 or k.shape != v.shape or k.ndim != 3 or q.shape[1:] != k.shape[1:]:
@@ -41,8 +42,8 @@ def partition_attention(q, k, v, backend, *, origin_len, origin_area, log_scale=
     # Query frame t sees only reference frame t-1 in addition to the generation keys.
     reference, reference_lse = dense(
         q[area:valid_q].reshape(-1, area, heads, dim),
-        k[total_q : total_q + valid_ref].reshape(-1, area, heads, dim),
-        v[total_q : total_q + valid_ref].reshape(-1, area, heads, dim),
+        k[total_q : total_q + valid_ref].reshape(-1, reference_area, heads, dim),
+        v[total_q : total_q + valid_ref].reshape(-1, reference_area, heads, dim),
     )
     tail, _ = _merge_attention_blocks(main[area:], lse[area:], reference, reference_lse)
     output = torch.zeros_like(q)
@@ -63,5 +64,5 @@ class PartitionedFlexAttnWeight(AttnWeightTemplate):
     def compute_stats(self, arguments, output):
         return {"status": "composite", "note": "Count attention FLOPs in the dense apply_with_lse subcalls."}
 
-    def apply(self, q, k, v, *, origin_len, origin_area, log_scale=0.0, **kwargs):
-        return partition_attention(q, k, v, self.dense_attention, origin_len=origin_len, origin_area=origin_area, log_scale=log_scale)
+    def apply(self, q, k, v, *, origin_len, origin_area, reference_frame_tokens=None, log_scale=0.0, **kwargs):
+        return partition_attention(q, k, v, self.dense_attention, origin_len=origin_len, origin_area=origin_area, reference_frame_tokens=reference_frame_tokens, log_scale=log_scale)

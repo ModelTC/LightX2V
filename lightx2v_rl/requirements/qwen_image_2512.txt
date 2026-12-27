@@ -1,0 +1,5 @@
+# Standalone Qwen-Image-2512 backend. Keep the existing CUDA PyTorch (>=2.8).
+diffusers>=0.36,<0.39
+transformers>=4.57,<5
+peft>=0.18,<0.22
+accelerate>=1.11,<2

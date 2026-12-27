@@ -91,7 +91,7 @@ For text-to-image compilation, select [qwen_image_t2i_2512_compile.json](../../c
 ```json
 {
     "use_compile": true,
-    "rms_norm_type": "sgl-kernel"
+    "rms_norm_type": "rmsnorm-triton"
 }
 ```
 

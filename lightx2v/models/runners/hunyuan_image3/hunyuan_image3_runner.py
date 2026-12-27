@@ -13,9 +13,11 @@ import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 from safetensors import safe_open
+from torch.overrides import TorchFunctionMode
 from tqdm.auto import tqdm
 from transformers import GenerationConfig
 
+from lightx2v.common.request import ImageState
 from lightx2v.models.networks.hunyuan_image3.infer.kv_cache import HunyuanImage3StaticKVCache
 from lightx2v.models.networks.hunyuan_image3.model import HunyuanImage3Model
 from lightx2v.models.runners.default_runner import DefaultRunner
@@ -26,9 +28,10 @@ from lightx2v.models.runners.hunyuan_image3.flashinfer_autotune import (
 )
 from lightx2v.models.schedulers.hunyuan_image3.scheduler import HunyuanImage3Scheduler
 from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
+from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,23 @@ class HunyuanImage3TextGenerationPlan:
     first_bot_task: str
     stage_transitions: list[tuple[int, list[int]]]
     final_stop_tokens: list[int]
+
+
+class _RemapCudaDeviceMode(TorchFunctionMode):
+    """Redirect the upstream VAE's hardcoded CUDA allocation for empty_cache."""
+
+    def __init__(self, device):
+        self.device = device
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is torch.empty and kwargs and kwargs.get("device") == "cuda":
+            kwargs = {**kwargs, "device": self.device}
+        return func(*args, **(kwargs or {}))
+
+
+def _device_autocast(device, dtype):
+    enabled = device.type == AI_DEVICE and dtype != torch.float32
+    return torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled)
 
 
 @RUNNER_REGISTER("hunyuan_image3")
@@ -198,7 +218,7 @@ class HunyuanImage3Runner(DefaultRunner):
             return
 
         task = self.input_info.task
-        load_vae_on_this_rank = not (task == "t2i" and self._sequence_parallel_enabled() and not self._is_output_rank())
+        load_vae_on_this_rank = not (task == "t2i" and self._sequence_parallel_enabled() and not is_main_process())
         if load_vae_on_this_rank:
             self.vae_decoder = self._load_vae_decoder()
         else:
@@ -256,7 +276,13 @@ class HunyuanImage3Runner(DefaultRunner):
 
     def _load_vae_decoder(self):
         logger.info("Loading HunyuanImage3 VAE weights")
-        vae = self.hunyuan_vae_cls.from_config(self.hunyuan_config.vae)
+        vae_device = self._vae_device()
+        # TODO: Remove this branch and _RemapCudaDeviceMode once Tencent's AutoencoderKLConv3D stops hardcoding device="cuda" for empty_cache.
+        if vae_device.type == "cuda":
+            vae = self.hunyuan_vae_cls.from_config(self.hunyuan_config.vae)
+        else:
+            with _RemapCudaDeviceMode(vae_device):
+                vae = self.hunyuan_vae_cls.from_config(self.hunyuan_config.vae)
         vae.eval()
         for param in vae.parameters():
             param.requires_grad = False
@@ -278,7 +304,7 @@ class HunyuanImage3Runner(DefaultRunner):
             raise RuntimeError(f"HunyuanImage3 VAE weights are incomplete; missing {len(missing)} keys, first key: {missing[0]}")
 
         vae_dtype = getattr(torch, self.hunyuan_config.vae_dtype, torch.float32)
-        return vae.to(device=self._vae_device(), dtype=vae_dtype)
+        return vae.to(device=vae_device, dtype=vae_dtype)
 
     def _load_prefixed_module_weights(self, module, prefix):
         loaded_keys = set()
@@ -418,7 +444,7 @@ class HunyuanImage3Runner(DefaultRunner):
             coordination_required=distributed_parallel_active,
             process_group=self._parallel_control_group() if distributed_parallel_active else None,
             status_device_resolver=self._pipeline_latent_device if distributed_parallel_active else None,
-            is_cache_writer=self._is_output_rank() if distributed_parallel_active else False,
+            is_cache_writer=distributed_parallel_active and is_main_process(),
         )
         return FlashInferAutotuneController.from_config(
             config=self._flashinfer_autotune_config(),
@@ -533,9 +559,6 @@ class HunyuanImage3Runner(DefaultRunner):
             return self._active_seq_group()
         return None
 
-    def _is_output_rank(self):
-        return not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0
-
     def _broadcast_parallel_tensor(self, tensor):
         group = self._parallel_control_group()
         if group is None:
@@ -642,9 +665,6 @@ class HunyuanImage3Runner(DefaultRunner):
 
     def _cfg_parallel_enabled(self):
         return bool(self.config.get("cfg_parallel", False)) and bool(self.config.get("enable_cfg", False))
-
-    def _is_distributed_nonzero_rank(self):
-        return dist.is_available() and dist.is_initialized() and dist.get_rank() != 0
 
     def _cfg_parallel_rank(self):
         if not self._cfg_parallel_enabled():
@@ -773,7 +793,7 @@ class HunyuanImage3Runner(DefaultRunner):
         if self.config.get("cfg_distilled", False):
             model_inputs["guidance"] = torch.tensor([1000.0 * guidance_scale], device=latent_model_input.device, dtype=torch.bfloat16)
         if self.config.get("use_meanflow", False):
-            raise NotImplementedError("HunyuanImage3 native meanflow sampling is not implemented yet.")
+            model_inputs["timesteps_r"] = self.scheduler.timesteps_r[step_index].repeat(latent_model_input.shape[0])
         return model_inputs
 
     def _attach_tokenizer_cond_masks(self, cond_inputs, tokenizer_output, device):
@@ -958,7 +978,7 @@ class HunyuanImage3Runner(DefaultRunner):
         return self.hunyuan_tokenizer.decode(token_tensor)
 
     def _print_text_generation_chunk(self, text="", end=""):
-        if self._is_output_rank():
+        if is_main_process():
             print(text, end=end, flush=True)
 
     @torch.no_grad()
@@ -1025,7 +1045,7 @@ class HunyuanImage3Runner(DefaultRunner):
                         model_inputs = self._build_text_model_inputs(input_ids, tokenizer_output, rope_image_info=rope_image_info)
                     else:
                         model_inputs = self._build_text_model_inputs(input_ids, tokenizer_output, cond_inputs=cond_inputs, rope_image_info=rope_image_info)
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                with _device_autocast(device, torch.bfloat16):
                     if graph_controller.enabled:
                         pre_infer_out = self.model.prepare_ar_pre_infer(model_inputs)
                         if not first_cache_step and graph_controller.is_target_decode(pre_infer_out):
@@ -1045,7 +1065,7 @@ class HunyuanImage3Runner(DefaultRunner):
             generated.append(next_token_id)
             if stream_output:
                 text_chunk = self._decode_generated_text_token(next_token_id)
-                if stream_callback is not None and self._is_output_rank():
+                if stream_callback is not None and is_main_process():
                     stream_callback(text_chunk)
                 else:
                     self._print_text_generation_chunk(text_chunk)
@@ -1178,7 +1198,7 @@ class HunyuanImage3Runner(DefaultRunner):
         vae_device = self._vae_device()
         image_tensor = image_tensor.unsqueeze(0).to(vae_device)
         autocast_dtype = getattr(torch, self.hunyuan_config.vae_autocast_dtype, torch.float16)
-        with torch.autocast(device_type="cuda", dtype=autocast_dtype, enabled=vae_device.type == "cuda" and autocast_dtype != torch.float32):
+        with _device_autocast(vae_device, autocast_dtype):
             encoded = vae.encode(image_tensor)
             latents = encoded if torch.is_tensor(encoded) else encoded.latent_dist.sample(generator)
             if hasattr(vae.config, "shift_factor") and vae.config.shift_factor:
@@ -1251,7 +1271,7 @@ class HunyuanImage3Runner(DefaultRunner):
                     "spatial_shapes": torch.stack([vit_image.vision_encoder_kwargs["spatial_shapes"] for vit_image in vit_images], dim=0).to(vision_device),
                     "attention_mask": torch.stack([vit_image.vision_encoder_kwargs["pixel_attention_mask"] for vit_image in vit_images], dim=0).to(vision_device),
                 }
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=vision_device.type == "cuda"):
+            with _device_autocast(vision_device, torch.bfloat16):
                 image_embeds = self.vision_model(pixel_values, **image_kwargs).last_hidden_state
                 image_embeds = self.vision_aligner(image_embeds)
             cond_vit_embeds.append(image_embeds.to(self._pipeline_latent_device(), dtype=torch.bfloat16))
@@ -1336,7 +1356,7 @@ class HunyuanImage3Runner(DefaultRunner):
             total=len(self.scheduler.timesteps),
             desc="HunyuanImage3 denoise",
             dynamic_ncols=True,
-            disable=bool(self.config.get("disable_progress_bar", False)) or not self._is_output_rank(),
+            disable=bool(self.config.get("disable_progress_bar", False)) or not is_main_process(),
         )
         autotune_controller = self._build_flashinfer_autotune_controller()
         with autotune_controller.context():
@@ -1361,7 +1381,7 @@ class HunyuanImage3Runner(DefaultRunner):
                         kv_states[1],
                         guidance_scale,
                     )
-                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=latents.device.type == "cuda"):
+                    with _device_autocast(latents.device, torch.bfloat16):
                         prediction = self.model.infer_cfg_serial(cond_model_inputs, uncond_model_inputs)["diffusion_prediction"].to(latents.device)
 
                 elif cfg_mode == "batch":
@@ -1388,11 +1408,7 @@ class HunyuanImage3Runner(DefaultRunner):
                         taylor_cache_dic["current_step"] = step_index
                         model_inputs["cache_dic"] = taylor_cache_dic
 
-                    with torch.autocast(
-                        device_type="cuda",
-                        dtype=torch.bfloat16,
-                        enabled=latents.device.type == "cuda",
-                    ):
+                    with _device_autocast(latents.device, torch.bfloat16):
                         prediction = self.model.infer(model_inputs)["diffusion_prediction"].to(latents.device)
 
                     # Transformer 返回 batch=2 prediction，
@@ -1433,11 +1449,7 @@ class HunyuanImage3Runner(DefaultRunner):
                         taylor_cache_dic["current_step"] = step_index
                         model_inputs["cache_dic"] = taylor_cache_dic
 
-                    with torch.autocast(
-                        device_type="cuda",
-                        dtype=torch.bfloat16,
-                        enabled=latents.device.type == "cuda",
-                    ):
+                    with _device_autocast(latents.device, torch.bfloat16):
                         prediction = self.model.infer(model_inputs)["diffusion_prediction"].to(latents.device)
 
                     # CFG parallel 不需要在 runner 中 chunk/combine。
@@ -1470,7 +1482,7 @@ class HunyuanImage3Runner(DefaultRunner):
             latents = latents.unsqueeze(2)
 
         autocast_dtype = getattr(torch, self.hunyuan_config.vae_autocast_dtype, torch.float16)
-        with torch.autocast(device_type="cuda", dtype=autocast_dtype, enabled=vae_device.type == "cuda" and autocast_dtype != torch.float32):
+        with _device_autocast(vae_device, autocast_dtype):
             image = vae.decode(latents, return_dict=False, generator=generator)[0]
         if hasattr(vae, "ffactor_temporal"):
             image = image.squeeze(2)
@@ -1512,7 +1524,7 @@ class HunyuanImage3Runner(DefaultRunner):
             cot_text=cot_text,
         )
         latents = self._denoise_latents(prepared_inputs, image_size)
-        if not self._is_output_rank():
+        if not is_main_process():
             return []
         return self._decode_latents(latents, prepared_inputs["generator"])
 
@@ -1544,7 +1556,7 @@ class HunyuanImage3Runner(DefaultRunner):
             cond_inputs=gen_cond_inputs,
         )
         latents = self._denoise_latents(prepared_inputs, image_size)
-        if not self._is_output_rank():
+        if not is_main_process():
             return []
         images = self._decode_latents(latents, prepared_inputs["generator"])
         if input_info.save_result_path and not input_info.return_result_tensor:
@@ -1577,7 +1589,7 @@ class HunyuanImage3Runner(DefaultRunner):
         else:
             raise NotImplementedError("HunyuanImage3 native runner supports task=t2i/ti2i (i2i is a compatibility alias).")
 
-        if not self._is_output_rank():
+        if not is_main_process():
             return {"image": None}
 
         if getattr(input_info, "return_result_tensor", False):
@@ -1589,17 +1601,12 @@ class HunyuanImage3Runner(DefaultRunner):
         return {"image": None}
 
     def close(self):
-        """Release graph and collective resources."""
+        """Release graphs and shared CPU weights."""
         controller = self.__dict__.pop("_hunyuan_ar_cuda_graph_controller", None)
         try:
             if controller is not None:
                 controller.close()
         finally:
-            try:
-                model = getattr(self, "model", None)
-                if model is not None:
-                    model.close_shared_cpu_weights()
-            finally:
-                context = self.config.get("parallel_context")
-                if context is not None:
-                    context.close()
+            model = getattr(self, "model", None)
+            if model is not None:
+                model.close_shared_cpu_weights()

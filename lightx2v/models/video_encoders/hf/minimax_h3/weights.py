@@ -30,6 +30,7 @@ import torch
 import torch.nn as nn
 from safetensors import safe_open
 
+from lightx2v.common.offload.cpu_weight_store import open_cpu_shard
 from lightx2v.models.video_encoders.hf.minimax_h3.fp8_encoder_conv_policy import (
     FP8_ENCODER_CONV_PROFILE_METADATA_KEY,
     FP8_ENCODER_CONV_WEIGHT_QMAX_METADATA_KEY,
@@ -134,7 +135,7 @@ def inspect_fp8_encoder_conv_checkpoint(
     )
 
 
-def validate_safetensors_subset(module: nn.Module, component_dir: str | Path, *, key_mapping: dict[str, str] | None = None) -> SafetensorsSubsetReport:
+def validate_safetensors_subset(module: nn.Module, component_dir: str | Path, *, key_mapping: dict[str, str] | None = None, cpu_weight_store=None, layout="native") -> SafetensorsSubsetReport:
     """Validate keys, shapes and dtypes, optionally mapping checkpoint keys to module names."""
 
     files = _component_files(component_dir)
@@ -146,7 +147,7 @@ def validate_safetensors_subset(module: nn.Module, component_dir: str | Path, *,
     ignored = 0
 
     for filename in files:
-        with safe_open(filename, framework="pt", device="cpu") as checkpoint:
+        with open_cpu_shard(filename, cpu_weight_store, layout=layout) as checkpoint:
             for key in checkpoint.keys():
                 parameter_key = key_mapping.get(key, key)
                 if parameter_key not in expected:
@@ -179,7 +180,9 @@ def validate_safetensors_subset(module: nn.Module, component_dir: str | Path, *,
     return SafetensorsSubsetReport(Path(component_dir), files, tuple(sorted(found)), ignored)
 
 
-def load_safetensors_subset(module: nn.Module, component_dir: str | Path, *, key_mapping: dict[str, str] | None = None) -> SafetensorsSubsetReport:
+def load_safetensors_subset(
+    module: nn.Module, component_dir: str | Path, *, key_mapping: dict[str, str] | None = None, cpu_weight_store=None, layout="native", register_cuda=False
+) -> SafetensorsSubsetReport:
     """Load exactly ``module.state_dict()`` from one or more original H3 shards.
 
     ``key_mapping`` maps checkpoint keys to module parameter/buffer names.
@@ -189,12 +192,12 @@ def load_safetensors_subset(module: nn.Module, component_dir: str | Path, *, key
     """
 
     key_mapping = key_mapping or {}
-    report = validate_safetensors_subset(module, component_dir, key_mapping=key_mapping)
+    report = validate_safetensors_subset(module, component_dir, key_mapping=key_mapping, cpu_weight_store=cpu_weight_store, layout=layout)
     expected = set(module.state_dict())
     loaded: set[str] = set()
 
     for filename in report.files:
-        with safe_open(filename, framework="pt", device="cpu") as checkpoint:
+        with open_cpu_shard(filename, cpu_weight_store, layout=layout, register_cuda=register_cuda) as checkpoint:
             for key in checkpoint.keys():
                 parameter_key = key_mapping.get(key, key)
                 if parameter_key not in expected:

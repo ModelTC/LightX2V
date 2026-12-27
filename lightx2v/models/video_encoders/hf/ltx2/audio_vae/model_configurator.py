@@ -1,11 +1,17 @@
 import torch
 
+from lightx2v.models.networks.ltx2.checkpoint import KeyValueOperationResult, ModelConfigurator, SDOps
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.attention import AttentionType
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.audio_vae import AudioDecoder, AudioEncoder
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.causality_axis import CausalityAxis
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.vocoder import MelSTFT, Vocoder, VocoderWithBWE
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.normalization import NormType
-from lightx2v.utils.ltx2_utils import KeyValueOperationResult, ModelConfigurator, SDOps, check_config_value
+
+
+def _check_config_value(config: dict, key: str, expected) -> None:
+    actual = config.get(key)
+    if actual != expected:
+        raise ValueError(f"Config value {key} is {actual}, expected {expected}")
 
 
 def _vocoder_from_config(
@@ -46,19 +52,17 @@ class VocoderConfigurator(ModelConfigurator[Vocoder]):
         cfg = config.get("vocoder", {})
 
         if "bwe" not in cfg:
-            check_config_value(cfg, "resblock", "1")
-            check_config_value(cfg, "stereo", True)
+            _check_config_value(cfg, "resblock", "1")
+            _check_config_value(cfg, "stereo", True)
             return _vocoder_from_config(cfg)
 
         vocoder_cfg = cfg.get("vocoder", {})
         bwe_cfg = cfg["bwe"]
 
-        check_config_value(vocoder_cfg, "resblock", "AMP1")
-        check_config_value(vocoder_cfg, "stereo", True)
-        check_config_value(vocoder_cfg, "activation", "snakebeta")
-        check_config_value(bwe_cfg, "resblock", "AMP1")
-        check_config_value(bwe_cfg, "stereo", True)
-        check_config_value(bwe_cfg, "activation", "snakebeta")
+        for section in (vocoder_cfg, bwe_cfg):
+            _check_config_value(section, "resblock", "AMP1")
+            _check_config_value(section, "stereo", True)
+            _check_config_value(section, "activation", "snakebeta")
 
         vocoder = _vocoder_from_config(
             vocoder_cfg,

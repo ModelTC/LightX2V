@@ -3,6 +3,7 @@ from contextlib import contextmanager
 
 import torch
 
+from lightx2v.models.networks.ltx2.checkpoint import load_ltx2_weights, read_ltx2_config
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.audio_vae import AudioDecoder, AudioEncoder, decode_audio
 from lightx2v.models.video_encoders.hf.ltx2.audio_vae.model_configurator import (
     AUDIO_VAE_DECODER_COMFY_KEYS_FILTER,
@@ -28,8 +29,6 @@ from lightx2v.models.video_encoders.hf.ltx2.video_vae.tiling import (
     TilingConfig,
 )
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.video_vae import VideoDecoder, VideoEncoder, decode_video
-from lightx2v.utils.ltx2_media_io import *
-from lightx2v.utils.ltx2_utils import *
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -50,7 +49,6 @@ class LTX2VideoVAE:
         self.dtype = dtype
         self.load_encoder_flag = load_encoder
         self.use_tiling = use_tiling
-        self.loader = SafetensorsModelStateDictLoader()
         self.encoder = None
         self.decoder = None
         self.cpu_offload = cpu_offload
@@ -58,30 +56,16 @@ class LTX2VideoVAE:
         self.load()
 
     def load(self) -> tuple[VideoEncoder | None, VideoDecoder | None]:
-        config = self.loader.metadata(self.checkpoint_path)
+        config = read_ltx2_config(self.checkpoint_path)
 
         if self.load_encoder_flag:
             encoder = VideoEncoderConfigurator.from_config(config)
-            state_dict_obj = self.loader.load(
-                self.checkpoint_path,
-                sd_ops=VAE_ENCODER_COMFY_KEYS_FILTER,
-                device=self.device,
-            )
-            state_dict = state_dict_obj.sd
-            if self.dtype is not None:
-                state_dict = {key: value.to(dtype=self.dtype) for key, value in state_dict.items()}
+            state_dict = load_ltx2_weights(self.checkpoint_path, VAE_ENCODER_COMFY_KEYS_FILTER, device=self.device, dtype=self.dtype)
             encoder.load_state_dict(state_dict, strict=False, assign=True)
             self.encoder = encoder.to(self.device).eval()
 
         decoder = VideoDecoderConfigurator.from_config(config)
-        state_dict_obj = self.loader.load(
-            self.checkpoint_path,
-            sd_ops=VAE_DECODER_COMFY_KEYS_FILTER,
-            device=self.device,
-        )
-        state_dict = state_dict_obj.sd
-        if self.dtype is not None:
-            state_dict = {key: value.to(dtype=self.dtype) for key, value in state_dict.items()}
+        state_dict = load_ltx2_weights(self.checkpoint_path, VAE_DECODER_COMFY_KEYS_FILTER, device=self.device, dtype=self.dtype)
         decoder.load_state_dict(state_dict, strict=False, assign=True)
         self.decoder = decoder.to(self.device).eval()
 
@@ -160,18 +144,12 @@ class LTX25VideoVAE(LTX2VideoVAE):
         )
 
     def load(self) -> tuple[VideoEncoder | None, DiffusionVideoDecoder | None]:
-        config = self.loader.metadata(self.checkpoint_path)
+        config = read_ltx2_config(self.checkpoint_path)
 
         if self.load_encoder_flag:
             with torch.device("meta"):
                 encoder = VideoEncoderConfigurator.from_config(config)
-            encoder_state = self.loader.load(
-                self.checkpoint_path,
-                sd_ops=VAE_ENCODER_COMFY_KEYS_FILTER,
-                device=self.device,
-            ).sd
-            if self.dtype is not None:
-                encoder_state = {key: value.to(dtype=self.dtype) for key, value in encoder_state.items()}
+            encoder_state = load_ltx2_weights(self.checkpoint_path, VAE_ENCODER_COMFY_KEYS_FILTER, device=self.device, dtype=self.dtype)
             incompatible = encoder.load_state_dict(encoder_state, strict=False, assign=True)
             if incompatible.missing_keys:
                 raise ValueError(f"LTX-2.5 video encoder checkpoint is missing keys: {incompatible.missing_keys}")
@@ -181,13 +159,7 @@ class LTX25VideoVAE(LTX2VideoVAE):
             decoder = VideoDecoderConfigurator.from_config(config)
         if not isinstance(decoder, DiffusionVideoDecoder):
             raise TypeError("LTX25VideoVAE requires a CausalDiffusionVAE checkpoint")
-        decoder_state = self.loader.load(
-            self.checkpoint_path,
-            sd_ops=video_decoder_sd_ops_for_checkpoint(self.checkpoint_path, config),
-            device=self.device,
-        ).sd
-        if self.dtype is not None:
-            decoder_state = {key: value.to(dtype=self.dtype) for key, value in decoder_state.items()}
+        decoder_state = load_ltx2_weights(self.checkpoint_path, video_decoder_sd_ops_for_checkpoint(self.checkpoint_path, config), device=self.device, dtype=self.dtype)
         incompatible = decoder.load_state_dict(decoder_state, strict=False, assign=True)
         if incompatible.missing_keys:
             raise ValueError(f"LTX-2.5 diffusion video decoder checkpoint is missing keys: {incompatible.missing_keys}")
@@ -253,45 +225,23 @@ class LTX2AudioVAE:
         self.device = device
         self.dtype = dtype
         self.cpu_offload = cpu_offload
-        self.loader = SafetensorsModelStateDictLoader()
         self.load()
 
     def load(self) -> tuple[AudioEncoder | None, AudioDecoder | None, Vocoder | None]:
-        config = self.loader.metadata(self.checkpoint_path)
+        config = read_ltx2_config(self.checkpoint_path)
 
         encoder = AudioEncoderConfigurator.from_config(config)
-        state_dict_obj = self.loader.load(
-            self.checkpoint_path,
-            sd_ops=AUDIO_VAE_ENCODER_COMFY_KEYS_FILTER,
-            device=self.device,
-        )
-        state_dict = state_dict_obj.sd
-        if self.dtype is not None:
-            state_dict = {key: value.to(dtype=self.dtype) for key, value in state_dict.items()}
+        state_dict = load_ltx2_weights(self.checkpoint_path, AUDIO_VAE_ENCODER_COMFY_KEYS_FILTER, device=self.device, dtype=self.dtype)
         encoder.load_state_dict(state_dict, strict=False, assign=True)
         self.encoder = encoder.to(self.device).eval()
 
         decoder = AudioDecoderConfigurator.from_config(config)
-        state_dict_obj = self.loader.load(
-            self.checkpoint_path,
-            sd_ops=AUDIO_VAE_DECODER_COMFY_KEYS_FILTER,
-            device=self.device,
-        )
-        state_dict = state_dict_obj.sd
-        if self.dtype is not None:
-            state_dict = {key: value.to(dtype=self.dtype) for key, value in state_dict.items()}
+        state_dict = load_ltx2_weights(self.checkpoint_path, AUDIO_VAE_DECODER_COMFY_KEYS_FILTER, device=self.device, dtype=self.dtype)
         decoder.load_state_dict(state_dict, strict=False, assign=True)
         self.decoder = decoder.to(self.device).eval()
 
         vocoder = VocoderConfigurator.from_config(config)
-        state_dict_obj = self.loader.load(
-            self.checkpoint_path,
-            sd_ops=VOCODER_COMFY_KEYS_FILTER,
-            device=self.device,
-        )
-        state_dict = state_dict_obj.sd
-        if self.dtype is not None:
-            state_dict = {key: value.to(dtype=self.dtype) for key, value in state_dict.items()}
+        state_dict = load_ltx2_weights(self.checkpoint_path, VOCODER_COMFY_KEYS_FILTER, device=self.device, dtype=self.dtype)
         vocoder.load_state_dict(state_dict, strict=False, assign=True)
         self.vocoder = vocoder.to(self.device).eval()
 
@@ -349,54 +299,19 @@ class LTX2Upsampler:
         self.device = device
         self.dtype = dtype
         self.cpu_offload = cpu_offload
-        self.loader = None
         self.upsampler = None
         self.load()
 
     def load(self):
-        """
-        Load upsampler model from checkpoint.
-
-        Aligned exactly with Builder.build() in ltx_core.loader.single_gpu_model_builder:
-        1. Create model on meta device (aligned with Builder.meta_model)
-        2. Load state_dict and convert dtype if needed (aligned with Builder.build line 82-83)
-        3. Load state_dict with assign=True (aligned with Builder.build line 84)
-        4. Move to device only (aligned with Builder._return_model line 69)
-
-        Key point: _return_model only does .to(device), NOT .to(dtype).
-        This means we rely on assign=True to set correct dtype from state_dict.
-        """
-        self.loader = SafetensorsModelStateDictLoader()
-        config = self.loader.metadata(self.checkpoint_path)
-
-        # Handle config format: may have rational_spatial_scale instead of spatial_scale
+        config = read_ltx2_config(self.checkpoint_path)
         if "rational_spatial_scale" in config and "spatial_scale" not in config:
             config["spatial_scale"] = config["rational_spatial_scale"]
 
-        # Create model on meta device (aligned with Builder.meta_model line 47-48)
         with torch.device("meta"):
             upsampler = LatentUpsamplerConfigurator.from_config(config)
 
-        # Load state_dict (aligned with Builder.load_sd)
-        state_dict_obj = self.loader.load(
-            self.checkpoint_path,
-            sd_ops=None,  # No key filtering, aligned with source code
-            device=self.device,  # Directly to target device (aligned with DummyRegistry case)
-        )
-        state_dict = state_dict_obj.sd
-
-        # Convert state_dict dtype if needed (aligned with Builder.build line 82-83)
-        if self.dtype is not None:
-            state_dict = {key: value.to(dtype=self.dtype) for key, value in state_dict.items()}
-
-        # Load state_dict with assign=True (aligned with Builder.build line 84)
-        # assign=True directly replaces parameters, so dtype should match state_dict
+        state_dict = load_ltx2_weights(self.checkpoint_path, device=self.device, dtype=self.dtype)
         upsampler.load_state_dict(state_dict, strict=False, assign=True)
-
-        # Move to device only (aligned with Builder._return_model line 69)
-        # CRITICAL: _return_model only does .to(device), NOT .to(dtype)
-        # This means we rely on assign=True to have set correct dtype from state_dict
-        # If state_dict contains all parameters, they should already have correct dtype
         self.upsampler = upsampler.to(self.device).eval()
         return self.upsampler
 
@@ -453,34 +368,3 @@ class LTX2Upsampler:
         latent = upsampler(latent)
         latent = video_encoder.per_channel_statistics.normalize(latent)
         return latent
-
-
-if __name__ == "__main__":
-    dev = "cuda"
-    dtype = torch.bfloat16
-
-    video_vae = LTX2VideoVAE(
-        checkpoint_path="/data/nvme0/gushiqiao/models/official_models/LTX-2/ltx-2-19b-dev.safetensors",
-        device=dev,
-        dtype=dtype,
-    )
-
-    audio_vae = LTX2AudioVAE(
-        checkpoint_path="/data/nvme0/gushiqiao/models/official_models/LTX-2/ltx-2-19b-dev.safetensors",
-        device=dev,
-        dtype=dtype,
-    )
-
-    vid_enc = torch.load("/data/nvme0/gushiqiao/models/v.pth")  # .unsqueeze(0)
-    vid_dec = video_vae.decode(vid_enc)
-
-    audio_enc = torch.load("/data/nvme0/gushiqiao/models/a.pth")  # .unsqueeze(0)
-    audio_dec = audio_vae.decode(audio_enc)
-
-    encode_video(
-        video=vid_dec,
-        fps=24,
-        audio=audio_dec,
-        output_path=f"reconstructed_1.mp4",
-        video_chunks_number=1,
-    )

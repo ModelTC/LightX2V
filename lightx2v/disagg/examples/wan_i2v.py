@@ -4,6 +4,7 @@ import numpy as np
 import torch
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.disagg.utils import (
     load_wan_image_encoder,
     load_wan_text_encoder,
@@ -14,9 +15,8 @@ from lightx2v.disagg.utils import (
     set_config,
 )
 from lightx2v.models.schedulers.wan.scheduler_factory import create_wan_scheduler
-from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import save_to_video, seed_all, wan_vae_to_comfy
+from lightx2v.utils.envs import GET_DTYPE, seed_all
+from lightx2v.utils.video_io import normalize_vae_frames_, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 # Setup basic logging
@@ -207,7 +207,7 @@ def main():
 
     # 5. Post-processing and Saving
     logger.info("Post-processing video...")
-    gen_video_final = wan_vae_to_comfy(gen_video)
+    gen_video_final = normalize_vae_frames_(gen_video)
 
     logger.info(f"Saving video to {save_result_path}...")
     save_to_video(gen_video_final, save_result_path, fps=config.get("fps", 16), method="ffmpeg")

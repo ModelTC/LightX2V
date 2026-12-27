@@ -1,0 +1,666 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MAGI-2 distilled TurboVAE decoder (with multi-GPU parallel windowing) & Wan2.2 VAE wrapper."""
+
+from __future__ import annotations
+
+import json
+import os
+import pickle
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from PIL import Image
+from einops import rearrange
+from loguru import logger
+from torch import nn
+
+from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE
+from lightx2v_platform.base.global_var import AI_DEVICE
+
+torch_device_module = getattr(torch, AI_DEVICE)
+
+LATENTS_MEAN: tuple[float, ...] = (
+    -0.2289,
+    -0.0052,
+    -0.1323,
+    -0.2339,
+    -0.2799,
+    0.0174,
+    0.1838,
+    0.1557,
+    -0.1382,
+    0.0542,
+    0.2813,
+    0.0891,
+    0.1570,
+    -0.0098,
+    0.0375,
+    -0.1825,
+    -0.2246,
+    -0.1207,
+    -0.0698,
+    0.5109,
+    0.2665,
+    -0.2108,
+    -0.2158,
+    0.2502,
+    -0.2055,
+    -0.0322,
+    0.1109,
+    0.1567,
+    -0.0729,
+    0.0899,
+    -0.2799,
+    -0.1230,
+    -0.0313,
+    -0.1649,
+    0.0117,
+    0.0723,
+    -0.2839,
+    -0.2083,
+    -0.0520,
+    0.3748,
+    0.0152,
+    0.1957,
+    0.1433,
+    -0.2944,
+    0.3573,
+    -0.0548,
+    -0.1681,
+    -0.0667,
+)
+
+LATENTS_STD: tuple[float, ...] = (
+    0.4765,
+    1.0364,
+    0.4514,
+    1.1677,
+    0.5313,
+    0.4990,
+    0.4818,
+    0.5013,
+    0.8158,
+    1.0344,
+    0.5894,
+    1.0901,
+    0.6885,
+    0.6165,
+    0.8454,
+    0.4978,
+    0.5759,
+    0.3523,
+    0.7135,
+    0.6804,
+    0.5833,
+    1.4146,
+    0.8986,
+    0.5659,
+    0.7069,
+    0.5338,
+    0.4889,
+    0.4917,
+    0.4069,
+    0.4999,
+    0.6866,
+    0.4093,
+    0.5709,
+    0.6065,
+    0.6415,
+    0.4944,
+    0.5726,
+    1.2042,
+    0.5458,
+    1.6887,
+    0.3971,
+    1.0600,
+    0.3943,
+    0.5537,
+    0.5444,
+    0.4089,
+    0.7468,
+    0.7744,
+)
+
+_RESNET_INNER_NORM_EPS = 1e-8
+_TURBO_TRAINING_PREFIXES = ("aligned_feature_projection_heads.",)
+_CANVAS_COLOR = (255, 255, 255)
+
+
+def _act_fn(name: str) -> nn.Module:
+    if name == "silu":
+        return nn.SiLU()
+    if name == "relu":
+        return nn.ReLU()
+    raise ValueError(f"Unsupported activation {name!r}")
+
+
+def pad_time_replicate(x: torch.Tensor, kernel_t: int) -> torch.Tensor:
+    if kernel_t == 1:
+        return x
+    pad = (kernel_t - 1) // 2
+    left = x[:, :, :1].repeat(1, 1, pad, 1, 1)
+    right = x[:, :, -1:].repeat(1, 1, pad, 1, 1)
+    return torch.cat([left, x, right], dim=2)
+
+
+def rms_norm_channels(x: torch.Tensor, eps: float) -> torch.Tensor:
+    variance = x.float().pow(2).mean(dim=1, keepdim=True)
+    return (x * torch.rsqrt(variance + eps)).to(x.dtype)
+
+
+def unpatchify(x: torch.Tensor, patch_size: int) -> torch.Tensor:
+    if patch_size == 1:
+        return x
+    if x.dim() == 4:
+        return rearrange(x, "b (c r q) h w -> b c (h q) (w r)", q=patch_size, r=patch_size)
+    return rearrange(x, "b (c r q) f h w -> b c f (h q) (w r)", q=patch_size, r=patch_size)
+
+
+class Magi2TurboConv3d(nn.Module):
+    def __init__(self, *, in_channels: int, out_channels: int, kernel_size: int | tuple[int, int, int] = 3) -> None:
+        super().__init__()
+        if isinstance(kernel_size, int):
+            kernel_size = (kernel_size, kernel_size, kernel_size)
+        self.kernel_t = kernel_size[0]
+        self.conv = nn.Conv3d(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_size=kernel_size,
+            padding=(0, kernel_size[1] // 2, kernel_size[2] // 2),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(pad_time_replicate(x, self.kernel_t))
+
+
+class Magi2TurboDepthwiseConv3d(nn.Module):
+    def __init__(self, *, in_channels: int, out_channels: int, kernel_size: int = 3, stride: int = 1) -> None:
+        super().__init__()
+        self.kernel_t = kernel_size
+        self.depthwise_conv = nn.Conv3d(
+            in_channels=in_channels,
+            out_channels=in_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            groups=in_channels,
+            padding=(0, kernel_size // 2, kernel_size // 2),
+        )
+        self.pointwise_conv = nn.Conv3d(in_channels, out_channels, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.pointwise_conv(self.depthwise_conv(pad_time_replicate(x, self.kernel_t)))
+
+
+class Magi2TurboResnetBlock(nn.Module):
+    def __init__(
+        self,
+        *,
+        in_channels: int,
+        out_channels: int,
+        norm_eps: float,
+        is_dw_conv: bool,
+        dw_kernel_size: int,
+        after_upsample: bool = False,
+    ) -> None:
+        super().__init__()
+        conv_cls = Magi2TurboDepthwiseConv3d if is_dw_conv else Magi2TurboConv3d
+        kernel_size = dw_kernel_size if is_dw_conv else 3
+        self.norm_eps = norm_eps
+        self.nonlinearity = _act_fn("relu" if after_upsample else "silu")
+        self.nonlinearity2 = _act_fn("silu")
+        self.conv1 = conv_cls(in_channels=in_channels, out_channels=out_channels, kernel_size=kernel_size)
+        self.conv2 = conv_cls(in_channels=out_channels, out_channels=out_channels, kernel_size=kernel_size)
+        self.conv_shortcut = conv_cls(in_channels=in_channels, out_channels=out_channels, kernel_size=1) if in_channels != out_channels else None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.conv1(self.nonlinearity(rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS)))
+        h = self.conv2(self.nonlinearity2(rms_norm_channels(h, eps=_RESNET_INNER_NORM_EPS)))
+        if self.conv_shortcut is not None:
+            x = self.conv_shortcut(rms_norm_channels(x, eps=self.norm_eps))
+        return h + x
+
+
+class Magi2TurboMidBlock(nn.Module):
+    def __init__(self, *, dim: int, num_layers: int, norm_eps: float, is_dw_conv: bool, dw_kernel_size: int) -> None:
+        super().__init__()
+        self.resnets = nn.ModuleList(
+            [
+                Magi2TurboResnetBlock(
+                    in_channels=dim,
+                    out_channels=dim,
+                    norm_eps=norm_eps,
+                    is_dw_conv=is_dw_conv,
+                    dw_kernel_size=dw_kernel_size,
+                )
+                for _ in range(num_layers)
+            ]
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for resnet in self.resnets:
+            x = resnet(x)
+        return x
+
+
+class Magi2TurboUpsample(nn.Module):
+    def __init__(self, *, dim: int, temporal: bool) -> None:
+        super().__init__()
+        self.temporal = temporal
+        self.resample = nn.Sequential(
+            nn.Upsample(scale_factor=(2.0, 2.0), mode="nearest-exact"),
+            nn.Conv2d(dim, dim, 3, padding=1),
+        )
+        if temporal:
+            self.time_conv = Magi2TurboConv3d(in_channels=dim, out_channels=dim * 2, kernel_size=(3, 1, 1))
+
+    def forward(self, x: torch.Tensor, *, is_first_chunk: bool) -> torch.Tensor:
+        batch = x.shape[0]
+        if self.temporal:
+            x = rearrange(self.time_conv(x), "b (n c) t h w -> b c (t n) h w", n=2)
+            if is_first_chunk:
+                x = x[:, :, 1:]
+        x = rearrange(x, "b c t h w -> (b t) c h w")
+        x = self.resample(x)
+        return rearrange(x, "(b t) c h w -> b c t h w", b=batch)
+
+
+class Magi2TurboUpBlock(nn.Module):
+    def __init__(
+        self,
+        *,
+        in_channels: int,
+        out_channels: int,
+        num_layers: int,
+        norm_eps: float,
+        upsample: bool,
+        spatio_only: bool,
+        is_dw_conv: bool,
+        dw_kernel_size: int,
+    ) -> None:
+        super().__init__()
+        self.conv_in = (
+            Magi2TurboResnetBlock(
+                in_channels=in_channels,
+                out_channels=out_channels,
+                norm_eps=norm_eps,
+                is_dw_conv=is_dw_conv,
+                dw_kernel_size=dw_kernel_size,
+            )
+            if in_channels != out_channels
+            else None
+        )
+        self.upsamplers = nn.ModuleList([Magi2TurboUpsample(dim=out_channels, temporal=not spatio_only)]) if upsample else None
+        self.resnets = nn.ModuleList(
+            [
+                Magi2TurboResnetBlock(
+                    in_channels=out_channels,
+                    out_channels=out_channels,
+                    norm_eps=norm_eps,
+                    is_dw_conv=is_dw_conv,
+                    dw_kernel_size=dw_kernel_size,
+                    after_upsample=upsample,
+                )
+                for _ in range(num_layers)
+            ]
+        )
+
+    def forward(self, x: torch.Tensor, *, is_first_chunk: bool) -> torch.Tensor:
+        if self.conv_in is not None:
+            x = self.conv_in(x)
+        if self.upsamplers is not None:
+            for upsampler in self.upsamplers:
+                x = upsampler(x, is_first_chunk=is_first_chunk)
+        for resnet in self.resnets:
+            x = resnet(x)
+        return x
+
+
+class Magi2TurboDecoder3d(nn.Module):
+    def __init__(self, *, arch_config: dict) -> None:
+        super().__init__()
+        block_out_channels = tuple(reversed(arch_config["decoder_block_out_channels"]))
+        layers_per_block = tuple(reversed(arch_config["decoder_layers_per_block"]))
+        upsampling = tuple(reversed(arch_config["decoder_spatio_temporal_scaling"]))
+        spatio_only = tuple(reversed(arch_config["decoder_spatio_only"]))
+        is_dw_conv = tuple(reversed(arch_config["decoder_is_dw_conv"]))
+        norm_eps = float(arch_config.get("resnet_norm_eps", 1e-6))
+        dw_kernel_size = int(arch_config.get("decoder_dw_kernel_size", 5))
+        latent_channels = int(arch_config.get("latent_channels", 48))
+        out_channels = int(arch_config.get("out_channels", 3))
+
+        self.patch_size = int(arch_config.get("patch_size", 2))
+        self.conv_act = _act_fn("silu")
+
+        dim = int(block_out_channels[0])
+        self.conv_in = Magi2TurboConv3d(in_channels=latent_channels, out_channels=dim, kernel_size=3)
+        self.mid_block = Magi2TurboMidBlock(
+            dim=dim,
+            num_layers=int(layers_per_block[0]),
+            norm_eps=norm_eps,
+            is_dw_conv=bool(is_dw_conv[0]),
+            dw_kernel_size=dw_kernel_size,
+        )
+        self.up_blocks = nn.ModuleList()
+        for i, out_dim in enumerate(block_out_channels):
+            out_dim = int(out_dim)
+            self.up_blocks.append(
+                Magi2TurboUpBlock(
+                    in_channels=dim,
+                    out_channels=out_dim,
+                    num_layers=int(layers_per_block[i + 1]),
+                    norm_eps=norm_eps,
+                    upsample=bool(upsampling[i]),
+                    spatio_only=bool(spatio_only[i]),
+                    is_dw_conv=bool(is_dw_conv[i + 1]),
+                    dw_kernel_size=dw_kernel_size,
+                )
+            )
+            dim = out_dim
+
+        self.conv_out = Magi2TurboConv3d(
+            in_channels=dim,
+            out_channels=out_channels * (self.patch_size**2),
+            kernel_size=3,
+        )
+
+    def forward(self, x: torch.Tensor, *, is_first_chunk: bool) -> torch.Tensor:
+        x = self.conv_in(x)
+        x = self.mid_block(x)
+        for up_block in self.up_blocks:
+            x = up_block(x, is_first_chunk=is_first_chunk)
+        x = rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS)
+        x = self.conv_out(self.conv_act(x))
+        return unpatchify(x, patch_size=self.patch_size)
+
+
+def strip_turbo_vae_state_dict_prefix(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    for wrapper_key in ("ema_state_dict", "state_dict"):
+        if wrapper_key in state_dict:
+            state_dict = state_dict[wrapper_key]
+            break
+    stripped = {(key[len("module.") :] if key.startswith("module.") else key): value for key, value in state_dict.items()}
+    if any(key.startswith("decoder.") for key in stripped):
+        return stripped
+    return {f"decoder.{key}": value for key, value in stripped.items()}
+
+
+def _to_thwc_uint8_gpu(pixels: torch.Tensor) -> torch.Tensor:
+    clip = pixels[0].float().clamp(-1.0, 1.0)
+    return ((clip + 1.0) * 127.5).round().to(torch.uint8).permute(1, 2, 3, 0).contiguous()
+
+
+class Magi2TurboVAE(nn.Module):
+    """Distilled 3D causal-window decoder with multi-GPU parallel temporal windowing."""
+
+    def __init__(
+        self,
+        *,
+        arch_config: dict,
+        device: torch.device,
+        param_dtype: torch.dtype = torch.bfloat16,
+        cpu_offload: bool = False,
+    ) -> None:
+        super().__init__()
+        self.device = device
+        self.param_dtype = param_dtype
+        self.cpu_offload = cpu_offload
+        self.temporal_compression_ratio = 4
+        self.first_chunk_size = int(arch_config.get("first_chunk_size", 7))
+        self.step_size = int(arch_config.get("step_size", 7))
+        self.decoder = Magi2TurboDecoder3d(arch_config=arch_config)
+        self._compiled_decoder_fn = None
+        self._pinned_host_buf: torch.Tensor | None = None
+        self.register_buffer("latents_mean", torch.tensor(LATENTS_MEAN, dtype=torch.float32).view(1, -1, 1, 1, 1), persistent=False)
+        self.register_buffer("latents_std", torch.tensor(LATENTS_STD, dtype=torch.float32).view(1, -1, 1, 1, 1), persistent=False)
+
+    def enable_compile(self) -> None:
+        if self._compiled_decoder_fn is None:
+            # Keep compiled callable outside nn.Module._modules so state_dict keys stay clean.
+            self._compiled_decoder_fn = [torch.compile(self.decoder, dynamic=None)]
+
+    def _pad_to_window_grid(self, z: torch.Tensor) -> tuple[torch.Tensor, int]:
+        num_frames = z.shape[2]
+        if num_frames < self.first_chunk_size:
+            num_padding = self.first_chunk_size - num_frames
+        else:
+            num_padding = -(num_frames - self.first_chunk_size) % self.step_size
+        if num_padding:
+            z = torch.cat([z, z[:, :, -1:].repeat(1, 1, num_padding, 1, 1)], dim=2)
+        return z, num_padding
+
+    def _window_specs(self, num_frames: int) -> list[tuple[int, int, bool, int, int | None]]:
+        first = self.first_chunk_size
+        step = self.step_size
+        overlap = self.temporal_compression_ratio
+        if num_frames == first:
+            return [(0, first, True, 0, None)]
+        specs: list[tuple[int, int, bool, int, int | None]] = [(0, first + 1, True, 0, -overlap)]
+        for start in range(first, num_frames, step):
+            is_last = start + step == num_frames
+            stop = start + step if is_last else start + step + 1
+            specs.append((start - 1, stop, False, overlap, None if is_last else -overlap))
+        return specs
+
+    def _unnormalize(self, z: torch.Tensor) -> torch.Tensor:
+        mean = self.latents_mean.to(device=z.device, dtype=z.dtype)
+        std = self.latents_std.to(device=z.device, dtype=z.dtype)
+        return z * std + mean
+
+    def _call_decoder(self, z_win: torch.Tensor, *, is_first_chunk: bool) -> torch.Tensor:
+        fn = self._compiled_decoder_fn[0] if self._compiled_decoder_fn is not None else self.decoder
+        return fn(z_win, is_first_chunk=is_first_chunk)
+
+    @torch.no_grad()
+    def decode_to_uint8(self, grid_5d: torch.Tensor, *, parallel: bool = True) -> torch.Tensor | None:
+        """Decode `(1, 48, T_lat, H_lat, W_lat)` latents into uint8 `(F, H, W, 3)` CPU tensor on rank 0."""
+        orig_t = grid_5d.shape[2]
+        num_sample_frames = (orig_t - 1) * self.temporal_compression_ratio + 1
+
+        param = next(self.decoder.parameters())
+        restore_cpu = False
+        if self.cpu_offload and param.device.type == "cpu":
+            self.to(self.device)
+            param = next(self.decoder.parameters())
+            restore_cpu = True
+
+        try:
+            z = self._unnormalize(grid_5d.float()).to(device=param.device, dtype=param.dtype)
+            z, num_padding = self._pad_to_window_grid(z)
+            specs = self._window_specs(z.shape[2])
+
+            world_size = dist.get_world_size() if (parallel and dist.is_initialized()) else 1
+            rank = dist.get_rank() if (parallel and dist.is_initialized()) else 0
+
+            if world_size == 1 or len(specs) == 1:
+                chunks = []
+                for start, stop, is_first, tl, tr in specs:
+                    out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
+                    chunks.append(_to_thwc_uint8_gpu(out[:, :, tl:tr]))
+                frames = torch.cat(chunks, dim=0)
+            else:
+                local_chunks: dict[int, torch.Tensor] = {}
+                for win_idx, (start, stop, is_first, tl, tr) in enumerate(specs):
+                    if win_idx % world_size != rank:
+                        continue
+                    out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
+                    local_chunks[win_idx] = _to_thwc_uint8_gpu(out[:, :, tl:tr]).contiguous()
+
+                shape_ops: list[dist.P2POp] = []
+                shape_bufs: dict[int, torch.Tensor] = {}
+                if rank == 0:
+                    for win_idx in range(len(specs)):
+                        owner = win_idx % world_size
+                        if owner != 0:
+                            buf = torch.empty(4, dtype=torch.int64, device=param.device)
+                            shape_bufs[win_idx] = buf
+                            shape_ops.append(dist.P2POp(dist.irecv, buf, owner))
+                else:
+                    for win_idx, chunk in local_chunks.items():
+                        s_t = torch.tensor(chunk.shape, dtype=torch.int64, device=param.device)
+                        shape_bufs[win_idx] = s_t
+                        shape_ops.append(dist.P2POp(dist.isend, s_t, 0))
+                if shape_ops:
+                    for req in dist.batch_isend_irecv(shape_ops):
+                        req.wait()
+
+                data_ops: list[dist.P2POp] = []
+                ordered: list[torch.Tensor] = []
+                if rank == 0:
+                    for win_idx in range(len(specs)):
+                        owner = win_idx % world_size
+                        if owner == 0:
+                            ordered.append(local_chunks[win_idx])
+                        else:
+                            buf = torch.empty(tuple(shape_bufs[win_idx].tolist()), dtype=torch.uint8, device=param.device)
+                            ordered.append(buf)
+                            data_ops.append(dist.P2POp(dist.irecv, buf, owner))
+                else:
+                    for chunk in local_chunks.values():
+                        data_ops.append(dist.P2POp(dist.isend, chunk, 0))
+                if data_ops:
+                    for req in dist.batch_isend_irecv(data_ops):
+                        req.wait()
+                if rank != 0:
+                    return None
+                frames = torch.cat(ordered, dim=0)
+
+            if num_padding:
+                frames = frames[: -num_padding * self.temporal_compression_ratio]
+            frames = frames[:num_sample_frames]
+            needed = frames.numel()
+            if self._pinned_host_buf is None or self._pinned_host_buf.numel() < needed:
+                self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=True)
+            host_frames = self._pinned_host_buf[:needed].view(frames.shape)
+            host_frames.copy_(frames, non_blocking=False)
+            return host_frames
+        finally:
+            if restore_cpu:
+                self.to("cpu")
+                torch_device_module.empty_cache()
+
+
+def load_magi2_turbo_vae(
+    *,
+    component_path: str,
+    device: torch.device,
+    param_dtype: torch.dtype = torch.bfloat16,
+    cpu_offload: bool = False,
+    use_compile: bool = False,
+) -> Magi2TurboVAE:
+    cfg_files = [f for f in os.listdir(component_path) if f.endswith(".json")]
+    if not cfg_files:
+        raise FileNotFoundError(f"No TurboVAE config json under {component_path}")
+    with open(os.path.join(component_path, sorted(cfg_files)[0])) as f:
+        arch_config = json.load(f)
+
+    ckpt_path = os.path.join(component_path, "checkpoint.ckpt")
+    with torch.device("meta"):
+        vae = Magi2TurboVAE(
+            arch_config=arch_config,
+            device=device,
+            param_dtype=param_dtype,
+            cpu_offload=cpu_offload,
+        )
+
+    try:
+        raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    except (pickle.UnpicklingError, AttributeError):
+        raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+
+    state = strip_turbo_vae_state_dict_prefix(raw_ckpt)
+    del raw_ckpt
+    target_device = torch.device("cpu") if cpu_offload else device
+    casted = {name: tensor.to(device=target_device, dtype=param_dtype) for name, tensor in state.items() if not name.startswith(_TURBO_TRAINING_PREFIXES)}
+    del state
+
+    vae.latents_mean = torch.tensor(LATENTS_MEAN, dtype=torch.float32, device=target_device).view(1, -1, 1, 1, 1)
+    vae.latents_std = torch.tensor(LATENTS_STD, dtype=torch.float32, device=target_device).view(1, -1, 1, 1, 1)
+    vae.load_state_dict(casted, strict=True, assign=True)
+    for p in vae.parameters():
+        p.requires_grad = False
+    vae.eval()
+    if use_compile:
+        vae.enable_compile()
+    logger.info(f"[magi2] loaded TurboVAE from {component_path} (dtype={param_dtype}, compile={use_compile})")
+    return vae
+
+
+def resize_pad(image: Image.Image, *, height: int, width: int) -> Image.Image:
+    source_w, source_h = image.size
+    if source_w <= 0 or source_h <= 0:
+        raise ValueError(f"Invalid conditioning image size {image.size}")
+    scale = min(width / source_w, height / source_h)
+    target_w = max(1, round(source_w * scale))
+    target_h = max(1, round(source_h * scale))
+    resized = image.convert("RGB").resize((target_w, target_h), resample=Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (width, height), _CANVAS_COLOR)
+    canvas.paste(resized, ((width - target_w) // 2, (height - target_h) // 2))
+    return canvas
+
+
+def target_size(image: Image.Image, *, generation_height: int, generation_width: int) -> tuple[int, int]:
+    long_edge = max(generation_height, generation_width)
+    if image.width > image.height:
+        return round(image.height * long_edge / image.width), long_edge
+    return long_edge, round(image.width * long_edge / image.height)
+
+
+def aligned_size(height: int, width: int, *, align: int = 32) -> tuple[int, int]:
+    return max(align, height - height % align), max(align, width - width % align)
+
+
+class Magi2WanImageVAE:
+    """Wrap Wan2.2 48-ch VAE for TI2V reference encoding & fallback non-turbo video decode."""
+
+    def __init__(
+        self,
+        *,
+        vae_pth: str,
+        device: torch.device,
+        cpu_offload: bool = False,
+    ) -> None:
+        self.vae = Wan2_2_VAE(
+            vae_path=vae_pth,
+            z_dim=48,
+            dtype=torch.float32,
+            device="cpu" if cpu_offload else device,
+            cpu_offload=cpu_offload,
+        )
+        self.device = device
+        self.ref_align = 32
+
+    @torch.no_grad()
+    def encode_images(
+        self,
+        images: list[Image.Image],
+        *,
+        preview_height: int,
+        preview_width: int,
+    ) -> tuple[torch.Tensor, list[tuple[int, int]], list[int]]:
+        patches: list[torch.Tensor] = []
+        latent_hw: list[tuple[int, int]] = []
+        patch_counts: list[int] = []
+        for image in images:
+            height, width = target_size(image, generation_height=preview_height, generation_width=preview_width)
+            fitted = resize_pad(image, height=height, width=width)
+            ah, aw = aligned_size(height, width, align=self.ref_align)
+            if fitted.size != (aw, ah):
+                fitted = fitted.resize((aw, ah), resample=Image.Resampling.LANCZOS)
+            pixels = torch.from_numpy(np.asarray(fitted.convert("RGB"), dtype=np.float32))
+            pixels = pixels.permute(2, 0, 1) / 127.5 - 1.0
+            pixels = pixels.to(device=self.device, dtype=torch.float32).unsqueeze(0).unsqueeze(2)
+            encoded = self.vae.encode(pixels)
+            latent = encoded[:, 0]
+            channels, lat_h, lat_w = latent.shape
+            patches.append(latent.reshape(channels, lat_h * lat_w).t().float().contiguous())
+            latent_hw.append((lat_h, lat_w))
+            patch_counts.append(lat_h * lat_w)
+        return torch.cat(patches, dim=0), latent_hw, patch_counts
+
+    @torch.no_grad()
+    def decode_to_uint8(self, grid_5d: torch.Tensor) -> torch.Tensor:
+        """Fallback Wan2.2 full decoder: input `(1, 48, T, H, W)` normalized -> `(F, H, W, 3)` uint8 CPU."""
+        # Wan2_2_VAE.decode un-normalizes internally via self.scale=[mean, inv_std].
+        pixels = self.vae.decode(grid_5d[0].to(device=self.device, dtype=torch.float32))
+        return _to_thwc_uint8_gpu(pixels).cpu()

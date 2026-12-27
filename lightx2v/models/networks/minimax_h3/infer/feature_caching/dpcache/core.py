@@ -72,7 +72,7 @@ def compute_cost(x_pred: torch.Tensor, x_gt: torch.Tensor, metric: str = "l1", c
 
     if metric == "l1":
         diff = x_pred_clip / 2 - x_gt_clip / 2
-        return diff.abs().mean().item()
+        return diff.abs().mean().item() if diff.numel() else 0.0
     else:
         raise ValueError(f"Unsupported metric: {metric}")
 

@@ -3,8 +3,8 @@ import os
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from loguru import logger
 
+from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.models.networks.wan.autoregressive_model import WanAutoregressiveModel
 from lightx2v.models.networks.wan.infer.audio.post_infer import WanAudioPostInfer
 from lightx2v.models.networks.wan.infer.audio.pre_infer import WanAudioARPreInfer, WanAudioPreInfer
@@ -14,7 +14,6 @@ from lightx2v.models.networks.wan.weights.audio.transformer_weights import WanAu
 from lightx2v.models.networks.wan.weights.post_weights import WanPostWeights
 from lightx2v.models.networks.wan.weights.pre_weights import WanPreWeights
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
-from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -24,56 +23,40 @@ class WanAudioModel(WanModel):
     transformer_weight_class = WanAudioTransformerWeights
 
     def __init__(self, model_path, config, device, lora_path=None, lora_strength=1.0):
-        super().__init__(model_path, config, device, lora_path=lora_path, lora_strength=lora_strength)
-
-    def _load_adapter_ckpt(self):
-        if self.config.get("adapter_model_path", None) is None:
-            if self.config.get("adapter_quantized", False):
-                if self.config.get("adapter_quant_scheme", None) in ["fp8", "fp8-q8f", "fp8-vllm", "fp8-sgl", "fp8-torchao", "fp8-triton", "fp8-musa"]:
+        # The base loader must exclude the adapter when scanning the model directory.
+        if config.get("adapter_model_path") is None:
+            if config.get("adapter_quantized", False):
+                scheme = config.get("adapter_quant_scheme")
+                if scheme in ["fp8-triton", "fp8-q8f", "fp8-torchao", "fp8-musa"]:
                     adapter_model_name = "audio_adapter_model_fp8.safetensors"
-                elif self.config.get("adapter_quant_scheme", None) in [
-                    "int8",
-                    "int8-q8f",
-                    "int8-vllm",
-                    "int8-torchao",
-                    "int8-sgl",
+                elif scheme in [
                     "int8-triton",
+                    "int8-q8f",
+                    "int8-torchao",
                     "int8-tmo",
                     "int8-npu",
                     "int8-metax",
                     "int8-iluvatar",
                 ]:
                     adapter_model_name = "audio_adapter_model_int8.safetensors"
-                elif self.config.get("adapter_quant_scheme", None) in ["mxfp4"]:
+                elif scheme == "mxfp4":
                     adapter_model_name = "audio_adapter_model_mxfp4.safetensors"
-                elif self.config.get("adapter_quant_scheme", None) in ["mxfp6", "mxfp6-mxfp8"]:
+                elif scheme in ["mxfp6", "mxfp6-mxfp8"]:
                     adapter_model_name = "audio_adapter_model_mxfp6.safetensors"
-                elif self.config.get("adapter_quant_scheme", None) in ["mxfp8"]:
+                elif scheme == "mxfp8":
                     adapter_model_name = "audio_adapter_model_mxfp8.safetensors"
                 else:
-                    raise ValueError(f"Unsupported quant_scheme: {self.config.get('adapter_quant_scheme', None)}")
+                    raise ValueError(f"Unsupported quant_scheme: {scheme}")
             else:
                 adapter_model_name = "audio_adapter_model.safetensors"
-            self.config["adapter_model_path"] = os.path.join(self.config["model_path"], adapter_model_name)
+            config["adapter_model_path"] = os.path.join(config["model_path"], adapter_model_name)
+        super().__init__(model_path, config, device, lora_path=lora_path, lora_strength=lora_strength)
 
+    def _load_adapter_ckpt(self):
         if self.config.get("dummy_model", False):
-            from lightx2v.models.networks.base_model import SAFETENSORS_DTYPE_MAP, BaseTransformerModel
-
-            dummy_device = str(self.device)
-            logger.info(f"[DummyModel] Generating random adapter weights on device={dummy_device}")
-            tensors_meta = BaseTransformerModel._read_safetensors_metadata(self.config["adapter_model_path"])
-            adapter_weights_dict = {}
-
-            for key, meta in tensors_meta.items():
-                if "audio" in key:
-                    continue
-                shape = meta["shape"]
-                dtype = GET_DTYPE()
-                original_dtype = SAFETENSORS_DTYPE_MAP.get(meta["dtype"])
-                if original_dtype is not None and not original_dtype.is_floating_point:
-                    dtype = original_dtype
-                adapter_weights_dict[key] = torch.randn(shape, dtype=dtype, device=dummy_device) if dtype.is_floating_point else torch.zeros(shape, dtype=dtype, device=dummy_device)
-            return adapter_weights_dict
+            metadata = self._read_safetensors_metadata(self.config["adapter_model_path"])
+            adapter = {key: meta for key, meta in metadata.items() if "audio" not in key}
+            return self._make_dummy_weights(adapter, (), self.device)
 
         adapter_offload = self.config.get("cpu_offload", False)
         load_from_rank0 = self.config.get("load_from_rank0", False)

@@ -69,6 +69,7 @@ Documentation
    Disaggregated Deployment <deploy_guides/disagg.md>
    Qwen Image Text Encoder <deploy_guides/qwen_image_encoder.md>
    Qwen Image TensorRT VAE <deploy_guides/qwen_image_vae_tensorrt.md>
+   Connecting Toonflow to Local H3 Image and Video Services <deploy_guides/toonflow_h3.md>
 
 .. toctree::
    :maxdepth: 1

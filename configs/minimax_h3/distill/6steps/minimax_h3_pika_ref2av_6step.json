@@ -16,7 +16,6 @@
   "rms_type": "torch_native",
   "rope_type": "torch_real_rope",
   "feature_caching": "NoCaching",
-  "use_compile": false,
   "video_flow_shift": 12.0,
   "audio_flow_shift": 3.0,
   "scheduler_type": "lcm",

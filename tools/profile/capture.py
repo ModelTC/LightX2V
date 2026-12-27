@@ -79,7 +79,7 @@ class Capture:
             raise RuntimeError("use a new Capture for each session")
         json.dumps(self.metadata)
         if self.workloads:
-            from lightx2v.utils.workload_stats import WorkloadStats
+            from lightx2v.common.workload_stats import WorkloadStats
 
             self._stats_class = WorkloadStats
         self.output.mkdir(parents=True, exist_ok=False)

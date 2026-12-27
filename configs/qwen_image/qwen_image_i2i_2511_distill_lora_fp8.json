@@ -15,6 +15,6 @@
     ],
     "lora_mode": "separate",
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "dit_quantized_ckpt": "/path/to/qwen_image_edit_2511_fp8_e4m3fn_scaled.safetensors"
 }

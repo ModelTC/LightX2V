@@ -66,6 +66,7 @@ Inside the container, install the current checkout, then continue with [Generate
 
 ```bash
 pip install -v -e .
+pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 Models and outputs stored in the repository directory persist on the host. After exiting, use `docker start -ai lightx2v` to enter the container again.
@@ -134,30 +135,19 @@ git clone https://github.com/thu-ml/SageAttention.git
 
 #### Step 5: Install Quantization Operators (Optional)
 
-Quantization operators are used to support model quantization, which can significantly reduce memory usage and accelerate inference. Choose the appropriate quantization operator based on your needs:
+**Standard FP8 and INT8**
 
-**Option A: VLLM Kernels (Recommended)**
-Suitable for various quantization schemes, supports FP8 and other quantization formats.
-
-```bash
-pip install vllm
-```
-
-Or install from source for the latest features:
+Install the standalone NVIDIA Triton package from the repository root. It also provides RMSNorm. Standard quantization requires no manual CUDA extension build. Triton compiles kernels on first use.
 
 ```bash
-git clone https://github.com/vllm-project/vllm.git
-(cd vllm && pip install -e .)
+pip install -e lightx2v_kernel/nvidia/triton
+python -c "from lightx2v_kernel_nvidia_triton import fp8_linear, int8_linear"
 ```
 
-**Option B: SGL Kernels**
-For SGL quantization, choose a release compatible with your PyTorch and CUDA versions; requirements vary by sgl-kernel release. See the [SGL Kernel installation guide](https://github.com/sgl-project/sglang/tree/main/sgl-kernel).
+Select `fp8-triton` or `int8-triton` to match the weights. On A100, choose `int8-triton`. Requesting FP8 raises an error. Dedicated accumulation modes additionally require a matching `lightx2v-kernel-nvidia-cuda` build. See the [quantization guide](../method_tutorials/quantization.md).
 
-```bash
-pip install sgl-kernel --upgrade
-```
+**Optional Q8 kernels**
 
-**Option C: Q8 Kernels**
 Suitable for Ada architecture GPUs (such as RTX 4090, L40S, etc.).
 
 ```bash
@@ -166,7 +156,7 @@ git clone https://github.com/KONAKONA666/q8_kernels.git
 ```
 
 > 💡 **Note**:
-> - You can skip this step if you don't need quantization functionality
+> - You can skip the standalone package when the configuration uses neither Triton quantization nor other operations from that package, such as RMSNorm.
 > - Quantized models can be downloaded from [LightX2V HuggingFace](https://huggingface.co/lightx2v)
 > - For more quantization information, please refer to the [Quantization Documentation](../method_tutorials/quantization.md)
 
@@ -240,8 +230,6 @@ REM Clone project code
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
 
-REM Install Windows-specific dependencies
-pip install -r requirements_win.txt
 pip install -v -e .
 ```
 
@@ -268,25 +256,17 @@ pip install sageattention-2.1.1+cu126torch2.6.0-cp312-cp312-win_amd64.whl
 
 #### Step 6: Install Quantization Operators (Optional)
 
-By default, LightX2V uses Triton kernel for quantization inference, which is efficient and requires no additional dependencies. Just ensure that `triton-windows` is installed.
+**Standard FP8 and INT8**
 
-If you need to use other quantization operators, you can install the following options:
-
-**1. Install Windows Version of vLLM**
-
-Download the corresponding wheel package from [vllm-windows releases](https://github.com/SystemPanic/vllm-windows/releases).
-
-**Version Matching Requirements:**
-- Python version match
-- PyTorch version match
-- CUDA version match
+To try the Windows path, first install compatible builds of PyTorch 2.6+ and `triton-windows` 3.3+. The Windows Triton distribution has a different package name, so check the imports before installing the standalone package from the repository root. This path has not been verified on Windows.
 
 ```bat
-REM Install vLLM (please adjust according to actual filename)
-pip install vllm-0.9.1+cu124-cp312-cp312-win_amd64.whl
+python -c "import torch, triton; print(torch.__version__, triton.__version__)"
+pip install --no-deps -e lightx2v_kernel/nvidia/triton
+python -c "from lightx2v_kernel_nvidia_triton import fp8_linear, int8_linear"
 ```
 
-**2. Install q8-kernels**
+**Optional Q8 kernels**
 
 For RTX 40 series GPUs, it is recommended to install `q8_kernel==0.1.0`:
 

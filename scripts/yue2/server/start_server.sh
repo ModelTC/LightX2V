@@ -1,7 +1,7 @@
 #!/bin/bash
 
-lightx2v_path=/path/to/LightX2V
-model_path=/path/to/models/YuE2-3B
+lightx2v_path=${LIGHTX2V_PATH:-$(cd "$(dirname "$0")/../../.." && pwd)}
+model_path=${MODEL_PATH:-/path/to/models/YuE2-3B}
 config_json=${1:-${lightx2v_path}/configs/yue2/yue2.json}
 host=127.0.0.1
 port=${2:-8000}
