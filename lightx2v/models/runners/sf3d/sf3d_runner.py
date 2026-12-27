@@ -12,9 +12,6 @@ from lightx2v_platform.base.global_var import AI_DEVICE
 
 @RUNNER_REGISTER("sf3d")
 class SF3DRunner(BaseRunner):
-    def get_output_extension(self, input_info):
-        return ".glb"
-
     def init_modules(self):
         self.device = torch.device(AI_DEVICE)
         self.model = SF3DModel(self.config, self.device)
@@ -45,5 +42,4 @@ class SF3DRunner(BaseRunner):
         if output:
             Path(output).parent.mkdir(parents=True, exist_ok=True)
             mesh.export(output)
-            self.record_output("mesh", output)
         return {"mesh": mesh}
