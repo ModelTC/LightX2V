@@ -65,74 +65,6 @@ __mlu_global__ void expand_edges_kernel(
     }
 }
 
-// CUDA: src/connectivity.cu :: get_vertex_edge_cnt_kernel
-
-__mlu_global__ void get_vertex_edge_cnt_kernel(
-    const Edge* edges,
-    const int E,
-    int* vert2edge_cnt
-) {
-    for (int tid = taskId; tid < E; tid += taskDim) {
-
-    // get edge
-    Edge e = edges[tid];
-    int e0 = int(e.high);
-    int e1 = int(e.low);
-
-    // count vertex adjacent edge number
-    atomicAdd(&vert2edge_cnt[e0], 1);
-    atomicAdd(&vert2edge_cnt[e1], 1);
-    }
-}
-
-// CUDA: src/connectivity.cu :: get_vertex_edge_adjacency_kernel
-
-__mlu_global__ void get_vertex_edge_adjacency_kernel(
-    const Edge* edges,
-    const int E,
-    int* vert2edge,
-    int* vert2edge_offset,
-    int* vert2edge_cnt
-) {
-    for (int tid = taskId; tid < E; tid += taskDim) {
-
-    // get edge
-    Edge e = edges[tid];
-    int e0 = int(e.high);
-    int e1 = int(e.low);
-
-    // assign connectivity
-    vert2edge[vert2edge_offset[e0] + atomicAdd(&vert2edge_cnt[e0], 1)] = tid;
-    vert2edge[vert2edge_offset[e1] + atomicAdd(&vert2edge_cnt[e1], 1)] = tid;
-    }
-}
-
-// CUDA: src/connectivity.cu :: set_boundary_vertex_kernel
-
-__mlu_global__ void set_boundary_vertex_kernel(
-    const Edge* edges,
-    const int* boundaries,
-    const int* edge2face_cnt,
-    const int B,
-    uint8_t* vert_is_boundary
-) {
-    for (int tid = taskId; tid < B; tid += taskDim) {
-
-    int eid = boundaries[tid];
-
-    if (edge2face_cnt[eid] == 1) {
-        // get edge
-        Edge e = edges[eid];
-        int e0 = int(e.high);
-        int e1 = int(e.low);
-
-        // set boundary vertex
-        vert_is_boundary[e0] = 1;
-        vert_is_boundary[e1] = 1;
-    }
-    }
-}
-
 // CUDA: src/connectivity.cu :: get_vertex_boundary_cnt_kernel
 
 __mlu_global__ void get_vertex_boundary_cnt_kernel(
@@ -178,41 +110,6 @@ __mlu_global__ void get_vertex_boundary_adjacency_kernel(
     // assign connectivity
     vert2bound[vert2bound_offset[e0] + atomicAdd(&vert2bound_cnt[e0], 1)] = tid;
     vert2bound[vert2bound_offset[e1] + atomicAdd(&vert2bound_cnt[e1], 1)] = tid;
-    }
-}
-
-// CUDA: src/connectivity.cu :: get_vertex_is_manifold_kernel
-
-__mlu_global__ void get_vertex_is_manifold_kernel(
-    const int* vert2edge,
-    const int* vert2edge_offset,
-    const int* edge2face_cnt,
-    const int V,
-    uint8_t* vert_is_manifold
-) {
-    for (int tid = taskId; tid < V; tid += taskDim) {
-
-    // traverse all edges of the vertex
-    int num_boundaries = 0;
-    bool is_manifold = true;
-    for (int i = vert2edge_offset[tid]; i < vert2edge_offset[tid+1]; i++) {
-        int eid = vert2edge[i];
-        // boundary edge
-        if (edge2face_cnt[eid] == 1) {
-            num_boundaries++;
-            if (num_boundaries > 2) {
-                is_manifold = false;
-                break;
-            }
-        }
-        // non-manifold edge
-        else if (edge2face_cnt[eid] > 2) {
-            is_manifold = false;
-            break;
-        }
-    }
-
-    vert_is_manifold[tid] = is_manifold ? 1 : 0;
     }
 }
 
@@ -480,12 +377,8 @@ extern "C" void launch_mesh(int op, cnrtQueue_t queue, void** p, int n, int arg,
     switch (op) {
     case 24: segment_sum_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const float*)p[0], (const int*)p[1], (float*)p[2], n, arg); break;
     case 0: expand_edges_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const int3*)p[0], n, (Edge*)p[1]); break;
-    case 1: get_vertex_edge_cnt_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const Edge*)p[0], n, (int*)p[1]); break;
-    case 2: get_vertex_edge_adjacency_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const Edge*)p[0], n, (int*)p[1], (int*)p[2], (int*)p[3]); break;
-    case 3: set_boundary_vertex_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const Edge*)p[0], (const int*)p[1], (const int*)p[2], n, (uint8_t*)p[3]); break;
     case 4: get_vertex_boundary_cnt_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const Edge*)p[0], (const int*)p[1], n, (int*)p[2]); break;
     case 5: get_vertex_boundary_adjacency_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const Edge*)p[0], (const int*)p[1], n, (int*)p[2], (int*)p[3], (int*)p[4]); break;
-    case 6: get_vertex_is_manifold_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const int*)p[0], (const int*)p[1], (const int*)p[2], n, (uint8_t*)p[3]); break;
     case 7: set_manifold_bound_adj_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const int*)p[0], (const int*)p[1], (const int*)p[2], n, (int2*)p[3]); break;
     case 8: hook_edges_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((const int2*)p[0], n, (int*)p[1], (int*)p[2]); break;
     case 9: compress_components_kernel<<<grid, cnrtFuncTypeBlock, queue>>>((int*)p[0], n); break;

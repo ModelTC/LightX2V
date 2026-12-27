@@ -12,7 +12,7 @@ void run(int op, const std::vector<torch::Tensor>& tensors, int n, int arg, floa
     TORCH_CHECK(n >= 0 && tensors.size() > 0 && tensors.size() <= 6, "Invalid launch");
     // Empty entries reserve removed operation IDs; active IDs stay unchanged.
     static const std::vector<std::string> schemas = {
-        "il", "li", "liii", "liib", "lii", "liiii", "iiib", "iiii", "iii", "i",
+        "il", "", "", "", "lii", "liiii", "", "iiii", "iii", "i",
         "liiiii", "flif", "flif", "liii", "i", "i", "", "", "", "ii",
         "fb", "fi", "", "ff", "fif"
     };
