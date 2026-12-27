@@ -103,6 +103,9 @@ class JointEncoder:
         model = self.model
         ids = inputs["input_ids"]
         embeds = model.get_input_embeddings()(ids)
+        if "image_grid_thw" not in inputs and "video_grid_thw" not in inputs:
+            # An inputs_embeds-only call can reuse the preceding request's visual RoPE offset.
+            return embeds, torch.arange(ids.size(1), device=ids.device)[None]
         for kind, key in (("image", "pixel_values"), ("video", "pixel_values_videos")):
             if key not in inputs:
                 continue
