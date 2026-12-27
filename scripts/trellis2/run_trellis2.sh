@@ -14,8 +14,8 @@ save_result_path="${SAVE_RESULT_PATH:-${lightx2v_path}/save_results/trellis2/res
 
 export PLATFORM="${PLATFORM:-cuda}"
 export PYTHONPATH="${PYTHONPATH:-}"
-source "${lightx2v_path}/scripts/base/base.sh"
 export DTYPE=BF16
+source "${lightx2v_path}/scripts/base/base.sh"
 cd -- "${lightx2v_path}"
 
 python -m lightx2v.infer \
