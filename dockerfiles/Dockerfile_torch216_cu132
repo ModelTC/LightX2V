@@ -86,7 +86,6 @@ WORKDIR /app
 
 # SpargeAttn
 RUN git clone --depth 1 --branch main https://github.com/ModelTC/SpargeAttn.git
-RUN sed -i 's/-std=c++17/-std=c++20/g' SpargeAttn/setup.py
 
 RUN cd SpargeAttn && \
     TORCH_CUDA_ARCH_LIST="8.9;9.0;12.0" \

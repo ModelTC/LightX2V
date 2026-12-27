@@ -176,11 +176,7 @@ class Magi2OffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2Transformer
             if graphs is None or graphs.ids is not ids or graphs.used != used or graphs.sparse_blocks is not pre_infer_out.sparse_blocks:
                 self._slot_graphs = _SlotGraphs(streams, rope, ids, used, pre_infer_out.sparse_blocks)
             self._slot_graphs.rope.copy_(rope)
-        return self._run_two_family_offload(
-            block_weights,
-            pre_infer_out.streams,
-            (pre_infer_out.rope, pre_infer_out.modality_ids, pre_infer_out.used_tokens, pre_infer_out.sparse_blocks),
-        )
+        return self._run_two_family_offload(block_weights, pre_infer_out.streams, self._block_args(pre_infer_out))
 
 
 class Magi2PreviewOffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2PreviewTransformerInfer):

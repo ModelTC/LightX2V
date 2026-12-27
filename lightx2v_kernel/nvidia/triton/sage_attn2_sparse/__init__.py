@@ -7,10 +7,10 @@ import triton.language as tl
 
 from ..sage_attn2 import is_supported
 from ..sage_attn2.sm90 import _quant_v_per_channel_fp8_kernel
-from .selector import _pool, _rank, protected_blocks, select_blocks
+from .selector import MAX_KV_TOKENS, _pool, _rank, protected_blocks, select_blocks
 from .sm90 import launch_sparse
 
-__all__ = ["protected_blocks", "sage_attn2_sparse", "select_blocks"]
+__all__ = ["MAX_KV_TOKENS", "protected_blocks", "sage_attn2_sparse", "select_blocks"]
 
 
 @triton.jit
@@ -79,8 +79,8 @@ def sage_attn2_sparse(q, k, v, sinks, used, softmax_scale, *, sparsity=0.8, prot
     For packed MAGI-2, pass the request's protected_blocks() mask. Omitting
     it selects by score and locality only and disables video mass correction.
     """
-    if not (0 < used <= min(q.shape[0], 1_048_576)) or not is_supported(q, k, v, sinks):
-        raise ValueError("Sparse Sage2 requires 1–1048576 valid tokens, a 132-SM Hopper GPU and contiguous BF16 MAGI-2 Q/K/V with 8 query heads, 1 KV head, head dim 128 and sinks")
+    if not (0 < used <= min(q.shape[0], MAX_KV_TOKENS)) or not is_supported(q, k, v, sinks):
+        raise ValueError(f"Sparse Sage2 requires 1–{MAX_KV_TOKENS} valid tokens, a 132-SM Hopper GPU and contiguous BF16 MAGI-2 Q/K/V with 8 query heads, 1 KV head, head dim 128 and sinks")
     state, qm, km = prepare(q[None, :used], k[None, :used], v[None, :used], softmax_scale, sinks.reshape(-1))
     ids, scales, correction = _rank(qm, km, q.size(1), used, sparsity, softmax_scale, protected, state["k_scale"])
     del qm, km

@@ -1,10 +1,9 @@
 # NVIDIA Triton kernels
 
-LightX2V includes these kernels. Use PyTorch 2.11+ and Triton 3.6+. From the repository root, verify the import and run the tests.
+LightX2V includes these kernels. Use PyTorch 2.11+ and Triton 3.6+. To verify the import, run this command from the repository root.
 
 ```bash
 python -c "from lightx2v_kernel.nvidia import triton as kernels; print(kernels.__file__)"
-python -m pytest lightx2v_kernel/nvidia/triton/tests
 ```
 
 The package provides inference-only quantization, scaled matrix multiplication, RMSNorm, packed GGUF decoding and SM90 SageAttention 2. Triton JIT compilation happens on first use. No LightX2V C++ extension is required. Use the optional [CUDA package](../cuda/README.md) for specialized accumulation modes.

@@ -328,6 +328,8 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         # Keep slot warmup and graph replay on the same implementation. Triton
         # backend negotiation and wave calibration require host synchronization.
         if self.attn_type == "sage_attn2_triton" and (config.get("magi2_slot_graph") or config.get("compile_options", {}).get("triton.cudagraphs")):
+            if self.sp_rank == 0:
+                logger.warning("[magi2] CUDA graph capture cannot negotiate sage_attn2_triton. Using sage_attn2 for warmup and replay.")
             self.attn_type = "sage_attn2"
         self.sage2_load_balance = config.get("sage2_load_balance", True)
         self.sage2_sparsity = config.get("sage2_sparsity", 0.8) if self.attn_type == "sage_attn2_sparse" else 0.8
@@ -345,20 +347,26 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             get_magi2_sage_attn2_sparse()
             if self.sp_rank == 0:
                 logger.info("[magi2] attention=sage_attn2_sparse, sage2_sparsity={}, sage2_load_balance=False", self.sage2_sparsity)
+        if self.sp_rank == 0 and self.attn_type != "sage_attn2_sparse":
+            logger.info("[magi2] attention={}", self.attn_type)
         self.mhc_sinkhorn_iters = arch.mhc_sinkhorn_iters
         self.mhc_eps = 1e-12
         self.mhc_rms_eps = 1e-6
         self._chunk_ids = None
 
-    def _modality_chunks(self, ids, chunk):
-        # Keep views alive across layers so cached_modality_runs sees the same keys.
-        if self.use_compile:
-            return ids.split(chunk)
-        if self._chunk_ids is not ids or self._chunk_size != chunk:
-            self._chunk_ids = ids
-            self._chunk_size = chunk
-            self._chunk_views = split_modality_ids(ids, chunk)
-        return self._chunk_views
+    def _block_args(self, pre: Magi2PreInferOut) -> tuple:
+        # Build views outside torch.compile so every layer receives the same
+        # tensor keys, with modality runs derived from the CPU packing metadata.
+        ids = pre.modality_ids
+        chunk = self.config.get("token_chunk_size")
+        views = None
+        if chunk and len(ids) > chunk:
+            if self._chunk_ids is not ids or self._chunk_size != chunk:
+                self._chunk_ids = ids
+                self._chunk_size = chunk
+                self._chunk_views = split_modality_ids(ids, chunk)
+            views = self._chunk_views
+        return pre.rope, ids, pre.used_tokens, pre.sparse_blocks, views
 
     def _mix(self, streams, block_out, post, res):
         args = streams, block_out, post, res, self.mhc_sinkhorn_iters, self.mhc_eps
@@ -413,6 +421,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         modality_ids: torch.Tensor,
         used_tokens: int,
         sparse_blocks: torch.Tensor | None = None,
+        modality_chunks: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
         attn_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(
             streams,
@@ -441,10 +450,9 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
             block.mlp.num_modality,
         )
         project = self._infer_moe_mlp if block.is_moe_layer else self._infer_dense_mlp
-        chunk = self.config.get("token_chunk_size")
-        if chunk and len(mlp_in) > chunk:
+        if modality_chunks is not None:
             # Token-wise MLPs need no overlap. All SP ranks have the same padded length.
-            for rows, ids in zip(mlp_in.split(chunk), self._modality_chunks(modality_ids, chunk)):
+            for rows, ids in zip(mlp_in.split(self.config["token_chunk_size"]), modality_chunks):
                 rows.copy_(project(block.mlp, rows, ids, pre_normed=True))
             mlp_out = mlp_in
         else:
@@ -454,16 +462,9 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
     @torch.no_grad()
     def infer_without_offload(self, block_weights: Magi2TransformerWeights, pre_infer_out: Magi2PreInferOut) -> torch.Tensor:
         streams = pre_infer_out.streams
+        step_args = self._block_args(pre_infer_out)
         for block_idx, block in enumerate(block_weights.blocks):
-            streams = self.run_block(
-                block_idx,
-                block,
-                streams,
-                pre_infer_out.rope,
-                pre_infer_out.modality_ids,
-                pre_infer_out.used_tokens,
-                pre_infer_out.sparse_blocks,
-            )
+            streams = self.run_block(block_idx, block, streams, *step_args)
         return streams
 
 

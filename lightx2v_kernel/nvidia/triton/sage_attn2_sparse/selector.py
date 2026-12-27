@@ -9,6 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
+# The selector handles at most 8192 tiles of 128 KV tokens.
+MAX_KV_TOKENS = 8192 * 128
+
 
 def _budget(nk: int, sparsity: float) -> int:
     if not 0.0 <= sparsity < 1.0:
@@ -18,14 +21,17 @@ def _budget(nk: int, sparsity: float) -> int:
 
 def protected_blocks(lengths: tuple[int, ...], sparsity: float, device: torch.device) -> torch.Tensor:
     """Build one request-local KV mask from unpadded [video, audio, text, *references] lengths."""
-    if len(lengths) < 3 or min(lengths) < 0 or sum(lengths) == 0:
+    total = sum(lengths)
+    if len(lengths) < 3 or min(lengths) < 0 or total == 0:
         raise ValueError("Expected nonnegative video, audio, text and optional reference lengths")
+    if total > MAX_KV_TOKENS:
+        raise ValueError(f"Sparse Sage2 supports up to {MAX_KV_TOKENS} KV tokens, got {total}")
     video, audio, text, *refs = lengths
-    nk = triton.cdiv(sum(lengths), 128)
+    nk = triton.cdiv(total, 128)
     keep = _budget(nk, sparsity)
     # The attention epilogue masks only the final physical tile, so it must
     # always win. Prefer text and audio even when a tile straddles a boundary.
-    selected = {nk - 1} if video < sum(lengths) else set()
+    selected = {nk - 1} if video < total else set()
 
     def cover(start, size, *, reference=False, reserve=0):
         if not size:
@@ -255,8 +261,8 @@ def select_blocks(
     """
     if q.ndim != 4 or k.ndim != 4 or q.shape[0] != 1 or k.shape[0] != 1 or q.shape[-1] != 128 or k.shape[2:] != (1, 128):
         raise ValueError("Expected Q [1, N, H, 128] and K [1, M, 1, 128]")
-    if k.shape[1] > 1_048_576:
-        raise ValueError("Sparse Sage2 supports up to 1048576 KV tokens")
+    if k.shape[1] > MAX_KV_TOKENS:
+        raise ValueError(f"Sparse Sage2 supports up to {MAX_KV_TOKENS} KV tokens, got {k.shape[1]}")
     if not q.shape[1] or not k.shape[1] or q.stride(-1) != 1 or k.stride(-1) != 1 or q.device != k.device or q.dtype != k.dtype:
         raise ValueError("Q and K must be nonempty and share dtype and device with contiguous head dimensions")
     heads = q.shape[2]

@@ -11,8 +11,10 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from loguru import logger
 from torch.utils.weak import WeakTensorKeyDictionary
 
+from lightx2v.utils.parallel import is_main_process
 from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
@@ -2493,6 +2495,13 @@ def _gate_received(recv_buf, gate):
     return res
 
 
+@lru_cache(maxsize=1)
+def _warn_fa3_fallback():
+    if is_main_process():
+        reason = "flash_attn_interface is unavailable" if not _HAS_FA3_INTERFACE else "FlashAttention 3 requires a Hopper GPU"
+        logger.warning("[magi2] {}. Using the PyTorch reference attention instead of flash_attn3. Long sequences can be extremely slow.", reason)
+
+
 def _run_fa_with_sinks(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2527,7 +2536,7 @@ def _run_fa_with_sinks(
             return full
         return out_raw
 
-    # PyTorch reference fallback (CPU / non-Hopper testing)
+    _warn_fa3_fallback()
     out = q.new_zeros(total_tokens, num_heads, head_dim)
     repeat = num_heads // k.shape[1]
     k_seg = k[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used]

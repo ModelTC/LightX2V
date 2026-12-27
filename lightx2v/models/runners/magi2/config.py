@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import os
 
+from loguru import logger
+
 from lightx2v.models.networks.magi2.output_spec import MAGI2_AUDIO_LATENT_FPS, MAGI2_FPS
 from lightx2v.utils.set_config import merge_config
 
@@ -110,6 +112,8 @@ def load_config(deployment_config: dict) -> dict:
             raise ValueError("MAGI-2 sage2_sparsity must be in [0.50, 0.95] or zero for a full-attention check")
         config["sage2_sparsity"] = float(sparsity)
         # Sparse block selections are local to each SP rank.
+        if deployment_config.get("sage2_load_balance") and os.environ.get("RANK", "0") == "0":
+            logger.warning("[magi2] sage_attn2_sparse does not support sage2_load_balance=True. Using sage2_load_balance=False.")
         config["sage2_load_balance"] = False
 
     if config["attn_type"] in ("sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4"):

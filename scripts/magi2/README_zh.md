@@ -39,28 +39,6 @@ bash scripts/magi2/server/start_server_8gpu.sh # HTTP 服务
 
 稠密 Sage2 需要支持 `return_lse=True` 的 `sageattention`。稀疏 Sage2 默认 `sage2_sparsity=0.8`，可能影响生成质量。
 
-<details>
-<summary>将 BF16 权重转换为 FP8 或 NVFP4</summary>
+## 量化权重
 
-沿用下载目录 `src`，将 `dst` 设为独立的空目录。转换后将脚本中的 `model_path` 指向 `dst`。
-
-**H100 FP8**
-
-```bash
-dst=/path/to/magi2-fp8
-torchrun --standalone --nproc_per_node=8 -m tools.convert.quant_magi2 --model_path "$src" --output_path "$dst"
-python -m tools.convert.quant_magi2_vae --model_path "$src" --output_path "$dst"
-```
-
-**RTX 5090 FP8 / NVFP4**
-
-两者都需要 [SM120 CUDA 扩展](../../lightx2v_kernel/nvidia/cuda/README.md)和约 650 GiB 主机内存。转换 FP8 时将 `--experts nvfp4` 改为 `--experts fp8`。NVFP4 还需要 FlashInfer。
-
-```bash
-dst=/path/to/magi2-5090
-torchrun --standalone --nproc_per_node=8 -m tools.convert.quant_magi2 \
-  --model_path "$src" --output_path "$dst" --scheme fp8-f16-accum --experts nvfp4
-ln -s "$(realpath "$src/vae")" "$(realpath "$src/ear_vae")" "$dst/"
-```
-
-</details>
+准备 FP8 或 NVFP4 权重时，请参考[量化 Skill](../../tools/convert/quantize/SKILL.md#other-models-and-backends)。

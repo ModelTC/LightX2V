@@ -39,28 +39,6 @@ Set `--config_json` to the preset matching your GPU and weights. Adjust duration
 
 Dense Sage2 requires `sageattention` with `return_lse=True`. Sparse Sage2 defaults to `sage2_sparsity=0.8` and may affect output quality.
 
-<details>
-<summary>Convert BF16 weights to FP8 or NVFP4</summary>
+## Quantized weights
 
-Use the download directory as `src` and a separate empty directory as `dst`. After conversion, set `model_path` to `dst`.
-
-**H100 FP8**
-
-```bash
-dst=/path/to/magi2-fp8
-torchrun --standalone --nproc_per_node=8 -m tools.convert.quant_magi2 --model_path "$src" --output_path "$dst"
-python -m tools.convert.quant_magi2_vae --model_path "$src" --output_path "$dst"
-```
-
-**RTX 5090 FP8 / NVFP4**
-
-Both require the [SM120 CUDA extension](../../lightx2v_kernel/nvidia/cuda/README.md) and about 650 GiB of host RAM. For FP8, replace `--experts nvfp4` with `--experts fp8`. NVFP4 also requires FlashInfer.
-
-```bash
-dst=/path/to/magi2-5090
-torchrun --standalone --nproc_per_node=8 -m tools.convert.quant_magi2 \
-  --model_path "$src" --output_path "$dst" --scheme fp8-f16-accum --experts nvfp4
-ln -s "$(realpath "$src/vae")" "$(realpath "$src/ear_vae")" "$dst/"
-```
-
-</details>
+For FP8 or NVFP4 weights, see the [quantization skill](../../tools/convert/quantize/SKILL.md#other-models-and-backends).

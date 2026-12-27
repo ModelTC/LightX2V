@@ -97,7 +97,6 @@ exclude = [
     "lightx2v_kernel.apple*",
     "lightx2v_kernel.intel_xpu*",
     "lightx2v_kernel.nvidia.cuda*",
-    "lightx2v_kernel.nvidia.triton.tests*",
 ]
 
 [tool.ruff]

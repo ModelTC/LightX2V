@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 import os
 from contextlib import suppress
 
@@ -61,6 +62,15 @@ def _resolve_prompt(input_info) -> str:
         with open(prompt_file, encoding="utf-8") as f:
             return f.read().strip()
     return input_info.prompt
+
+
+def _check_sparse_length(**segments: int) -> None:
+    from lightx2v_kernel.nvidia.triton.sage_attn2_sparse import MAX_KV_TOKENS
+
+    total = sum(segments.values())
+    if total > MAX_KV_TOKENS:
+        details = ", ".join(f"{name}={count}" for name, count in segments.items())
+        raise ValueError(f"MAGI-2 sage_attn2_sparse token limit {MAX_KV_TOKENS} exceeded by {total - MAX_KV_TOKENS} tokens ({total} total, {details})")
 
 
 @RUNNER_REGISTER("magi2")
@@ -156,6 +166,7 @@ class Magi2Runner(Magi2BaseRunner):
         groups: list[dict],
         width: int,
         height: int,
+        sparse_lengths: dict[str, int] | None = None,
     ) -> dict:
         def _encode_rank0() -> dict:
             images, videos, audios, parents = split_groups(groups)
@@ -179,6 +190,15 @@ class Magi2Runner(Magi2BaseRunner):
                 ref_images = [self.video_vae.encode_frames(prepare_reference_image(p)) for p in images]
                 ref_videos = [self.video_vae.encode_frames(prepare_reference_video(p)) for p in videos]
 
+            # Reference lengths are now exact. Reject before broadcasting latents and packing GPU buffers.
+            if sparse_lengths is not None and groups:
+                _check_sparse_length(
+                    **sparse_lengths,
+                    ref_audio=sum(t.shape[0] for t in ref_audios),
+                    ref_images=sum(math.prod(t.shape[1:]) for t in ref_images),
+                    ref_videos=sum(math.prod(t.shape[1:]) for t in ref_videos),
+                )
+
             return {
                 "audio_parents": parents,
                 "first_frame": first_frame,
@@ -191,6 +211,8 @@ class Magi2Runner(Magi2BaseRunner):
 
     def create_input_info(self, request_data):
         info = super().create_input_info(request_data)
+        if info.task == "i2av" and (not info.image_path or (isinstance(info.image_path, str) and not info.image_path.strip())):
+            raise ValueError("MAGI-2 i2av requires a first-frame image in image_path")
         # Like an explicit aspect ratio, a new resolution supersedes the deployment's default size.
         if "resolution" in request_data and "size" not in request_data:
             info.size = []
@@ -213,6 +235,10 @@ class Magi2Runner(Magi2BaseRunner):
             audio_len = 0
 
         grid = (video_t_len, height // stride_h, width // stride_w)
+        sparse_lengths = None
+        if self.config.get("attn_type") == "sage_attn2_sparse":
+            sparse_lengths = {"video": math.prod(grid), "audio": audio_len}
+            _check_sparse_length(**sparse_lengths)
         steps = int(override_steps if override_steps is not None else input_info.infer_steps)
         cache = Magi2TaylorCache(self.config.get("taylor_skip_steps", []) if override_steps is None else [], steps)
         video_shift = float(input_info.video_shift)
@@ -236,6 +262,9 @@ class Magi2Runner(Magi2BaseRunner):
                 metrics_labels=["Magi2Runner"],
             ):
                 text_embeds = self.text_encoder.encode(prompt, groups)
+                if sparse_lengths is not None:
+                    sparse_lengths["text"] = text_embeds.shape[0]
+                    _check_sparse_length(**sparse_lengths)
 
             with ProfilingContext4DebugL1(
                 "Run VAE Encoder",
@@ -243,7 +272,7 @@ class Magi2Runner(Magi2BaseRunner):
                 metrics_func=monitor_cli.lightx2v_run_vae_encoder_image_duration,
                 metrics_labels=["Magi2Runner"],
             ):
-                cond = self._encode_media_conditions(image_input=image_input, groups=groups, width=width, height=height)
+                cond = self._encode_media_conditions(image_input=image_input, groups=groups, width=width, height=height, sparse_lengths=sparse_lengths)
 
         refs = Magi2References(
             audios=[t.to(self.device) for t in cond["ref_audios"]],
@@ -383,11 +412,10 @@ class Magi2Runner(Magi2BaseRunner):
             "video_decoder": str(get_input_value(self.config, "video_decoder", "turbo")),
             "return_result_tensor": True,
         }
-        info = self.create_input_info(req_data)
         if task == "i2av":
-            width, height = resolve_wh(resolution=info.resolution, aspect_ratio=aspect_ratio, size=size)
-            info.image_path = Image.new("RGB", (width, height), color=0)
-        return info
+            width, height = resolve_wh(resolution=get_input_value(self.config, "resolution", "720p"), aspect_ratio=aspect_ratio, size=size)
+            req_data["image_path"] = Image.new("RGB", (width, height), color=0)
+        return self.create_input_info(req_data)
 
     def run_warmup(self) -> None:
         configured_task = self.config.get("task")
