@@ -17,8 +17,6 @@ class SDXLWeights:
         index = root / "model_index.json"
         self.force_zeros_for_empty_prompt = json.loads(index.read_text()).get("force_zeros_for_empty_prompt", True) if index.exists() else True
         self.scheduler_config = json.loads((root / "scheduler/scheduler_config.json").read_text())
-        if self.configs["unet"]["block_out_channels"] != [320, 640, 1280]:
-            raise ValueError("This adapter requires stabilityai/stable-diffusion-xl-base-1.0")
         for name in self.configs:
             dtype = torch.float32 if name == "vae" else torch.bfloat16
             tensors = load_tensors(root / name, dtype=dtype, device=device, variant="fp16")
