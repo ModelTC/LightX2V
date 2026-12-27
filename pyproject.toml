@@ -45,11 +45,11 @@ dependencies = [
     "opencv-python",
     "pillow-heif>=1.0",
     "Pillow",
+    "imageio",
+    "imageio-ffmpeg",
     "timm",
     "kornia",
     "trimesh",
-    "imageio",
-    "imageio-ffmpeg",
     "einops",
     "loguru",
     "omegaconf",
@@ -95,7 +95,7 @@ include = ["lightx2v*"]
 exclude = ["lightx2v_kernel*"]
 
 [tool.setuptools.package-data]
-"lightx2v.models.networks.trellis2" = ["LICENSE"]
+lightx2v = ["models/networks/*/LICENSE", "models/networks/*/LICENSE.txt"]
 
 [tool.ruff]
 exclude = [
