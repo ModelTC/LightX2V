@@ -1,7 +1,6 @@
 """SDXL base UNet operators for MLU590."""
 
 import os
-import zlib
 from pathlib import Path
 
 import torch
@@ -22,6 +21,8 @@ class SDXLMixedLayerNorm(LayerNormWeightTemplate):
 
 
 class MLUOps(SDXLOps):
+    fast_png = True
+
     @staticmethod
     def available():
         from lightx2v_platform.ops.attn.cambricon_mlu.flash_attn import tmo
@@ -59,10 +60,6 @@ class MLUOps(SDXLOps):
         if zero and mode == "bang" and Path(__file__).with_name("cfg.so").is_file():
             state.merge = merge
         return state
-
-    def save_image(self, picture, path):
-        options = {"compress_level": 1, "compress_type": zlib.Z_RLE} if path.suffix.lower() == ".png" else {}
-        picture.save(path, **options)
 
     @staticmethod
     def prepare_weights(tensors):

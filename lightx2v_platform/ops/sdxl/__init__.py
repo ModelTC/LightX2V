@@ -1,5 +1,6 @@
 """Bind device-specific SDXL operators once per model."""
 
+import zlib
 from contextlib import nullcontext
 from functools import partial
 
@@ -39,6 +40,7 @@ class UNetState:
 
 class SDXLOps:
     precision = nullcontext
+    fast_png = False
 
     def bind(self, infer_cls, config, weights):
         return partial(infer_cls(config).infer, weights)
@@ -47,7 +49,10 @@ class SDXLOps:
         return UNetState()
 
     def save_image(self, picture, path):
-        picture.save(path)
+        if self.fast_png and path.suffix.lower() == ".png":
+            picture.save(path, compress_level=1, compress_type=zlib.Z_RLE)
+        else:
+            picture.save(path)
 
 
 def create_ops():

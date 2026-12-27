@@ -1,7 +1,6 @@
 """Static SDXL UNet step for a serial MetaX C500 runner."""
 
 import os
-import zlib
 
 import torch
 
@@ -9,6 +8,8 @@ from .. import SDXLOps, UNetState
 
 
 class MetaXOps(SDXLOps):
+    fast_png = True
+
     @staticmethod
     def available():
         return (
@@ -17,12 +18,6 @@ class MetaXOps(SDXLOps):
             and "C500" in torch.cuda.get_device_name()
             and torch.cuda.get_device_properties(torch.cuda.current_device()).warp_size == 64
         )
-
-    def save_image(self, picture, path):
-        if path.suffix.lower() == ".png":
-            picture.save(path, compress_level=1, compress_type=zlib.Z_RLE)
-            return
-        super().save_image(picture, path)
 
     def bind(self, infer_cls, config, weights):
         try:
