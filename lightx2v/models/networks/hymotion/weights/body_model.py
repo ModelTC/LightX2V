@@ -73,19 +73,19 @@ class SkeletonWeights(torch.nn.Module):
         model = load_model_data(model_path)
 
         v_template = torch.tensor(model["v_template"], dtype=torch.float32)
-        self.register_buffer("v_template", v_template)
+        self.register_buffer("v_template", v_template, persistent=False)
 
         j_template = torch.tensor(model["j_template"], dtype=torch.float32)
-        self.register_buffer("j_template", j_template)
+        self.register_buffer("j_template", j_template, persistent=False)
 
         skin_weights = torch.tensor(model["skin_weights"], dtype=torch.float32)
-        self.register_buffer("skin_weights", skin_weights)
+        self.register_buffer("skin_weights", skin_weights, persistent=False)
 
         skin_indices = torch.tensor(model["skin_indices"], dtype=torch.long)
-        self.register_buffer("skin_indices", skin_indices)
+        self.register_buffer("skin_indices", skin_indices, persistent=False)
 
         parents = torch.tensor(model["parents"], dtype=torch.long)
-        self.register_buffer("parents", parents)
+        self.register_buffer("parents", parents, persistent=False)
 
         self.num_joints = model["num_joints"]
         self.num_verts = model["num_verts"]

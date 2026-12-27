@@ -35,20 +35,13 @@ def load_hymotion(config, device):
     root = Path(config["model_path"])
     checkpoint_root = root / "HY-Motion-1.0" if (root / "HY-Motion-1.0/config.yml").exists() else root
     spec = yaml.safe_load((checkpoint_root / "config.yml").read_text())
-    if spec["network_module"].replace("/", ".") != "hymotion.network.hymotion_mmdit.HunyuanMotionMMDiT":
-        raise ValueError("Expected a HY-Motion-1.0 MMDiT checkpoint")
     args = spec["train_pipeline_args"]
     if args.get("uncondition_mode") or not args.get("enable_ctxt_null_feat"):
         raise ValueError("HY-Motion-1.0 requires text conditioning with null context features")
     body_model = Path(config.get("body_model_path", motion_assets_path(config) / "dump_wooden")).expanduser()
     state = torch.load(checkpoint_root / "latest.ckpt", map_location="cpu", weights_only=False)["model_state_dict"]
-    weights = HYMotionWeights(spec["network_module_args"], (state["mean"], state["std"]), body_model, args)
-    missing, unexpected = weights.load_state_dict(state, strict=False)
-    # Native checkpoint saves mean/std and all inference parameters. Reject any
-    # mismatch instead of silently continuing with random initial weights.
-    geometry_buffers = {"body_model.v_template", "body_model.j_template", "body_model.skin_weights", "body_model.skin_indices", "body_model.parents"}
-    if set(missing) != geometry_buffers or unexpected:
-        raise ValueError(f"HY-Motion checkpoint mismatch: missing={missing}, unexpected={unexpected}")
+    weights = HYMotionWeights(spec["network_module_args"], body_model, args)
+    weights.load_state_dict(state)
     if config.get("cpu_offload", False):
         transformer = weights.motion_transformer
         transformer.double_blocks = OffloadedBlocks(transformer.double_blocks)

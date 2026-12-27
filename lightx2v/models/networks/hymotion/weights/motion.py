@@ -19,7 +19,7 @@ def build_motion_mask(transformer, length):
 
 
 class HYMotionWeights(torch.nn.Module):
-    def __init__(self, network_module_args, statistics, body_model_path, pipeline_config):
+    def __init__(self, network_module_args, body_model_path, pipeline_config):
         super().__init__()
         self.motion_transformer = HunyuanMotionMMDiT(**network_module_args)
         self.null_vtxt_feat = torch.nn.Parameter(torch.randn(1, 1, network_module_args.get("vtxt_input_dim", 768)))
@@ -27,11 +27,8 @@ class HYMotionWeights(torch.nn.Module):
         self.special_game_vtxt_feat = torch.nn.Parameter(torch.randn(1, 1, network_module_args.get("vtxt_input_dim", 768)))
         self.special_game_ctxt_feat = torch.nn.Parameter(torch.randn(1, 1, network_module_args.get("ctxt_input_dim", 4096)))
         self.body_model = SkeletonWeights(body_model_path)
-        mean, std = (tensor.float() for tensor in statistics)
-        if mean.shape != std.shape or mean.shape != (network_module_args["input_dim"],):
-            raise ValueError("HY-Motion normalization statistics must match the checkpoint input dimension")
-        self.register_buffer("mean", mean)
-        self.register_buffer("std", std)
+        self.register_buffer("mean", torch.empty(self.motion_transformer.motion_input_dim, dtype=torch.float32))
+        self.register_buffer("std", torch.empty(self.motion_transformer.motion_input_dim, dtype=torch.float32))
         self.output_mesh_fps = pipeline_config.get("output_mesh_fps", 30)
         self.train_frames = pipeline_config.get("train_frames", 360)
         self.register_buffer("motion_mask", build_motion_mask(self.motion_transformer, self.train_frames), persistent=False)
