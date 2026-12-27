@@ -34,7 +34,6 @@ class RotaryEmbedding2D(common.RotaryEmbedding2D):
         signed = self.sin.reshape(-1, 32).clone()
         signed[:, :16].neg_()
         self.table = torch.cat((self.cos.reshape(-1, 64), signed.view(-1, 64)), dim=1)
-        self.token_first = os.environ.get("LIGHTX2V_VGGT_TOKEN_FIRST") == "1"
 
     def _rotate(self, x):
         n = self.table.size(0)
@@ -52,11 +51,7 @@ class RotaryEmbedding2D(common.RotaryEmbedding2D):
             return super().prepare_qkv(q, k, v, q_norm, k_norm)
 
         def transform(x, norm):
-            if self.token_first:
-                normalized = norm(x.transpose(1, 2).float())
-            else:
-                normalized = norm(x.float()).transpose(1, 2)
-            return self._rotate(normalized)
+            return self._rotate(norm(x.float()).transpose(1, 2))
 
         with torch.mlu.device(q.device):
             return transform(q, q_norm), transform(k, k_norm), v.transpose(1, 2).contiguous()
