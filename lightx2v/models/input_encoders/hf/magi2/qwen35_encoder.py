@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 from safetensors import safe_open
-from transformers import AutoTokenizer
+from transformers import Qwen2Tokenizer
 from transformers.models.qwen3_5 import Qwen3_5TextConfig, Qwen3_5TextModel
 from transformers.models.qwen3_5.modeling_qwen3_5 import create_causal_mask, create_recurrent_attention_mask
 
@@ -135,7 +135,7 @@ class Magi2Qwen35Encoder:
         self.is_distributed = dist.is_initialized() and dist.get_world_size() > 1
         self.is_src_rank = (not dist.is_initialized()) or dist.get_rank() == 0
 
-        self.tokenizer = AutoTokenizer.from_pretrained(checkpoint_dir, padding_side="right")
+        self.tokenizer = Qwen2Tokenizer.from_pretrained(checkpoint_dir, padding_side="right")
         _isolate_cjk_characters(self.tokenizer)
         self.tokenizer_kwargs = {
             "padding": "longest",
@@ -270,7 +270,6 @@ class Magi2Qwen35Encoder:
                         position_embeddings=position_embeddings,
                         attention_mask=causal_mask_mapping[layer_types[b_idx]],
                         position_ids=text_position_ids,
-                        past_key_values=None,
                         use_cache=False,
                     )
                     pool["manager"].record_free(slot_idx, stream=compute_stream)
@@ -313,16 +312,10 @@ class Magi2Qwen35Encoder:
         text_position_ids = position_ids[0]
         mrope_position_ids = position_ids[1:]
 
-        mask_kwargs = {
-            "config": self.model.config,
-            "inputs_embeds": hidden_states,
-            "attention_mask": attention_mask,
-            "past_key_values": None,
-            "position_ids": text_position_ids,
-        }
+        # Transformers renamed the fourth argument from past_key_values to cache.
         causal_mask_mapping = {
-            "full_attention": create_causal_mask(**mask_kwargs),
-            "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+            "full_attention": create_causal_mask(self.model.config, hidden_states, attention_mask, None, position_ids=text_position_ids),
+            "linear_attention": create_recurrent_attention_mask(self.model.config, hidden_states, attention_mask),
         }
         position_embeddings = self.model.rotary_emb(hidden_states, mrope_position_ids)
 
@@ -336,7 +329,6 @@ class Magi2Qwen35Encoder:
                     position_embeddings=position_embeddings,
                     attention_mask=causal_mask_mapping[layer_types[idx]],
                     position_ids=text_position_ids,
-                    past_key_values=None,
                     use_cache=False,
                 )
 

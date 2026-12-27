@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-Run from the LightX2V repository root with 8 GPUs, PyTorch 2.11+, Triton 3.6+ and `transformers==5.17.0`.
+Run from the LightX2V repository root with 8 GPUs, PyTorch 2.11+ and Triton 3.6+. Tested with Transformers 5.17.0 and 5.27.1.
 
 ## Download weights
 

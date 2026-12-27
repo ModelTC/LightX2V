@@ -17,7 +17,7 @@ import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 from safetensors import safe_open
-from transformers import AutoProcessor, Qwen3_5Config, Qwen3_5Model
+from transformers import AutoProcessor, Qwen2Tokenizer, Qwen3_5Config, Qwen3_5Model
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5VisionRotaryEmbedding,
     create_causal_mask,
@@ -50,7 +50,6 @@ USER_PROMPT_MARKER = "User Prompt:\n"
 AUDIO_PLACEHOLDER = "[音频素材]"
 QWEN_VIDEO_FPS = 2.0
 QWEN_MAX_VIDEO_FRAMES = 768
-TRANSFORMERS_VERSION = "5.17.0"
 MAX_PROMPT_TOKENS = 16384
 FEATURE_LAYER = 61  # output after layers[61] == hidden_states[-3] of 64 decoder layers
 FEATURE_DIM = 5120
@@ -182,10 +181,6 @@ class Magi2JointQwen35Encoder:
         load_workers: int = 4,
         quant_scheme: str | None = None,
     ) -> None:
-        import transformers
-
-        if transformers.__version__ != TRANSFORMERS_VERSION:
-            logger.warning(f"[magi2] official MAGI-2 text encoder expects transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}; features may differ across versions")
         if quant_scheme not in (None, "fp8-triton", "fp8-f16-accum"):
             raise ValueError(f"Unsupported MAGI-2 text_encoder_quant_scheme: {quant_scheme}")
         self.quant_scheme = quant_scheme
@@ -203,6 +198,9 @@ class Magi2JointQwen35Encoder:
 
         if self.is_src_rank:
             self.processor = AutoProcessor.from_pretrained(checkpoint_dir, local_files_only=True)
+            # Match MAGI-2's original prompt IDs even when AutoProcessor selects Qwen3_5Tokenizer.
+            if not isinstance(self.processor.tokenizer, Qwen2Tokenizer):
+                self.processor.tokenizer = Qwen2Tokenizer.from_pretrained(checkpoint_dir, local_files_only=True)
             self._load_rank0_model(load_workers=load_workers)
 
     def _load_rank0_model(self, *, load_workers: int) -> None:
@@ -278,7 +276,14 @@ class Magi2JointQwen35Encoder:
         # Re-materialize non-persistent rotary buffers skipped during meta init.
         lm_rot_cls = type(model.language_model.rotary_emb)
         model.language_model.rotary_emb = lm_rot_cls(cfg.text_config).to(self.device)
-        model.visual.rotary_pos_emb = Qwen3_5VisionRotaryEmbedding(cfg.vision_config).to(target_device)
+        # Replace the module used by the vision forward pass. An extra attribute leaves its buffers on meta.
+        vision_rope = Qwen3_5VisionRotaryEmbedding(cfg.vision_config).to(target_device)
+        if hasattr(model.visual, "rotary_emb"):
+            model.visual.rotary_emb = vision_rope
+        elif hasattr(model.visual, "rotary_pos_emb"):
+            model.visual.rotary_pos_emb = vision_rope
+        else:
+            raise RuntimeError("Unsupported Qwen3.5 vision encoder: expected rotary_emb or rotary_pos_emb")
 
         for p in model.parameters():
             p.requires_grad = False
@@ -447,7 +452,6 @@ class Magi2JointQwen35Encoder:
                         position_embeddings=position_embeddings,
                         attention_mask=causal_mask_mapping[layer_types[b_idx]],
                         position_ids=text_position_ids,
-                        past_key_values=None,
                         use_cache=False,
                     )
                     pool["manager"].record_free(slot_idx, stream=compute_stream)
@@ -487,16 +491,10 @@ class Magi2JointQwen35Encoder:
             mrope_position_ids = position_ids
 
         attention_mask = inputs["attention_mask"].to(self.device)
-        mask_kwargs = {
-            "config": lm.config,
-            "inputs_embeds": embeds,
-            "attention_mask": attention_mask,
-            "past_key_values": None,
-            "position_ids": text_position_ids,
-        }
+        # Transformers renamed the fourth argument from past_key_values to cache.
         causal_mask_mapping = {
-            "full_attention": create_causal_mask(**mask_kwargs),
-            "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+            "full_attention": create_causal_mask(lm.config, embeds, attention_mask, None, position_ids=text_position_ids),
+            "linear_attention": create_recurrent_attention_mask(lm.config, embeds, attention_mask),
         }
         lm.rotary_emb = lm.rotary_emb.to(self.device)
         position_embeddings = lm.rotary_emb(embeds, mrope_position_ids)
@@ -512,7 +510,6 @@ class Magi2JointQwen35Encoder:
                     position_embeddings=position_embeddings,
                     attention_mask=causal_mask_mapping[layer_types[idx]],
                     position_ids=text_position_ids,
-                    past_key_values=None,
                     use_cache=False,
                 )
 

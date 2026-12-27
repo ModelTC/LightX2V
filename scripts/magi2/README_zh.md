@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-使用 8 张 GPU，需 PyTorch 2.11+、Triton 3.6+ 和 `transformers==5.17.0`。以下命令在仓库根目录执行。
+使用 8 张 GPU，需 PyTorch 2.11+ 和 Triton 3.6+。已验证 Transformers 5.17.0 和 5.27.1。以下命令在仓库根目录执行。
 
 ## 下载权重
 
