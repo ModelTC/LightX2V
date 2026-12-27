@@ -447,6 +447,9 @@ def copy_weight_h2d(cuda_buf, src):
     if dst_view.device.type == "cpu":
         dst_view.copy_(src_view)
         return cuda_buf
+    if dst_view.device.type == "supa":
+        dst_view.copy_(src_view, non_blocking=False)
+        return cuda_buf
 
     try:
         pageable = src_view.device.type == "cpu" and not src_view.is_pinned()

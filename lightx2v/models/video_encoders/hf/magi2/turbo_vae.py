@@ -145,12 +145,26 @@ def pad_time_replicate(x: torch.Tensor, kernel_t: int) -> torch.Tensor:
     if kernel_t == 1:
         return x
     pad = (kernel_t - 1) // 2
-    left = x[:, :, :1].repeat(1, 1, pad, 1, 1)
-    right = x[:, :, -1:].repeat(1, 1, pad, 1, 1)
-    return torch.cat([left, x, right], dim=2)
+    if pad == 0:
+        return x
+    if x.device.type == "supa" and x.ndim == 5:
+        t = x.shape[2]
+        idx = torch.tensor([0] * pad + list(range(t)) + [t - 1] * pad, device=x.device, dtype=torch.long)
+        x_t = x.transpose(0, 2).contiguous()
+        return x_t.index_select(0, idx).transpose(0, 2).contiguous()
+    return torch.cat([x[:, :, :1]] * pad + [x] + [x[:, :, -1:]] * pad, dim=2)
 
 
 def rms_norm_channels(x: torch.Tensor, eps: float) -> torch.Tensor:
+    if x.device.type == "supa" and x.ndim == 5:
+        n, c, t, h, w = x.shape
+        # Move T to dim 0 first so Split_2 becomes Split_0 cleanly before channel-last norm.
+        x_t = x.transpose(0, 2).contiguous()  # (t, c, n, h, w)
+        x_cl = x_t.view(t, c, n * h * w).transpose(1, 2).contiguous()  # (t, n*h*w, c)
+        xf = x_cl.float()
+        inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        y_t = (xf * inv).to(x.dtype).transpose(1, 2).contiguous().view(t, c, n, h, w)
+        return y_t.transpose(0, 2).contiguous()
     variance = x.float().pow(2).mean(dim=1, keepdim=True)
     return (x * torch.rsqrt(variance + eps)).to(x.dtype)
 
@@ -160,6 +174,13 @@ def unpatchify(x: torch.Tensor, patch_size: int) -> torch.Tensor:
         return x
     if x.dim() == 4:
         return rearrange(x, "b (c r q) h w -> b c (h q) (w r)", q=patch_size, r=patch_size)
+    if x.device.type == "supa":
+        b, crq, f, h, w = x.shape
+        c = crq // (patch_size * patch_size)
+        t = x.transpose(1, 2).contiguous().view(b * f * c, patch_size, patch_size, h * w)
+        t = t.transpose(1, 2).contiguous().view(b * f, c * patch_size * patch_size, h, w)
+        y = torch.nn.functional.pixel_shuffle(t, patch_size)
+        return y.view(b, f, c, h * patch_size, w * patch_size).transpose(1, 2).contiguous()
     return rearrange(x, "b (c r q) f h w -> b c f (h q) (w r)", q=patch_size, r=patch_size)
 
 
@@ -262,6 +283,19 @@ class Magi2TurboUpsample(nn.Module):
 
     def forward(self, x: torch.Tensor, *, is_first_chunk: bool) -> torch.Tensor:
         batch = x.shape[0]
+        if x.device.type == "supa" and batch == 1:
+            if self.temporal:
+                tc = self.time_conv(x)
+                _, nc, t, h, w = tc.shape
+                c = nc // 2
+                x_t = tc[0].view(2, c, t, h, w).permute(2, 0, 1, 3, 4).contiguous().view(t * 2, c, h, w)
+                if is_first_chunk:
+                    idx = torch.arange(1, t * 2, device=x.device, dtype=torch.long)
+                    x_t = x_t.index_select(0, idx).contiguous()
+            else:
+                x_t = x[0].transpose(0, 1).contiguous()
+            x_t = self.resample(x_t)
+            return x_t.transpose(0, 1).contiguous().unsqueeze(0)
         if self.temporal:
             x = rearrange(self.time_conv(x), "b (n c) t h w -> b c (t n) h w", n=2)
             if is_first_chunk:
@@ -529,52 +563,81 @@ class Magi2TurboVAE(nn.Module):
             restore_cpu = True
 
         try:
-            z = self._unnormalize(grid_5d.float()).to(device=param.device, dtype=param.dtype)
+            z = self._unnormalize(grid_5d.float())
             z, num_padding = self._pad_to_window_grid(z)
+            if param.device.type != "supa":
+                z = z.to(device=param.device, dtype=param.dtype)
             specs = self._window_specs(z.shape[2])
 
             world_size = dist.get_world_size() if (parallel and dist.is_initialized()) else 1
             rank = dist.get_rank() if (parallel and dist.is_initialized()) else 0
 
+            def _decode_chunk_thwc(start, stop, is_first, tl, tr):
+                z_win = z[:, :, start:stop].contiguous()
+                if z_win.device != param.device or z_win.dtype != param.dtype:
+                    z_win = z_win.to(device=param.device, dtype=param.dtype)
+                out = self._call_decoder(z_win, is_first_chunk=is_first)
+                if out.device.type == "supa":
+                    out_cpu = out.transpose(0, 2).contiguous().cpu().transpose(0, 2)
+                    return _to_thwc_uint8_gpu(out_cpu[:, :, tl:tr])
+                return _to_thwc_uint8_gpu(out[:, :, tl:tr])
+
             if world_size == 1 or len(specs) == 1:
                 chunks = []
                 for start, stop, is_first, tl, tr in specs:
-                    out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
-                    chunks.append(_to_thwc_uint8_gpu(out[:, :, tl:tr]))
+                    chunks.append(_decode_chunk_thwc(start, stop, is_first, tl, tr))
                 frames = torch.cat(chunks, dim=0)
             else:
                 local_chunks: dict[int, torch.Tensor] = {}
                 for win_idx, (start, stop, is_first, tl, tr) in enumerate(specs):
                     if win_idx % world_size != rank:
                         continue
-                    out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
-                    local_chunks[win_idx] = _to_thwc_uint8_gpu(out[:, :, tl:tr]).contiguous()
+                    local_chunks[win_idx] = _decode_chunk_thwc(start, stop, is_first, tl, tr).contiguous()
 
-                # Ensure every local _to_thwc_uint8_gpu kernel finishes before P2P transfer, then
-                # stream windows one-by-one into CPU host_frames on rank 0. Avoids both MUSA MCCL
-                # multi-chunk uint8 batch_isend_irecv corruption (seen on 20s 18-window 720P runs)
-                # and the 1.38 GiB rank-0 GPU torch.cat staging spike.
+                dev = param.device
                 if hasattr(torch_device_module, "synchronize"):
                     torch_device_module.synchronize()
+                if dev.type == "supa":
+                    # Release 720p TurboVAE activation cache before SCCL broadcast so BR166M has ample free HBM.
+                    if restore_cpu:
+                        self.to("cpu")
+                        restore_cpu = False
+                    if hasattr(torch_device_module, "empty_cache"):
+                        torch_device_module.empty_cache()
 
-                # Step 1: Gather exact per-window shapes sequentially (tiny 32-byte int64 tensors).
-                win_shapes: list[tuple[int, int, int, int]] = []
-                for win_idx in range(len(specs)):
-                    owner = win_idx % world_size
-                    if owner == 0:
-                        if rank == 0:
-                            win_shapes.append(tuple(int(x) for x in local_chunks[win_idx].shape))
+                # Step 1: Compute exact per-window shapes deterministically from specs
+                # (zero SCCL collective needed for shapes on SUPA).
+                if dev.type == "supa":
+                    if local_chunks:
+                        _c0 = next(iter(local_chunks.values()))
+                        h_dec, w_dec = int(_c0.shape[1]), int(_c0.shape[2])
                     else:
-                        if rank == 0:
-                            s_buf = torch.empty(4, dtype=torch.int64, device=param.device)
-                            dist.recv(s_buf, src=owner, tag=win_idx)
-                            win_shapes.append(tuple(int(x) for x in s_buf.tolist()))
-                        elif rank == owner:
-                            s_t = torch.tensor(local_chunks[win_idx].shape, dtype=torch.int64, device=param.device)
-                            dist.send(s_t, dst=0, tag=win_idx)
+                        h_dec, w_dec = int(z.shape[3]) * 16, int(z.shape[4]) * 16
+                    win_shapes: list[tuple[int, int, int, int]] = []
+                    for _s, _e, _first, tl, tr in specs:
+                        n_lat = _e - _s
+                        raw_f = (n_lat - 1) * self.temporal_compression_ratio + 1 if _first else n_lat * self.temporal_compression_ratio
+                        sl_end = raw_f if tr is None else (raw_f + tr if tr < 0 else tr)
+                        sl_start = 0 if tl is None else (raw_f + tl if tl < 0 else tl)
+                        win_shapes.append((sl_end - sl_start, h_dec, w_dec, 3))
+                else:
+                    win_shapes = []
+                    for win_idx in range(len(specs)):
+                        owner = win_idx % world_size
+                        if owner == 0:
+                            if rank == 0:
+                                win_shapes.append(tuple(int(x) for x in local_chunks[win_idx].shape))
+                        else:
+                            if rank == 0:
+                                s_buf = torch.empty(4, dtype=torch.int64, device=param.device)
+                                dist.recv(s_buf, src=owner, tag=win_idx)
+                                win_shapes.append(tuple(int(x) for x in s_buf.tolist()))
+                            elif rank == owner:
+                                s_t = torch.tensor(local_chunks[win_idx].shape, dtype=torch.int64, device=param.device)
+                                dist.send(s_t, dst=0, tag=win_idx)
 
-                # Step 2: Pre-allocate CPU destination on rank 0 and receive one window at a time
-                # (viewed as int32/int16 when byte-aligned to dodge uint8 collective bugs/slow paths).
+                # Step 2: Pre-allocate CPU destination on rank 0 and stream one window at a time
+                # via native int32 staging buffers (dodges MCCL batch_isend_irecv corruption and BR166M uint8/gather_object bugs).
                 host_frames = None
                 total_decoded_frames = 0
                 if rank == 0:
@@ -582,10 +645,13 @@ class Magi2TurboVAE(nn.Module):
                     h_out, w_out, c_out = win_shapes[0][1], win_shapes[0][2], win_shapes[0][3]
                     full_elems = total_decoded_frames * h_out * w_out * c_out
                     if self._pinned_host_buf is None or self._pinned_host_buf.numel() < full_elems:
-                        try:
-                            self._pinned_host_buf = torch.empty(full_elems, dtype=torch.uint8, device="cpu", pin_memory=True)
-                        except RuntimeError:
+                        if dev.type == "supa":
                             self._pinned_host_buf = torch.empty(full_elems, dtype=torch.uint8, device="cpu")
+                        else:
+                            try:
+                                self._pinned_host_buf = torch.empty(full_elems, dtype=torch.uint8, device="cpu", pin_memory=True)
+                            except RuntimeError:
+                                self._pinned_host_buf = torch.empty(full_elems, dtype=torch.uint8, device="cpu")
                     host_frames = self._pinned_host_buf[:full_elems].view(total_decoded_frames, h_out, w_out, c_out)
 
                 frame_cursor = 0
@@ -600,32 +666,52 @@ class Magi2TurboVAE(nn.Module):
                             frame_cursor += n_f
                             del chunk
                     else:
-                        if rank == 0:
-                            shp = win_shapes[win_idx]
-                            nbytes = shp[0] * shp[1] * shp[2] * shp[3]
-                            if recv_buf is None or recv_buf.numel() < nbytes:
-                                recv_buf = torch.empty(nbytes, dtype=torch.uint8, device=param.device)
-                            slot = recv_buf[:nbytes]
-                            if nbytes % 4 == 0:
-                                dist.recv(slot.view(torch.int32), src=owner, tag=10000 + win_idx)
-                            elif nbytes % 2 == 0:
-                                dist.recv(slot.view(torch.int16), src=owner, tag=10000 + win_idx)
-                            else:
-                                dist.recv(slot, src=owner, tag=10000 + win_idx)
-                            if hasattr(torch_device_module, "synchronize"):
-                                torch_device_module.synchronize()
-                            n_f = shp[0]
-                            host_frames[frame_cursor : frame_cursor + n_f].copy_(slot.view(shp), non_blocking=False)
-                            frame_cursor += n_f
-                        elif rank == owner:
-                            chunk = local_chunks.pop(win_idx).contiguous().view(-1)
-                            if chunk.numel() % 4 == 0:
-                                dist.send(chunk.view(torch.int32), dst=0, tag=10000 + win_idx)
-                            elif chunk.numel() % 2 == 0:
-                                dist.send(chunk.view(torch.int16), dst=0, tag=10000 + win_idx)
-                            else:
-                                dist.send(chunk, dst=0, tag=10000 + win_idx)
-                            del chunk
+                        shp = win_shapes[win_idx]
+                        nbytes = shp[0] * shp[1] * shp[2] * shp[3]
+                        if dev.type == "supa" and nbytes % 4 == 0:
+                            # Use dist.broadcast on SUPA (dodges SCCL p2p send/recv ProcessGroupSCCL.cpp:1177 bug on >8 windows).
+                            n_i32 = nbytes // 4
+                            if recv_buf is None or recv_buf.dtype != torch.int32 or recv_buf.numel() < n_i32:
+                                recv_buf = torch.empty(n_i32, dtype=torch.int32, device=dev)
+                            slot_i32 = recv_buf[:n_i32]
+                            if rank == owner:
+                                chunk_cpu = local_chunks.pop(win_idx).contiguous().view(-1)
+                                slot_i32.copy_(chunk_cpu.view(torch.int32), non_blocking=False)
+                                del chunk_cpu
+                            dist.broadcast(slot_i32, src=owner)
+                            if rank == 0:
+                                if hasattr(torch_device_module, "synchronize"):
+                                    torch_device_module.synchronize()
+                                n_f = shp[0]
+                                host_frames[frame_cursor : frame_cursor + n_f].copy_(slot_i32.cpu().view(torch.uint8).view(shp), non_blocking=False)
+                                frame_cursor += n_f
+                        else:
+                            if rank == 0:
+                                if recv_buf is None or recv_buf.dtype != torch.uint8 or recv_buf.numel() < nbytes:
+                                    recv_buf = torch.empty(nbytes, dtype=torch.uint8, device=dev)
+                                slot = recv_buf[:nbytes]
+                                if nbytes % 4 == 0:
+                                    dist.recv(slot.view(torch.int32), src=owner, tag=10000 + win_idx)
+                                elif nbytes % 2 == 0:
+                                    dist.recv(slot.view(torch.int16), src=owner, tag=10000 + win_idx)
+                                else:
+                                    dist.recv(slot, src=owner, tag=10000 + win_idx)
+                                if hasattr(torch_device_module, "synchronize"):
+                                    torch_device_module.synchronize()
+                                n_f = shp[0]
+                                host_frames[frame_cursor : frame_cursor + n_f].copy_(slot.view(shp), non_blocking=False)
+                                frame_cursor += n_f
+                            elif rank == owner:
+                                chunk = local_chunks.pop(win_idx).contiguous().view(-1)
+                                if chunk.device != dev:
+                                    chunk = chunk.to(dev, non_blocking=False)
+                                if chunk.numel() % 4 == 0:
+                                    dist.send(chunk.view(torch.int32), dst=0, tag=10000 + win_idx)
+                                elif chunk.numel() % 2 == 0:
+                                    dist.send(chunk.view(torch.int16), dst=0, tag=10000 + win_idx)
+                                else:
+                                    dist.send(chunk, dst=0, tag=10000 + win_idx)
+                                del chunk
 
                 del recv_buf
                 if rank != 0:
@@ -644,6 +730,8 @@ class Magi2TurboVAE(nn.Module):
                 except RuntimeError:
                     self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu")
             host_frames = self._pinned_host_buf[:needed].view(frames.shape)
+            if frames.device.type == "cpu":
+                return frames.contiguous()
             host_frames.copy_(frames, non_blocking=False)
             return host_frames
         finally:

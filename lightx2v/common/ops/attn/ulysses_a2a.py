@@ -36,6 +36,14 @@ class TorchUlyssesA2A:
 
     @staticmethod
     def exchange(input_tensor, group=None, async_op=False):
+        if input_tensor.device.type == "supa" and input_tensor.ndim > 2:
+            orig_shape = input_tensor.shape
+            flat = input_tensor.numel() // orig_shape[0]
+            inp_2d = torch.empty((orig_shape[0], flat), dtype=input_tensor.dtype, device=input_tensor.device)
+            inp_2d.copy_(input_tensor.contiguous().reshape(orig_shape[0], flat))
+            out_2d = torch.empty_like(inp_2d)
+            work = dist.all_to_all_single(out_2d, inp_2d, group=group, async_op=async_op)
+            return out_2d.view(orig_shape), work
         output_tensor = torch.empty_like(input_tensor)
         work = dist.all_to_all_single(output_tensor, input_tensor, group=group, async_op=async_op)
         return output_tensor, work

@@ -85,11 +85,13 @@ def get_coords(
 ) -> torch.Tensor:
     """`[T*H*W, 9]` coords `(t, h, w, T, H, W, ref_T, ref_H, ref_W)`."""
     t_dim, h_dim, w_dim = shape
-    t_vals = torch.arange(t_dim, device=device, dtype=torch.float32) if time_positions is None else time_positions.float()
+    if t_dim == 0 or h_dim == 0 or w_dim == 0:
+        return torch.empty((0, 9), device=device, dtype=torch.float32)
+    t_vals = torch.arange(t_dim, dtype=torch.float32).to(device) if time_positions is None else time_positions.float()
     grid = torch.meshgrid(
         t_vals,
-        torch.arange(h_dim, device=device, dtype=torch.float32),
-        torch.arange(w_dim, device=device, dtype=torch.float32),
+        torch.arange(h_dim, dtype=torch.float32).to(device),
+        torch.arange(w_dim, dtype=torch.float32).to(device),
         indexing="ij",
     )
     flat = torch.stack(grid, dim=-1).reshape(-1, 3)
@@ -246,7 +248,8 @@ class Magi2OfficialSequence:
 
         sizes = [self.V, self.A, self.L] + [rows.shape[0] for _, rows in chunks]
         self.valid = sum(sizes)
-        self.total = math.ceil(self.valid / sp_size) * sp_size
+        pad_unit = sp_size * 16 if torch.device(device).type == 'supa' else sp_size
+        self.total = math.ceil(self.valid / pad_unit) * pad_unit
         pad = self.total - self.valid
 
         modality_kinds = [MAGI2_MODALITY_VIDEO, MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT] + [m for m, _ in chunks] + [MAGI2_MODALITY_TEXT]
@@ -330,7 +333,7 @@ class Magi2OfficialSequence:
             v_slice = video_tokens[self._v_src_lo : self._v_src_hi]
             x_local[self._v_dst_lo : self._v_dst_hi, : v_slice.shape[1]] = v_slice.float()
             # Map token indices to frame indices via integer division by H*W.
-            v_all_t = video_t_per_frame.float().to(self.device).repeat_interleave(self.hw)
+            v_all_t = video_t_per_frame.float().to(self.device).unsqueeze(-1).expand(-1, self.hw).reshape(-1)
             raw_t[self._v_dst_lo : self._v_dst_hi] = v_all_t[self._v_src_lo : self._v_src_hi]
 
         if audio_tokens is not None and self._a_src_hi > self._a_src_lo:

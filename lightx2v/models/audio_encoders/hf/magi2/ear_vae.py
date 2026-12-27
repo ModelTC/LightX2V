@@ -195,7 +195,7 @@ class EarAttention(nn.Module):
         q = _apply_rotary_pos_emb(q.to(torch.float32), freqs).to(dtype)
         k = _apply_rotary_pos_emb(k.to(torch.float32), freqs).to(dtype)
 
-        if _flash_attn_func is not None and x.is_cuda:
+        if _flash_attn_func is not None and x.device.type == "cuda":
             qf, kf, vf = (rearrange(t, "b h n d -> b n h d").to(torch.float16) for t in (q, k, v))
             out = _flash_attn_func(qf, kf, vf).to(dtype=x.dtype)
             out = rearrange(out, "b n h d -> b n (h d)")
@@ -296,6 +296,10 @@ class Magi2EarVAE:
         device: torch.device,
         cpu_offload: bool = False,
     ) -> None:
+        if torch.device(device).type == "supa":
+            # BR166M lacks dilated conv1d backend; EAR_VAE decodes 5s audio on CPU in ~1s.
+            device = torch.device("cpu")
+            cpu_offload = False
         self.device = device
         self.cpu_offload = cpu_offload
         self.vae = EAR_VAE()

@@ -30,7 +30,7 @@ def _unsupported(message):
 
 def _check_cuda_layout(*tensors, allow_strided=False):
     for tensor in tensors:
-        if not tensor.is_cuda:
+        if tensor.device.type != "cuda":
             _unsupported(f"layout kernels require CUDA tensors, got device={tensor.device}")
         if not allow_strided and not tensor.is_contiguous():
             _unsupported("layout kernels require contiguous tensors")

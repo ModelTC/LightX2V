@@ -8,7 +8,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
-from pillow_heif import register_heif_opener
+try:
+    from pillow_heif import register_heif_opener
+except ImportError:
+    def register_heif_opener():
+        pass
 
 # Pillow's AVIF decoder and HEIF both accept the generic mif1/msf1 brands.
 Image.init()

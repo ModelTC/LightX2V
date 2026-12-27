@@ -32,6 +32,8 @@ def make_mm_weight(
         mm_type = "Default-ForceFp32"
     else:
         mm_type = config.get("dit_quant_scheme", "Default")
+    if mm_type == "biren-w8a16-moe":
+        mm_type = "Default"
         if config.get("do_mm_calib", False):
             mm_type = "Calib"
     mm = MM_WEIGHT_REGISTER[mm_type](
@@ -367,5 +369,5 @@ class Magi2MoEMLPWeights(WeightModule):
             ),
         )
         self.add_module(
-            "moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") in ("fp8-triton", "fp8-f16-accum", "fp8-mate"))
+            "moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") in ("fp8-triton", "fp8-f16-accum", "fp8-mate", "biren-w8a16-moe"))
         )

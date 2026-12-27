@@ -793,6 +793,7 @@ def stream_magi2_units(
     max_workers: int = 8,
     hybrid_host_offload: bool = False,
     fp8_blockwise: bool = False,
+    biren_w8a16_moe: bool = False,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
     if mode == "official":
@@ -956,7 +957,40 @@ def stream_magi2_units(
                         unit_dict[f"{name}_scale"] = s_t
                         continue
 
-                    if unit_device.type != "cpu":
+                    # Online BF16 -> per-row INT8 (pre-transposed) for Biren BR166M MoE experts:
+                    # halves host RAM (864 GiB -> 432 GiB), H2D transfer, and BR166M dual-die VRAM.
+                    if (
+                        biren_w8a16_moe
+                        and weight_key == name
+                        and tensor.ndim == 3
+                        and (weight_key.endswith(".moe_mlp.experts.w13_weight") or weight_key.endswith(".moe_mlp.experts.w2"))
+                    ):
+                        is_w13 = weight_key.endswith(".moe_mlp.experts.w13_weight")
+                        # Chunk over local experts on CPU (interleave + quantize per 64-expert slice -> <0.3 GiB transient RAM).
+                        le, out_d, in_d = tensor.shape
+                        q_t = torch.empty((le, in_d, out_d), dtype=torch.int8)
+                        s_t = torch.empty((le, 1, out_d), dtype=torch.bfloat16)
+                        chunk_e = 64
+                        for es in range(0, le, chunk_e):
+                            ee = min(es + chunk_e, le)
+                            sub_t = tensor[es:ee]
+                            if is_w13:
+                                sub_t = _interleave_expert_gate_up(sub_t)
+                            sub = sub_t.float()
+                            sc = (sub.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-8)
+                            qi = torch.clamp((sub / sc).round(), -127, 127).to(torch.int8)
+                            q_t[es:ee] = qi.transpose(1, 2).contiguous()
+                            s_t[es:ee] = sc.to(torch.bfloat16).transpose(1, 2).contiguous()
+                            del sub, sc, qi
+                        del tensor
+                        if unit_device.type != "cpu":
+                            q_t = q_t.to(device=unit_device)
+                            s_t = s_t.to(device=unit_device)
+                        unit_dict[name] = q_t
+                        unit_dict[f"{name}_scale"] = s_t
+                        continue
+
+                    if unit_device.type not in ("cpu", "supa"):
                         # Move resident weights to device first so gate/up interleaving runs at HBM bandwidth.
                         tensor = tensor.to(device=unit_device, dtype=dtype)
                         if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:

@@ -164,6 +164,33 @@ def _install_fp8_linears(model: Qwen3_5Model, weight_map: dict[str, str], scheme
     return quantized
 
 
+
+def _ensure_biren_qwen35_gdn_cpu_patch(lm) -> None:
+    """Route Qwen3.5 reference chunk_gated_delta_rule (5D matmul + solve_triangular) to CPU on BR166M."""
+    import transformers.models.qwen3_5.modeling_qwen3_5 as q35
+
+    orig_fn = getattr(q35, "_biren_orig_gdn", q35.torch_chunk_gated_delta_rule)
+    q35._biren_orig_gdn = orig_fn
+
+    def _cpu_gdn(*args, **kwargs):
+        dev = None
+        for v in list(args) + list(kwargs.values()):
+            if isinstance(v, torch.Tensor) and v.device.type == "supa":
+                dev = v.device
+                break
+        if dev is None:
+            return orig_fn(*args, **kwargs)
+        c_args = tuple(v.cpu() if isinstance(v, torch.Tensor) else v for v in args)
+        c_kwargs = {k: (v.cpu() if isinstance(v, torch.Tensor) else v) for k, v in kwargs.items()}
+        out, state = orig_fn(*c_args, **c_kwargs)
+        return out.to(dev), (state.to(dev) if isinstance(state, torch.Tensor) else state)
+
+    q35.torch_chunk_gated_delta_rule = _cpu_gdn
+    for mod in lm.modules():
+        if hasattr(mod, "chunk_gated_delta_rule"):
+            mod.chunk_gated_delta_rule = _cpu_gdn
+
+
 class Magi2JointQwen35Encoder:
     """Official MAGI-2 joint prompt/reference Qwen3.5-27B encoder on rank 0 with low-VRAM block streaming.
 
@@ -407,6 +434,8 @@ class Magi2JointQwen35Encoder:
     ) -> torch.Tensor:
         assert self.model is not None
         lm = self.model.language_model
+        if self.device.type == "supa":
+            _ensure_biren_qwen35_gdn_cpu_patch(lm)
         layers = lm.layers
         layer_types = lm.config.layer_types
         num_layers = len(layers)
@@ -526,6 +555,13 @@ class Magi2JointQwen35Encoder:
                 )
 
         feature = hidden_states[0, prompt_start:].to(dtype=torch.bfloat16).contiguous()
+        if self.cpu_offload and self.device.type != "cpu":
+            feature = feature.cpu()
+            lm.rotary_emb = lm.rotary_emb.to("cpu")
+            del hidden_states, embeds, position_embeddings, causal_mask_mapping, attention_mask
+            import gc
+            gc.collect()
+            torch_device_module.empty_cache()
         if not torch.isfinite(feature).all():
             raise ValueError("Magi2JointQwen35Encoder returned nonfinite features")
         return feature

@@ -371,6 +371,7 @@ class Magi2BaseModel(BaseTransformerModel):
             get_block_offload_backend().prepare()
 
         fp8_blockwise = self.config.get("dit_quant_scheme") == "fp8-mate"
+        biren_w8a16_moe = self.config.get("dit_quant_scheme") == "biren-w8a16-moe"
         dense_sharded_saved = 0
         sp_rank = dist.get_rank(self.sp_group) if self.dense_weight_sharding else 0
         sp_size = dist.get_world_size(self.sp_group) if self.dense_weight_sharding else 1
@@ -389,6 +390,7 @@ class Magi2BaseModel(BaseTransformerModel):
             max_workers=int(self.config.get("load_workers", 8)),
             hybrid_host_offload=bool(self.config.get("hybrid_host_offload", False)),
             fp8_blockwise=fp8_blockwise,
+            biren_w8a16_moe=biren_w8a16_moe,
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)

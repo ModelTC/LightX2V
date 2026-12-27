@@ -86,7 +86,19 @@ class _DenseShardGatherManager:
         self.async_gather = bool(async_gather)
         self.block_plans: dict[int, list[tuple[object, tuple[int, ...], torch.dtype, int, int]]] = {}
 
-        max_block_bytes = 0
+        # Biren SUPA dual-die layout crashes libsuccl when viewing a uint8 flat buffer as bfloat16.
+        # Allocate native-dtype slot buffers on SUPA when all sharded leaves share one dtype.
+        sharded_dtypes = {
+            leaf._dense_shard_dtype
+            for block in blocks
+            for _, leaf in block.named_weight_leaves()
+            if getattr(leaf, "_dense_shard", None) is not None
+        }
+        self._native_dtype: torch.dtype | None = next(iter(sharded_dtypes)) if (device.type == "supa" and len(sharded_dtypes) == 1) else None
+        elem_size = 1 if self._native_dtype is None else torch.empty((), dtype=self._native_dtype).element_size()
+        align_units = max(1, self._ALIGN_BYTES // elem_size)
+
+        max_block_units = 0
         for idx, block in enumerate(blocks):
             entries: list[tuple[object, tuple[int, ...], torch.dtype, int, int]] = []
             offset = 0
@@ -96,23 +108,28 @@ class _DenseShardGatherManager:
                     continue
                 full_shape = leaf._dense_shard_full_shape
                 dtype = leaf._dense_shard_dtype
-                nbytes = shard.numel() * shard.element_size() * self.world_size
-                entries.append((leaf, full_shape, dtype, offset, nbytes))
-                offset = (offset + nbytes + self._ALIGN_BYTES - 1) & ~(self._ALIGN_BYTES - 1)
+                if self._native_dtype is not None:
+                    nunits = shard.numel() * self.world_size
+                else:
+                    nunits = shard.numel() * shard.element_size() * self.world_size
+                entries.append((leaf, full_shape, dtype, offset, nunits))
+                offset = (offset + nunits + align_units - 1) & ~(align_units - 1)
             if entries:
                 self.block_plans[idx] = entries
-                if offset > max_block_bytes:
-                    max_block_bytes = offset
+                if offset > max_block_units:
+                    max_block_units = offset
 
+        buf_dtype = self._native_dtype if self._native_dtype is not None else torch.uint8
+        max_block_bytes = max_block_units * elem_size
         self.num_slots = 2 if (self.async_gather and len(self.block_plans) > 1) else 1
-        self.slot_buffers: list[torch.Tensor] = [torch.empty(max_block_bytes, dtype=torch.uint8, device=device) for _ in range(self.num_slots)] if max_block_bytes > 0 else []
+        self.slot_buffers: list[torch.Tensor] = [torch.empty(max_block_units, dtype=buf_dtype, device=device) for _ in range(self.num_slots)] if max_block_units > 0 else []
         self.comm_stream = torch_device_module.Stream(device=device) if self.num_slots > 1 else None
         self.ready_events = [torch_device_module.Event() for _ in range(self.num_slots)] if self.num_slots > 1 else []
         self.free_events = [torch_device_module.Event() for _ in range(self.num_slots)] if self.num_slots > 1 else []
         self._slot_used = [False] * self.num_slots
         if max_block_bytes > 0:
             logger.info(
-                f"[magi2] initialized dense shard gather manager: {len(self.block_plans)} sharded blocks, {self.num_slots} slot(s) x {max_block_bytes / (1024**3):.2f} GiB, async={self.num_slots > 1}"
+                f"[magi2] initialized dense shard gather manager: {len(self.block_plans)} sharded blocks, {self.num_slots} slot(s) x {max_block_bytes / (1024**3):.2f} GiB, dtype={buf_dtype}, async={self.num_slots > 1}"
             )
 
     @property
@@ -124,10 +141,13 @@ class _DenseShardGatherManager:
         if not entries:
             return
         buf = self.slot_buffers[slot_idx]
-        for leaf, _, _, offset, nbytes in entries:
-            dst_u8 = buf.narrow(0, offset, nbytes)
-            src_u8 = leaf._dense_shard.view(torch.uint8).reshape(-1)
-            dist.all_gather_into_tensor(dst_u8, src_u8, group=self.gather_group)
+        for leaf, _, dtype, offset, nunits in entries:
+            dst = buf.narrow(0, offset, nunits)
+            if self._native_dtype is not None:
+                dist.all_gather_into_tensor(dst, leaf._dense_shard.contiguous().reshape(-1), group=self.gather_group)
+            else:
+                src_u8 = leaf._dense_shard.view(torch.uint8).reshape(-1)
+                dist.all_gather_into_tensor(dst, src_u8, group=self.gather_group)
 
     def prefetch(self, slot_idx: int, block_idx: int) -> None:
         if block_idx not in self.block_plans:
@@ -149,8 +169,11 @@ class _DenseShardGatherManager:
             compute_stream.wait_event(self.ready_events[slot_idx])
         buf = self.slot_buffers[slot_idx]
         bound: list[object] = []
-        for leaf, full_shape, dtype, offset, nbytes in entries:
-            leaf.weight = buf.narrow(0, offset, nbytes).view(dtype).view(full_shape)
+        for leaf, full_shape, dtype, offset, nunits in entries:
+            if self._native_dtype is not None:
+                leaf.weight = buf.narrow(0, offset, nunits).view(full_shape)
+            else:
+                leaf.weight = buf.narrow(0, offset, nunits).view(dtype).view(full_shape)
             bound.append(leaf)
         return bound
 
@@ -370,13 +393,13 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
                 arch.moe_score_func,
                 self.ep_group_key,
                 self.overlap_ep,
-                mlp_w.modality_specific_shared_expert_fc1.fp8_scales if moe.fp8 else [],
-                mlp_w.modality_specific_shared_expert_fc2.fp8_scales if moe.fp8 else [],
+                mlp_w.modality_specific_shared_expert_fc1.fp8_scales if (moe.fp8 and hasattr(mlp_w.merge_linear, "weight_scale")) else [],
+                mlp_w.modality_specific_shared_expert_fc2.fp8_scales if (moe.fp8 and hasattr(mlp_w.merge_linear, "weight_scale")) else [],
                 moe.w13_scale.tensor if moe.fp8 else None,
                 moe.w2_scale.tensor if moe.fp8 else None,
-                mlp_w.merge_linear.weight_scale if moe.fp8 else None,
-                mlp_w.shared_expert_fc1.weight_scale if moe.fp8 else None,
-                mlp_w.shared_expert_fc2.weight_scale if moe.fp8 else None,
+                mlp_w.merge_linear.weight_scale if (moe.fp8 and hasattr(mlp_w.merge_linear, "weight_scale")) else None,
+                mlp_w.shared_expert_fc1.weight_scale if (moe.fp8 and hasattr(mlp_w.shared_expert_fc1, "weight_scale")) else None,
+                mlp_w.shared_expert_fc2.weight_scale if (moe.fp8 and hasattr(mlp_w.shared_expert_fc2, "weight_scale")) else None,
                 self.fp8_qmax,
                 self.ep_quant_scheme,
                 xq,
@@ -569,6 +592,9 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         modality_ids: torch.Tensor,
         used_tokens: int,
     ) -> torch.Tensor:
+        _bidx = getattr(block, "layer_idx", getattr(block, "block_index", -1))
+        if self._profile_block and self._prof_step == 0 and _bidx in (0, 1, 2, 8, 20, 38):
+            logger.info(f"[magi2 step1 trace] entering block {_bidx} (alloc={torch_device_module.memory_allocated()/1024**3:.2f} GiB)")
         prof = self._profile_block and not self.use_compile
         ev = self._prof_start() if prof else None
         attn_in, h_post, h_res = magi2_v2_mhc_pre_norm_fused_op(

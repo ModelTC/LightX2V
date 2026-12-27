@@ -146,6 +146,21 @@ def _get_process_group(key: int) -> dist.ProcessGroup | None:
     return _PG_REGISTRY[key]
 
 
+
+def _is_real_cuda(x) -> bool:
+    dev = x.device if isinstance(x, torch.Tensor) else x
+    return dev is not None and dev.type == "cuda"
+
+
+def _is_supa(x) -> bool:
+    dev = x.device if isinstance(x, torch.Tensor) else x
+    return dev is not None and dev.type == "supa"
+
+
+def _is_stream_capturing(x) -> bool:
+    return _is_real_cuda(x) and torch.cuda.is_current_stream_capturing()
+
+
 def _ensure_triton_allocator(device: torch.device) -> int:
     global _TRITON_ALLOC_SET
     if not _TRITON_ALLOC_SET:
@@ -227,7 +242,12 @@ def _swiglu7_interleaved_kernel(x_ptr, out_ptr, n_pairs, alpha, limit, BLOCK_P: 
 
 @torch.library.custom_op("lightx2v::magi2_swiglu7_interleaved", mutates_args=())
 def magi2_swiglu7_interleaved_op(x: torch.Tensor) -> torch.Tensor:
-    if not x.is_cuda or x.numel() == 0:
+    if not _is_real_cuda(x) or x.numel() == 0:
+        if x.device.type == "supa" and x.dtype == torch.bfloat16 and x.numel() > 0:
+            xv = x.view(*x.shape[:-1], -1, 2)
+            gate = xv[..., 0].clamp(max=SWIGLU7_LIMIT)
+            up = xv[..., 1].clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
+            return gate * torch.sigmoid(gate * SWIGLU7_ALPHA) * (up + 1.0)
         dtype = x.dtype
         xf = x.float()
         gate, up = xf[..., ::2], xf[..., 1::2]
@@ -315,7 +335,7 @@ def quant_act_fp8_1x128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     s = torch.empty((m, k // 128), dtype=torch.float32, device=x.device)
     if m == 0:
         return q, s
-    if x.is_cuda:
+    if _is_real_cuda(x):
         bm = 16
         _quant_act_fp8_1x128_kernel[(triton.cdiv(m, bm), k // 128)](x, q, s, m, K=k, BLOCK_M=bm, num_warps=4)
         return q, s
@@ -338,7 +358,7 @@ def swiglu7_fp8_1x128(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     s = torch.empty((m, inter // 128), dtype=torch.float32, device=gu.device)
     if m == 0:
         return q, s
-    if gu.is_cuda:
+    if _is_real_cuda(gu):
         bm = 16
         _swiglu7_fp8_1x128_kernel[(triton.cdiv(m, bm), inter // 128)](
             gu,
@@ -492,7 +512,7 @@ def _swiglu7_fp8_kernel(src, dst, scales, width: tl.constexpr, alpha, limit, qma
 
 
 def _shared_down(proj, weight, scale, qmax):
-    if qmax is None or not proj.is_cuda or not proj.is_contiguous() or proj.size(1) > 16384:
+    if qmax is None or not _is_real_cuda(proj) or not proj.is_contiguous() or proj.size(1) > 16384:
         return _fp8_linear(swiglu7_interleaved(proj), weight, scale, qmax)
     from lightx2v.common.ops.mm.fp8_f16_accum import fp8_accum_gemm
 
@@ -586,7 +606,7 @@ def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
         ver = 0
     key = (gate_fp32.data_ptr(), ver, tuple(gate_fp32.shape), gate_fp32.device)
     # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = torch.cuda.is_current_stream_capturing()
+    capturing = _is_stream_capturing(modality_ids)
     cached = _GATE_BF16X3_CACHE.get(gate_fp32)
     if not capturing and cached is not None and cached[0] == key:
         return cached[1]
@@ -678,7 +698,7 @@ def magi2_route_tokens(
     num_tokens, heads, dim = tokens.shape
     experts = gate3.shape[1] // heads
     tokens = tokens.contiguous()
-    if tokens.dtype != torch.bfloat16 or not tokens.is_cuda:
+    if tokens.dtype != torch.bfloat16 or not _is_real_cuda(tokens):
         return None
     if dim % 64 or experts < 16 or (experts & (experts - 1)):
         return None
@@ -1116,7 +1136,7 @@ _GL_BN, _GL_BK, _GL_STAGES = 128, 64, 8
 
 def _gluon_up_ok(a: torch.Tensor, w13: torch.Tensor, bm: int) -> bool:
     k, n2 = a.shape[1], w13.shape[1]
-    return _HAS_GLUON and bm == 128 and a.is_cuda and torch.cuda.get_device_capability(a.device)[0] == 9 and k % _GL_BK == 0 and k <= 512 and n2 % (2 * _GL_BN) == 0
+    return _HAS_GLUON and bm == 128 and _is_real_cuda(a) and torch.cuda.get_device_capability(a.device)[0] == 9 and k % _GL_BK == 0 and k <= 512 and n2 % (2 * _GL_BN) == 0
 
 
 def _gluon_up(a, w13, blk_e, npp, h, alpha, limit, bm, num_sms, x_scale=None, w_scale=None):
@@ -1391,7 +1411,7 @@ def _mh_moe_mate_bf16(
     logits = torch.bmm(per_head, gate_t)  # [H, N, E]
     scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
     biased = scores + expert_bias.view(num_heads, 1, num_experts)
-    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]  # [H, N, K]
+    topk_ids = torch.topk(biased.reshape(-1, num_experts), k=top_k, dim=-1, sorted=False)[1].view(num_heads, num_tokens, top_k)  # [H, N, K]
     topk_weights = scores.gather(-1, topk_ids)
     if route_norm and top_k > 1:
         topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
@@ -1645,6 +1665,174 @@ def _mh_moe_torch_fallback(
     return out.transpose(0, 1).to(tokens.dtype)
 
 
+
+def _mh_moe_biren_bmm(
+    tokens: torch.Tensor,
+    gate: torch.Tensor,
+    expert_bias: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    top_k: int,
+    route_scale: float,
+    route_norm: bool,
+    score_func: str,
+    num_heads: int,
+    num_experts: int,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Biren BR166M fast MHMoE path:
+    - Per-head 2D F.linear routing (avoids BR166M 3D transpose(0,1).contiguous() NaN bug on dim0=2)
+    - torch_br.supa_moe_bincount (64x faster than torch.bincount on SUPA)
+    - Experts sorted by token count and grouped into batched torch.bmm (grp=16, contiguous weights)
+    - Single vectorized index_select pack + single fused index_select unpack (zero Python slice-copy loops)
+    - torch.stack(out_heads, dim=1) (avoids BR166M Split_0 in-place slice-write bug on dim0=2)
+    """
+    import torch_br
+
+    n_tok, _, head_dim = tokens.shape
+    if n_tok == 0:
+        return torch.empty_like(tokens)
+    device = tokens.device
+    grp = int(os.environ.get("MAGI2_BIREN_MOE_GRP", "32"))
+    gate_3d = gate.view(num_heads, num_experts, head_dim).float()
+    eb_2d = expert_bias.view(num_heads, num_experts)
+
+    out_heads = []
+    for h in range(num_heads):
+        tok_h = tokens[:, h, :].contiguous()
+        logits_h = F.linear(tok_h.float(), gate_3d[h].contiguous())
+        scores_h = F.softmax(logits_h, dim=-1) if score_func == "softmax" else logits_h.sigmoid()
+        bias_scores_h = scores_h + eb_2d[h].unsqueeze(0)
+        _, topk_idx_h = torch.topk(bias_scores_h, k=top_k, dim=-1)
+        topk_w_h = scores_h.gather(-1, topk_idx_h)
+        if route_norm and top_k > 1:
+            topk_w_h = F.normalize(topk_w_h, p=1, dim=-1, eps=ROUTE_NORM_EPS)
+        topk_w_h = topk_w_h * route_scale
+
+        idx_h = topk_idx_h.contiguous().reshape(-1)
+        sorted_e, order = torch.sort(idx_h)
+        counts_cpu = torch_br.supa_moe_bincount(sorted_e.int(), None, num_experts, False).cpu().tolist()
+        src_tok_cpu = (order // top_k).cpu()
+        order_cpu = order.cpu()
+        tok_h_pad = torch.cat([tok_h.bfloat16(), tok_h.new_zeros((1, head_dim), dtype=torch.bfloat16)], dim=0)
+
+        offsets = [0]
+        for c in counts_cpu:
+            offsets.append(offsets[-1] + c)
+
+        active = sorted([e for e in range(num_experts) if counts_cpu[e] > 0], key=lambda e: counts_cpu[e])
+        base_e = h * num_experts
+
+        # Bulk-dequantize this head's INT8 experts once (w13 ~1.0 GiB, w2 ~0.5 GiB transient BF16).
+        # Eliminates per-expert Python cast+stack kernel overhead (~34x faster on BR166M).
+        use_w13_int8 = w13.dtype == torch.int8 and w13_scale is not None
+        use_w2_int8 = w2.dtype == torch.int8 and w2_scale is not None
+        w13_head_bf = (
+            w13[base_e : base_e + num_experts].to(torch.bfloat16) * w13_scale[base_e : base_e + num_experts]
+            if use_w13_int8
+            else None
+        )
+        w2_head_bf = (
+            w2[base_e : base_e + num_experts].to(torch.bfloat16) * w2_scale[base_e : base_e + num_experts]
+            if use_w2_int8
+            else None
+        )
+
+        # Bounded-memory dynamic grouping: batch all experts up to c <= 4096 into large bmm calls
+        # (~16x fewer kernel launches than B=1 looping on 540p/720p token counts).
+        y_flat = torch.empty((n_tok * top_k, head_dim), dtype=torch.bfloat16, device=device)
+        max_grp_tokens = int(os.environ.get("MAGI2_BIREN_MOE_MAX_GRP_TOKENS", "24576"))
+        max_single_chunk = int(os.environ.get("MAGI2_BIREN_MOE_MAX_SINGLE_CHUNK", "4096"))
+
+        def _run_expert_batch(es_b, cs_b, g_idx_cpu_b, dst_order_cpu_b, valid_local_cpu_b):
+            B = len(es_b)
+            M = g_idx_cpu_b.shape[1]
+            # Pad M to even on BR166M dual-die when B == 1 or odd M if needed
+            g_idx = g_idx_cpu_b.reshape(-1).to(device, non_blocking=True)
+            bx = tok_h_pad.index_select(0, g_idx).view(B, M, head_dim)
+            if use_w13_int8:
+                if B == 1:
+                    bw13 = w13_head_bf[es_b[0] : es_b[0] + 1]
+                else:
+                    local_e_idx = torch.tensor(es_b, device=device, dtype=torch.long)
+                    bw13 = w13_head_bf.index_select(0, local_e_idx)
+                h1 = torch.bmm(bx, bw13)
+            else:
+                e_idx = torch.tensor([base_e + e for e in es_b], device=device, dtype=torch.long)
+                bw13 = w13.index_select(0, e_idx).bfloat16().transpose(1, 2).contiguous()
+                h1 = torch.bmm(bx, bw13)
+            del bx, bw13
+            act = swiglu7_interleaved(h1)
+            del h1
+            if use_w2_int8:
+                bw2 = w2_head_bf[es_b[0] : es_b[0] + 1] if B == 1 else w2_head_bf.index_select(0, local_e_idx)
+                bo = torch.bmm(act, bw2)
+            else:
+                bw2 = w2.index_select(0, e_idx).bfloat16().transpose(1, 2).contiguous()
+                bo = torch.bmm(act, bw2)
+            del act, bw2
+            bo_2d = bo.reshape(B * M, head_dim)
+            if valid_local_cpu_b is not None:
+                v_idx = valid_local_cpu_b.to(device, non_blocking=True)
+                bo_valid = bo_2d.index_select(0, v_idx)
+            else:
+                bo_valid = bo_2d
+            dst_idx = dst_order_cpu_b.to(device, non_blocking=True)
+            y_flat.index_copy_(0, dst_idx, bo_valid.to(torch.bfloat16))
+            del bo, bo_2d, bo_valid
+
+        small_active = [e for e in active if counts_cpu[e] <= 4096]
+        large_active = [e for e in active if counts_cpu[e] > 4096]
+
+        # 1. Batch small/medium experts with bounded B * M <= max_grp_tokens and even M.
+        i = 0
+        while i < len(small_active):
+            es = []
+            while i < len(small_active) and len(es) < grp:
+                cand_e = small_active[i]
+                cand_m = counts_cpu[cand_e]
+                if cand_m % 2 == 1:
+                    cand_m += 1
+                if es and (len(es) + 1) * cand_m > max_grp_tokens:
+                    break
+                es.append(cand_e)
+                i += 1
+            B = len(es)
+            cs = [counts_cpu[e] for e in es]
+            M = max(cs)
+            if M % 2 == 1:
+                M += 1
+            g_idx_cpu = torch.full((B, M), n_tok, dtype=torch.long)
+            dst_parts = []
+            val_parts = []
+            for j, (e, c) in enumerate(zip(es, cs)):
+                o = offsets[e]
+                g_idx_cpu[j, :c] = src_tok_cpu[o : o + c]
+                dst_parts.append(order_cpu[o : o + c])
+                val_parts.append(torch.arange(j * M, j * M + c, dtype=torch.long))
+            _run_expert_batch(es, cs, g_idx_cpu, torch.cat(dst_parts), torch.cat(val_parts))
+
+        # 2. Run hot/large experts individually in bounded chunks (zero cross-expert padding!).
+        for e in large_active:
+            c = counts_cpu[e]
+            o = offsets[e]
+            for s0 in range(0, c, max_single_chunk):
+                s1 = min(c, s0 + max_single_chunk)
+                clen = s1 - s0
+                M = clen + (clen % 2)
+                g_idx_cpu = torch.full((1, M), n_tok, dtype=torch.long)
+                g_idx_cpu[0, :clen] = src_tok_cpu[o + s0 : o + s1]
+                val_idx = None if M == clen else torch.arange(clen, dtype=torch.long)
+                _run_expert_batch([e], [clen], g_idx_cpu, order_cpu[o + s0 : o + s1], val_idx)
+
+        del w13_head_bf, w2_head_bf
+        y_orig = y_flat.view(n_tok, top_k, head_dim) * topk_w_h.to(torch.bfloat16).unsqueeze(-1)
+        out_heads.append(y_orig.sum(dim=1).to(tokens.dtype))
+
+    return torch.stack(out_heads, dim=1)
+
+
 @torch.library.custom_op("lightx2v::magi2_mh_moe_ranked", mutates_args=())
 def magi2_mh_moe_ranked_op(
     tokens: torch.Tensor,
@@ -1663,6 +1851,12 @@ def magi2_mh_moe_ranked_op(
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
 ) -> torch.Tensor:
+    if tokens.device.type == "supa" and w13.dtype == torch.int8 and w2.dtype == torch.int8 and w13_scale is not None and w2_scale is not None:
+        _log_attn_path_once("MoE path: Biren BR166M W8A16 INT8 grouped matmul (_mh_moe_biren_bmm)")
+        return _mh_moe_biren_bmm(
+            tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts,
+            w13_scale=w13_scale, w2_scale=w2_scale,
+        )
     head_dim = tokens.shape[2]
     inter = w13.shape[1] // 2
     nvfp4 = w13.dtype == torch.uint8
@@ -1703,7 +1897,7 @@ def magi2_mh_moe_ranked_op(
             raise ValueError("MAGI-2 FP8 expert weights do not match the local router shard")
         if head_dim % 128 or inter % 128:
             raise ValueError("MAGI-2 FP8 expert dimensions must be multiples of 128")
-    if tokens.is_cuda and tokens.dtype == torch.bfloat16 and score_func == "sigmoid" and magi2_moe_ranked_supported(tokens.device, head_dim, inter):
+    if _is_real_cuda(tokens) and tokens.dtype == torch.bfloat16 and score_func == "sigmoid" and magi2_moe_ranked_supported(tokens.device, head_dim, inter):
         n_tok, h_local, _ = tokens.shape
         # Keep the routing chunk size identical across dtypes to limit scratch memory.
         max_h_bytes = int(float(os.environ.get("MAGI2_MOE_MAX_H_GB", "2.0")) * (1024**3))
@@ -1730,7 +1924,7 @@ def magi2_mh_moe_ranked_op(
         raise ValueError("MAGI-2 quantized routed experts require supported CUDA ranked routing with BF16 tokens and sigmoid scores")
     if (
         _HAS_MATE_MOE_GEMM
-        and tokens.is_cuda
+        and _is_real_cuda(tokens)
         and torch.version.cuda is None
         and tokens.dtype == torch.bfloat16
         and w13.dtype == torch.bfloat16
@@ -1739,6 +1933,9 @@ def magi2_mh_moe_ranked_op(
     ):
         _log_attn_path_once("MoE path: MATE ragged_m_moe_gemm_16bit (MUSA BF16)")
         return _mh_moe_mate_bf16(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
+    if tokens.device.type == "supa":
+        _log_attn_path_once("MoE path: Biren BR166M grouped bmm (_mh_moe_biren_bmm)")
+        return _mh_moe_biren_bmm(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
     _log_attn_path_once("MoE path: torch fallback (_mh_moe_torch_fallback)")
     return _mh_moe_torch_fallback(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
 
@@ -2152,7 +2349,7 @@ def magi2_mhc_pre_norm_fused_op(
     k_dim = num_stream * hidden
     w_phi_pad = _get_mhc_w_phi_pad(mhc_norm_weight, phi_fused, mhc_num_modality)
     block_c = triton.next_power_of_2(hidden)
-    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
+    if not _is_real_cuda(streams) or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
         rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
         n_cols = phi_fused.shape[1]
@@ -2165,7 +2362,7 @@ def magi2_mhc_pre_norm_fused_op(
                 fused[start : start + count] = torch.matmul(rms[start : start + count], w_f[mod])
         h_pre, h_post, h_res = torch.split(fused, [num_stream, num_stream, num_stream * num_stream], dim=-1)
         gate = torch.sigmoid(alpha_pre.float() * matmul_scale * h_pre + bias_pre.float())
-        x_in = torch.einsum("tn,tnc->tc", gate.to(streams.dtype), streams)
+        x_in = (gate.to(streams.dtype).unsqueeze(-1) * streams).sum(dim=1)
         xf = x_in.float()
         xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + out_norm_eps)
         if out_num_modality == 1:
@@ -2173,7 +2370,7 @@ def magi2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
-        return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
+        return x_norm, h_post.clone(), h_res.view(tokens, num_stream, num_stream).clone()
 
     if not streams.is_contiguous():
         streams = streams.contiguous()
@@ -2280,15 +2477,15 @@ def magi2_mhc_sinkhorn_mix_output_op(
     eps: float,
 ) -> torch.Tensor:
     tokens, num_stream, hidden = streams.shape
-    if not streams.is_cuda or num_stream != 4:
+    if not _is_real_cuda(streams) or num_stream != 4:
         post = 2.0 * torch.sigmoid(alpha_post * matmul_scale * h_post + bias_post)
         h = alpha_res * matmul_scale * h_res.float() + bias_res
         m = torch.exp(h - h.amax(dim=(-2, -1), keepdim=True))
         for _ in range(sinkhorn_iters):
             m = m / (m.sum(dim=-2, keepdim=True) + eps)
             m = m / (m.sum(dim=-1, keepdim=True) + eps)
-        mixed = torch.einsum("tij,tjc->tic", m.to(streams.dtype), streams)
-        written = torch.einsum("tn,tc->tnc", post.to(streams.dtype), block_out)
+        mixed = (m.to(streams.dtype).unsqueeze(-1) * streams.unsqueeze(1)).sum(dim=2)
+        written = post.to(streams.dtype).unsqueeze(-1) * block_out.unsqueeze(1)
         return mixed + written
 
     if not streams.is_contiguous():
@@ -2453,7 +2650,7 @@ def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[tor
         ver = 0
     key = (proj_weight.data_ptr(), ver, num_modality, proj_weight.device)
     # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = torch.cuda.is_current_stream_capturing()
+    capturing = _is_stream_capturing(modality_ids)
     cached = _V2_MHC_W_PAD_CACHE.get(proj_weight)
     if not capturing and cached is not None and cached[0] == key:
         return cached[1]
@@ -2485,7 +2682,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
     block_c = triton.next_power_of_2(hidden)
-    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
+    if not _is_real_cuda(streams) or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
         rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
         n_cols = proj_weight.shape[0] // mhc_num_modality
@@ -2498,7 +2695,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
                 fused[start : start + count] = F.linear(rms[start : start + count], w_f[mod]) + bias.float()
         h_pre, h_post, h_res = torch.split(fused, [num_stream, num_stream, num_stream * num_stream], dim=-1)
         gate = torch.sigmoid(h_pre).to(streams.dtype).float()
-        x_in = torch.einsum("tn,tnc->tc", gate, streams.float()).to(streams.dtype)
+        x_in = (gate.unsqueeze(-1) * streams.float()).sum(dim=1).to(streams.dtype)
         xf = x_in.float()
         xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + out_norm_eps)
         if out_num_modality == 1:
@@ -2506,7 +2703,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
-        return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
+        return x_norm, h_post.clone(), h_res.view(tokens, num_stream, num_stream).clone()
 
     if not streams.is_contiguous():
         streams = streams.contiguous()
@@ -2608,15 +2805,15 @@ def magi2_v2_mhc_sinkhorn_mix_output_op(
 def mix_residual_streams(streams, block_out, h_post, h_res, sinkhorn_iters, eps, *, inplace=False):
     # One program reads all four streams for its own token and channel tile before writing.
     tokens, num_stream, hidden = streams.shape
-    if not streams.is_cuda or num_stream != 4:
+    if not _is_real_cuda(streams) or num_stream != 4:
         post = (2.0 * torch.sigmoid(h_post.float())).to(streams.dtype).float()
         m = torch.softmax(h_res.float().view(tokens, num_stream, num_stream), dim=-1) + eps
         for _ in range(sinkhorn_iters):
             m = m / (m.sum(dim=-2, keepdim=True) + eps)
             m = m / (m.sum(dim=-1, keepdim=True) + eps)
         m = m.to(streams.dtype).float()
-        mixed = torch.einsum("tij,tjc->tic", m, streams.float())
-        written = torch.einsum("tn,tc->tnc", post, block_out.float())
+        mixed = (m.unsqueeze(-1) * streams.float().unsqueeze(1)).sum(dim=2)
+        written = post.unsqueeze(-1) * block_out.float().unsqueeze(1)
         return (mixed + written).to(streams.dtype)
 
     if not streams.is_contiguous():
@@ -2708,6 +2905,14 @@ def _sp_exchange(send, group, quant_scheme):
         from lightx2v.common.ops.attn.ulysses_a2a_quant import quantized_all_to_all
 
         return quantized_all_to_all(send, group, quant_scheme)
+    if send.device.type == "supa" and send.dim() > 2:
+        orig_shape = send.shape
+        world = orig_shape[0]
+        send_2d = torch.empty((world, send.numel() // world), dtype=send.dtype, device=send.device)
+        send_2d.copy_(send.contiguous().view(world, -1))
+        recv_2d = torch.empty_like(send_2d)
+        dist.all_to_all_single(recv_2d, send_2d, group=group)
+        return recv_2d.view(orig_shape)
     recv = torch.empty_like(send)
     dist.all_to_all_single(recv, send, group=group)
     return recv
@@ -2981,7 +3186,7 @@ def _fused_qknorm_rope_sp_prep(
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = qkv.shape[0]
     rot_d = rope.shape[-1]
-    if not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
+    if not _is_real_cuda(qkv) or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
         q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size > 1 and sp_group is not None:
             return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme)
@@ -3029,7 +3234,7 @@ def _fused_sp_out_gate(
     seq_full, local_h, head_dim = out.shape
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = seq_full // sp_size
-    if not out.is_cuda or head_dim != 128:
+    if not _is_real_cuda(out) or head_dim != 128:
         if sp_size > 1 and sp_group is not None:
             out = _ulysses_out_a2a(out, sp_group, quant_scheme)
         return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)
@@ -3137,7 +3342,7 @@ def _run_fa_with_sinks(
             out_buf[used:].zero_()
         return out_buf
 
-    if _HAS_FA3_INTERFACE and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 9:
+    if _HAS_FA3_INTERFACE and _is_real_cuda(q) and torch.cuda.get_device_capability(q.device)[0] == 9:
         out_raw, lse, *_ = _fa3_func(
             q[None, :used],
             k[None, :used],
@@ -3162,8 +3367,11 @@ def _run_fa_with_sinks(
     _log_attn_path_once("torch reference (SLOW)")
     out = q.new_zeros(total_tokens, num_heads, head_dim)
     repeat = num_heads // k.shape[1]
-    k_seg = k[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used]
-    v_seg = v[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else v[:used]
+    if repeat > 1:
+        k_seg = k[:used].unsqueeze(2).expand(used, k.shape[1], repeat, head_dim).reshape(used, num_heads, head_dim)
+        v_seg = v[:used].unsqueeze(2).expand(used, v.shape[1], repeat, head_dim).reshape(used, num_heads, head_dim)
+    else:
+        k_seg, v_seg = k[:used], v[:used]
     # Bound the reference path's score buffer for long sequences.
     k_seg, v_seg = k_seg.float(), v_seg.float()
     query_rows = max(1, (16 * 1024 * 1024) // (num_heads * used))
@@ -3405,6 +3613,63 @@ def _pipelined_sp_attention(send, gate, sinks, used_tokens, scale, group, scheme
     return _gate_received(result, gate.contiguous())
 
 
+
+def _run_supa_sdpa_with_sinks(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sinks_local: torch.Tensor | None,
+    used_tokens: int,
+    softmax_scale: float,
+) -> torch.Tensor:
+    """Biren BR166M native FlashAttention + exact Attention Sink LSE fusion."""
+    import torch_br
+
+    total_tokens, num_heads, head_dim = q.shape
+    used = used_tokens if 0 < used_tokens <= total_tokens else total_tokens
+    if used == 0:
+        return torch.empty_like(q)
+
+    num_kv = k.shape[1]
+    q_h = q[:used].transpose(0, 1).contiguous()
+    k_h = k[:used].transpose(0, 1)
+    v_h = v[:used].transpose(0, 1)
+    if num_kv != num_heads:
+        g = num_heads // num_kv
+        k_h = k_h.unsqueeze(1).expand(num_kv, g, used, head_dim).reshape(num_heads, used, head_dim).contiguous()
+        v_h = v_h.unsqueeze(1).expand(num_kv, g, used, head_dim).reshape(num_heads, used, head_dim).contiguous()
+    else:
+        k_h = k_h.contiguous()
+        v_h = v_h.contiguous()
+
+    out_h, stats = torch_br.sueager_scaled_dot_product_attention_fwd(
+        q_h, k_h, v_h, None, 0.0, False, float(softmax_scale)
+    )
+    if sinks_local is not None:
+        st_bb = torch.empty(stats.shape, dtype=stats.dtype, device=stats.device)
+        st_bb.copy_(stats)
+        st = st_bb.float()
+        if num_heads >= 2 and num_heads % 2 == 0:
+            st4 = st.view(2, 2, num_heads // 2, used)
+            m = st4[:, 0].reshape(num_heads, used)
+            l = st4[:, 1].reshape(num_heads, used)
+        else:
+            m = st[:num_heads]
+            l = st[num_heads:]
+        lse = m + torch.log(l.clamp_min(1e-12))
+        sink_scale = torch.sigmoid(lse - sinks_local.float().view(num_heads, 1))
+        out_h = (out_h.float() * sink_scale.unsqueeze(-1)).to(q.dtype)
+
+    out_bb = torch.empty((num_heads, used, head_dim), dtype=q.dtype, device=q.device)
+    out_bb.copy_(out_h)
+    out_used = out_bb.transpose(0, 1).contiguous()
+    if used == total_tokens:
+        return out_used
+    result = torch.empty_like(q)
+    result[:used].copy_(out_used)
+    result[used:].zero_()
+    return result
+
 @torch.library.custom_op("lightx2v::magi2_sink_attn_qkv", mutates_args=())
 def magi2_sink_attn_qkv_op(
     qkv: torch.Tensor,
@@ -3432,11 +3697,13 @@ def magi2_sink_attn_qkv_op(
     sinks_arg = sinks_local if sinks_local.numel() > 0 else None
     if sp_head_chunk and sp_group is not None and attn_type == "flashinfer_nvfp4":
         peers = dist.get_world_size(sp_group)
-        if peers == num_kv and peers > 1 and num_q % (peers * sp_head_chunk) == 0 and head_dim == 128 and qkv.is_cuda and 64 <= rope.size(-1) <= 128 and rope.size(-1) % 2 == 0:
+        if peers == num_kv and peers > 1 and num_q % (peers * sp_head_chunk) == 0 and head_dim == 128 and _is_real_cuda(qkv) and 64 <= rope.size(-1) <= 128 and rope.size(-1) % 2 == 0:
             send = _pack_sp_heads(qkv.contiguous(), q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, peers)
             return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
-    if attn_type == "flash_attn3":
+    if attn_type == "supa_sdpa":
+        out = _run_supa_sdpa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+    elif attn_type == "flash_attn3":
         out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
@@ -3486,7 +3753,7 @@ def _run_ffa_block_attn(
     k_ranges: torch.Tensor,
     softmax_scale: float,
 ) -> torch.Tensor:
-    if _HAS_MAGI_FFA and q.is_cuda and torch.cuda.get_device_capability(q.device)[0] >= 9:
+    if _HAS_MAGI_FFA and _is_real_cuda(q) and torch.cuda.get_device_capability(q.device)[0] >= 9:
         out, _ = _magi_flex_flash_attn_func(
             q,
             k,

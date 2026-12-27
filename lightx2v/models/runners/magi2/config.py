@@ -98,7 +98,7 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "flashinfer_nvfp4", "mate_fp8")
+    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "flashinfer_nvfp4", "mate_fp8", "supa_sdpa")
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
@@ -144,8 +144,8 @@ def load_config(deployment_config: dict) -> dict:
             metadata = json.load(f).get("metadata", {})
         scheme = _normalize_quant_scheme(metadata.get("quant_scheme"))
         configured = config.get(scheme_key)
-        if component == "dit" and configured == "fp8-mate" and scheme is None:
-            config["dit_quant_scheme"] = "fp8-mate"
+        if component == "dit" and configured in ("fp8-mate", "biren-w8a16-moe") and scheme is None:
+            config["dit_quant_scheme"] = configured
             config["dit_quantized"] = True
             continue
         if scheme == "fp8-f16-accum":

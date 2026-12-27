@@ -552,8 +552,10 @@ class Magi2Runner(Magi2BaseRunner):
                     )
                 except Exception as exc:
                     logger.warning(f"latent save failed: {exc}")
-            with suppress(Exception):
-                self.model.close()
+            if self.model is not None:
+                with suppress(Exception):
+                    self.model.close()
+                self.model = None
             clear_magi2_mmap_cache()
             clear_pageable_bounce_cache()
             release_host_memory()

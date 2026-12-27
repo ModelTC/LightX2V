@@ -63,8 +63,10 @@ class _Magi2TwoFamilyOffloadMixin:
     def init_offload_managers(self, block_weights, device: torch.device) -> None:
         if self.offload_granularity != "block":
             return
-        self.load_stream = torch_device_module.Stream(device=device)
         self.compute_stream = torch_device_module.default_stream(device=device)
+        # Biren SUPA dual-die DMA engine deadlocks when concurrent pageable H2D on a secondary stream
+        # overlaps with SCCL all_gather on the default stream. Run H2D serially on compute_stream on SUPA.
+        self.load_stream = self.compute_stream if device.type == "supa" else torch_device_module.Stream(device=device)
         self._family_managers = []
         self._block_to_family = {}
 
