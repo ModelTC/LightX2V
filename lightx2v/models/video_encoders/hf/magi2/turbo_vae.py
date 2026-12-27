@@ -563,6 +563,9 @@ class Magi2TurboVAE(nn.Module):
             restore_cpu = True
 
         try:
+            # BR166M 5D broadcast/cat on SUPA silently corrupts h=0..3 (top 64px); run tiny latent prep on CPU.
+            if grid_5d.device.type == "supa":
+                grid_5d = grid_5d.detach().to("cpu", copy=True)
             z = self._unnormalize(grid_5d.float())
             z, num_padding = self._pad_to_window_grid(z)
             if param.device.type != "supa":

@@ -43,6 +43,18 @@ class TorchUlyssesA2A:
             inp_2d.copy_(input_tensor.contiguous().reshape(orig_shape[0], flat))
             out_2d = torch.empty_like(inp_2d)
             work = dist.all_to_all_single(out_2d, inp_2d, group=group, async_op=async_op)
+            if work is not None:
+                class _KeepAliveWork:
+                    def __init__(self, inner, keep):
+                        self._inner = inner
+                        self._keep = keep
+                    def wait(self, *args, **kwargs):
+                        res = self._inner.wait(*args, **kwargs)
+                        self._keep = None
+                        return res
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+                work = _KeepAliveWork(work, inp_2d)
             return out_2d.view(orig_shape), work
         output_tensor = torch.empty_like(input_tensor)
         work = dist.all_to_all_single(output_tensor, input_tensor, group=group, async_op=async_op)
