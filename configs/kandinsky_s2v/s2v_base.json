@@ -1,0 +1,12 @@
+{
+  "infer_steps": 49,
+  "guidance_scale": 3.0,
+  "cpu_offload": false,
+  "dit_offload_during_decode": true,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": false,
+  "attn_type": "torch_sdpa",
+  "feature_caching": "NoCaching",
+  "use_compile": true,
+  "warmup": true
+}

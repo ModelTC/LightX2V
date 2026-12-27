@@ -27,6 +27,7 @@ RUNNER_MODULES = {
     "hunyuan_video_1.5": ModelEntry("hunyuan_video.hunyuan_video_15_runner", config="hunyuan_video.config.load_config"),
     "ideogram": ModelEntry("ideogram.ideogram_runner"),
     "infinitetalk": ModelEntry("wan.wan_infinitetalk_runner", config="wan.config.load_config"),
+    "kandinsky_s2v": ModelEntry("kandinsky_s2v.kandinsky_s2v_runner", config="kandinsky_s2v.config.load_config"),
     "lingbot_va": ModelEntry("wan.wan_lingbot_va_runner", config="wan.lingbot_va_config.load_config"),
     "lingbot_video": ModelEntry("lingbot_video.lingbot_video_runner", config="lingbot_video.config.load_config"),
     "lingbot_world": ModelEntry("wan.wan_runner", config="wan.config.load_config"),

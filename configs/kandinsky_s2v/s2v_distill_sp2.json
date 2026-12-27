@@ -1,0 +1,16 @@
+{
+  "infer_steps": 16,
+  "guidance_scale": 1.0,
+  "cpu_offload": false,
+  "dit_offload_during_decode": true,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": false,
+  "attn_type": "torch_sdpa",
+  "feature_caching": "NoCaching",
+  "use_compile": true,
+  "warmup": true,
+  "parallel": {
+    "seq_p_size": 2,
+    "seq_p_attn_type": "ulysses"
+  }
+}
