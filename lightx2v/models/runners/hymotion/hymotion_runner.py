@@ -7,6 +7,7 @@ from loguru import logger
 
 from lightx2v.models.networks.hymotion.export.motion import export_motion
 from lightx2v.models.networks.hymotion.model import HYMotionModel
+from lightx2v.models.networks.hymotion.weights.loader import motion_assets_path
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -18,8 +19,8 @@ from .inputs import random_seeds, read_batch, save_batch_results, validate_input
 class HYMotionRunner(BaseRunner):
     def init_modules(self):
         self.model = HYMotionModel(self.config, torch.device(AI_DEVICE))
-        assets = Path(self.config.get("motion_assets_path") or os.getenv("HYMOTION_ASSETS_PATH") or Path(self.config["model_path"]) / "assets")
-        self.fbx_template = Path(self.config.get("fbx_template_path") or os.getenv("HYMOTION_FBX_TEMPLATE_PATH") or assets / "wooden_models/boy_Rigging_smplx_tex.fbx")
+        template = self.config.get("fbx_template_path") or os.getenv("HYMOTION_FBX_TEMPLATE_PATH") or motion_assets_path(self.config) / "wooden_models/boy_Rigging_smplx_tex.fbx"
+        self.fbx_template = Path(template).expanduser()
         try:
             import_module("fbx")
             self.fbx_available = self.fbx_template.is_file()

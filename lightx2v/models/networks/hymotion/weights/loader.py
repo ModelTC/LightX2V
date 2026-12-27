@@ -26,6 +26,11 @@ class OffloadedBlocks(torch.nn.Module):
             yield self.slot
 
 
+def motion_assets_path(config):
+    root = config.get("motion_assets_path") or os.getenv("HYMOTION_ASSETS_PATH") or Path(config["model_path"]) / "assets"
+    return Path(root).expanduser()
+
+
 def load_hymotion(config, device):
     root = Path(config["model_path"])
     checkpoint_root = root / "HY-Motion-1.0" if (root / "HY-Motion-1.0/config.yml").exists() else root
@@ -35,8 +40,7 @@ def load_hymotion(config, device):
     args = spec["train_pipeline_args"]
     if args.get("uncondition_mode") or not args.get("enable_ctxt_null_feat"):
         raise ValueError("HY-Motion-1.0 requires text conditioning with null context features")
-    asset_root = Path(config.get("motion_assets_path") or os.getenv("HYMOTION_ASSETS_PATH") or root / "assets").expanduser()
-    body_model = Path(config.get("body_model_path", str(asset_root / "dump_wooden"))).expanduser()
+    body_model = Path(config.get("body_model_path", motion_assets_path(config) / "dump_wooden")).expanduser()
     state = torch.load(checkpoint_root / "latest.ckpt", map_location="cpu", weights_only=False)["model_state_dict"]
     weights = HYMotionWeights(spec["network_module_args"], (state["mean"], state["std"]), body_model, args)
     missing, unexpected = weights.load_state_dict(state, strict=False)
