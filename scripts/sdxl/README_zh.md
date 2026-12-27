@@ -6,7 +6,7 @@
 
 ## 环境与权重
 
-按[快速入门](../../docs/ZH_CN/source/getting_started/quickstart.md)配置支持 BF16 的环境。A100 可使用 PyTorch 2.6.0、CUDA 12.4、Transformers 5.17.0 和 Diffusers 0.40.0。
+按[快速入门](../../docs/ZH_CN/source/getting_started/quickstart.md)配置支持 BF16 的环境。A100 实测环境为 PyTorch 2.6.0、CUDA 12.4、Transformers 4.53.3 和 Diffusers 0.35.2。
 
 将 [SDXL Base 1.0](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0) 下载到 `weights/sdxl`。保留 `unet`、`vae`、`text_encoder`、`text_encoder_2`、`tokenizer`、`tokenizer_2` 和 `scheduler`。已有权重可用 `MODEL_PATH` 指定根目录。
 

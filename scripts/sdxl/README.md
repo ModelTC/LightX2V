@@ -6,7 +6,7 @@ Generate one or more images from text on a single device. Run all commands from 
 
 ## Setup and weights
 
-Follow the [quickstart](../../docs/EN/source/getting_started/quickstart.md) to set up a BF16 environment. On A100, use PyTorch 2.6.0, CUDA 12.4, Transformers 5.17.0 and Diffusers 0.40.0.
+Follow the [quickstart](../../docs/EN/source/getting_started/quickstart.md) to set up a BF16 environment. Tested on A100 with PyTorch 2.6.0, CUDA 12.4, Transformers 4.53.3 and Diffusers 0.35.2.
 
 Download [SDXL Base 1.0](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0) to `weights/sdxl`. Keep `unet`, `vae`, `text_encoder`, `text_encoder_2`, `tokenizer`, `tokenizer_2` and `scheduler`. To reuse existing weights, set `MODEL_PATH` to their root directory.
 
