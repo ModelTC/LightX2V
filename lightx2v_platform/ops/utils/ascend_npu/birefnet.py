@@ -4,10 +4,6 @@ import torch
 import torch.nn.functional as F
 from torch.overrides import TorchFunctionMode
 
-from lightx2v.models.runners.trellis2.trellis2_runner import Trellis2Runner
-from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v_platform.base import global_var
-
 
 def _axis_indices(length, target, device):
     positions = torch.arange(target, device=device, dtype=torch.float32) * ((length - 1) / (target - 1))
@@ -63,7 +59,7 @@ class _BiRefNetResize(TorchFunctionMode):
         return func(*args, **kwargs)
 
 
-class _NpuBiRefNet(torch.nn.Module):
+class NpuBiRefNet(torch.nn.Module):
     def __init__(self, model):
         super().__init__()
         self.model = model
@@ -73,14 +69,3 @@ class _NpuBiRefNet(torch.nn.Module):
             with _BiRefNetResize():
                 return self.model(values)
         return self.model(values)
-
-
-class AscendTrellis2Runner(Trellis2Runner):
-    def init_modules(self):
-        super().init_modules()
-        if self.config.get("trellis2_optimize", True):
-            self.encoder.rembg = _NpuBiRefNet(self.encoder.rembg).eval()
-
-
-if global_var.PLATFORM == "ascend_npu" and RUNNER_REGISTER["trellis2"] is Trellis2Runner:
-    RUNNER_REGISTER["trellis2"] = AscendTrellis2Runner

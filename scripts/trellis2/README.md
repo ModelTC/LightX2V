@@ -133,9 +133,9 @@ Background removal and cropping are enabled by default. Use `--no-preprocess_ima
 
 Pass sampler settings as JSON with `--sparse_structure_sampler_params`, `--shape_slat_sampler_params` or `--tex_slat_sampler_params`. For example, append `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'` to set shape sampling for both cascade passes. Other settings follow `pipeline.json`.
 
-### Acceleration for 512 inference
+### Platform acceleration
 
-Ascend, MLU and MetaX enable sampler and decoder optimizations by default in `512` mode. To disable them, pass `--no-trellis2_optimize` when launching inference.
+Ascend, MLU and MetaX enable sampler and decoder optimizations by default in `512` mode. With PyTorch deterministic algorithms enabled, Ascend also accelerates BiRefNet bilinear interpolation during background removal at all resolutions. Pass `--no-trellis2_optimize` at startup to disable these optimizations.
 
 Ascend needs no additional build. MLU590 and MetaX C500 can optionally use native kernels. Run only the command for your device from the repository root. Without the corresponding shared library these operations use PyTorch. MLU mesh hole filling still requires the extension listed above.
 

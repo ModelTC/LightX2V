@@ -17,7 +17,7 @@ from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.mesh import default_mesh_extension, export_textured_mesh, fill_mesh_holes
-from lightx2v_platform.ops.sparse import get_trellis2_decoder
+from lightx2v_platform.ops.sparse import get_trellis2_decoder, prepare_birefnet
 
 
 @RUNNER_REGISTER("trellis2")
@@ -46,6 +46,8 @@ class Trellis2Runner(BaseRunner):
         self.encoder = TrellisImageEncoder(
             self.config.get("dino_model_path", root / "dinov3"), self.config.get("rembg_model_path", root / "rembg"), self.device, deform_conv_backend=self.config["deform_conv_backend"]
         )
+        if self.config.get("trellis2_optimize", True):
+            self.encoder.rembg = prepare_birefnet(self.encoder.rembg)
         self.samplers = {stage: FlowEulerSampler(**self.pipeline_config[f"{stage}_sampler"]["args"]) for stage in ("sparse_structure", "shape_slat", "tex_slat")}
 
     def _sample(self, stage, model, noise, cond, sampler_params=None, plan=None, **kwargs):

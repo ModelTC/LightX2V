@@ -133,9 +133,9 @@ SAVE_RESULT_PATH="$PWD/save_results/trellis2/result.glb" \
 
 可用 `--sparse_structure_sampler_params`、`--shape_slat_sampler_params`、`--tex_slat_sampler_params` 传入 JSON 格式的采样参数。例如，追加 `--shape_slat_sampler_params '{"steps":12,"guidance_strength":7.5}'` 设置形状采样参数，级联模式下两轮都生效。其余参数沿用 `pipeline.json`。
 
-### 512 模式推理加速
+### 平台加速
 
-Ascend、MLU 和 MetaX 在 `512` 模式下默认启用采样与解码优化。在启动推理时传入 `--no-trellis2_optimize` 可关闭这些优化。
+Ascend、MLU 和 MetaX 在 `512` 模式下默认启用采样与解码优化。在昇腾上启用 PyTorch 确定性算法时，各分辨率还可在抠图阶段使用优化的 BiRefNet 双线性插值。启动时传入 `--no-trellis2_optimize` 可关闭上述优化。
 
 Ascend 无需额外编译。MLU590 和沐曦 C500 可从仓库根目录运行对应平台的命令，编译可选内核。缺少对应动态库时使用 PyTorch 实现。MLU 网格补洞仍需安装上文所列扩展。
 

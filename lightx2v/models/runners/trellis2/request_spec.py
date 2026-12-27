@@ -4,7 +4,7 @@ STARTUP_ARGUMENTS = {
     "base_model_path": Argument(help="Local TRELLIS-image-large weights, default MODEL_PATH/base."),
     "dino_model_path": Argument(help="Local DINOv3 weights, default MODEL_PATH/dinov3."),
     "rembg_model_path": Argument(help="Local BiRefNet weights, default MODEL_PATH/rembg."),
-    "trellis2_optimize": Argument(type=bool, help="Enable 512-mode sampler and decoder optimizations on supported platforms (default: enabled)."),
+    "trellis2_optimize": Argument(type=bool, help="Enable 512 sampler and decoder optimizations and Ascend BiRefNet resizing (default: enabled)."),
 }
 
 SPECS = {
