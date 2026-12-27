@@ -16,21 +16,17 @@ def infer_geglu(weights, hidden_states):
 
 def infer_cross_attention(weights, x_q, x_kv):
     B, N_q, C = x_q.shape
-    B, N_kv, _ = x_kv.shape
+    N_kv = x_kv.shape[1]
     q = weights.wq(x_q).reshape(B, N_q, weights.num_heads, C // weights.num_heads)
     k = weights.wk(x_kv).reshape(B, N_kv, weights.num_heads, C // weights.num_heads)
     v = weights.wv(x_kv).reshape(B, N_kv, weights.num_heads, C // weights.num_heads)
     x = attention.apply(q, k, v).reshape(B, N_q, C)
-    x = weights.proj(x)
-    x = weights.proj_drop(x)
-    return x
+    return weights.proj(x)
 
 
 def infer_feed_forward(weights, x: torch.Tensor) -> torch.Tensor:
-    x = infer_geglu(weights.net[0], x)
-    for module in weights.net[1:]:
-        x = module(x)
-    return x
+    x = infer_geglu(weights.net["0"], x)
+    return weights.net["2"](x)
 
 
 def infer_basic_block(weights, z, x):
