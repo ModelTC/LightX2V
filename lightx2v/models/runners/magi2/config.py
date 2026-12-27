@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import os
 
-from lightx2v.models.networks.magi2.output_spec import MAGI2_AUDIO_LATENT_FPS, MAGI2_AUDIO_SAMPLE_RATE, MAGI2_FPS
+from lightx2v.models.networks.magi2.output_spec import MAGI2_AUDIO_LATENT_FPS, MAGI2_FPS
 from lightx2v.utils.set_config import merge_config
 
 
@@ -73,7 +73,6 @@ def load_config(deployment_config: dict) -> dict:
         "enable_cfg": False,
         "audio_latent_fps": MAGI2_AUDIO_LATENT_FPS,
         "time_pos_fps": 5.0,
-        "audio_sampling_rate": MAGI2_AUDIO_SAMPLE_RATE,
         "request_defaults": {
             "seed": 42,
             "seconds": 10.0,
@@ -152,8 +151,8 @@ def load_config(deployment_config: dict) -> dict:
             metadata = json.load(f).get("metadata", {})
         scheme = _normalize_quant_scheme(metadata.get("quant_scheme"))
         if scheme == "fp8-f16-accum":
+            from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, WEIGHT_QMAX
             from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason
-            from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, WEIGHT_QMAX
 
             if (metadata.get("weight_qmax"), metadata.get("activation_qmax")) != (WEIGHT_QMAX, ACTIVATION_QMAX):
                 raise ValueError(f"Expected reduced-range MAGI-2 FP8 weights at {index}")

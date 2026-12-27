@@ -3,7 +3,7 @@ from abc import ABCMeta, abstractmethod
 
 import torch
 
-from lightx2v.utils.quant_utils import quantize_weight_per_channel
+from lightx2v.common.quantization import quantize_weight_per_channel
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.nvidia_cuda import sm120_gemm_op
 from lightx2v_platform.ops.offload import copy_to_cpu
@@ -316,10 +316,9 @@ class MMWeightQuantTemplate(MMWeightTemplate):
     def load_nvfp4(self, weight_dict):
         device = weight_dict[self.weight_name].device
 
-        input_absmax = weight_dict[self.weight_name.replace(".weight", ".input_absmax")]
-        input_global_scale = (2688.0 / input_absmax).to(torch.float32)
-        weight_global_scale = weight_dict[f"{self.weight_name}_global_scale"]
-        alpha = 1.0 / (input_global_scale * weight_global_scale)
+        prefix = self.weight_name.removesuffix(".weight")
+        input_global_scale = weight_dict[f"{prefix}.input_global_scale"].float()
+        alpha = weight_dict[f"{prefix}.alpha"].float()
 
         if device.type == "cpu":
             weight_shape = weight_dict[self.weight_name].shape

@@ -10,13 +10,13 @@ from typing import ClassVar
 import av
 import numpy as np
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from PIL import Image
 from loguru import logger
 
 from lightx2v.common.kvcache.manager import KVCacheManager
 from lightx2v.common.kvcache.relayvsr import FrameRingHostBuffer
+from lightx2v.common.request import SRState
 from lightx2v.models.networks.relayvsr.attention import LOCAL_ATTENTION_BACKENDS
 from lightx2v.models.networks.relayvsr.geometry import RelayVSRGeometry
 from lightx2v.models.networks.relayvsr.model import RelayVSRModel
@@ -24,10 +24,10 @@ from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.relayvsr.scheduler import RelayVSRScheduler
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.image_io import save_rgb_image
-from lightx2v.utils.input_info import SRState
+from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import mux_audio_from_video
+from lightx2v.utils.video_io import mux_audio_from_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 from .video_io import AsyncVideoWriter, prefetch_frames
@@ -69,9 +69,9 @@ class RelayVSRRunner(DefaultRunner):
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.wan_cache = None
         self.wan_kv_host = FrameRingHostBuffer() if config.get("cpu_offload", False) else None
-        self.main_rank = not dist.is_initialized() or dist.get_rank() == 0
+        rank, world_size = get_rank_and_world_size()
+        self.main_rank = rank == 0
         self.seq_p_group = config["device_mesh"].get_group(mesh_dim="seq_p") if config.get("seq_parallel", False) else None
-        world_size = dist.get_world_size() if dist.is_initialized() else 1
         if world_size != (config.get("parallel") or {}).get("seq_p_size", 1):
             raise ValueError("RelayVSR world size must equal parallel.seq_p_size")
 

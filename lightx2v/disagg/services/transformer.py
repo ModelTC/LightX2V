@@ -12,6 +12,7 @@ from urllib.request import Request, urlopen
 import numpy as np
 import torch
 
+from lightx2v.common.request import get_input_value
 from lightx2v.disagg.conn import MONITOR_POLLING_PORT, REQUEST_POLLING_PORT, DataArgs, DataManager, DataPoll, DataReceiver, DataSender, DisaggregationMode, DisaggregationPhase, ReqManager
 from lightx2v.disagg.monitor import Reporter
 from lightx2v.disagg.protocol import AllocationRequest, MemoryHandle, RemoteBuffer
@@ -25,9 +26,7 @@ from lightx2v.disagg.utils import (
     load_wan_transformer,
 )
 from lightx2v.models.schedulers.wan.scheduler_factory import create_wan_scheduler
-from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import seed_all
+from lightx2v.utils.envs import GET_DTYPE, seed_all
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 _SHM_TRACKING_PATCHED = False

@@ -13,6 +13,7 @@ import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.audio_encoders.hf.magi2 import Magi2EarVAE, load_magi2_ear_vae
 from lightx2v.models.input_encoders.hf.magi2 import Magi2JointQwen35Encoder
 from lightx2v.models.networks.magi2.infer.feature_caching.taylor_cache import Magi2TaylorCache
@@ -43,7 +44,6 @@ from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import DTYPE_MAP, GET_RECORDER_MODE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
 
 
 def _load_first_frame_image(image_input: str | Image.Image | None) -> Image.Image | None:

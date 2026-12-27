@@ -11,11 +11,11 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
+from lightx2v.common.request import InputInfo
 from lightx2v.models.audio_encoders.hf.seedvc.vocoder import SeedVCVocoder
 from lightx2v.models.networks.seedvc.model import SeedVCModel
 from lightx2v.models.runners.audio_runner import AudioRunner
 from lightx2v.models.schedulers.seedvc.scheduler import SeedVCScheduler
-from lightx2v.utils.input_info import InputInfo
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 
 from .sample import load_sample

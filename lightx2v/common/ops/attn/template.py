@@ -1,9 +1,7 @@
 from abc import ABCMeta, abstractmethod
 
 from lightx2v.common.ops.compute_stats import attention_flops
-from lightx2v.utils.core_op_stats import CoreOpStatistics
-
-from .compute_stats import from_mask, from_ranges, from_sparsity
+from lightx2v.common.workload_stats import CoreOpStatistics
 
 
 class AttnWeightTemplate(CoreOpStatistics, metaclass=ABCMeta):
@@ -31,11 +29,6 @@ class AttnWeightTemplate(CoreOpStatistics, metaclass=ABCMeta):
             facts["sparse_schedule_gap"] = self.sparse_compute_gap
             facts["note"] = "只有稠密等价量，实际稀疏计算量未知：" + self.sparse_compute_gap
         return facts
-
-    # Pure contracts for shape/top-k, final masks, and final ranges; sessions and switches live elsewhere.
-    compute_sparse_stats_from_sparsity = staticmethod(from_sparsity)
-    compute_sparse_stats = staticmethod(from_mask)
-    compute_sparse_range_stats = staticmethod(from_ranges)
 
     def __init__(self, weight_name):
         self.weight_name = weight_name

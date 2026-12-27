@@ -25,6 +25,7 @@ from lightx2v.models.networks.magi2.arch_config import (
     Magi2PreviewArchConfig,
     Magi2RefinerArchConfig,
 )
+from lightx2v.utils.parallel import is_main_process
 
 _INDEX_NAME = "model.safetensors.index.json"
 _SINGLE_NAME = "model.safetensors"
@@ -590,7 +591,8 @@ def stream_magi2_units(
             dropped += 1
             continue
         units[unit_key(target)][path].append((source_name, target))
-    if dropped:
+    is_rank0 = is_main_process()
+    if dropped and is_rank0:
         logger.info(f"[magi2] skipped {dropped} raw non-EMA tensor(s) while reading {checkpoint_dir}")
 
     # Interleaving materializes gate/up in RAM. With partial CPU residency, cache a
@@ -673,5 +675,5 @@ def stream_magi2_units(
             else:
                 yield uname, unit_dict
 
-            if unit_idx % 10 == 0 or unit_idx == total_units:
+            if is_rank0 and (unit_idx % 10 == 0 or unit_idx == total_units):
                 logger.info(f"[magi2] loaded {unit_idx}/{total_units} units ({uname}) from {checkpoint_dir} in {time.perf_counter() - t_start:.1f}s")

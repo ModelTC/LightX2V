@@ -10,6 +10,7 @@ from loguru import logger
 
 from lightx2v.models.networks.minimax_h3.infer.offload import MiniMaxH3OffloadTransformerInfer
 from lightx2v.models.networks.minimax_h3.infer.transformer_infer import MiniMaxH3TransformerInfer
+from lightx2v.utils.parallel import is_main_process
 
 from .core import calc_cost_matrix_v2, taylor_formula
 from .schedule import select_steps
@@ -163,7 +164,7 @@ class MiniMaxH3TransformerInferDPCaching(MiniMaxH3TransformerInfer):
             tensor = torch.from_numpy(cost).to(sentinel.device)
             dist.all_reduce(tensor, group=self.seq_p_group)
             cost = (tensor / active_ranks).cpu().numpy()
-        if not dist.is_initialized() or dist.get_rank() == 0:
+        if is_main_process():
             self.cost_path.parent.mkdir(parents=True, exist_ok=True)
             with self.cost_path.open("wb") as target:
                 np.savez(target, cost=cost, signature=json.dumps(self.signature, sort_keys=True))

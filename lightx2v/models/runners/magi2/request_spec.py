@@ -2,8 +2,7 @@
 """Request argument specifications for official MAGI-2 (`magi2`) and MAGI-2-preview (`magi2-preview`)."""
 
 from lightx2v.models.networks.magi2.output_spec import MAGI2_FPS, MAGI2_FRAME_RATES, MAGI2_SIZES
-from lightx2v.models.runners.request_args import COMMON, PROMPT, VIDEO, VIDEO_OUTPUT, without
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import COMMON, PROMPT, VIDEO, VIDEO_OUTPUT, Argument, MultiTaskSpec, without
 
 # ---------------------------------------------------------------------------
 # MAGI-2-preview (`model_cls="magi2-preview"`)

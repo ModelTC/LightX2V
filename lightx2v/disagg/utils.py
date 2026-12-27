@@ -7,9 +7,10 @@ import torch
 import torchvision.transforms.functional as TF
 from PIL import Image
 
+from lightx2v.common.request import get_input_value
+from lightx2v.models.runners.request_args import get_request_default_arguments
 from lightx2v.models.runners.wan.config import find_torch_model_path, resolve_moe_paths
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.request_defaults import get_input_value, get_request_default_arguments
 from lightx2v.utils.set_config import build_startup_config
 from lightx2v_platform.base.global_var import AI_DEVICE
 

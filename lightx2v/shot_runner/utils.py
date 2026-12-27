@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 import torchaudio as ta
 
-from lightx2v.utils.utils import is_main_process
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.video_io import atomic_video_output, write_rgb_video
 
 

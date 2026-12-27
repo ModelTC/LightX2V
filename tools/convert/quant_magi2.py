@@ -16,7 +16,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, WEIGHT_QMAX
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, WEIGHT_QMAX
 
 FP8 = torch.float8_e4m3fn
 INDEX = "model.safetensors.index.json"

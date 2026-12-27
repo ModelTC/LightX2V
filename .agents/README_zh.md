@@ -2,32 +2,19 @@
 
 [English](README.md) | 简体中文
 
-`skills/` 共 13 个顶层分组、29 个可调用 skill 入口，包括代码贡献、模型接入、性能工具流程与 Intel GPU 内核。Intel XPU 的两个子入口和内核 skills 保持嵌套组织。每个可调用入口的目录名与 frontmatter 的 `name` 一致。详细流程、示例和历史资产保留在各 skill 的 `references/`、`assets/` 中，按任务需要读取。
+从 LightX2V 仓库根目录或子目录启动 Codex。扫描从工作目录向上到 Git 根目录，直接打开仓库的父目录会漏掉项目技能。按任务查找入口可看 [AGENTS.md](../AGENTS.md)。[官方加载规则](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
 
-```text
-skills/
-├── contribute-code/
-├── support-model-warmup/
-├── model-enable-intel-xpu/
-├── lightx2v-kernel-skills/
-├── support-new-model/
-├── remove-ai-code-smell/
-├── support-contiguous-block-offload/
-├── support-cpu-block-offload/
-├── support-static-block-residency/
-├── benchmark-core-ops/
-├── profile-model-module/
-├── benchmark-module-parallelism/
-└── support-model-compile/
-```
+Codex 可根据任务自动选择 `skills/` 下的所有技能，包括嵌套目录中的 Intel XPU 和 GPU 内核技能。可在 Codex CLI 或 IDE 扩展中用 `/skills` 浏览全部入口，用 `$技能名` 指定任一技能，例如 `$convert-weights`。[调用说明](https://learn.chatgpt.com/docs/build-skills#how-chatgpt-and-codex-use-skills)
 
-上游的 24 个 skill 入口沿用 `policy.allow_implicit_invocation: false`，通过 `$skill-name` 显式调用。`contribute-code`、`support-static-block-residency` 和三个性能工具 skill 支持自动选择和显式调用。
+## 代码与权重工具
 
-在 Codex CLI 或 IDE 扩展中，可用 `/skills` 查看 skills，或输入 `$skill-name` 显式调用。ChatGPT 桌面端可从 Skills 侧栏查看。[官方调用说明](https://learn.chatgpt.com/docs/build-skills#how-chatgpt-and-codex-use-skills)
+| 任务 | 入口 |
+|---|---|
+| 代码贡献与交付检查 | [contribute-code](skills/contribute-code/SKILL.md) |
+| 精简冗余代码与重复校验 | [remove-ai-code-smell](skills/remove-ai-code-smell/SKILL.md) |
+| 权重键名映射、合并 LoRA、量化、按 block 分片、导出 dummy 元数据 | [convert-weights](skills/convert-weights/SKILL.md) |
 
-Codex 从当前工作目录向上扫描各级目录的 `.agents/skills`，直到 Git 仓库根目录。使用 LightX2V 的 skills 时，将工作目录设为本仓库根目录或其子目录。更新未显示时可重启 Codex。[官方加载规则](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
-
-修改 LightX2V 代码时可参考代码贡献指南。[contribute-code](skills/contribute-code/SKILL.md)
+`convert-weights` 直接链接到 [`tools/convert/`](../tools/convert/) 下的五份任务指南，每份指南都列出了对应脚本。权重转换只注册 `convert-weights` 一个技能。
 
 ## 性能工具
 
@@ -37,29 +24,37 @@ Codex 从当前工作目录向上扫描各级目录的 `.agents/skills`，直到
 | 真实函数/模块性能采集与分析，含多 rank | [profile-model-module](skills/profile-model-module/SKILL.md) |
 | 同一完整模块的 TP/SP 执行方案比较 | [benchmark-module-parallelism](skills/benchmark-module-parallelism/SKILL.md) |
 
-任务按比较对象选择入口。模块并行比较可按需复用 SP 算子筛选和模块分析。三个入口沿用工具导航和已有报告模板，模型特有输入与状态接线由当前任务补齐。[工具导航](../tools/AGENTS.md)
+模块并行比较可按需复用 SP 算子筛选和模块分析。每个技能都链接到对应的报告模板和共用的 [GPU 资源观测指南](../tools/runtime/AGENTS.md)。
 
 ## 模型与推理
 
 | 任务 | 入口 |
 |---|---|
 | 新模型原生接入 | [support-new-model](skills/support-new-model/SKILL.md) |
-| Intel XPU 接入与排障 | [model-enable-intel-xpu](skills/model-enable-intel-xpu/SKILL.md) |
-| XPU 首次运行诊断 | [xpu-exec](skills/model-enable-intel-xpu/xpu-exec/SKILL.md) |
-| XPU 接入兼容入口 | [xpu-enable](skills/model-enable-intel-xpu/xpu-enable/SKILL.md) |
+| 编写和审查 MiniMax H3 参考视频编辑提示词 | [h3-video-edit](skills/h3-video-edit/SKILL.md) |
 | Eager warmup | [support-model-warmup](skills/support-model-warmup/SKILL.md) |
 | torch.compile | [support-model-compile](skills/support-model-compile/SKILL.md) |
 | CPU block offload 与共享权重 | [support-cpu-block-offload](skills/support-cpu-block-offload/SKILL.md) |
 | 静态 block 常驻权重与独立估测 | [support-static-block-residency](skills/support-static-block-residency/SKILL.md) |
 | 连续 pinned 权重布局 | [support-contiguous-block-offload](skills/support-contiguous-block-offload/SKILL.md) |
-| 去除冗余代码与过度防御 | [remove-ai-code-smell](skills/remove-ai-code-smell/SKILL.md) |
 
-## Intel GPU 内核
+## 平台技能
 
-- 硬件、ESIMD、内存、DPAS、barrier 与性能分析。[基础能力索引](skills/lightx2v-kernel-skills/intel-xpu/kernel-basic-skills/README.md)
-- GEMM、GEMV、Flash Attention 与量化。[具体内核索引](skills/lightx2v-kernel-skills/intel-xpu/kernel-specific-skills/README.md)
-- Python wheel 集成涵盖当前仓库的构建入口和旧 Windows 示例工程。[集成 skill](skills/lightx2v-kernel-skills/intel-xpu/integration-skills/sycl-esimd-to-python-wheel/SKILL.md) · [Windows 示例](skills/lightx2v-kernel-skills/intel-xpu/integration-skills/sycl-esimd-to-python-wheel/assets/lightx2v_kernel_xpu/README.md)
+通用流程放在 `skills/` 下。平台专属技能放在 `skills/platforms/<平台名>/` 下，平台名沿用 `scripts/platforms/` 和 `configs/platforms/` 的目录名。各平台按实际任务分组。
 
-`kernel-basic-skills` 和 `kernel-specific-skills` 的 `README.md` 用作索引。Codex 从 `SKILL.md` 读取 skill 指令。部分目录还提供中文参考版 `SKILL_ZH.md` 或英文参考版 `SKILL_EN.md`。
+### Intel XPU
 
-Codex 从 `agents/openai.yaml` 读取调用策略和可选 UI 元数据。`agents/openai_en.yaml` 用作英文模板。
+| 任务 | 入口 |
+|---|---|
+| Intel XPU 接入与排障 | [model-enable-intel-xpu](skills/platforms/intel_xpu/inference/model-enable-intel-xpu/SKILL.md) |
+| XPU 首次运行诊断 | [xpu-exec](skills/platforms/intel_xpu/inference/xpu-exec/SKILL.md) |
+
+#### Intel GPU 内核
+
+- 硬件、ESIMD、内存、DPAS、barrier 与性能分析。[基础能力索引](skills/platforms/intel_xpu/kernel-basics/README.md)
+- GEMM、GEMV、Flash Attention 与量化。[具体内核索引](skills/platforms/intel_xpu/operators/README.md)
+- Python wheel 集成涵盖当前仓库的构建入口和旧 Windows 示例工程。[集成 skill](skills/platforms/intel_xpu/integration/sycl-esimd-to-python-wheel/SKILL.md) · [Windows 示例](skills/platforms/intel_xpu/integration/sycl-esimd-to-python-wheel/assets/lightx2v_kernel_xpu/README.md)
+
+## 技能文件
+
+每个技能只维护一份 `SKILL.md`。调用策略和界面信息写在 `agents/openai.yaml` 中，参考资料和示例按需放在 `references/` 和 `assets/` 中。`kernel-basics/` 和 `operators/` 的 `README.md` 用作索引。

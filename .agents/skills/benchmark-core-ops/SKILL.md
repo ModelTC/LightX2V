@@ -7,7 +7,7 @@ description: Compare production backends and execution configurations for core L
 
 Measure one complete production operator call. Standalone SP attention tuning includes the attention computation, layout transformations, and communication. Reuse this SP workflow as needed when comparing a full module's TP/SP configurations.
 
-Read the tool navigation and Benchmark Agent Guide first. Use the README for commands, input contracts, and metrics. Use the existing benchmark tooling to determine the backend list. [Tool navigation](../../../tools/AGENTS.md) · [Benchmark Agent Guide](../../../tools/benchmarks/AGENTS.md) · [README](../../../tools/benchmarks/README.md)
+Follow the [Benchmark Agent Guide](../../../tools/benchmarks/AGENTS.md) and use the [benchmark README](../../../tools/benchmarks/README.md) for commands, input contracts, and metrics. Discover available backends with the benchmark tools.
 
 ## Choose an Entry Point
 

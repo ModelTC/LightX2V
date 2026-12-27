@@ -24,6 +24,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     create_recurrent_attention_mask,
 )
 
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager, record_stream
 from lightx2v.common.offload.module_adapter import (
     NativeModuleBlockSlot,
@@ -38,7 +39,7 @@ from lightx2v.models.networks.magi2.references import (
     media_seconds,
     video_size,
 )
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX
+from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -189,8 +190,9 @@ class Magi2JointQwen35Encoder:
         self.param_dtype = param_dtype
         self.cpu_offload = bool(cpu_offload)
         self.pin_cpu_weights = pin_cpu_weights
-        self.is_distributed = dist.is_initialized() and dist.get_world_size() > 1
-        self.is_src_rank = (not dist.is_initialized()) or dist.get_rank() == 0
+        rank, world_size = get_rank_and_world_size()
+        self.is_distributed = world_size > 1
+        self.is_src_rank = rank == 0
 
         self.processor = None
         self.model: Qwen3_5Model | None = None

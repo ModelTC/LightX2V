@@ -16,6 +16,26 @@ DTYPE_MAP = {
 }
 
 
+def seed_all(seed: int) -> None:
+    """Initialize inference RNGs and deterministic backend settings."""
+    import random
+
+    import numpy as np
+
+    from lightx2v_platform.base.global_var import AI_DEVICE
+
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch_device_module = getattr(torch, AI_DEVICE)
+    torch_device_module.manual_seed(seed)
+    if hasattr(torch_device_module, "manual_seed_all"):
+        torch_device_module.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+
+
 @lru_cache(maxsize=None)
 def CHECK_PROFILING_DEBUG_LEVEL(target_level):
     current_level = int(os.getenv("PROFILING_DEBUG_LEVEL", "0"))

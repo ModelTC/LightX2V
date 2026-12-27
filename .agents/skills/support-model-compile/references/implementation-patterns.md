@@ -1,39 +1,36 @@
 # LightX2V Compile Implementation Patterns
 
-简体中文 | [English](implementation-patterns_en.md)
+Read this reference when implementing compile support or choosing cache keys. Confirm the paths in the current repository with `rg` before adapting the examples.
 
-实现代码或选择缓存键时阅读本文件。路径反映当前仓库；先用 `rg` 确认，不要机械复制。
+## Contents
 
-## 目录
+- [Reference entry points](#reference-entry-points)
+- [Shared block integration](#shared-block-integration)
+- [Multiple block families](#multiple-block-families)
+- [Wan logical layer indices](#wan-logical-layer-indices)
+- [Qwen-Image staging identity](#qwen-image-staging-identity)
+- [LTX2 and LTX2.3 guider branches](#ltx2-and-ltx23-guider-branches)
+- [Lingbot-Video normal MoE](#lingbot-video-normal-moe)
+- [Offload integration](#offload-integration)
+- [Third-party leaf operators](#third-party-leaf-operators)
+- [Compilation inside custom ops and dynamic Triton scalars](#compilation-inside-custom-ops-and-dynamic-triton-scalars)
+- [Test skeleton](#test-skeleton)
 
-- [参考入口](#参考入口)
-- [公共 block 接入](#公共-block-接入)
-- [多种 block 族](#多种-block-族)
-- [Wan：保留逻辑层号](#wan保留逻辑层号)
-- [Qwen-Image：复用 staging identity](#qwen-image复用-staging-identity)
-- [LTX2/LTX2.3：显式传递 guider 分支](#ltx2ltx23显式传递-guider-分支)
-- [Lingbot-Video：normal MoE](#lingbot-videonormal-moe)
-- [Offload 接入](#offload-接入)
-- [第三方算子叶子](#第三方算子叶子)
-- [自定义算子内层编译与 Triton 动态标量](#自定义算子内层编译与-triton-动态标量)
-- [测试骨架](#测试骨架)
+## Reference entry points
 
-## 参考入口
-
-| 用途 | 位置 |
+| Purpose | Location |
 |---|---|
-| 公共 block compile/cache | `lightx2v/common/transformer_infer/transformer_infer.py` |
-| Wan normal/offload | `lightx2v/models/networks/wan/infer/transformer_infer.py`、`lightx2v/models/networks/wan/infer/offload/transformer_infer.py` |
-| Qwen-Image normal/offload | `lightx2v/models/networks/qwen_image/infer/transformer_infer.py`、`lightx2v/models/networks/qwen_image/infer/offload/transformer_infer.py` |
-| LTX2 normal/offload/AR | `lightx2v/models/networks/ltx2/infer/transformer_infer.py`、`lightx2v/models/networks/ltx2/infer/offload/transformer_infer.py`、`lightx2v/models/networks/ltx2/infer/ar_transformer_infer.py` |
-| Lingbot-Video normal/MoE | `lightx2v/models/networks/lingbot_video/infer/transformer_infer.py` |
+| Shared block compile and cache | `lightx2v/common/transformer_infer/transformer_infer.py` |
+| Wan normal and offload | `lightx2v/models/networks/wan/infer/transformer_infer.py`, `lightx2v/models/networks/wan/infer/offload/transformer_infer.py` |
+| Qwen-Image normal and offload | `lightx2v/models/networks/qwen_image/infer/transformer_infer.py`, `lightx2v/models/networks/qwen_image/infer/offload/transformer_infer.py` |
+| LTX2 | [Normal inference](../../../../lightx2v/models/networks/ltx2/infer/transformer_infer.py) · [Offload](../../../../lightx2v/models/networks/ltx2/infer/offload/transformer_infer.py) |
+| Lingbot-Video normal and MoE | `lightx2v/models/networks/lingbot_video/infer/transformer_infer.py` |
 | Qwen kernel guard | `lightx2v/models/networks/qwen_image/weights/transformer_weights.py` |
-| custom-op 叶子 | `lightx2v/common/ops/rope/flashinfer_rope.py` |
-| RMSNorm compile 分流 | `lightx2v/common/ops/norm/rms_norm_weight.py` |
-| 平台编译后端 | `lightx2v_platform/compilation/ascend_npu/mindie.py`；公共 block 从 `COMPILE_BACKEND_REGISTER` 选择 |
-| 测试发现 | `rg --files tests test_cases`；当前没有已提交的 compile 专项 Python 测试 |
+| Custom-op leaf | `lightx2v/common/ops/rope/flashinfer_rope.py` |
+| RMSNorm compile dispatch | `lightx2v/common/ops/norm/rms_norm_weight.py` |
+| Platform compile backend | `lightx2v_platform/compilation/ascend_npu/mindie.py`. Shared blocks select the backend from `COMPILE_BACKEND_REGISTER`. |
 
-## 公共 block 接入
+## Shared block integration
 
 ```python
 class NewTransformerInfer(BaseTransformerInfer):
@@ -51,7 +48,7 @@ class NewTransformerInfer(BaseTransformerInfer):
         return x
 ```
 
-公共 `run_block()` 只分派：
+The shared `run_block()` handles dispatch.
 
 ```python
 def run_block(self, block_idx, block, *args):
@@ -60,59 +57,57 @@ def run_block(self, block_idx, block, *args):
     return self.infer_block(block, *args)
 ```
 
-不要设置层号，也不要增加单一：
+Keep layer indices out of this dispatcher. Use the shared per-key cache, which also checks object identity on a cache hit. A single callable such as the one below can make all blocks, guiders, and mutable state share guards.
 
 ```python
 self.compiled_block = torch.compile(self.infer_block, dynamic=None)
 ```
 
-公共 block 缓存同时保留 `compile_backend` 的选择；新增 dispatcher 不要丢失显式后端参数。Wan/Qwen 的 phase dispatcher 当前仍只用默认后端，扩展前分别验证。
+The shared block cache preserves the `compile_backend` selection. Pass explicit backend arguments through any new dispatcher. Wan and Qwen phase dispatchers currently use the default backend. Validate them separately before extending backend support.
 
-单入口容易让所有 block、guider 和可变状态共享 guards。使用公共 per-key cache；缓存命中同时校验对象身份。
+## Multiple block families
 
-## 多种 block 族
+Group blocks by signature and semantics. For example, double-stream and single-stream blocks use different methods, return values, and offload managers.
 
-先按签名和语义分族。例如具有 double-stream 与 single-stream block 的模型会使用不同方法、返回值和 offload manager。
+- Use a dispatcher and cache for each family, or include the family in the key.
+- Normal inference can use `(family, block_idx)`. Offload without layer-index dependencies can use `(family, id(block))`.
+- Keep the two families' `block_idx=0` entries distinct.
+- Give different signatures separate compute entry points.
+- Use a small model-specific dispatcher until multiple models can share the abstraction.
 
-- 每个族使用独立分派器和缓存，或把 family 加入 key；
-- normal 可用 `(family, block_idx)`，无层号依赖的 offload 可用 `(family, id(block))`；
-- 两个族的 `block_idx=0` 不能命中同一 cache；
-- 不要用大量可选参数把不同签名伪装成一种 block；
-- 只有形成跨模型复用时才扩展公共 base，否则保留短小的模型专用 dispatcher。
+Check layer state, staging identity, operator compatibility, and warmup for each compilation entry point.
 
-这类模型仍按同一流程检查 layer state、staging identity、算子兼容性和 warmup，只是编译入口不止一个。
+## Wan logical layer indices
 
-## Wan：保留逻辑层号
+Wan attention passes `self.block_idx` downstream. Several subclasses use it for KV cache, adapters, and layer-specific policies.
 
-Wan attention 会把 `self.block_idx` 传给下游，多个子类还用它索引 KV cache、adapter 和层级策略。
+- Set `self.block_idx` in the owning loop before `run_block()`.
+- Cache normal and block offload by `block_idx`.
+- Cache phases by `(block_idx, phase_idx)` because the phases read the layer index.
+- Supply a stable callable for each phase type.
+- Keep specialized post-adapter phases in eager until validated.
 
-- 在拥有循环的方法中，于 `run_block()` 前设置 `self.block_idx`；
-- normal 和 block offload 都按 `block_idx` 缓存；
-- phase 读取层号，按 `(block_idx, phase_idx)` 缓存；
-- 为不同 phase 类型提供稳定 callable；
-- 特殊 post-adapter phase 没有验证时保持 eager。
+Retain the layer-index key even with a small number of staging buffers. Use `id(block)` only after removing the layer-index dependency throughout the graph.
 
-即使 offload 只使用少量 staging buffer，也不要直接改为 `id(block)`；除非先移除整个图内的层号依赖。
+## Qwen-Image staging identity
 
-## Qwen-Image：复用 staging identity
+Qwen-Image blocks and their four phase types are independent of the logical layer index.
 
-Qwen-Image block 和四类 phase 不读取逻辑层号。
+- Normal inference uses the default `block_idx`.
+- Block offload returns `id(block)`. Cache count equals the number of staging blocks.
+- Phase offload caches its four entry points by `phase_idx`.
+- Lazy block and phase reuse the same cache.
+- The dispatcher requires no `self.block_idx` state.
 
-- normal 使用默认 `block_idx`；
-- block offload 返回 `id(block)`，cache 数量等于 staging block 数；
-- phase offload 按 `phase_idx` 缓存四个入口；
-- lazy block/phase 自然复用同一 cache；
-- 不设置 `self.block_idx`。
+Qwen-Image currently rejects `use_compile=true` with one-pass RMSNorm. For `rmsnorm-triton`, check the sensitive-layer dtype and use a trace to verify which RMSNorm kernel runs after compilation.
 
-Qwen-Image 当前拒绝 `use_compile=true + one-pass RMSNorm`。配置为 `rmsnorm-triton` 时，检查敏感层的精度设置，并通过 trace 核对编译后实际执行的 RMSNorm 算子。
+## LTX2 and LTX2.3 guider branches
 
-## LTX2/LTX2.3：显式传递 guider 分支
+The reference paths cover normal inference, model offload, and block offload. These are the modes to carry into compile.
 
-当前参考路径支持 normal、model offload 和 block offload，不因 compile 新增 phase offload。
-
-- normal/model 使用默认 `block_idx`；
-- block offload 不读取层号，使用 `id(block)`；
-- 把 guider 状态在循环中计算成有限布尔参数：
+- Normal and model offload use the default `block_idx`.
+- Block offload uses `id(block)` because its graph is independent of the layer index.
+- Convert guider state into a finite set of boolean arguments in the loop.
 
 ```python
 self.run_block(
@@ -128,19 +123,17 @@ self.run_block(
 )
 ```
 
-让 `infer_block()` 接收含义明确的 `skip_*` 参数，避免单一入口读取变化的 Python set。
+Give `infer_block()` explicit `skip_*` arguments so it can consume booleans without reading changing Python sets.
 
-LTX2 self-attention 的 `cu_seqlens` 依赖请求 shape。compile 时在进入 block 循环前创建，下一请求按新 video/audio 长度刷新，避免首层 mutation 改变后续 guards。
+LTX2 self-attention `cu_seqlens` depends on the request shape. In compile mode, create it before entering the block loop and refresh it from each request's video and audio lengths. This keeps first-block mutation from changing later guards.
 
-LTX2 AR 使用层号索引 KV cache。只在 AR 子类的 `run_block()` 中设置 `_ar_block_idx` 后调用 `super()`；不要把它提升到公共 base。
+## Lingbot-Video normal MoE
 
-## Lingbot-Video：normal MoE
+The reference path supports normal inference and reuses the shared `block_idx` cache. Resolve Python configuration such as compute dtype during initialization so the graph can use stable values. MoE's `torch._grouped_mm` remains an external kernel. Validate its workspace and routing workload with representative tokens and steps. Keep compile integration within the existing inference modes.
 
-当前参考路径只支持 normal，直接复用公共 `block_idx` cache。初始化时固定 compute dtype 等 Python 配置，避免在 block 图内调用环境 helper；MoE 的 `torch._grouped_mm` 仍是外部 kernel，其 workspace 和路由工作量需要用代表性 token/step 验证。不要因 compile 适配顺手增加原路径不支持的 offload/lazy。
+## Offload integration
 
-## Offload 接入
-
-block offload 仅替换 compute 调用：
+For block offload, replace the compute call within the existing stream.
 
 ```python
 with torch_device_module.stream(self.offload_manager.compute_stream):
@@ -148,21 +141,21 @@ with torch_device_module.stream(self.offload_manager.compute_stream):
     x = self.run_block(block_idx, current_block, x, inputs)
 ```
 
-保持 `init_first_buffer → prefetch → compute → swap` 的原顺序。lazy-load 继续复用相同 staging 对象；如果请求间会重建对象，公共 cache 的 identity 校验会刷新 callable。
+Preserve the order `init_first_buffer → prefetch → compute → swap`. Lazy load reuses the staging objects. If a request rebuilds them, the shared cache's identity check refreshes the callable.
 
-phase offload 保持三层职责：
+Phase offload keeps three responsibilities.
 
 ```text
-infer_phase         选择并执行 eager phase
-get_compiled_phase  按 key 创建/复用 callable
-run_phase           在 eager/compile 间分派
+infer_phase         Select and execute the eager phase
+get_compiled_phase  Create or reuse the callable by key
+run_phase           Dispatch between eager and compile
 ```
 
-不要复制 prefetch/swap 循环来维护“compile 版 offload”。
+Reuse the existing prefetch and swap loop in both modes.
 
-## 第三方算子叶子
+## Third-party leaf operators
 
-需要阻止 Dynamo 进入第三方 Python 时，在模块作用域注册：
+To keep third-party Python outside Dynamo, register the op at module scope.
 
 ```python
 @torch.library.custom_op(
@@ -179,7 +172,7 @@ def new_op_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(x)
 ```
 
-有原地 mutation 时准确声明 schema 和 `mutates_args`。在 `apply()` 中分派：
+For in-place mutation, declare the schema and `mutates_args` accurately. Dispatch in `apply()`.
 
 ```python
 if torch.compiler.is_compiling():
@@ -187,29 +180,29 @@ if torch.compiler.is_compiling():
 return external_kernel(x, weight)
 ```
 
-用最小输入验证数值、dtype、shape 和真实 kernel。custom op 不会减少调用次数；需要减少 launch 时应设计更大粒度的融合算子。
+Use minimal inputs to validate numbers, dtype, shape, and the actual kernel. A custom op retains its kernel calls. Use a larger fused op when launch count needs to fall.
 
-边界应覆盖包含 data-dependent 中间结果的最小完整语义单元。当中间结果会迫使 Dynamo 追踪其数据依赖时，block map、增量 LUT 和消费该 LUT 的 attention kernel 应共同留在边界内，不能只把最后一个 kernel 设为叶子；fake 实现只描述该单元对外可见的输出元数据。
+Choose the smallest complete semantic unit containing the data-dependent intermediates. If the block map and incremental LUT would make Dynamo trace data dependencies, include them and the attention kernel that consumes the LUT in the same boundary. The fake implementation describes the output metadata visible at the boundary.
 
-## 自定义算子内层编译与 Triton 动态标量
+## Compilation inside custom ops and dynamic Triton scalars
 
-custom op 让外层 Dynamo 只看到一个算子，但函数体仍会正常执行。其内部的 Triton、CUDA extension 和第三方 wrapper 有各自的 JIT 与缓存，因此外层没有 recompile 日志，不代表正式请求没有发生内层编译。服务 ready 前后分别记录内层编译日志或缓存产物，再用冷缓存完整生命周期复测；不要仅凭 `TORCH_LOGS` 判断。
+Dynamo sees one custom op, and its function body still runs. Triton, CUDA extensions, and third-party wrappers inside it have their own JIT and cache. Inspect inner compilation logs or cache artifacts before and after service readiness, then rerun the full lifecycle from a cold cache. Use this evidence alongside `TORCH_LOGS` to determine whether inner compilation occurred during a formal request.
 
-多模态路径按实际执行顺序比较签名：
+Compare signatures in the order used by the multimodal path.
 
 ```text
-原始模态 token
+Original modality tokens
 → packing / padding / alignment
-→ TP / SP 切分
-→ 各 rank 的实际 q/k 长度
-→ sparse block 数和 leaf kernel 标量参数
+→ TP / SP partition
+→ actual q/k lengths on each rank
+→ sparse block count and leaf-kernel scalar arguments
 ```
 
-prompt 长度可任意变化时，不要靠枚举 prompt 预编译所有长度。先判断 Triton 标量是否必须静态：
+For variable prompt lengths, first determine which Triton scalars must be static.
 
-- 标量只参与指针偏移、mask 或运行时算术，且 launch grid 可在 JIT 外计算时，可以作为运行时参数；block size 等静态元参数仍保留 `tl.constexpr`。
-- 标量决定 `tl.arange` 范围、静态 tensor shape、constexpr 分支、unroll、layout 或 `num_warps` 时，不能直接动态化；应重新划分参数，或使用明确且有限的 bucket/padding。
-- 对确认安全的长度参数，使用 `do_not_specialize` 禁止按运行时值和对齐关系特化，避免每个长度或整除关系产生新变体：
+- Scalars used only in pointer offsets, masks, or runtime arithmetic can be runtime arguments when the launch grid is computed outside the JIT. Keep static metadata such as block size as `tl.constexpr`.
+- Scalars that determine `tl.arange` bounds, static tensor shapes, constexpr branches, unrolling, layout, or `num_warps` need a different parameter split or explicit, finite bucketing and padding.
+- For a verified runtime length, use `do_not_specialize` to avoid variants based on runtime values and alignment.
 
 ```python
 @triton.jit(do_not_specialize=("seq_len",))
@@ -217,11 +210,11 @@ def kernel(x, seq_len, block: tl.constexpr):
     ...
 ```
 
-不要批量套用该装饰器。至少用两个不同长度（包含非整除 tail）验证数值，并确认 ready 后不再产生新的内层编译产物，稳态性能也没有回退。
+Apply the decorator only to verified scalars. Validate numerics at two or more distinct lengths, including a nondivisible tail. Check that no new inner compilation artifacts appear after readiness and that steady-state performance holds.
 
-## 测试骨架
+## Test skeleton
 
-mock `torch.compile` 为原函数，测试 Python cache 语义：
+Mock `torch.compile` to return the original function when testing Python cache semantics.
 
 ```python
 with patch.object(common_module.torch, "compile", side_effect=lambda fn, dynamic=None: fn) as compile_mock:
@@ -231,4 +224,4 @@ with patch.object(common_module.torch, "compile", side_effect=lambda fn, dynamic
 assert compile_mock.call_count == 1
 ```
 
-至少覆盖默认逻辑层键、staging identity、同键换对象、eager bypass、phase cache、guider 分支和 lazy prefetch/swap 顺序。单测验证分派，真实模型测试验证 Dynamo、kernel、数值和性能。
+Cover the default logical-layer key, staging identity, a changed object at the same key, eager bypass, the phase cache, guider branches, and lazy prefetch/swap order. Unit tests verify dispatch. Real-model tests verify Dynamo behavior, kernels, numerical agreement, and performance.

@@ -11,12 +11,12 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
+from lightx2v.common.request import InputInfo
 from lightx2v.models.audio_encoders.hf.seedvc.vocoder import SeedVCVocoder
 from lightx2v.models.audio_encoders.hf.yingmusic.frontend import YingMusicFrontend, shift_f0
 from lightx2v.models.networks.yingmusic.model import YingMusicModel
 from lightx2v.models.runners.audio_runner import AudioRunner
 from lightx2v.models.schedulers.yingmusic.scheduler import YingMusicScheduler
-from lightx2v.utils.input_info import InputInfo
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 
 
