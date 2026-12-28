@@ -23,10 +23,10 @@ from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE, convert_to
 from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
 from lightx2v.utils.registry_factory import COMPILE_BACKEND_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.magi2 import backend
+from lightx2v_platform.ops.magi2 import get_extension
 
 torch_device_module = getattr(torch, AI_DEVICE)
-_collect_windows = backend.turbo_vae.collect_windows if backend is not None else None
+_collect_windows = get_extension("turbo_vae", "collect_windows")
 
 LATENTS_MEAN: tuple[float, ...] = (
     -0.2289,

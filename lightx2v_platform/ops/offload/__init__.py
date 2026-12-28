@@ -2,6 +2,8 @@
 
 from importlib import import_module
 
+import torch
+
 from lightx2v_platform.base import global_var
 from lightx2v_platform.ops.offload.template import TorchBlockOffload
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
@@ -37,3 +39,9 @@ def get_transposed_weight_copy():
     """Optional H2D override for a transposed view of a contiguous CPU matrix."""
     platform = PLATFORM_DEVICE_REGISTER[global_var.PLATFORM]
     return getattr(platform, "copy_transposed_weight_to_device", None)
+
+
+# Bind once so each block prefetch uses the native Tensor operation on CUDA.
+_weight_backend = get_block_offload_backend() if global_var.PLATFORM == "ascend_npu" else None
+copy_weight_ = getattr(_weight_backend, "copy_weight_", torch.Tensor.copy_)
+allow_pageable_weights = getattr(_weight_backend, "allow_pageable_weights", False)

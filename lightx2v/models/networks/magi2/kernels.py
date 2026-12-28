@@ -15,7 +15,7 @@ from loguru import logger
 from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v.utils.parallel import is_main_process
-from lightx2v_platform.ops.magi2 import select_kernel
+from lightx2v_platform.ops.magi2 import get_extension, select_kernel
 from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
@@ -58,6 +58,10 @@ except ImportError:
 SWIGLU7_ALPHA = 1.702
 SWIGLU7_LIMIT = 7.0
 ROUTE_NORM_EPS = 1e-12
+
+_is_capturing = select_kernel(torch.cuda.is_current_stream_capturing, "is_current_stream_capturing")
+_mhc_triton_device = get_extension("kernels", "mhc_triton_device")
+_clone_mhc_views = get_extension("kernels", "clone_mhc_views", False)
 
 
 # ---------------------------------------------------------------------------
@@ -329,7 +333,7 @@ def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
         ver = 0
     key = (gate_fp32.data_ptr(), ver, tuple(gate_fp32.shape), gate_fp32.device)
     # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = torch.cuda.is_current_stream_capturing()
+    capturing = _is_capturing()
     cached = _GATE_BF16X3_CACHE.get(gate_fp32)
     if not capturing and cached is not None and cached[0] == key:
         return cached[1]
@@ -1614,6 +1618,8 @@ def magi2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
+        if _clone_mhc_views:
+            h_post, h_res = h_post.clone(), h_res.clone()
         return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
 
     if not streams.is_contiguous():
@@ -1894,7 +1900,7 @@ def _get_v2_mhc_w_pad(proj_weight: torch.Tensor, num_modality: int) -> tuple[tor
         ver = 0
     key = (proj_weight.data_ptr(), ver, num_modality, proj_weight.device)
     # Offload overwrites slot weights. Capture the conversion itself on every replay.
-    capturing = torch.cuda.is_current_stream_capturing()
+    capturing = _is_capturing()
     cached = _V2_MHC_W_PAD_CACHE.get(proj_weight)
     if not capturing and cached is not None and cached[0] == key:
         return cached[1]
@@ -1926,7 +1932,7 @@ def magi2_v2_mhc_pre_norm_fused_op(
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
     block_c = triton.next_power_of_2(hidden)
-    if not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
+    if not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
         rms = flat * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + mhc_eps)
         n_cols = proj_weight.shape[0] // mhc_num_modality
@@ -1947,6 +1953,8 @@ def magi2_v2_mhc_pre_norm_fused_op(
         else:
             w2 = out_norm_weight.float().view(out_num_modality, hidden).index_select(0, modality_ids)
             x_norm = (xf * w2).to(streams.dtype)
+        if _clone_mhc_views:
+            h_post, h_res = h_post.clone(), h_res.clone()
         return x_norm, h_post, h_res.view(tokens, num_stream, num_stream)
 
     if not streams.is_contiguous():
@@ -2049,7 +2057,7 @@ def magi2_v2_mhc_sinkhorn_mix_output_op(
 def mix_residual_streams(streams, block_out, h_post, h_res, sinkhorn_iters, eps, *, inplace=False):
     # One program reads all four streams for its own token and channel tile before writing.
     tokens, num_stream, hidden = streams.shape
-    if not streams.is_cuda or num_stream != 4:
+    if not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4:
         post = (2.0 * torch.sigmoid(h_post.float())).to(streams.dtype).float()
         m = torch.softmax(h_res.float().view(tokens, num_stream, num_stream), dim=-1) + eps
         for _ in range(sinkhorn_iters):

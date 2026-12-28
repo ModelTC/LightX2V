@@ -10,7 +10,7 @@ from lightx2v.common.offload.block_layout import BlockLoadContext
 from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
 from lightx2v.utils.envs import *
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.offload import copy_to_cpu, get_transposed_weight_copy
+from lightx2v_platform.ops.offload import copy_to_cpu, copy_weight_, get_transposed_weight_copy
 
 
 def resolve_block_name(name, block_index, adapter_block_index=None, is_post_adapter=False):
@@ -139,10 +139,15 @@ def create_cuda_buffers(base_attrs, weight_dict, lazy_load, lazy_load_file, use_
     if isinstance(weight_dict, BlockLoadContext):
         return {attr: weight_dict.take(name, transpose) for name, attr, transpose in base_attrs}
     result = {}
+    copy_transposed = get_transposed_weight_copy()
     for name, attr_name, transpose in base_attrs:
         tensor = get_source_tensor(name, weight_dict, lazy_load, lazy_load_file, use_infer_dtype, scale_force_fp32, bias_force_fp32, dtype=dtype)
         if transpose:
             tensor = tensor.t()
+            if copy_transposed is not None and tensor.device.type == "cpu":
+                # Match the transposed view of the pinned source in each device slot.
+                result[attr_name] = copy_transposed(tensor, AI_DEVICE)
+                continue
         result[attr_name] = tensor.to(AI_DEVICE)
 
     return result
@@ -372,7 +377,7 @@ def load_state_dict(cls, base_attrs, lora_attrs, destination, block_index, adapt
         cuda_buffer_attr = f"{attr_name}_cuda_buffer"
         if actual_name in destination:
             if hasattr(cls, cuda_buffer_attr):
-                setattr(cls, attr_name, getattr(cls, cuda_buffer_attr).copy_(destination[actual_name], non_blocking=True))
+                setattr(cls, attr_name, copy_weight_(getattr(cls, cuda_buffer_attr), destination[actual_name], non_blocking=True))
         else:
             setattr(cls, attr_name, None)
     # Lora

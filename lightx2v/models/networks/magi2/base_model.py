@@ -314,6 +314,9 @@ class Magi2BaseModel(BaseTransformerModel):
     def _load_streamed_block(self, block_idx, unit_dict):
         self.transformer_weights.blocks[block_idx].load(unit_dict)
 
+    def _checkpoint_adapter(self):
+        return None
+
     def _load_from_checkpoint_streaming(self) -> None:
         load_device = self.device if (not self._initially_on_cpu or self._use_hybrid) else torch.device("cpu")
         mm_template = self.transformer_weights.mm_offload_indices[0] if self.transformer_weights.mm_offload_indices else None
@@ -339,6 +342,7 @@ class Magi2BaseModel(BaseTransformerModel):
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             max_workers=int(self.config.get("load_workers", 8)),
+            checkpoint_adapter=self._checkpoint_adapter(),
             validate_unit=self._validate_checkpoint_unit,
             pin_host_unit=self._pin_host_unit,
         ):

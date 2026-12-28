@@ -21,7 +21,7 @@ from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, atomic_video_output, write_video_chunks
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.magi2 import backend, select_runner_method
+from lightx2v_platform.ops.magi2 import get_extension, select_runner_method
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -125,8 +125,9 @@ class Magi2BaseRunner(BaseRunner):
                 if self.global_rank in ep_ranks:
                     self.ep_group = pg_ep
 
-        if backend is not None:
-            self.host_group = backend.runner.create_host_group(self.world_size)
+        create_host_group = get_extension("runner", "create_host_group")
+        if create_host_group is not None:
+            self.host_group = create_host_group(self.world_size)
 
         logger.info(f"[{self.config.get('model_cls', 'magi2')} rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
 

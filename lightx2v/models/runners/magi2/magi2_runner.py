@@ -414,9 +414,13 @@ class Magi2Runner(Magi2BaseRunner):
 
         return frames_thwc, audio_waveform, fps
 
+    @select_runner_method
+    def _warmup_shape(self, warmup_index: int):
+        return (*self._WARMUP_SHAPES[warmup_index], ())
+
     def _prepare_warmup_inputs(self, warmup_index: int, task: str):
-        resolution, aspect_ratio, fps, seconds = self._WARMUP_SHAPES[warmup_index]
-        width, height = resolve_wh(resolution=resolution, aspect_ratio=aspect_ratio)
+        resolution, aspect_ratio, fps, seconds, size = self._warmup_shape(warmup_index)
+        width, height = resolve_wh(resolution=resolution, aspect_ratio=aspect_ratio, size=size)
         req_data = {
             "task": task,
             "seed": 0,

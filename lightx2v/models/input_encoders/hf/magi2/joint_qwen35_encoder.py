@@ -41,7 +41,7 @@ from lightx2v.models.networks.magi2.references import (
 )
 from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.magi2 import backend
+from lightx2v_platform.ops.magi2 import get_extension
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -264,6 +264,7 @@ class Magi2JointQwen35Encoder:
             raise ValueError(f"Qwen3.5-27B missing {len(missing)} tensor(s), first: {missing[:8]}")
 
         target_device = torch.device("cpu") if self.cpu_offload else self.device
+        pin_weight = get_extension("weights", "pin_encoder_weight")
         for k in list(state.keys()):
             t = state.pop(k)
             if (k in fp8_weights) != (t.dtype == torch.float8_e4m3fn):
@@ -272,7 +273,7 @@ class Magi2JointQwen35Encoder:
             dtype = torch.float32 if k.endswith(".weight_scale") else self.param_dtype
             t = t.to(device=target_device, dtype=torch.float8_e4m3fn if k in fp8_weights else dtype)
             if self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers."):
-                t = t.pin_memory() if backend is None else backend.weights.pin_encoder_weight(self, t)
+                t = t.pin_memory() if pin_weight is None else pin_weight(self, t)
             state[k] = t
 
         model.load_state_dict(state, strict=True, assign=True)
