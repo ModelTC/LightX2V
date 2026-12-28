@@ -49,11 +49,12 @@ torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
 
 ### Choose a launcher
 
-Set `lightx2v_path` to the repository root and `model_path` to the matching weights directory in the script you choose. **Both T2AV launchers default to FP8.** To use the original BF16 weights, set `--config_json` in the dense launcher to the BF16 preset shown above.
+Set `lightx2v_path` to the repository root and `model_path` to the matching weights directory in the script you choose. **All T2AV launchers default to FP8.** To use the original BF16 weights, set `--config_json` in the dense launcher to the BF16 preset shown above.
 
 | Task | Script | Default H100 preset |
 | --- | --- | --- |
 | Text to audio and video (T2AV) | [run_magi2_t2av_8gpu.sh](run_magi2_t2av_8gpu.sh) | FP8 + Triton Sage2 |
+| T2AV with progressive resolution | [run_magi2_t2av_8gpu_progressive.sh](run_magi2_t2av_8gpu_progressive.sh) | FP8 + Triton Sage2 |
 | Text to audio and video with sparse attention | [run_magi2_t2av_8gpu_sparse.sh](run_magi2_t2av_8gpu_sparse.sh) | FP8 + Sparse Sage2 (80%) |
 | First frame to audio and video (I2AV, `--image_path`) | [run_magi2_i2av_8gpu.sh](run_magi2_i2av_8gpu.sh) | BF16 + FA3 |
 | Multimodal references (`--reference_groups`) | [run_magi2_ref_8gpu.sh](run_magi2_ref_8gpu.sh) | BF16 + FA3 |
@@ -61,9 +62,33 @@ Set `lightx2v_path` to the repository root and `model_path` to the matching weig
 
 For example, run `bash scripts/magi2/run_magi2_t2av_8gpu.sh` for text input. If you start the HTTP server, run the [text client](server/post_magi2_t2av.py) or [image client](server/post_magi2_i2av.py) in another terminal.
 
+### Progressive resolution for T2AV
+
+The standard launcher runs all 16 steps at 720p and 25 fps. Only progressive resolution requires the **RIFE 4.26** frame interpolation weights. Set `model_path` to the MAGI-2 directory used by the launcher, then download and verify the archive before extracting the checkpoint.
+
+```bash
+(
+  set -e
+  mkdir -p "${model_path:?}/rife"
+  cd "$model_path/rife"
+  curl -fL -o RIFEv4.26_0921.zip https://huggingface.co/hzwer/RIFE/resolve/01fdc7e97404120c243c3ea7b427046e5dc7643e/RIFEv4.26_0921.zip
+  echo "1fa9b9cda3d9b8c3e301359e2595960902f97bf926c08598b0e9957a3f3f760e  RIFEv4.26_0921.zip" | sha256sum -c -
+  unzip -j RIFEv4.26_0921.zip RIFEv4.26_0921/flownet.pkl
+)
+```
+
+The default checkpoint is `$model_path/rife/flownet.pkl`. To use a different location, set the top-level `rife_ckpt` field in the JSON preset to the full path to `flownet.pkl`.
+
+Run `MODEL_PATH="$model_path" bash scripts/magi2/run_magi2_t2av_8gpu_progressive.sh` or add `--progressive_resolution --infer_steps 16` to the standard command. To enable this mode by default, set `"progressive_resolution": true` under `request_defaults`. Progressive resolution runs every step even if the preset specifies Taylor step skipping.
+
+1. Run 16 steps at 540p and 12.5 fps. Decode the video and resize each frame to 720p using bilinear interpolation. RIFE 4.26 inserts one midpoint frame between each pair of consecutive frames to reach 25 fps. The Wan2.2 VAE then re-encodes the video in memory.
+2. Add noise to the video and audio latents using their respective noise levels at the start of step 13. Denoise them together at 720p and 25 fps for steps 13–16 of the original schedule.
+
+The 10-second, 16:9 example goes from 125 frames at 896 × 512 to 249 frames at 1280 × 720 for the VAE. The final output repeats the last frame for a total of 250 frames. No intermediate MP4 or MAGI-2 Preview weights are required.
+
 ### Set duration, resolution and frame rate
 
-Flags in the launcher override `request_defaults` in the JSON preset. Both T2AV scripts set `--seconds 10.0 --aspect_ratio 16:9 --resolution 720p --fps 25`. For 540p at 12.5 fps, change both `--resolution` and `--fps`.
+Flags in the launcher override `request_defaults` in the JSON preset. All T2AV scripts set `--seconds 10.0 --aspect_ratio 16:9 --resolution 720p --fps 25`. For single-stage 540p output at 12.5 fps, use the standard launcher and change both `--resolution` and `--fps`.
 
 | Example | Width × height | Flags |
 | --- | --- | --- |

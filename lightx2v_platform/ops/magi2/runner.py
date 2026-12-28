@@ -82,7 +82,7 @@ class StagedGeneration:
         runner = self.runner
         with runner._sync_stage("DiT loading"):
             # Reference encoders already return CPU tensors.
-            if runner.video_vae is not None or runner.audio_vae is not None:
+            if runner.video_vae is not None or runner.audio_vae is not None or runner.turbo_vae is not None:
                 self.release()
             runner._load_dit(arch_config=runner.arch_config)
             runner.model.set_scheduler(runner.scheduler)

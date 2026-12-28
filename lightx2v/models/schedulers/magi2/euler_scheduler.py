@@ -56,6 +56,28 @@ class Magi2EulerScheduler(BaseScheduler):
             hw = self.first_frame_tokens.shape[0]
             self.video_latents = torch.cat([self.first_frame_tokens.to(self.video_latents), self.video_latents[hw:]], dim=0)
 
+    def _init_schedule(
+        self,
+        num_steps: int,
+        video_thw: tuple[int, int, int],
+        video_shift: float | None,
+        audio_shift: float | None,
+        first_frame_latent: torch.Tensor | None,
+        device: torch.device,
+    ) -> None:
+        self.num_steps = int(num_steps)
+        self.video_grid = tuple(video_thw)
+        v_shift = self.default_video_shift if video_shift is None else float(video_shift)
+        a_shift = self.default_audio_shift if audio_shift is None else float(audio_shift)
+
+        if first_frame_latent is not None:
+            self.first_frame_tokens = flatten_video_tokens(first_frame_latent.to(device=device, dtype=torch.float32)).contiguous()
+        else:
+            self.first_frame_tokens = None
+
+        self.video_ts = shifted_schedule(self.num_steps, v_shift)
+        self.audio_ts = shifted_schedule(self.num_steps, a_shift)
+
     def init_request(
         self,
         *,
@@ -70,25 +92,40 @@ class Magi2EulerScheduler(BaseScheduler):
         audio_shift: float | None = None,
         first_frame_latent: torch.Tensor | None = None,
     ) -> None:
-        self.num_steps = int(num_steps)
-        self.video_grid = tuple(video_thw)
-        v_shift = self.default_video_shift if video_shift is None else float(video_shift)
-        a_shift = self.default_audio_shift if audio_shift is None else float(audio_shift)
-
+        self._init_schedule(num_steps, video_thw, video_shift, audio_shift, first_frame_latent, device)
         video_5d = sample_noise((1, video_channels, *video_thw), seed=seed, stream="base_video", device=device)[0]
         self.video_latents = flatten_video_tokens(video_5d).contiguous()
         if audio_tokens > 0:
             self.audio_latents = sample_noise((1, audio_tokens, audio_dim), seed=seed, stream="base_audio", device=device)[0].contiguous()
         else:
             self.audio_latents = None
+        self._hold_first_frame()
 
-        if first_frame_latent is not None:
-            self.first_frame_tokens = flatten_video_tokens(first_frame_latent.to(device=device, dtype=torch.float32)).contiguous()
-        else:
-            self.first_frame_tokens = None
+    def init_refinement(
+        self,
+        *,
+        clean_video: torch.Tensor,
+        clean_audio: torch.Tensor | None,
+        start_step: int,
+        num_steps: int,
+        seed: int,
+        device: torch.device,
+        video_shift: float,
+        audio_shift: float,
+        first_frame_latent: torch.Tensor | None = None,
+    ) -> None:
+        """Re-noise normalized video [C, T, H, W] and audio [A, D] at a step of the full schedule."""
+        if not 0 < start_step < num_steps:
+            raise ValueError(f"Refinement requires 0 < start_step < num_steps, got {start_step} of {num_steps}")
+        self._init_schedule(num_steps, tuple(clean_video.shape[1:]), video_shift, audio_shift, first_frame_latent, device)
 
-        self.video_ts = shifted_schedule(self.num_steps, v_shift)
-        self.audio_ts = shifted_schedule(self.num_steps, a_shift)
+        def add_noise(clean: torch.Tensor, schedule: torch.Tensor, stream: str) -> torch.Tensor:
+            noise = sample_noise(tuple(clean.shape), seed=seed, stream=stream, device=device)
+            return torch.lerp(clean.to(device=device, dtype=torch.float32), noise, float(schedule[start_step]))
+
+        video = add_noise(clean_video, self.video_ts, "refine_video")
+        self.video_latents = flatten_video_tokens(video).contiguous()
+        self.audio_latents = add_noise(clean_audio, self.audio_ts, "refine_audio") if clean_audio is not None else None
         self._hold_first_frame()
 
     def prepare_step(self, step_idx: int) -> tuple[torch.Tensor, float]:

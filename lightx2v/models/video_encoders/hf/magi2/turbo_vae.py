@@ -11,6 +11,7 @@ import zipfile
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from PIL import Image
 from einops import rearrange
 from loguru import logger
@@ -895,3 +896,28 @@ class Magi2WanImageVAE:
         pixels = pixels.to(torch.float32).div_(127.5).sub_(1.0)
         encoded = self.vae.encode(pixels.to(self.vae.dtype))
         return encoded.float().cpu()
+
+    @torch.no_grad()
+    def encode_refinement(self, frames: torch.Tensor, *, width: int, height: int, num_frames: int, rife: nn.Module) -> torch.Tensor:
+        """Resize 12.5 fps RGB frames, interpolate to 25 fps with RIFE, then encode the clip in a single causal Wan pass."""
+        if num_frames < 1 or (num_frames - 1) % 4:
+            raise ValueError("Wan2.2 refinement requires 4k+1 target frames")
+        if num_frames > 2 * len(frames) - 1:
+            raise ValueError("The source video is too short for the requested 25 fps timestamps")
+
+        # Trim any extra frames from rounding the source duration to the VAE stride.
+        frames = frames[: num_frames // 2 + 1]
+        pixels = torch.empty((1, 3, num_frames, height, width), device=self.device, dtype=self.vae.dtype)
+        target = pixels[0].transpose(0, 1)  # [T, C, H, W] view
+        batch_size = 4
+        for start in range(0, len(frames), batch_size):
+            # Read one frame ahead so each midpoint, including the batch boundary, has two anchors.
+            batch = frames[start : start + batch_size + 1].to(device=self.device, dtype=torch.float32, non_blocking=True)
+            resized = F.interpolate(batch.permute(0, 3, 1, 2), size=(height, width), mode="bilinear", align_corners=False).div_(255.0)
+            out = target[2 * start : 2 * (start + batch_size)]
+            if len(resized) > 1:
+                out[1::2].copy_(rife(resized[:-1], resized[1:]).mul(2.0).sub_(1.0))
+            out[::2].copy_(resized[:batch_size].mul(2.0).sub_(1.0))
+            del batch, resized
+
+        return self.vae.encode(pixels).float().contiguous()
