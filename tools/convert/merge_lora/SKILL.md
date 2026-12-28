@@ -24,6 +24,16 @@ Run from the repository root. Each input can be one safetensors file or a direct
 
 Replace the adapter argument with `--lora_path models/a.safetensors models/b.safetensors --lora_strength 0.8 0.5`. Paths and strengths pair in order. A single strength applies to all adapters. The default is `1.0`.
 
+## Adapters extracted from full weights
+
+[Extract LoRA](../../extract/extract_lora/SKILL.md) writes the normalized module name plus up, down and FP32 alpha. Pass the exact base component in that same layout. When migrating from the old extraction merger, pass its `--alpha` value as `--lora_strength`. For a pair, the update is `strength * (alpha / rank) * (up @ down)`. Without layer alpha the pair scale defaults to 1. The script uses the base tensor's dtype for each update. To reproduce an FP32 merge followed by a BF16 export, start with fresh FP32 working weights and cast after all updates.
+
+### Qwen-Image 2.1
+
+- Match `module.weight` exactly. A legacy `transformer.` prefix does not automatically match an unprefixed base in this command. For such an adapter, strip the prefix from both factors and their alpha together after checking for collisions. Alternatively, use `LoRALoader(key_mapping_rules=[(r"^transformer\.", "")], target_keys=weights.keys())` in a separate script. Its merge modifies loaded tensors in place, so reload the base for each independent comparison.
+- Inspect the [Qwen inference rules](../../../lightx2v/models/networks/qwen_image_21/lora.py) for adapters with metadata-only alpha. Supply the matching per-layer scalars before offline merging. Do not assume unit scaling for those files.
+- [Split fused MLPs](../../extract/extract_lora/SKILL.md#fused-qwen-mlps) first. With 32 blocks and all 15 example patterns, reconstruction targets 232 matrices. A fused base can still report 168 updates while missing both MLP halves in every block. Compare the expected **target names** and counts. For an external fused consumer concatenate the merged halves in the verified order, keeping an untargeted half unchanged.
+
 ## Other models
 
 Check the [LoRA loader](../../../lightx2v/common/checkpoint/lora.py) against an actual pair. For example, `foo.lora_A.weight` and `foo.lora_B.weight` target `foo.weight`. For different layouts, [map the keys](../map_keys/SKILL.md) or generate a separate script matching the model's inference merge. Compare a merged projection and an untouched tensor. For `.pt` or `.pth`, [convert the tensor dictionary](../map_keys/SKILL.md#pytorch-checkpoints) first.
