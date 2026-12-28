@@ -146,10 +146,9 @@ def infer_lightvae_pruning_rate_from_ckpt(vae_pth, full_decoder_conv1_out=1024):
     if weight is None or not hasattr(weight, "shape") or len(weight.shape) < 1:
         return None
 
-    student_out = int(weight.shape[0])
     if full_decoder_conv1_out <= 0:
         return None
-    pruning_rate = 1.0 - (float(student_out) / float(full_decoder_conv1_out))
+    pruning_rate = 1.0 - weight.shape[0] / full_decoder_conv1_out
     pruning_rate = max(0.0, min(0.99, pruning_rate))
     return round(pruning_rate, 6)
 
@@ -859,8 +858,8 @@ class WanVAE_(nn.Module):
         self.temperal_downsample = temperal_downsample
         self.temperal_upsample = temperal_downsample[::-1]
 
-        dim = max(1, int(round(dim * (1.0 - pruning_rate))))
-        dec_dim = max(1, int(round(dec_dim * (1.0 - pruning_rate))))
+        dim = max(1, round(dim * (1.0 - pruning_rate)))
+        dec_dim = max(1, round(dec_dim * (1.0 - pruning_rate)))
 
         # modules
         self.encoder = Encoder3d(
