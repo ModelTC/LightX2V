@@ -48,6 +48,8 @@ We thank the following community developers for their contributions to LightX2V:
 
 ## :fire: Latest News
 
+- **December 28, 2026:** 🚀 LightX2V adds day-0 support for [MAGI-2](scripts/magi2/README.md). Generate videos with audio from a text prompt, a first frame, or multimodal references. [Find a preset for your hardware](configs/magi2).
+
 - **December 18, 2026:** 🚀 LightX2V now supports text-to-image inference with [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) and [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT). [Try it out](scripts/moss_image/README.md)!
 
 - **December 10, 2026:** 🚀 LightX2V now supports [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0). The model animates a reference image with speech generated in a reference voice or with an existing audio track. [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) and [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) weights are available. See the [SenseNova-Realita guide](scripts/minimax_h3_causal/README.md).

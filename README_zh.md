@@ -48,6 +48,8 @@ pre-commit run --all-files
 
 ## :fire: 最新动态
 
+- **2026年12月28日：** 🚀 LightX2V 已完成 [MAGI-2](scripts/magi2/README_zh.md) 的 Day 0 适配，支持文生音视频、首帧图生音视频和多模态参考生成。详见[多平台推理配置](configs/magi2)。
+
 - **2026年12月18日：** 🚀 LightX2V 现已支持 [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) 和 [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) 的文生图推理，[快来试试吧](scripts/moss_image/README_zh.md)！
 
 - **2026年12月10日：** 🚀 LightX2V 现已支持 [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0)。支持让参考图中的人物用参考音色说出台词，也可用已有音频驱动人物说话。提供 [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) 和 [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) 量化权重。详见 [SenseNova-Realita 使用说明](scripts/minimax_h3_causal/README_zh.md)。
