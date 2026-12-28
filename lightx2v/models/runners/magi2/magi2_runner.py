@@ -21,7 +21,6 @@ from lightx2v.models.networks.magi2.infer.feature_caching.taylor_cache import Ma
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
 from lightx2v.models.networks.magi2.magi2_packing import (
     MAGI2_AUDIO_LATENT_FPS,
-    MAGI2_FPS,
     MAGI2_TIME_POS_FPS,
     Magi2OfficialSequence,
     Magi2References,
@@ -77,13 +76,11 @@ def _check_sparse_length(**segments: int) -> None:
 class Magi2Runner(Magi2BaseRunner):
     """High-performance single-stage runner for official sand-ai/MAGI-2 (T2AV / I2AV / Multimodal References)."""
 
-    # Representative (seconds, aspect_ratio, size) shapes: distinct duration and spatial geometry on round 1 vs round 2
-    # so DiT generalizes sequence length dynamically and all 8 parallel TurboVAE ranks execute on round 2 (>= 10s).
+    # Fixed (resolution, aspect_ratio, fps, seconds) presets, independent of request defaults.
     _WARMUP_SHAPES = (
-        (2.0, "1:1", ()),
-        (10.0, "16:9", ()),
+        ("540p", "16:9", 12.5, 5.0),
+        ("720p", "16:9", 25.0, 2.0),
     )
-    # Single-line prompts with distinct token lengths covering both odd and 16-aligned SP token counts during warmup.
     _WARMUP_PROMPTS = (
         "A sunlit sandy beach at sunset.",
         "A golden retriever sprints across wet sand along a wide ocean shoreline at golden hour while gentle waves break softly against the rocky coast, warm amber sunlight shimmering across shallow tidal pools and drifting sea mist while seabirds glide smoothly through the glowing evening sky above distant cliffs, tall swaying coastal grass, weathered wooden pier pilings, and softly rolling turquoise surf stretching steadily over calm coastal water toward the quiet distant horizon under glowing warm amber clouds.",
@@ -384,47 +381,36 @@ class Magi2Runner(Magi2BaseRunner):
 
         return frames_thwc, audio_waveform, fps
 
-    def _resolve_warmup_shapes(self) -> list[tuple[float, str, tuple[int, ...]]]:
-        short_sec, short_ar, _ = self._WARMUP_SHAPES[0]
-        full_sec, default_ar, _ = self._WARMUP_SHAPES[1]
-        cfg_sec = float(get_input_value(self.config, "seconds", full_sec))
-        cfg_ar = str(get_input_value(self.config, "aspect_ratio", default_ar))
-        cfg_size = tuple(int(v) for v in get_input_value(self.config, "size", []))
-        round1_ar = default_ar if (cfg_ar == short_ar and not cfg_size) else short_ar
-        # Cover the same number of video frames on all eight parallel TurboVAE ranks at either rate.
-        if self.config.get("vae_decode_parallel", True) and get_input_value(self.config, "video_decoder", "turbo") == "turbo":
-            full_sec *= MAGI2_FPS / get_input_value(self.config, "fps", MAGI2_FPS)
-        return [
-            (short_sec, round1_ar, ()),
-            (max(cfg_sec, full_sec), cfg_ar, cfg_size),
-        ]
-
-    def _prepare_warmup_inputs(self, warmup_index: int, shape: tuple[float, str, tuple[int, ...]], task: str):
-        seconds, aspect_ratio, size = shape
+    def _prepare_warmup_inputs(self, warmup_index: int, task: str):
+        resolution, aspect_ratio, fps, seconds = self._WARMUP_SHAPES[warmup_index]
+        width, height = resolve_wh(resolution=resolution, aspect_ratio=aspect_ratio)
         req_data = {
             "task": task,
             "seed": 0,
             "prompt": self._WARMUP_PROMPTS[warmup_index],
             "seconds": seconds,
+            "fps": fps,
+            "resolution": resolution,
             "aspect_ratio": aspect_ratio,
-            "size": list(size),
+            "size": [height, width],
             "generate_audio": bool(get_input_value(self.config, "generate_audio", True)),
             "video_decoder": str(get_input_value(self.config, "video_decoder", "turbo")),
             "return_result_tensor": True,
         }
         if task == "i2av":
-            width, height = resolve_wh(resolution=get_input_value(self.config, "resolution", "720p"), aspect_ratio=aspect_ratio, size=size)
             req_data["image_path"] = Image.new("RGB", (width, height), color=0)
         return self.create_input_info(req_data)
 
     def run_warmup(self) -> None:
         configured_task = self.config.get("task")
         warmup_task = configured_task if configured_task in ("t2av", "i2av") else "i2av"
-        shapes = self._resolve_warmup_shapes()
-        for warmup_index, shape in enumerate(shapes):
-            seconds, aspect_ratio, size = shape
-            logger.info(f"[Warmup] magi2 round {warmup_index + 1}/{len(shapes)}: task={warmup_task} seconds={seconds} aspect_ratio={aspect_ratio} size={list(size)}")
-            info = self._prepare_warmup_inputs(warmup_index, shape, warmup_task)
+        rounds = len(self._WARMUP_SHAPES)
+        for warmup_index in range(rounds):
+            info = self._prepare_warmup_inputs(warmup_index, warmup_task)
+            logger.info(
+                f"[Warmup] magi2 round {warmup_index + 1}/{rounds}: task={warmup_task} seconds={info.seconds} fps={info.fps} "
+                f"resolution={info.resolution} aspect_ratio={info.aspect_ratio} size={info.size}"
+            )
             try:
                 self._run_generation(info, override_steps=self._WARMUP_STEP_COUNT)
                 if self.world_size > 1:
