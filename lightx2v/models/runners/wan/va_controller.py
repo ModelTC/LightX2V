@@ -17,13 +17,17 @@ class NextControl:
     data: torch.Tensor | str | None = None
 
 
+def get_recorder_rank(world_size):
+    return int(os.getenv("RECORDER_RANK", "0")) % world_size
+
+
 class VAController:
     def __init__(self, model_runner):
         self.reader = None
         self.recorder = None
         self.use_omni = False
         self.rank, self.world_size = get_rank_and_world_size()
-        self.target_recorder_rank = int(os.getenv("RECORDER_RANK", "0")) % self.world_size
+        self.target_recorder_rank = get_recorder_rank(self.world_size)
 
         config = model_runner.config
         input_info = model_runner.input_info

@@ -566,7 +566,7 @@ class QwenImageRunner(DisaggMixin, DefaultRunner):
     def _run_pipeline_local(self, input_info):
         self.prepare_reuse_output()
         try:
-            self.inputs = self.load_reused_inputs() if self.reuse else self.run_input_encoder()
+            self.inputs = self.prepare_pipeline_inputs()
             self.stage_reuse_cache()
             if self.config["task"] == "i2i" and "image_encoder_output" in self.inputs:
                 self.input_info.image_encoder_output = self.inputs["image_encoder_output"]

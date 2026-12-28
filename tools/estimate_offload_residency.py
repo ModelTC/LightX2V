@@ -32,11 +32,11 @@ from lightx2v.models.networks.wan.infer.pre_infer import WanPreInfer
 from lightx2v.models.networks.wan.infer.transformer_infer import WanTransformerInfer
 from lightx2v.models.networks.wan.infer.utils import image_latent_size
 from lightx2v.models.networks.wan.weights.transformer_weights import WanTransformerAttentionBlock
+from lightx2v.models.runners.config import build_startup_config
 from lightx2v.models.runners.request_args import get_request_default_arguments, set_input_value
 from lightx2v.models.schedulers.qwen_image.scheduler import QwenEmbedRope
 from lightx2v.models.schedulers.wan.scheduler_factory import create_wan_scheduler
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
-from lightx2v.utils.set_config import build_startup_config
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.offload import get_block_offload_backend
 from lightx2v_platform.ops.offload.weight_storage import TensorMetadata

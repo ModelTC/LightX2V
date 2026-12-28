@@ -5,8 +5,8 @@ from rclpy.node import Node
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, Float32MultiArray, Int32, String
 
+from lightx2v.models.runners.config import build_startup_config
 from lightx2v.models.runners.wan.fastwam_runner import FastWAMPolicy
-from lightx2v.utils.set_config import build_startup_config
 
 
 class FastWAMNode(Node):

@@ -1,6 +1,5 @@
-from lightx2v.models.runners.config import load_vae_config, normalize_num_frames, read_checkpoint_config
+from lightx2v.models.runners.config import load_vae_config, merge_config, normalize_num_frames, read_checkpoint_config
 from lightx2v.models.runners.wan.config import WAN_DEFAULTS
-from lightx2v.utils.set_config import merge_config
 
 
 def load_config(deployment_config):

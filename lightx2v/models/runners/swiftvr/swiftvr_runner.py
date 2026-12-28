@@ -1,11 +1,9 @@
 import os
-import shutil
 import subprocess
-import tempfile
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from fractions import Fraction
 
 import av
@@ -31,10 +29,10 @@ from lightx2v.models.networks.swiftvr import (
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
-from lightx2v.utils.parallel import get_rank_and_world_size
+from lightx2v.utils.parallel import get_rank_and_world_size, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import atomic_video_output, mux_audio_from_video, write_muxed_mp4
+from lightx2v.utils.video_io import atomic_video_output, mux_video_and_audio, video_output_with_audio
 
 
 @RUNNER_REGISTER("swiftvr")
@@ -293,8 +291,8 @@ class SwiftVRRunner(DefaultRunner):
         for frame in frames.numpy():
             writer.send(frame)
 
-    def join_video_chunks(self, work_dir, chunk_count, output_path, source_path):
-        manifest = os.path.join(work_dir, "chunks.txt")
+    def join_video_chunks(self, chunk_count, output_path, source_path):
+        manifest = output_path.with_name("chunks.txt")
         with open(manifest, "w") as file:
             file.write("ffconcat version 1.0\n")
             for index in range(chunk_count):
@@ -302,8 +300,7 @@ class SwiftVRRunner(DefaultRunner):
                 file.write(f"file '{rank:03d}-{segment:08d}.mp4'\n")
 
         try:
-            with atomic_video_output(output_path) as temporary:
-                write_muxed_mp4(manifest, source_path, temporary, audio_map="1:a?", prefer_copy=self.config.get("audio_mux_prefer_copy", True), trim_to_shortest=False)
+            mux_video_and_audio(manifest, source_path, output_path, audio_map="1:a?", prefer_copy=self.config.get("audio_mux_prefer_copy", True), trim_to_shortest=False)
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(f"SwiftVR failed to assemble the output video: {exc.stderr.decode(errors='replace')}") from exc
 
@@ -367,8 +364,7 @@ class SwiftVRRunner(DefaultRunner):
         return {"images": images, "stats": stats}
 
     def run_video_pipeline(self, input_info):
-        reader_executor = writer_executor = writer = None
-        work_dir = None
+        write_error = None
         pending_reads = deque()
         pending_writes = deque()
         started_at = time.perf_counter()
@@ -393,16 +389,14 @@ class SwiftVRRunner(DefaultRunner):
         local_chunks = [chunks[min(start + rank, len(chunks) - 1)] for start in range(0, len(chunks), self.chunk_p_size)]
         output_path = os.path.abspath(input_info.save_result_path)
 
-        try:
-            try:
-                if self.is_main_process:
-                    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-                    if self.chunk_p_group is not None:
-                        work_dir = tempfile.mkdtemp(prefix="swiftvr-", dir=os.path.dirname(output_path))
-                    else:
-                        writer = self.open_video_writer(output_path, fps, output_height, output_width)
+        with ExitStack() as files:
+            with sync_rank_errors("SwiftVR chunk output"), ExitStack() as workers:
+                if self.chunk_p_group is None:
+                    target = files.enter_context(atomic_video_output(input_info.save_result_path))
+                    output = files.enter_context(video_output_with_audio(target, input_info.video_path, prefer_copy=self.config.get("audio_mux_prefer_copy", True), trim_to_shortest=False))
+                    writer = workers.enter_context(closing(self.open_video_writer(str(output), fps, output_height, output_width)))
                 reader_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="swiftvr-reader")
-                writer_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="swiftvr-writer")
+                workers.callback(reader_executor.shutdown, cancel_futures=True)
                 max_pending = self.config.get("queue_size", 3)
                 output_batch_size = 4 if self.chunk_p_group is not None else clip_length + 4
                 # Keep the write queue's frame budget proportional to the original chunk budget.
@@ -414,16 +408,30 @@ class SwiftVRRunner(DefaultRunner):
                 for chunk in local_chunks[:max_pending]:
                     pending_reads.append(submit_read(chunk))
                 if self.chunk_p_group is not None:
-                    directories = [work_dir]
-                    dist.broadcast_object_list(directories, src=0, group=self.chunk_p_group)
+                    directories = [None]
+                    try:
+                        if self.is_main_process:
+                            output = files.enter_context(atomic_video_output(input_info.save_result_path))
+                            directories[0] = str(output.parent)
+                    finally:
+                        # Wake peers even if the output directory could not be created.
+                        dist.broadcast_object_list(directories, src=0, group=self.chunk_p_group)
                     work_dir = directories[0]
+                    if work_dir is None:
+                        raise RuntimeError(f"Rank 0 failed to prepare SwiftVR output: {output_path}")
                     if rank < len(chunks):
                         frame_counts = [len(local_chunk.output_range(raw_frame_count, frames_to_trim)) for local_chunk in chunks[rank :: self.chunk_p_size]]
-                        writer = self.open_video_writer(os.path.join(work_dir, f"{rank:03d}-%08d.mp4"), fps, output_height, output_width, frame_counts)
+                        try:
+                            segments = self.open_video_writer(os.path.join(work_dir, f"{rank:03d}-%08d.mp4"), fps, output_height, output_width, frame_counts)
+                            writer = workers.enter_context(closing(segments))
+                        except Exception as exc:
+                            write_error = exc
 
+                # Drain queued writes before closing the encoder, then synchronize before assembly.
+                writer_executor = workers.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="swiftvr-writer"))
                 for local_index, chunk in enumerate(local_chunks):
                     self.check_stop()
-                    active = local_index * self.chunk_p_size + rank < len(chunks)
+                    active = write_error is None and local_index * self.chunk_p_size + rank < len(chunks)
                     frames = pending_reads.popleft().result()
                     next_read = local_index + max_pending
                     if next_read < len(local_chunks):
@@ -443,7 +451,12 @@ class SwiftVRRunner(DefaultRunner):
                     remaining_frames = len(chunk.output_range(raw_frame_count, frames_to_trim))
                     for restored in restored_frames:
                         if len(pending_writes) >= max_pending_writes:
-                            pending_writes.popleft().result()
+                            write_error = pending_writes.popleft().exception()
+                            if write_error is not None:
+                                if self.chunk_p_group is None:
+                                    raise write_error
+                                # Keep participating in ReAE boundary exchanges until the last chunk.
+                                break
                         restored = restored[:, :remaining_frames, :, :output_height, :output_width]
                         # Consume the decoded pixel buffer; ReAE already clamps it to [0, 1].
                         output_frames = restored[0].permute(0, 2, 3, 1).mul_(255).to(dtype=torch.uint8, memory_format=torch.contiguous_format)
@@ -456,35 +469,24 @@ class SwiftVRRunner(DefaultRunner):
                     if self.is_main_process and self.progress_callback:
                         self.progress_callback(min(chunk.index + self.chunk_p_size, len(chunks)) / len(chunks) * 100, 100)
                     del restored_frames
+                if write_error is not None:
+                    raise write_error
                 while pending_writes:
                     pending_writes.popleft().result()
-            finally:
-                if reader_executor is not None:
-                    reader_executor.shutdown(wait=True, cancel_futures=True)
-                if writer_executor is not None:
-                    writer_executor.shutdown(wait=True)
-                if writer is not None:
-                    writer.close()
 
-            if self.chunk_p_group is not None:
-                dist.barrier(group=self.chunk_p_group)
             if not self.is_main_process:
                 return {}
-            if work_dir is not None:
-                self.join_video_chunks(work_dir, len(chunks), output_path, input_info.video_path)
-            else:
-                mux_audio_from_video(input_info.video_path, output_path, prefer_copy=self.config.get("audio_mux_prefer_copy", True), trim_to_shortest=False)
-            elapsed = time.perf_counter() - started_at
-            stats = {
-                "frames": raw_frame_count,
-                "seconds": elapsed,
-                "fps": raw_frame_count / elapsed if elapsed else 0.0,
-                "output": output_path,
-            }
-            if GET_RECORDER_MODE():
-                monitor_cli.lightx2v_worker_request_success.inc()
-            logger.info(f"SwiftVR restored {raw_frame_count} frames to {output_path} at {stats['fps']:.2f} fps")
-            return {"video": None, "stats": stats}
-        finally:
-            if self.is_main_process and work_dir is not None:
-                shutil.rmtree(work_dir)
+            if self.chunk_p_group is not None:
+                self.join_video_chunks(len(chunks), output, input_info.video_path)
+
+        elapsed = time.perf_counter() - started_at
+        stats = {
+            "frames": raw_frame_count,
+            "seconds": elapsed,
+            "fps": raw_frame_count / elapsed if elapsed else 0.0,
+            "output": output_path,
+        }
+        if GET_RECORDER_MODE():
+            monitor_cli.lightx2v_worker_request_success.inc()
+        logger.info(f"SwiftVR restored {raw_frame_count} frames to {output_path} at {stats['fps']:.2f} fps")
+        return {"video": None, "stats": stats}

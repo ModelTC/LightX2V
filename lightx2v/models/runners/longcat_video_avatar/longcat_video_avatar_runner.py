@@ -343,7 +343,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
                     if info.return_result_tensor:
                         result_chunks.append(normalize_vae_frames_(frames.float()).cpu())
                     elif self.video_writer:
-                        self.video_writer.submit(video_chunk_to_uint8(frames, device=frames.device))
+                        self.video_writer.submit(video_chunk_to_uint8(frames).cpu())
                 position = end
         except Exception:
             # Finish the reductions peers are waiting on before propagating a writer error.

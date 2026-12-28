@@ -38,7 +38,7 @@ dir configs\platforms\intel_xpu\
 
 按 runner 的加载顺序检查 DiT、文本/图像/音频编码器、VAE 和模型专用资产。并非所有任务都包含相同组件。
 
-从 [`build_startup_config()`](../../../../../../lightx2v/utils/set_config.py) 经 [`get_model_config_loader()`](../../../../../../lightx2v/models/runners/registry.py) 找到对应的配置加载器，再核对组件读取的路径。例如 [Wan](../../../../../../lightx2v/models/runners/wan/config.py) 会检查显式 checkpoint 路径和模型目录中的权重文件。
+从 [`build_startup_config()`](../../../../../../lightx2v/models/runners/config.py) 经 [`get_model_config_loader()`](../../../../../../lightx2v/models/runners/registry.py) 找到对应的配置加载器，再核对组件读取的路径。例如 [Wan](../../../../../../lightx2v/models/runners/wan/config.py) 会检查显式 checkpoint 路径和模型目录中的权重文件。
 
 MiniMax H3 启用 AdaLN cache 时，核对缓存是否匹配权重、variant、步数和 flow shift。CPU offload 的前置条件见 [H3 模型初始化](../../../../../../lightx2v/models/networks/minimax_h3/model.py)。缺失资产先报告，不自动下载或改变模型语义。
 

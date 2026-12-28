@@ -1,13 +1,11 @@
 import gc
 import json
 import os
-import subprocess
 import tempfile
 import wave
 from collections import deque
 
 import imageio
-import imageio_ffmpeg as ffmpeg
 import numpy as np
 import torch
 from PIL import Image
@@ -32,7 +30,7 @@ from lightx2v.utils.image_io import resolve_image_output_path
 from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import *
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import save_to_video
+from lightx2v.utils.video_io import save_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -318,7 +316,7 @@ class Cosmos3Runner(DefaultRunner):
         negative_prompt = self._resolve_prompt_text(negative_prompt) if enable_cfg else None
         height, width = self.input_info.size
         num_frames = self.get_num_frames()
-        fps = float(self.config.get("fps", 24.0))
+        fps = self.config["fps"]
         is_image = num_frames == 1
 
         action_mode = self._get_action_mode()
@@ -771,46 +769,6 @@ class Cosmos3Runner(DefaultRunner):
             f.setframerate(int(sample_rate))
             f.writeframes(pcm.tobytes())
 
-    def _mux_generated_audio(self, video_path, audio):
-        if audio is None:
-            return
-        sample_rate = int(self.config.get("sound_sampling_rate", 48000))
-        ffmpeg_exe = ffmpeg.get_ffmpeg_exe()
-        target_dir = os.path.dirname(video_path) or "."
-        os.makedirs(target_dir, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".cosmos3_mux_", dir=target_dir) as tmp_dir:
-            wav_path = os.path.join(tmp_dir, "cosmos3_sound.wav")
-            tmp_video_path = os.path.join(tmp_dir, "cosmos3_muxed.mp4")
-            self._write_wav(wav_path, audio, sample_rate)
-            cmd = [
-                ffmpeg_exe,
-                "-y",
-                "-i",
-                video_path,
-                "-i",
-                wav_path,
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-shortest",
-                "-f",
-                "mp4",
-                tmp_video_path,
-            ]
-            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if result.returncode != 0:
-                stderr = result.stderr.decode(errors="ignore") if result.stderr else "Unknown error"
-                logger.warning(f"Cosmos3 generated audio mux failed, keep silent video. Error: {stderr}")
-                return
-            os.replace(tmp_video_path, video_path)
-
     def _collect_action_output(self, action_latents):
         if action_latents is None:
             return None
@@ -895,8 +853,13 @@ class Cosmos3Runner(DefaultRunner):
         if self._is_video_output(input_info):
             save_path = input_info.save_result_path
             video = self._images_to_video_tensor(images)
-            save_to_video(video, save_path, fps=float(self.config.get("fps", 24.0)))
-            self._mux_generated_audio(save_path, sound)
+            fps = self.config["fps"]
+            if sound is None:
+                save_video(video, save_path, fps)
+            else:
+                with tempfile.NamedTemporaryFile(suffix=".wav") as audio:
+                    self._write_wav(audio, sound, self.config.get("sound_sampling_rate", 48000))
+                    save_video(video, save_path, fps, audio_path=audio.name, audio_map="1:a:0", prefer_copy=False)
             self.record_output("video", save_path)
             logger.info(f"Video saved: {save_path}")
             return

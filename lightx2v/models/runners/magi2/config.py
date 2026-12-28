@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 
-from lightx2v.utils.set_config import merge_config
+from lightx2v.models.runners.config import merge_config
 
 MAGI2_NEGATIVE_PROMPT = (
     "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, "

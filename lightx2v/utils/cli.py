@@ -3,9 +3,9 @@
 import argparse
 import sys
 
+from lightx2v.models.runners.config import build_startup_config
 from lightx2v.models.runners.registry import RUNNER_MODULES, get_model_spec
 from lightx2v.models.runners.request_args import create_request_model
-from lightx2v.utils.set_config import build_startup_config
 
 
 def _startup_parser(*, add_help=True, required=True):

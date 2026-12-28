@@ -7,6 +7,9 @@ and provides stage-identification utilities (is_pipeline_first_stage, etc.).
 from typing import List, Optional
 
 import torch.distributed as dist
+from torch.distributed.tensor.device_mesh import init_device_mesh
+
+from lightx2v_platform.base.global_var import AI_DEVICE
 
 # ---------------------------------------------------------------------------
 # Global state
@@ -16,12 +19,42 @@ _pp_group: Optional[dist.ProcessGroup] = None
 _runtime_state: Optional["PipelineRuntimeState"] = None
 
 
-def init_pipeline_parallel_state(pp_group: dist.ProcessGroup):
-    """Register the pipeline-parallel process group.  Called once during
-    ``set_parallel_config`` when ``pp_size > 1``."""
+def _validate_pipefusion_config(config):
+    """Reject combinations the Flux2 pipeline driver cannot execute."""
+    if config["model_cls"] != "flux2" or config.get("model_variant") != "klein":
+        raise ValueError("PipeFusion requires Flux2 Klein (model_cls='flux2', model_variant='klein').")
+    if config.get("task") not in (None, "t2i"):
+        raise ValueError("PipeFusion supports only the 't2i' task.")
+    if AI_DEVICE != "cuda":
+        raise ValueError(f"PipeFusion requires CUDA, but AI_DEVICE={AI_DEVICE!r}.")
+    if config.get("feature_caching", "NoCaching") not in ("NoCaching", "None"):
+        raise ValueError(f"PipeFusion cannot be combined with feature_caching={config.get('feature_caching')!r}.")
+    if config.get("cpu_offload", False):
+        raise ValueError("PipeFusion cannot be combined with cpu_offload.")
+    if config.get("unload_modules", False) or config.get("lazy_load", False):
+        raise ValueError("PipeFusion does not support unload_modules / lazy_load.")
+    if config.get("fls", {}).get("enable", False):
+        raise ValueError("PipeFusion cannot be combined with FLS enhancement (fls.enable).")
+    if config.get("enable_cfg", False) and config.get("sample_guide_scale", 1.0) > 1.0:
+        raise ValueError("PipeFusion does not support CFG; set sample_guide_scale <= 1.0 or enable_cfg=False.")
+    if any(config["parallel"].get(key, 1) != 1 for key in ("tensor_p_size", "seq_p_size", "cfg_p_size")):
+        raise ValueError("PipeFusion cannot be combined with tensor, sequence or CFG parallelism.")
+
+
+def init_pipeline_parallel_state(config):
+    """Validate Flux2 settings before creating the pipeline process groups."""
     global _pp_group, _runtime_state
-    _pp_group = pp_group
-    _runtime_state = PipelineRuntimeState()
+    _validate_pipefusion_config(config)
+    parallel = config["parallel"]
+    state = PipelineRuntimeState(parallel)
+    mesh = init_device_mesh(AI_DEVICE, (1, parallel["pp_size"], 1), mesh_dim_names=("cfg_p", "pp", "seq_p"))
+    config["device_mesh"] = mesh
+    config["tensor_parallel"] = False
+    config["seq_parallel"] = False
+    config["cfg_parallel"] = False
+    config["pipefusion_parallel"] = True
+    _pp_group = mesh.get_group(mesh_dim="pp")
+    _runtime_state = state
 
 
 def reset_pipeline_parallel_state():
@@ -47,15 +80,11 @@ def get_pp_group() -> dist.ProcessGroup:
 
 
 def get_pipeline_parallel_rank() -> int:
-    if _pp_group is None:
-        return 0
-    return dist.get_rank(_pp_group)
+    return dist.get_rank(get_pp_group())
 
 
 def get_pipeline_parallel_world_size() -> int:
-    if _pp_group is None:
-        return 1
-    return dist.get_world_size(_pp_group)
+    return dist.get_world_size(get_pp_group())
 
 
 def is_pipeline_first_stage() -> bool:
@@ -83,40 +112,24 @@ class PipelineRuntimeState:
     each pipeline stage processes a subset of patches in async mode.
     """
 
-    def __init__(self):
-        self.num_pipeline_patch: int = 1
-        self.pipeline_patch_idx: int = 0
-        self.patch_mode: bool = False  # True = async, False = sync
-        self.warmup_steps: int = 1
-
-        # Patch metadata (along the latent token / sequence dimension)
-        self.pp_patches_token_num: List[int] = [0]
-        self.pp_patches_token_start_end_idx_global: List[List[int]] = [[0, 0]]
-
-    # -- configuration -------------------------------------------------------
-
-    def set_input_parameters(
-        self,
-        num_pipeline_patch: Optional[int] = None,
-        warmup_steps: int = 1,
-        total_tokens: int = 0,
-    ):
-        self.warmup_steps = warmup_steps
-        if warmup_steps <= 0:
-            raise ValueError(f"pipeline_warmup_steps must be >= 1, got {warmup_steps}.")
-        if num_pipeline_patch is not None:
-            self.num_pipeline_patch = num_pipeline_patch
-
-        tok_count = total_tokens
-
+    def __init__(self, parallel):
+        self.num_pipeline_patch = parallel.get("num_pipeline_patch", 4)
+        self.warmup_steps = parallel.get("pipeline_warmup_steps", 1)
         if self.num_pipeline_patch <= 0:
             raise ValueError(f"num_pipeline_patch must be >= 1, got {self.num_pipeline_patch}.")
-        if self.num_pipeline_patch > tok_count:
-            raise ValueError(f"num_pipeline_patch ({self.num_pipeline_patch}) exceeds token count ({tok_count}); each patch would be empty.")
+        if self.warmup_steps <= 0:
+            raise ValueError(f"pipeline_warmup_steps must be >= 1, got {self.warmup_steps}.")
 
-        # Split tokens evenly across patches
-        base = tok_count // self.num_pipeline_patch
-        remainder = tok_count % self.num_pipeline_patch
+        self.pipeline_patch_idx = 0
+        self.patch_mode = False
+        self.pp_patches_token_num: List[int] = []
+        self.pp_patches_token_start_end_idx_global: List[List[int]] = []
+
+    def set_patch_layout(self, total_tokens: int):
+        if self.num_pipeline_patch > total_tokens:
+            raise ValueError(f"num_pipeline_patch ({self.num_pipeline_patch}) exceeds token count ({total_tokens}); each patch would be empty.")
+
+        base, remainder = divmod(total_tokens, self.num_pipeline_patch)
         self.pp_patches_token_num = []
         self.pp_patches_token_start_end_idx_global = []
         start = 0

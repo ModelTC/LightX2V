@@ -11,6 +11,7 @@ from lightx2v.models.runners.lifecycle import RunnerLifecycleMixin
 from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.streaming_video import StreamingVideoWriter, video_chunk_to_uint8
+from lightx2v.utils.video_recorder import is_livestream
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -21,9 +22,9 @@ class AutoregressiveRunnerMixin(RunnerLifecycleMixin):
 
     vae_decode_in_worker = True
 
-    @property
-    def streaming_video_only(self):
-        return getattr(self, "_stream_output_file_only", False)
+    streaming_video_only = False
+    _stream_output_path = None
+    _streaming_video_output = None
 
     def get_output_fps(self):
         return getattr(self.input_info, "output_fps", None) or self.config.get("fps", 16)
@@ -31,24 +32,21 @@ class AutoregressiveRunnerMixin(RunnerLifecycleMixin):
     def get_stream_output_path(self, input_info):
         path = input_info.save_result_path
         path = path.get("data") if isinstance(path, dict) else path
-        return path if path and not str(path).startswith(("http://", "https://", "rtmp://")) else None
+        return path if path and not is_livestream(path) else None
 
     @no_sync_profiling()
     def run_request(self, input_info):
         original_path = input_info.save_result_path
         output_path = self.get_stream_output_path(input_info)
-        local_output = output_path is not None
-        self._stream_output_file_only = local_output and not input_info.return_result_tensor
-        self._stream_output_path = output_path if local_output else None
-        self._streaming_video_output = None
-        if local_output:
-            fps = getattr(input_info, "output_fps", None) or self.config.get("fps", 16)
-            if is_main_process():
-                self._streaming_video_output = StreamingVideoWriter(output_path, fps)
-            # The shared sink owns local publication. Model-specific final
-            # save functions must not overwrite the incrementally encoded file.
-            input_info.save_result_path = None
+        self._stream_output_path = output_path
+        self.streaming_video_only = output_path is not None and not input_info.return_result_tensor
         try:
+            if output_path is not None:
+                if is_main_process():
+                    fps = getattr(input_info, "output_fps", None) or self.config.get("fps", 16)
+                    self._streaming_video_output = StreamingVideoWriter(output_path, fps)
+                # The shared writer owns local output, including when a tensor is requested.
+                input_info.save_result_path = None
             result = super().run_request(input_info)
             writer = self._streaming_video_output
             if writer is not None:
@@ -64,20 +62,20 @@ class AutoregressiveRunnerMixin(RunnerLifecycleMixin):
         finally:
             input_info.save_result_path = original_path
             self._streaming_video_output = None
-            self._stream_output_file_only = False
+            self.streaming_video_only = False
             self._stream_output_path = None
 
-    def record_video_chunk(self, pixels, *, layout="BCTHW", value_range=(-1, 1)):
-        writer = getattr(self, "_streaming_video_output", None)
+    def record_video_chunk(self, pixels, *, value_range=(-1, 1)):
+        writer = self._streaming_video_output
         if writer is not None:
             if writer.frames == 0:
                 # Input encoding can resolve the source frame rate after the
                 # request starts, as in Matrix-Game-4 video conditioning.
                 writer.fps = self.get_output_fps()
-            writer.submit(video_chunk_to_uint8(pixels, layout=layout, value_range=value_range))
+            writer.submit(video_chunk_to_uint8(pixels.cpu(), value_range=value_range))
 
     def set_stream_audio(self, waveform, sample_rate):
-        writer = getattr(self, "_streaming_video_output", None)
+        writer = self._streaming_video_output
         if writer is not None:
             writer.set_audio(waveform, sample_rate)
 
@@ -91,7 +89,7 @@ class AutoregressiveRunnerMixin(RunnerLifecycleMixin):
         """Decode, publish and drain chunks through one shared AR lifecycle."""
         if collect_outputs is None:
             collect_outputs = not self.streaming_video_only
-        record = getattr(self, "_stream_output_path", None) is not None
+        record = self._stream_output_path is not None
 
         def publish(output, index):
             if record:
