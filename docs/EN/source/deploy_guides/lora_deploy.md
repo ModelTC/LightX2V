@@ -1,6 +1,6 @@
 # LoRA Model Deployment and Related Tools
 
-`lora_mode` accepts `merge` (default), `separate`, and `consumer`. `separate` computes independent base/adapter branches and supports runtime adapter switching on supported models. `consumer` fuses their addition into MiniMax-H3's activation and residual kernels; other models reject it. H3 consumer supports CUDA eager and `use_compile: true`, including sequence parallelism, but not tensor parallelism or GEMM calibration. Modes are never switched automatically.
+`lora_mode` accepts `merge` (default), `separate`, and `consumer`. `separate` computes independent base/adapter branches and supports runtime adapter switching on supported models. `consumer` fuses their addition into MiniMax-H3's activation and residual kernels. Other models reject it. H3 consumer supports CUDA eager and `use_compile: true`, including sequence parallelism. Tensor parallelism is unsupported. Modes are never switched automatically.
 
 LoRA (Low-Rank Adaptation) is an efficient model fine-tuning technique that significantly reduces the number of trainable parameters through low-rank matrix decomposition. LightX2V fully supports LoRA technology, including LoRA inference, LoRA extraction, and LoRA merging functions.
 

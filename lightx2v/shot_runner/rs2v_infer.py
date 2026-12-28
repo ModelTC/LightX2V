@@ -9,12 +9,11 @@ import torchaudio as ta
 from loguru import logger
 
 from lightx2v.common.request import get_input_value
-from lightx2v.models.runners.config import align_num_frames
+from lightx2v.models.runners.config import align_num_frames, build_startup_config
 from lightx2v.models.runners.wan.va_controller import VAController
 from lightx2v.shot_runner.shot_base import ClipConfig, ShotPipeline, load_clip_configs
 from lightx2v.shot_runner.utils import RS2V_SlidingWindowReader, merge_and_save_clips
 from lightx2v.utils.audio_io import load_audio_file
-from lightx2v.utils.cli import build_cli_inputs
 from lightx2v.utils.envs import seed_all
 from lightx2v.utils.parallel import init_parallel, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1
@@ -265,17 +264,20 @@ def main():
     parser.add_argument("--video_duration", type=float, default=20, help="Video duration in seconds")
 
     args = parser.parse_args()
+    startup_fields = {"config_json", "model_cls", "model_path", "task"}
+    request_data = {key: value for key, value in vars(args).items() if key not in startup_fields}
 
     if args.model_path is not None:
-        startup_config, request_data = build_cli_inputs(args)
+        startup_args = {key: value for key, value in vars(args).items() if key in startup_fields and value is not None}
+        startup_config = build_startup_config(startup_args)
+        request_data["task"] = args.task
         if startup_config.get("parallel", False):
             platform_device = PLATFORM_DEVICE_REGISTER.get(os.getenv("PLATFORM", "cuda"), None)
             platform_device.init_parallel_env()
             init_parallel(startup_config)
         clip_configs = [ClipConfig(name="rs2v_clip", config_json=startup_config)]
     else:
-        request_data = {key: value for key, value in vars(args).items() if key not in {"model_cls", "task", "model_path"}}
-        clip_configs = load_clip_configs(request_data.pop("config_json"))
+        clip_configs = load_clip_configs(args.config_json)
 
     with ProfilingContext4DebugL1("Init Pipeline Cost Time"):
         shot_rs2v_pipe = ShotRS2VPipeline(clip_configs)

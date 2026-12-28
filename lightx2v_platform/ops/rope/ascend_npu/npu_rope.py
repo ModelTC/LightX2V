@@ -2,7 +2,7 @@ from functools import lru_cache
 
 import torch
 
-from lightx2v_platform.ops.rope.rope_template import GET_DTYPE, RopeTemplate
+from lightx2v_platform.ops.rope.rope_template import DTYPE_MAP, GET_DTYPE, RopeTemplate
 from lightx2v_platform.registry_factory import PLATFORM_ROPE_REGISTER
 
 try:
@@ -15,17 +15,6 @@ except ImportError:
 def GET_SENSITIVE_DTYPE():
     import os
 
-    DTYPE_MAP = {
-        "BF16": torch.bfloat16,
-        "FP16": torch.float16,
-        "FP32": torch.float32,
-        "bf16": torch.bfloat16,
-        "fp16": torch.float16,
-        "fp32": torch.float32,
-        "torch.bfloat16": torch.bfloat16,
-        "torch.float16": torch.float16,
-        "torch.float32": torch.float32,
-    }
     flag = os.getenv("SENSITIVE_LAYER_DTYPE", "None")
     if flag == "None":
         return GET_DTYPE()

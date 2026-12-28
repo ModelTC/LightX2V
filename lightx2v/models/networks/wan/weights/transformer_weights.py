@@ -54,11 +54,7 @@ def _mm_weight(
     lora_path="",
     mm_type_override=None,
 ):
-    mm_type = mm_type_override
-    if mm_type is None:
-        mm_type = config.get("dit_quant_scheme", "Default")
-        if config.get("do_mm_calib", False):
-            mm_type = "Calib"
+    mm_type = mm_type_override if mm_type_override is not None else config.get("dit_quant_scheme", "Default")
     if config.get("tensor_parallel", False) and split_dim is not None:
         tp_group = config["device_mesh"].get_group(mesh_dim="tensor_p")
         default_tp_mm = "TensorParallelReplicatedRow" if config.get("model_cls") == "matrix_game4" and mm_type == "Default" else "TensorParallel"
@@ -127,9 +123,6 @@ class WanTransformerWeights(WeightModule):
         self.mm_type = config.get("dit_quant_scheme", "Default")
         if self.mm_type != "Default":
             assert config.get("dit_quantized") is True
-        if config.get("do_mm_calib", False):
-            self.mm_type = "Calib"
-            assert not config.get("cpu_offload", False)
         self.lazy_load = self.config.get("lazy_load", False)
         self.blocks = WeightModuleList(
             [

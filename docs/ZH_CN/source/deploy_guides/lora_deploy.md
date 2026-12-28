@@ -1,6 +1,6 @@
 # LoRA 模型部署与相关工具
 
-`lora_mode` 只有三个取值：`merge`（默认）、`separate`、`consumer`。`separate` 独立计算基座和适配器分支，支持的模型可在运行时切换适配器。`consumer` 将两路相加融合到 MiniMax-H3 的激活和残差算子；其他模型使用该模式会报错。H3 consumer 支持 CUDA eager 和 `use_compile: true`，可以使用序列并行，不支持张量并行和 GEMM 校准。不会自动切换为其他模式。
+`lora_mode` 可设置为 `merge`（默认）、`separate` 或 `consumer`。`separate` 独立计算基座和适配器分支，支持的模型可在运行时切换适配器。`consumer` 将两路相加融合到 MiniMax-H3 的激活和残差算子。其他模型使用该模式会报错。H3 consumer 支持 CUDA eager 和 `use_compile: true`，可以使用序列并行，不支持张量并行。不会自动切换为其他模式。
 
 LoRA (Low-Rank Adaptation) 是一种高效的模型微调技术，通过低秩矩阵分解显著减少可训练参数数量。LightX2V 全面支持 LoRA 技术，包括 LoRA 推理、LoRA 提取和 LoRA 合并等功能。
 

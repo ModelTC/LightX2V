@@ -82,7 +82,6 @@ class Flux2Scheduler(BaseScheduler):
         self.generator = torch.Generator(device=AI_DEVICE).manual_seed(input_info.seed)
 
         self.latent_image_ids = input_info.latent_image_ids
-        self.txt_ids = input_info.txt_ids
 
         self.latents = randn_tensor(input_info.latent_shape, generator=self.generator, device=AI_DEVICE, dtype=self.dtype)
 
