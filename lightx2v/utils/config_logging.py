@@ -5,10 +5,10 @@ from dataclasses import fields
 
 from loguru import logger
 
+from lightx2v.utils.parallel import is_main_process
+
 
 def print_config(config, title="config"):
-    from lightx2v.utils.utils import is_main_process
-
     if is_main_process():
         logger.info(f"{title}:\n{json.dumps(config, ensure_ascii=False, indent=4, default=str)}")
 

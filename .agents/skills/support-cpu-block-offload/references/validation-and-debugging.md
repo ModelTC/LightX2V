@@ -1,129 +1,121 @@
-# 验证与故障定位
+# Validation and Debugging
 
-简体中文 | [English](validation-and-debugging_en.md)
+Choose validation according to the change. Distinguish CPU contract tests, CUDA/multiprocess mechanism checks, and target-model acceptance. Documentation-only changes need reference and instruction consistency checks; real model integration requires more than static checks.
 
-按改动选择验证，区分 CPU 契约测试、CUDA／多进程机制验证和目标模型验收。只修改文档时检查引用与指令一致性即可；真实模型接入不能只做静态检查。
+## Launcher and configuration acceptance
 
-## 启动脚本与配置验收
+Check the unified shared launcher and both READMEs in the [model directory table](../SKILL.md#5-deliver-a-consistent-launch-entry-point). Wan currently uses `numa`; the other three models use `host`. To validate the other sharing mode, change `shared_cpu_weight_scope` in JSON and run the same launcher. `SHARED_CPU_WEIGHT_SCOPE=numa bash script.sh` does not override these scripts. Trace the JSON selected by `--config_json` and the resulting startup configuration to confirm the effective scope. Sharing flags must reach the actual loader, not merely parse successfully.
 
-按 [主文目录表](../SKILL.md#5-交付统一启动入口) 核对各模型的共享启动脚本及中英文 README。当前 Wan 配置使用 `numa`，其余三个模型使用 `host`；验证另一种共享方式时在 JSON 中修改 `shared_cpu_weight_scope`，仍运行同一个启动脚本。`SHARED_CPU_WEIGHT_SCOPE=numa bash script.sh` 不会覆盖当前脚本。追踪 `--config_json` 指向的 JSON 及启动配置加载结果，确认有效 scope；共享开关必须进入实际 loader，而不只是被 JSON 解析。
+Run `bash -n` and JSON parsing on delivered files. Compare effective inference settings between modes, allowing only scope to differ, and check effective dtype, model paths, inputs, seed, output paths, GPU list, and process count. Confirm that `host` and `numa` from JSON take effect and stay out of request inputs. Omitting the field from JSON must preserve the internal `auto` default, and the CLI must no longer accept a sharing-scope option. Use temporary copies when validation needs different paths or parameters; do not add temporary configuration-generation logic back to production launchers. Use `git diff --check` for formatting, and inspect new untracked files separately because git diff does not automatically include them.
 
-针对交付文件执行 `bash -n` 和 JSON 解析。比较两种模式的有效配置除 scope 外的推理字段，并检查有效 dtype、模型路径、输入、seed、输出路径、显卡列表和进程数。确认 JSON 中的 `host`／`numa` 生效且不进入请求参数；JSON 省略该字段时使用内部 `auto` 默认，CLI 不再接受共享范围参数。验证需要改路径或参数时可用临时副本，不把临时配置生成逻辑加回正式脚本。`git diff --check` 检查改动格式；新建但未追踪的文件也应单独检查，不依赖 git diff 自动覆盖它们。
+Before launch, confirm:
 
-启动前核对：
+- Checkpoints, required AdaLN caches/quantized files, and input media exist. Match H3 caches to model variant, weights, steps, and flow shifts. Hunyuan additionally needs upstream code and compatible FlashInfer.
+- The `torchrun` world size matches `tensor_p_size * cfg_p_size * seq_p_size` in the effective configuration, and visible-device/local-rank mappings are valid.
+- Linux SysV/CUDA registration requirements and actual GPU NUMA topology support the target mode. Do not conceal strict NUMA failures by silently changing scope or disabling strict binding.
+- Launch from the repository root as required by the current scripts. Check all relative asset paths in JSON, not only `model_path`. Implement and test arbitrary-working-directory support only when the task asks for it.
 
-- 当前 checkpoint、必要的 AdaLN cache／量化文件和输入媒体确实存在；H3 cache 按模型 variant、权重、步数和 flow shifts 匹配，Hunyuan 还需上游代码及兼容的 FlashInfer。
-- `torchrun` world size 与有效配置中的 `tensor_p_size * cfg_p_size * seq_p_size` 匹配，可见设备与 local rank 映射有效。
-- Linux SysV／CUDA 注册条件和实际 GPU NUMA 拓扑满足目标模式；NUMA strict 的失败不能通过静默改 scope 或关闭 strict 掩盖。
-- 按当前脚本约定从仓库根目录调用。不要仅检查 `model_path`；JSON 内的其他相对资产路径也要正确解析。只有任务明确要求任意工作目录启动时，才实现并验证该能力。
+Run the real host and NUMA entry points with identical inputs. Record commands, effective configurations, code version, asset fingerprints, hardware topology, logs, and output locations. If the run covers only one NUMA domain, state that multiple NUMA replicas were not exercised.
 
-以相同输入分别执行真实 host、NUMA 入口，记录命令、有效配置、代码版本、资产指纹、硬件拓扑、日志和输出位置。若只在一个 NUMA 域运行成功，应注明没有覆盖多个 NUMA replica 的场景。
+## Select focused tests
 
-## 选择聚焦测试
+Search tracked tests and the target model's launchers for coverage of the changed path. A successful inference run alone cannot verify CPU weight sharing. Select additional checks by the mechanism that changed.
 
-先发现当前仓库实际存在的测试，不把历史提交中的临时测试名当作现成命令：
-
-```bash
-rg --files tests test_cases | rg '(shared|offload|hunyuan|qwen|wan|h3)'
-```
-
-当前仓库没有原先记录的 `test_shared_pinned_arena.py`、`test_shared_weight_map.py` 等共享专项测试；现有 shell 用例也不自动覆盖共享机制。若任务需要新增或临时验证，按以下维度选择，而非依赖固定文件名：
-
-| 改动范围 | 聚焦验证 |
+| Changed area | Focused validation |
 |---|---|
-| arena／manifest | view 布局、SysV 跨进程物理共享、注册区域、回滚及关闭失败状态 |
-| replica planner | host／NUMA／auto 分组、非连续 rank／device 顺序等拓扑边界 |
-| coordinator | Store 状态交换、阶段不匹配、延迟／超时、失败传播及清理；CPU 等待期间不发起 NCCL collective |
-| shared weight map | 共享多消费者、owner 保留、算子零拷贝采用与私有分支行为 |
-| Wan adapter | FP8 dtype、scale 舍入、schema／内容签名与配置约束 |
-| Qwen adapter | 跨 shard manifest、scope 参数传递、BF16 解析／转置约束 |
-| Hunyuan adapter／slots | storage-TP slices、SP／CFG 复用、MoE pack 布局、逻辑 KV 层号和异构 block 族 |
-| H3 共享组件 | 组件选择、源／运行 dtype、schema 与签名；AdaLN variant 匹配 |
-| H3 原生模块 offload | 参数别名、nonpersistent buffer、恢复原 storage、slot 复制、tile 与释放重建 |
+| Arena/manifest | View layouts, physical SysV sharing across processes, registration regions, rollback, and close-failure state |
+| Replica planner | Host/NUMA/auto grouping, noncontiguous ranks, device ordering, and topology boundaries |
+| Coordinator | Store status exchange, stage mismatch, delays/timeouts, failure propagation, and cleanup; CPU waits must not enqueue NCCL collectives |
+| Shared weight map | Multiple shared consumers, owner retention, operator adoption without copies, and private-branch behavior |
+| Wan adapter | FP8 dtypes, scale rounding, schemas/content signatures, and configuration constraints |
+| Qwen adapter | Manifests spanning shards, scope propagation, BF16 resolution, and transpose requirements |
+| Hunyuan adapter/slots | Storage-TP slices, SP/CFG reuse, MoE pack layouts, logical KV layer indices, and heterogeneous block families |
+| H3 shared components | Component selection, source/runtime dtypes, schemas and signatures, and AdaLN variant matching |
+| H3 native module offload | Parameter aliases, nonpersistent buffers, restoration of original storage, slot copying, tiles, and release/rebuild |
 
-改动公共 arena／coordinator 则增加相应公共测试和受影响模型测试。按实际变更运行 Python 编译、仓库已有 lint 等检查，不为可逆的文档或脚本命名变化编写复刻实现的测试。
+For common arena/coordinator changes, add appropriate common and affected-model checks. Run Python compilation and existing repository lint checks according to the actual change. Do not write tests that merely duplicate implementation for reversible documentation or script-naming edits.
 
-新 adapter 的有意义测试应覆盖：小型合成 checkpoint 的 header/index 与内容变化、目标 dtype／layout、与基线一致的转换、私有和共享分界、scope 参数传递，以及绑定后 storage 身份。增加失败检查应对应真实语义约束，不是穷举所有内部参数类型。
+Meaningful new-adapter tests cover header/index and content changes in small synthetic checkpoints, target dtype/layout, baseline-equivalent conversions, private/shared boundaries, scope propagation, and storage identity after binding. Failure checks should represent real semantic constraints, not exhaustive type checking of internal parameters.
 
-区分 CPU fake runtime 测试与需要 CUDA 的测试，后者可能 skip。报告 passed／failed／skipped 和原因；mock 通过不能证明真实 `cudaHostRegister`、设备 event 或 DMA 正确。`--help` 只验证入口导入／参数解析，不等于缓存生成或模型推理通过；默认 dtype 变更也需要对应精度的运行证据。
+Distinguish CPU fake-runtime tests from CUDA tests, which may skip. Report passed, failed, and skipped counts with reasons. Mocks cannot prove real `cudaHostRegister`, device events, or DMA correctness. `--help` validates entry-point imports and argument parsing only; it does not prove cache generation or model inference. A default-dtype change also requires runtime evidence at the corresponding precision.
 
-## 证明权重实际共享
+## Prove that weights are actually shared
 
-机制证据至少覆盖：
+Mechanism evidence must cover at least:
 
-1. 相同 replica 内的进程挂接相同 SysV segment，跨 host／IPC／NUMA 组的分配符合计划。段号须连同 host 和 IPC namespace 解释，不能跨机器仅比较整数 `shmid`。
-2. 每组只有 leader 执行共享 payload 的 populate；follower 不额外构造完整私有共享权重。摘要计算 I/O 与 payload 物化分开统计。
-3. 每个进程的算子 CPU view 地址、dtype、shape、stride 与本地 manifest 一致，注册／pinned 检查通过；不是仅检查 loader 返回值。
-4. 私有 non-block 权重与动态状态仍独立，共享源在推理后保持不变。需要测试跨进程写入可见性时仅使用合成测试段，不修改真实模型共享权重。
+1. Processes within a replica attach to the same SysV segment, and allocations across host/IPC/NUMA groups match the plan. Interpret segment IDs together with host and IPC namespace; comparing integer `shmid` values across machines is insufficient.
+2. Only each group's leader populates the shared payload. Followers do not construct another full private copy of the shared weights. Account for digest I/O separately from payload materialization.
+3. Each process's final operator CPU-view addresses, dtypes, shapes, and strides match its local manifest, with successful registration/pinned checks. Checking only loader return values is insufficient.
+4. Private non-block weights and dynamic state remain independent, and shared sources stay unchanged after inference. Use synthetic test segments to check cross-process write visibility; do not mutate real shared model weights.
 
-预期的共享 payload 物理容量近似为：
+Expected physical capacity for the shared payload is approximately:
 
 ```text
-sum(每个实际 replica 的 manifest.nbytes)
+sum(manifest.nbytes for each actual replica)
 ```
 
-按组件分别计算，并另计私有权重、metadata、注册开销、checkpoint 映射与加载临时内存。NUMA 模式通常有多个完整 replica，不能用 host 模式的一份权重大小验收它。
+Calculate this per component. Account separately for private weights, metadata, registration overhead, checkpoint mappings, and temporary loading memory. NUMA mode commonly has multiple full replicas; do not evaluate it against host mode's single-copy size.
 
-不要把各 rank 的 RSS 相加当作物理占用：同一共享页可能在每个进程的 RSS 中重复出现。结合 `/proc/<pid>/smaps_rollup` 的 PSS／Private 信息、唯一共享段与 arena 大小、系统物理内存变化判断；在有权限时用 `/proc/<pid>/numa_maps` 或 `numastat -p` 核对页分布。PSS 也不是单个权重组件的精确大小，须控制其他进程、文件映射和采样时机。
+Do not sum rank RSS values as physical memory use: the same shared pages may appear in every process's RSS. Combine PSS/Private fields from `/proc/<pid>/smaps_rollup`, unique segments and arena sizes, and changes in system physical memory. When permitted, use `/proc/<pid>/numa_maps` or `numastat -p` to check page placement. PSS is not an exact measure of one weight component either; control other processes, file mappings, and sampling times.
 
-记录初始化峰值和稳定内存，避免最终占用下降却掩盖“所有 rank 先完整加载”的高峰。
+Record both initialization peaks and steady memory use. Lower final usage must not conceal an initialization peak where every rank first loads a complete copy.
 
-## 正确性、连续请求与失败路径
+## Correctness, consecutive requests, and failure paths
 
-优先对比相同并行规模的私有 block、共享 host、共享 NUMA。保持 checkpoint、task、输入、shape、步数、seed、精度与算子一致。单卡与 SP 的结果还会受到计算顺序影响，应单独解释。
+Prefer comparisons among private block offload, shared host, and shared NUMA at the same parallel scale. Keep checkpoint, task, inputs, shape, steps, seed, precision, and operators identical. Comparisons between single-GPU and SP execution also reflect computation-order differences and need separate explanation.
 
-基线可复现且计算路径相同时可使用 tensor／hash 比较；非确定性算子采用有依据的容差，记录最大／平均误差等指标。视频容器的字节 hash 可能包含编码或元数据差异，应优先比较编码前 tensor 或解码后帧／音频数据。只凭视觉相近不能证明权重转换正确。
+Use tensor/hash comparison when the baseline is reproducible and the computation path matches. For nondeterministic operators, use justified tolerances and record metrics such as maximum and mean error. Video-container byte hashes may reflect encoder or metadata differences; prefer tensors before encoding or decoded frames/audio. Visual similarity alone does not establish correct weight conversion.
 
-不一致时先比较实际采用的 CPU 权重、量化 scale、单 block 和首个 denoise step，再追踪最终输出，避免扩散多步放大误差掩盖根因。
+When results differ, first compare actual CPU weights, quantization scales, one block, and the first denoising step, then trace final outputs. This avoids hiding the root cause behind error amplification across diffusion steps.
 
-生命周期验证按受影响路径选择：
+Choose lifetime checks according to affected paths:
 
-- 同一模型实例连续至少两个请求，确认 slot 状态、首块准备、源地址与输出有效。
-- 有 GPU 缓冲阶段释放时，验证 release → rebuild → infer，CPU source 仍来自原 arena。
-- VAE 多 tile、图像条件 encode 和文本／视觉分支，覆盖本次任务实际经过的路径。
-- 在可控测试中模拟局部 preflight、populate、register、binding 或计算失败，确认错误传播与资源清理；不得通过关闭仍在使用的 arena 获得“无泄漏”。
+- Run at least two consecutive requests on the same model instance, checking slot state, first-block preparation, source addresses, and valid outputs.
+- If GPU buffers are released between phases, validate release → rebuild → infer while CPU sources remain in the original arena.
+- Cover VAE tiles, image-conditioned encoding, and text/vision branches actually used by the task.
+- Simulate local preflight, populate, register, binding, or computation failures in controlled tests. Check propagation and cleanup; closing an arena still in use does not count as leak-free behavior.
 
-GPU 峰值不能简单等同两个 block 的大小：另计非 block 权重、激活、attention workspace、其他组件与 allocator 保留内存。若 slot 释放后 allocated 降而 reserved 不降，先区分对象残留与缓存分配器行为。
+Peak GPU use is not simply the size of two blocks. Include non-block weights, activations, attention workspaces, other components, and allocator-reserved memory. If allocated memory drops after slot release but reserved memory does not, distinguish retained objects from caching-allocator behavior.
 
-## 性能证据
+## Performance evidence
 
-只有任务要求性能结论时进行有代表性的重复测量。保持同一组空闲设备、资产、算子和并行度，保留每轮结果；存在缓存或 JIT 时注明冷／热状态，不用单轮最好值下结论。
+Run representative repeated measurements only when performance conclusions are requested. Keep the same idle devices, assets, operators, and parallel scale, and retain each run's results. Identify cold/warm cache or JIT states; do not base conclusions on the best single run.
 
-分别记录：
+Record separately:
 
-- checkpoint 检查／摘要／加载时间；
-- SysV 创建、NUMA 绑定、CUDA 注册、populate／attach 时间；
-- 首次请求与首次 denoise step；
-- 稳定 denoise step、文本编码、VAE 和端到端时间；
-- CPU 初始化峰值／稳定物理占用，以及 GPU allocated／reserved 峰值。
+- Checkpoint inspection, digest, and loading time.
+- SysV creation, NUMA binding, CUDA registration, and populate/attach time.
+- First request and first denoising step.
+- Steady denoising steps, text encoding, VAE, and end-to-end time.
+- CPU initialization peak/steady physical use and GPU allocated/reserved peaks.
 
-host 减少 replica 数，NUMA 可能改善本地访存及 H2D 路径；具体收益取决于拓扑与带宽。共享不自动减少 H2D 字节数，也不保证加速。需要归因拷贝／计算重叠时使用设备 timeline；只统计 Python enqueue 时间会漏掉异步设备耗时。
+Host scope reduces replica count. NUMA may improve local memory access and H2D paths, depending on topology and bandwidth. Sharing does not automatically reduce H2D bytes or guarantee acceleration. Use device timelines to attribute copy/compute overlap; Python enqueue timing alone misses asynchronous device work.
 
-任务包含 warmup／compile 时使用对应 skill 检查真实算子和 shape 覆盖，并将准备成本与稳定成本分别报告；不为一次 offload 功能验收强制引入编译系统。
+When warmup/compile is in scope, use the corresponding skill to check actual operators and shape coverage, reporting preparation and steady costs separately. Do not introduce a compilation system solely for one offload acceptance run.
 
-## 按证据定位问题
+## Diagnose from evidence
 
-| 现象 | 先检查的证据 | 常见处理方向 |
+| Symptom | Evidence to inspect first | Likely direction |
 |---|---|---|
-| 开了共享但 CPU 物理占用仍接近多份 | 算子最终 pointer、Private／PSS、加载峰值 | 排查消费路径 clone／cast／pin、完整私有预加载与未释放临时字典 |
-| pinned 或注册失败 | tensor-aware 注册区域、CUDA 错误、本进程映射、系统限制 | 修复真实注册问题；共享路径不能退回私有 pin 冒充成功 |
-| NUMA 模式失败 | GPU PCI 与 NUMA 发现、容器可见拓扑、mbind 错误 | 区分未知拓扑与绑定权限／策略失败，不静默改 host |
-| rank 卡在初始化 | 最后一次 Store 阶段、组件顺序、各 rank preflight、缺失 rank 与等待期限 | 对齐状态交换顺序并检查 CPU 加载进度；使用共享协调超时，不以增大 NCCL 超时替代定位 |
-| 输出漂移 | 实际 dtype、scale 舍入、转置 stride、kernel 和 seed | 对齐加载语义，再追踪首个数值分歧 |
-| 随机错误或第二次请求失败 | ready/free/completion 记录、slot 覆盖时机、owner 是否仍有效 | 修复跨 stream／请求依赖和释放顺序 |
-| host／NUMA 实际效果相同 | 有效配置 scope、参与 GPU NUMA 节点、replica 日志 | 确认 scope 切换已写入实际运行配置；单 NUMA 域可能合理地产生相同 replica 数 |
-| 共享后速度没有提升 | 加载／注册成本、H2D 字节、稳定 step 与拓扑 | 分别报告内存收益和速度；不要把共享等同加速 |
+| Sharing is enabled but CPU physical use still resembles multiple copies | Final operator pointers, Private/PSS, loading peak | Look for clone/cast/pin operations in consumers, full private preloads, and unreleased temporary dictionaries |
+| Pinned checks or registration fail | Tensor-aware registration regions, CUDA error, local mapping, system limits | Fix the actual registration failure; falling back to private pinned copies is not successful sharing |
+| NUMA mode fails | GPU PCI/NUMA discovery, container-visible topology, mbind errors | Distinguish unknown topology from binding permission/policy failures; do not silently select host |
+| A rank stalls during initialization | Last Store stage, component order, rank preflight states, missing ranks, and wait deadline | Align status-exchange order and inspect CPU-loading progress; use the shared coordination timeout rather than substituting a larger NCCL timeout for diagnosis |
+| Outputs drift | Effective dtype, scale rounding, transpose strides, kernels, seed | Align loading semantics, then trace the first numerical divergence |
+| Intermittent errors or second-request failure | Ready/free/completion records, slot overwrite timing, owner validity | Repair stream/request dependencies and release order |
+| Host and NUMA behave identically | Effective scope, participating GPU NUMA nodes, replica logs | Confirm scope reached the runtime configuration; one NUMA domain may legitimately produce the same replica count |
+| Sharing does not improve speed | Loading/registration costs, H2D bytes, steady steps, topology | Report memory and speed separately; sharing does not imply acceleration |
 
-每次修复后重跑能覆盖根因的检查和受影响路径；已通过且无新风险的检查不需要反复扩大。
+After each fix, rerun checks covering the root cause and affected paths. Do not repeatedly broaden checks that already passed when no new risk has appeared.
 
-## 最终证据记录
+## Final evidence record
 
-交付说明填写实际值，未运行项写明原因：
+Fill delivery notes with actual values and explain items not run:
 
-| 模式 | 脚本／有效配置 | task／组件／并行规模 | replica 与共享验证 | 正确性／连续请求 | CPU／GPU 内存 | 验证状态 |
+| Mode | Script/effective configuration | Task/components/parallel scale | Replicas and sharing validation | Correctness/consecutive requests | CPU/GPU memory | Validation status |
 |---|---|---|---|---|---|---|
-| 私有 block 基线 | 实际路径 | 实际条件 | 不适用共享项 | 实测结果 | 实测结果 | 已验证／未验证 |
-| host | 实际路径 | 与基线对齐 | 实测结果 | 实测结果 | 实测结果 | 已验证／未验证 |
-| NUMA | 实际路径 | 与基线对齐 | 实测结果 | 实测结果 | 实测结果 | 已验证／未验证 |
+| Private block baseline | Actual paths | Actual conditions | Sharing checks do not apply | Measured results | Measured results | Validated/unvalidated |
+| Host | Actual paths | Matched to baseline | Measured results | Measured results | Measured results | Validated/unvalidated |
+| NUMA | Actual paths | Matched to baseline | Measured results | Measured results | Measured results | Validated/unvalidated |
 
-区分代码／脚本交付完成、功能 smoke test 通过、目标路径验收通过。小 shape、替代资产、单 rank 或 mock 的成功只覆盖对应范围。历史报告可引用为背景，但不能替代本次证据。
+Distinguish completed code/script delivery, functional smoke tests, and target-path acceptance. Small shapes, substitute assets, single-rank runs, and mocks cover only their own conditions. Historical reports may provide context but cannot replace evidence for the current task.

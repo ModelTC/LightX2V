@@ -94,7 +94,7 @@ Dynamic稀疏观测的observed_backend映射到canonical候选ID，production_op
 统计默认关闭。只包住现有调用，不需要改模型各层的缩进：
 
 ```python
-from lightx2v.utils.workload_stats import WorkloadStats
+from lightx2v.common.workload_stats import WorkloadStats
 
 with WorkloadStats("/path/to/new-stats", families=["attention"], max_calls=1):
     run_target()  # 原生产调用

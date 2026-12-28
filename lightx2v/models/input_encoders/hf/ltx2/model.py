@@ -7,6 +7,7 @@ from loguru import logger
 from safetensors import safe_open
 from transformers import AutoImageProcessor, Gemma3Processor
 
+from lightx2v.common.checkpoint.lora import LoRALoader
 from lightx2v.models.input_encoders.hf.ltx2.gemma.embeddings_connector import (
     AudioEmbeddings1DConnectorConfigurator,
     Embeddings1DConnectorConfigurator,
@@ -30,7 +31,6 @@ from lightx2v.models.input_encoders.hf.ltx2.gemma.tokenizer import LTXVGemmaToke
 from lightx2v.models.input_encoders.hf.ltx2.utils import find_matching_file
 from lightx2v.models.networks.ltx2.checkpoint import load_ltx2_weights, read_ltx2_config
 from lightx2v.utils.envs import GET_LORA_DTYPE
-from lightx2v.utils.lora_loader import LoRALoader
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

@@ -140,29 +140,26 @@ bash scripts/minimax_h3/run_minimax_h3_t2av.sh
 }
 ```
 
-### 准备权重和 AdaLN 缓存
+### 编辑权重和 AdaLN 缓存
 
-保留 `H3_MODEL_PATH` 下原始的 `transformer_ref` 权重分片和索引。示例使用混合底模、Pika Flex 和 Character Swap LoRA。在仓库根目录运行以下命令，合并 LoRA 并生成 AdaLN 缓存。四种模式的权重、LoRA 强度和调度参数相同时，可共用合并后的权重与缓存。
+保留原生 H3 模型目录，并自行提供已转换的 BF16 权重和配套的 AdaLN 缓存。示例路径相对于 `H3_MODEL_PATH`。四种模式的权重、LoRA 和调度参数相同时，可共用这些文件。
 
-```bash
-export H3_MODEL_PATH=/path/to/MiniMax-H3
-export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+| 配置项 | 默认路径 | 用途 |
+| --- | --- | --- |
+| `dit_original_ckpt` | `editing/character_swap_pika6_bf16.safetensors` | 已合并 LoRA 的 BF16 权重 |
+| `adaln_cache_dir` | `adaln/` | 配套 AdaLN 缓存的根目录 |
 
-hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
-  --local-dir "$H3_MODEL_PATH/editing"
-hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
-  --local-dir "$H3_MODEL_PATH"
-hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
-  --local-dir "$H3_MODEL_PATH/loras"
+[加载器](../../lightx2v/models/runners/minimax_h3/edit/config.py)会核对 safetensors 元数据中的两个字符串。`original` 填写 `hybrid_checkpoint` 的文件名，不含目录。`lora` 按 `premerged_loras` 的顺序，将 `(文件名, float(强度))` 组成列表后取 Python `repr`。未合并 LoRA 时填写 `[]`。
 
-model=minimax_h3_animate
-config="configs/minimax_h3/$model.json"
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$config"
-```
+缓存匹配时会检查权重文件的绝对路径、大小和修改时间。任一项变化都会导致原缓存不再匹配。
 
 ### 离线推理
 
 ```bash
+export H3_MODEL_PATH=/path/to/MiniMax-H3
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+model=minimax_h3_animate
+config="configs/minimax_h3/$model.json"
 python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2av \
   --model_path "$H3_MODEL_PATH" --config_json "$config" \
   --video_path driving.mp4 --image_path character.png --save_result_path "$model.mp4"

@@ -1,4 +1,4 @@
-from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.common.request import get_input_value
 
 
 class RunnerLifecycleMixin:

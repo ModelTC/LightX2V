@@ -6,20 +6,19 @@ EdenLive renders video from a proxy recording, a target first frame and a text p
 
 ## Prepare the model
 
-Follow the LightX2V [Quick Start](../../docs/EN/source/getting_started/quickstart.md), download the [EdenLive release](https://huggingface.co/VAST-AI/EdenLive), then convert it from the repository root:
+Follow the LightX2V [Quick Start](../../docs/EN/source/getting_started/quickstart.md), then download the [EdenLive release](https://huggingface.co/VAST-AI/EdenLive) from the repository root.
 
 ```bash
 hf download VAST-AI/EdenLive --local-dir ./models/EdenLive
-python tools/convert/convert_edenlive.py --source ./models/EdenLive --output ./models/EdenLive-x2v --all
 ```
 
-For the RTX 5090 FP8 profile, prepare FP8-FP16 DiT/T5 weights and the INT8 ConvRot Proxy checkpoint:
+Give the [weight mapping Skill](../../tools/convert/map_keys/SKILL.md) the EdenLive source implementation path and this task.
 
-```bash
-EDEN_MODEL="$PWD/models/EdenLive-x2v" QUANT_DEVICE=cuda:0 bash scripts/edenlive/prepare_fp8_f16_accum_5090.sh
-```
+> Trace EdenLive inference, LightX2V loading and the checkpoint layouts. Generate and run a standalone script to convert `./models/EdenLive` into `./models/EdenLive-x2v`. Check the DiT, UMT5 and CLIP requirements of the selected preset. Preserve trained proxy channels, DINO, VAE, tokenizers and configs. Verify that the output directory loads.
 
-The script validates existing checkpoints before reusing them. The final profile quantizes DiT/T5 to FP8-FP16 accumulation and keeps Proxy INT8 ConvRot because Proxy FP8 caused larger generation error. It requires the SM120 FP8-FP16 operator and comfy-kitchen for the Proxy conversion.
+Give the [quantization Skill](../../tools/convert/quantize/SKILL.md) the following task. This preset requires the SM120 FP8-FP16 operator and `comfy-kitchen` for Proxy conversion.
+
+> For the RTX 5090 FP8 preset, read `dit-5b/diffusion_pytorch_model.safetensors`, `umt5/text_encoder/model.safetensors` and `vision-encoder/projection.safetensors` under `./models/EdenLive-x2v`. Generate and run a standalone quantizer for DiT and T5 with FP8-FP16 accumulation. Use INT8 ConvRot group 256 for Proxy because FP8 errors were amplified during generation. Write the three files to the configured `quantized/` paths. Verify profiles and scales before reusing any existing files.
 
 ## Run
 
@@ -39,18 +38,11 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/edenlive/run_5090.sh
 
 `run_5090.sh` selects the FP8 profile. To run BF16, set `CONFIG_PATH` to the BF16 JSON in the same command. Update the model, quantized checkpoint and LightTAE paths stored in a copied JSON when moving to another machine. Both configurations use Sage, warmup, DiT compile/CUDA Graph, streaming LightTAE and top-level asynchronous decode; `vae_use_compile` controls decoder compilation independently. KV offload is disabled.
 
-## SOL attention, dynamic NVFP4 and LightVAE
+## SOL attention, static NVFP4 and LightVAE
 
-Select `wan22_5b_ar_sol_nvfp4_lightvae_5090.json` from the realtime configs with `CONFIG_PATH`. Set its checkpoint paths, including `lightvae_path` for a compatible Wan2.2 decoder. The T5 and Proxy checkpoints are the same as in the FP8 profile above. To prepare the DiT checkpoint from the converted model, run the following command.
+Set `CONFIG_PATH` to the realtime preset `wan22_5b_ar_sol_nvfp4_lightvae_5090.json`. Point `dit_quantized_ckpt` to a static NVFP4 DiT checkpoint. Each quantized linear layer must contain `weight`, `weight_scale`, `input_global_scale` and `alpha`. The loader reads both FP32 scalars directly from the checkpoint.
 
-```bash
-python tools/convert/converter.py --source "$MODEL_PATH/dit-5b/diffusion_pytorch_model.safetensors" \
-  --output "$MODEL_PATH/quantized" --output_name dit-5b-nvfp4-dynamic \
-  --model_type wan_dit --quantized --linear_type nvfp4 \
-  --ignore-keys none --non_linear_dtype torch.bfloat16 --single_file --device cuda
-```
-
-The preset uses the standard `nvfp4` linear with `nvfp4_dynamic_activation_scale: true` to compute the global activation scale per input. Existing EdenLive dynamic checkpoints can be reused directly.
+Set `lightvae_path` to a compatible Wan2.2 decoder. Use the same T5 and Proxy checkpoints as in the FP8 profile above.
 
 The SM120 SOL kernel needs separate query and KV lengths for ring attention. For the pinned Sana backend, apply `scripts/edenlive/sol_sm120_rectangular.patch` with `patch -p1` at the sparse backend root containing `sol_attn/`. The preset selects strict SOL dispatch and requires a LightVAE decoder with `optimize_inference`.
 

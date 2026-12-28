@@ -58,7 +58,6 @@ def load_config(deployment_config: dict) -> dict:
         "preview_flow_shift": 7.0,
         "refiner_flow_shift": 5.0,
         "refiner_renoise_index": 220,
-        "audio_sampling_rate": 44100,
         "enable_cfg": True,
         "use_compile": True,
         "warmup": True,

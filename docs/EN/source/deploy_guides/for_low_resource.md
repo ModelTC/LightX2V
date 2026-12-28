@@ -15,7 +15,7 @@ Dimensions use `[height, width]`; the 720P template is portrait. Match sampling 
 ## Run 480P I2V
 
 1. Prepare a complete Wan2.1-I2V-14B-480P model directory and the quantized DiT, T5, CLIP, and Tiny VAE weights required by the config.
-2. Edit the 480P JSON above, replacing `dit_quantized_ckpt`, `t5_quantized_ckpt`, `clip_quantized_ckpt`, and `tae_path` with real paths. `lazy_load=true` requires a directory of DiT weights saved by block; see `--save_by_block` in the [conversion guide](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/readme.md).
+2. Edit the 480P JSON above, replacing `dit_quantized_ckpt`, `t5_quantized_ckpt`, `clip_quantized_ckpt`, and `tae_path` with real paths. `lazy_load=true` requires a directory of DiT weights saved by block. Follow the [block sharding guide](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/shard/SKILL.md).
 3. Follow the [attention guide](../method_tutorials/attention.md) to install SageAttention 2. The example uses `fp8-triton` for DiT, T5, and CLIP. Run `pip install -e lightx2v_kernel/nvidia/triton` from the repository root. On A100, set all three quantization modes to `int8-triton` and provide matching [INT8 weights](../method_tutorials/quantization.md).
 
 From the repository root, replace the model path and GPU ID, then run:

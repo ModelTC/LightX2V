@@ -7,6 +7,7 @@ import torch.distributed as dist
 from loguru import logger
 from safetensors import safe_open
 
+from lightx2v.common.checkpoint.quantized import quantized_checkpoint_dtype
 from lightx2v.common.kvcache.manager import KVCacheManager
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
@@ -178,20 +179,19 @@ class QwenImage21TransformerModel(BaseTransformerModel):
             preview = ", ".join(misplaced[:4])
             raise RuntimeError(f"Qwen-Image-2.1 checkpoint tensors were not loaded on {load_device}: {preview}")
 
-    def _checkpoint_dtype(self, key, tensor, unified_dtype, sensitive_layer, quantized):
-        if quantized and self._keep_fp32_weight_scale(key):
-            return torch.float32
-        if not tensor.is_floating_point():
-            return None
-        if quantized and tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-            return None
+    def _checkpoint_dtype(self, key, source_dtype, unified_dtype, sensitive_layer, quantized):
+        if quantized:
+            infer_dtype = GET_DTYPE()
+            sensitive_dtype = infer_dtype if unified_dtype else GET_SENSITIVE_DTYPE()
+            return quantized_checkpoint_dtype(key, source_dtype, infer_dtype, sensitive_dtype, sensitive_layer, scheme=self.config.get("dit_quant_scheme"))
+        if not source_dtype.is_floating_point:
+            return source_dtype
         return GET_DTYPE() if unified_dtype or all(pattern not in key for pattern in sensitive_layer) else GET_SENSITIVE_DTYPE()
 
     def _load_local_tensor(self, source, key, load_device, unified_dtype, sensitive_layer, quantized):
         tensor = self._select_tensor_parallel_shard(key, source.get_tensor(key))
-        target_dtype = self._checkpoint_dtype(key, tensor, unified_dtype, sensitive_layer, quantized)
-        if target_dtype is not None:
-            tensor = tensor.to(target_dtype)
+        target_dtype = self._checkpoint_dtype(key, tensor.dtype, unified_dtype, sensitive_layer, quantized)
+        tensor = tensor.to(target_dtype)
         if load_device.type != "cpu":
             tensor = tensor.to(load_device)
         return tensor

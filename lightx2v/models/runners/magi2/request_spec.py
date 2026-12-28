@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Request argument specifications for MAGI-2 T2AV and TI2V tasks."""
 
-from lightx2v.models.runners.request_args import COMMON, PROMPT, VIDEO, VIDEO_OUTPUT
-from lightx2v.utils.request_spec import Argument, MultiTaskSpec
+from lightx2v.models.runners.request_args import COMMON, PROMPT, VIDEO, VIDEO_OUTPUT, Argument, MultiTaskSpec
 
 MAGI2_COMMON = {
     "infer_steps": Argument(type=int, gt=0, strict=True, input_info_default=100, help="Preview Stage 1 denoising steps."),

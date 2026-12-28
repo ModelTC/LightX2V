@@ -141,29 +141,26 @@ Save the example below as `configs/minimax_h3/<model_cls>.json`. For motion tran
 }
 ```
 
-### Prepare the weights and AdaLN cache
+### Editing weights and AdaLN cache
 
-Keep the original `transformer_ref` shards and index under `H3_MODEL_PATH`. The example uses a hybrid checkpoint with Pika Flex and Character Swap LoRAs. Run the following commands from the repository root. The converter merges the adapters and builds the AdaLN cache. All four modes can share these files when the weights, LoRA strengths and schedule match.
+Supply the converted BF16 checkpoint and matching AdaLN cache alongside the original H3 model. The example paths are relative to `H3_MODEL_PATH`. All four modes can reuse these files when the weights, adapters and schedule match.
 
-```bash
-export H3_MODEL_PATH=/path/to/MiniMax-H3
-export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+| Setting | Default path | Contents |
+| --- | --- | --- |
+| `dit_original_ckpt` | `editing/character_swap_pika6_bf16.safetensors` | BF16 checkpoint with both LoRAs merged |
+| `adaln_cache_dir` | `adaln/` | Root of the matching AdaLN cache |
 
-hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
-  --local-dir "$H3_MODEL_PATH/editing"
-hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
-  --local-dir "$H3_MODEL_PATH"
-hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
-  --local-dir "$H3_MODEL_PATH/loras"
+The [loader](../../lightx2v/models/runners/minimax_h3/edit/config.py) checks two safetensors metadata strings. Set `original` to the filename of `hybrid_checkpoint` without the directory. Set `lora` to the Python `repr` of the list of `(filename, float(strength))` pairs in `premerged_loras` order. Use `[]` when no LoRA was merged.
 
-model=minimax_h3_animate
-config="configs/minimax_h3/$model.json"
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$config"
-```
+The cache key includes the checkpoint's absolute path, size and modification time. Changing any of these invalidates the match.
 
 ### Run an edit
 
 ```bash
+export H3_MODEL_PATH=/path/to/MiniMax-H3
+export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
+model=minimax_h3_animate
+config="configs/minimax_h3/$model.json"
 python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2av \
   --model_path "$H3_MODEL_PATH" --config_json "$config" \
   --video_path driving.mp4 --image_path character.png --save_result_path "$model.mp4"

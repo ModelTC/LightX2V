@@ -1,7 +1,7 @@
 import os
 from collections.abc import Mapping
 
-from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.common.request import get_input_value
 
 BAGEL_T2I_ASPECT_RATIOS = {
     "1:1": (1024, 1024),

@@ -98,19 +98,7 @@ The examples use these optimization techniques:
 - Text encoder offload and VAE torch.compile.
 - Ulysses SP, FP8 communication, grouped head parallelism, language TP and VAE parallelism.
 
-Convert the DiT weights:
-
-```bash
-python tools/convert/converter.py \
-    --source /path/to/Qwen-Image-2.1/transformer \
-    --output /path/to/Qwen-Image-2.1-fp8-f16-accum \
-    --output_name qwen_image_21_fp8_f16_accum \
-    --model_type qwen_image_21_dit \
-    --quantization_profile qwen-image-21-fp8-f16-accum \
-    --quantized --linear_type fp8 --device cuda:0 --single_file
-```
-
-For QwenVL FP8 conversion, see the example in `convert_qwen_image_21_text_encoder_fp8` in [converter.py](../../tools/convert/converter.py). Set `dit_quantized_ckpt` and `text_encoder_quantized_ckpt` in the corresponding JSON, and set the repository path, original model path and GPU IDs in the scripts.
+Use the [quantization Skill](../../tools/convert/quantize/SKILL.md) to generate and verify a standalone script. Read `transformer/` and quantize the 224 DiT projections with `qwen-image-21-fp8-f16-accum`. Extract the QwenVL language layers from `text_encoder/` separately and quantize them to FP8 for `fp8-triton` inference. Set `dit_quantized_ckpt` and `text_encoder_quantized_ckpt` in the JSON to the resulting files. Set the repository path, original model path and GPU IDs in the launch scripts.
 
 ```bash
 # Single GPU, 1K: text-to-image / image-to-image

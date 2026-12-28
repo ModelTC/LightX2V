@@ -1,5 +1,5 @@
 from lightx2v.models.runners.config import load_vae_config, normalize_num_frames, read_checkpoint_config
-from lightx2v.utils.request_defaults import set_input_value
+from lightx2v.models.runners.request_args import set_input_value
 from lightx2v.utils.set_config import merge_config
 
 

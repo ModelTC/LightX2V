@@ -7,8 +7,8 @@ import os
 import torch
 from safetensors import safe_open
 
+from lightx2v.common.checkpoint.lora import LoRALoader
 from lightx2v.models.networks.lora_adapter import LoraAdapter
-from lightx2v.utils.lora_loader import LoRALoader
 
 
 def validate_lora_config(config):

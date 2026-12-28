@@ -9,9 +9,9 @@ import torch.nn.functional as F
 from einops import rearrange
 from loguru import logger
 
+from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.models.video_encoders.hf.wan.checkpoint import remap_diffusers_wan_vae_weights, wan_vae_store_layout
 from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
-from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)

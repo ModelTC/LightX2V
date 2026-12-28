@@ -10,16 +10,15 @@ import torchvision.transforms.functional as TF
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import ShapeState, get_input_value
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import *
 from lightx2v.utils.global_paras import CALIB
 from lightx2v.utils.image_io import save_rgb_image
-from lightx2v.utils.input_info import ShapeState
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import *
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, mux_audio_from_video, save_to_video, wan_vae_to_comfy
-from lightx2v.utils.video_io import publish_video
+from lightx2v.utils.video_io import mux_audio_from_video, normalize_vae_frames_, publish_video, save_to_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -504,15 +503,15 @@ class DefaultRunner(BaseRunner):
     def process_images_after_vae_decoder(self):
         return_result_tensor = self.input_info.return_result_tensor
         save_result = self.input_info.save_result_path is not None
-        main_process = not dist.is_initialized() or dist.get_rank() == 0
+        main_process = is_main_process()
 
         should_process = return_result_tensor or (save_result and main_process)
         if not should_process:
             self.gen_video_final = None
             return {"video": None}
 
-        with ProfilingContext4DebugL2("wan_vae_to_comfy"):
-            self.gen_video_final = wan_vae_to_comfy(self.gen_video_final)
+        with ProfilingContext4DebugL2("Normalize VAE frames"):
+            self.gen_video_final = normalize_vae_frames_(self.gen_video_final)
 
         if return_result_tensor:
             self.gen_video_final = self.gen_video_final.cpu()

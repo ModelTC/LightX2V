@@ -1,6 +1,6 @@
 import torch
 
-from lightx2v.utils.quant_utils import quantize_weight_per_channel
+from lightx2v.common.quantization import quantize_weight_per_channel
 from lightx2v_platform.ops.mm.template import MMWeightQuantTemplate
 from lightx2v_platform.registry_factory import PLATFORM_MM_WEIGHT_REGISTER
 

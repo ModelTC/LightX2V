@@ -5,7 +5,7 @@ description: Compare TP/SP strategies for the same real LightX2V model module wi
 
 # Compare Module Parallelism Strategies
 
-Read the tool navigation and the full-layer TP/SP section of the Benchmark Agent Guide first. Refer to the README for API and input contracts. Compare the same complete production module across configurations. Base full-layer rankings on full-module measurements, even when an attention-only benchmark has already identified a leading option. [Tool navigation](../../../tools/AGENTS.md) · [Benchmark Agent Guide](../../../tools/benchmarks/AGENTS.md) · [README](../../../tools/benchmarks/README.md#完整模型层tpsp-比较)
+Follow the [full-layer TP/SP guide](../../../tools/benchmarks/AGENTS.md#完整层-tpsp) and check the [benchmark API and input contracts](../../../tools/benchmarks/README.md#完整模型层tpsp-比较). Rank configurations using measurements of the same complete production module, even when an attention-only benchmark has already identified a leading option.
 
 ## Prepare Comparable Modules
 

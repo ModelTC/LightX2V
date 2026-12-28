@@ -4,8 +4,8 @@ import torch
 from loguru import logger
 from safetensors import safe_open
 
+from lightx2v.common.checkpoint.lora import LoRALoader
 from lightx2v.utils.envs import GET_LORA_DTYPE
-from lightx2v.utils.lora_loader import LoRALoader
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

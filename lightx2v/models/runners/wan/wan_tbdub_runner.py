@@ -2,11 +2,13 @@
 
 from pathlib import Path
 
+import imageio_ffmpeg as ffmpeg
 import numpy as np
 import torch
 from loguru import logger
 from safetensors import safe_open
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.hubert.model import HubertAudioEncoder, load_audio
 from lightx2v.models.input_encoders.hf.tbdub.video import continuation_frames, match_reference_colors, match_reference_colors_gpu, read_video, video_tensor
 from lightx2v.models.networks.wan.tbdub_model import TBDubModel
@@ -15,9 +17,9 @@ from lightx2v.models.runners.wan.wan_runner import Wan22DenseRunner
 from lightx2v.models.schedulers.wan.tbdub.scheduler import TBDubScheduler
 from lightx2v.models.video_encoders.hf.wan.tbdub_vae import TBDubVAE
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process, save_to_video
+from lightx2v.utils.video_io import atomic_video_output, write_rgb_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -193,7 +195,8 @@ class TBDubRunner(Wan22DenseRunner):
                 else:
                     frames = torch.from_numpy(match_reference_colors(frames.cpu().numpy(), output_reference[:frame_count]))
             if is_main_process() and input_info.save_result_path:
-                save_to_video(frames, input_info.save_result_path, fps=self.fps, method="ffmpeg", lossless=self.config.get("save_lossless", False), audio_path=input_info.audio_path)
+                with atomic_video_output(input_info.save_result_path) as temporary:
+                    write_rgb_video(frames.cpu().numpy(), temporary, self.fps, ffmpeg_exe=ffmpeg.get_ffmpeg_exe(), lossless=self.config.get("save_lossless", False), audio_path=input_info.audio_path)
             return {"video": frames.cpu().float().div_(255) if input_info.return_result_tensor else None, "audio": None}
         except BaseException as error:
             self._cleanup_failed_request(error)
