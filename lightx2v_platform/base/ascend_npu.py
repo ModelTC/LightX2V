@@ -7,6 +7,7 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 @PLATFORM_DEVICE_REGISTER("ascend_npu")
 class NpuDevice:
     name = "ascend_npu"
+    image_ops = "lightx2v_platform.ops.utils.ascend_npu.image"
     block_offload_backend = "lightx2v_platform.ops.offload.ascend_npu.NpuBlockOffload"
 
     @staticmethod

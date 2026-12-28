@@ -44,6 +44,7 @@ dependencies = [
     "safetensors",
     "opencv-python",
     "pillow-heif>=1.0",
+    "Pillow",
     "imageio",
     "imageio-ffmpeg",
     "einops",
@@ -89,6 +90,9 @@ include-package-data = true
 [tool.setuptools.packages.find]
 include = ["lightx2v*"]
 exclude = ["lightx2v_kernel*"]
+
+[tool.setuptools.package-data]
+lightx2v = ["models/networks/*/LICENSE", "models/networks/*/LICENSE.txt"]
 
 [tool.ruff]
 exclude = [

@@ -8,6 +8,14 @@ from importlib import import_module
 class ModelEntry:
     runner: str
     config: str = "config.load_config"
+    config_required: bool = True
+    startup: str | None = None
+
+    @property
+    def startup_arguments(self):
+        if self.startup is None:
+            return {}
+        return import_module(f".{self.startup}", __package__).STARTUP_ARGUMENTS
 
 
 RUNNER_MODULES = {
@@ -60,6 +68,7 @@ RUNNER_MODULES = {
     "solarrenderer": ModelEntry("solarrenderer.runner", config="solarrenderer.config.load_config"),
     "swiftvr": ModelEntry("swiftvr.swiftvr_runner"),
     "tbdub": ModelEntry("wan.wan_tbdub_runner", config="wan.tbdub_config.load_config"),
+    "vggt": ModelEntry("vggt.vggt_runner", config="vggt.config.load_config", config_required=False, startup="vggt.request_spec"),
     "wan2.1": ModelEntry("wan.wan_runner", config="wan.config.load_config"),
     "wan2.1_sf": ModelEntry("wan.wan_sf_runner", config="wan.config.load_config"),
     "wan2.1_realtime": ModelEntry("wan.wan_realtime_video_runner", config="wan.config.load_config"),

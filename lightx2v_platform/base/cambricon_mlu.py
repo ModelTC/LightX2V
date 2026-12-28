@@ -9,6 +9,7 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 @PLATFORM_DEVICE_REGISTER("cambricon_mlu")
 class MluDevice:
     name = "mlu"
+    image_ops = "lightx2v_platform.ops.utils.cambricon_mlu.image"
     block_offload_backend = "lightx2v_platform.ops.offload.template.TorchBlockOffload"
 
     @staticmethod

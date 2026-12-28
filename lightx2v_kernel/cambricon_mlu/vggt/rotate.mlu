@@ -1,0 +1,36 @@
+#include <bang.h>
+#include <cnrt.h>
+
+// Stage one token tile on each core. The sine table already includes the
+// sign of the destination half, so the per-token path only swaps 64B lanes.
+constexpr int TILE_TOKENS = 16;
+constexpr int TOKEN_WIDTH = 16 * 64;
+
+__mlu_entry__ void rotate_grid(const float* x, const float* cs, bfloat16_t* y, int tokens) {
+    __nram__ float src[TILE_TOKENS * TOKEN_WIDTH];
+    __nram__ float swapped[TILE_TOKENS * TOKEN_WIDTH];
+    __nram__ float scale[TILE_TOKENS * 128];
+    __nram__ float accum[TILE_TOKENS * TOKEN_WIDTH];
+    __nram__ bfloat16_t out[TILE_TOKENS * TOKEN_WIDTH];
+    for (int tile = taskId * TILE_TOKENS; tile < tokens; tile += taskDim * TILE_TOKENS) {
+        const int count = (tokens - tile < TILE_TOKENS) ? tokens - tile : TILE_TOKENS;
+        const int size = count * TOKEN_WIDTH;
+        __memcpy(src, x + tile * TOKEN_WIDTH, size * sizeof(float), GDRAM2NRAM);
+        __memcpy(scale, cs + tile * 128, count * 128 * sizeof(float), GDRAM2NRAM);
+        __memcpy(swapped, src + 16, 64, NRAM2NRAM, 128, 128, size / 32 - 1);
+        __memcpy(swapped + 16, src, 64, NRAM2NRAM, 128, 128, size / 32 - 1);
+        for (int i = 0; i < count; ++i) {
+            __bang_cycle_mul(accum + i * TOKEN_WIDTH, src + i * TOKEN_WIDTH, scale + 128 * i, TOKEN_WIDTH, 64);
+            __bang_cycle_mul(src + i * TOKEN_WIDTH, swapped + i * TOKEN_WIDTH, scale + 128 * i + 64, TOKEN_WIDTH, 64);
+        }
+        __bang_add(swapped, accum, src, size);
+        __bang_float2bfloat16_rn(out, swapped, size);
+        __memcpy(y + tile * TOKEN_WIDTH, out, size * sizeof(bfloat16_t), NRAM2GDRAM);
+    }
+}
+
+extern "C" int launch_grid(const float* x, const float* cs, bfloat16_t* y, int tokens, cnrtQueue_t queue) {
+    cnrtDim3_t grid = {32, 1, 1};
+    rotate_grid<<<grid, cnrtFuncTypeBlock, queue>>>(x, cs, y, tokens);
+    return (int)cnrtGetLastError();
+}

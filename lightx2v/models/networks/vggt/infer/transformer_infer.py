@@ -1,0 +1,301 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# See lightx2v/models/networks/vggt/LICENSE.txt.
+# ViT layer portions retain the Apache-2.0 licensing of the source implementation.
+
+import math
+from typing import List, Tuple
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+from vggt.heads.camera_head import modulate
+from vggt.heads.head_act import activate_head, activate_pose
+from vggt.layers.rope import PositionGetter
+
+from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
+from lightx2v.models.networks.vggt.infer.tracking_infer import VGGTTrackingInfer
+from lightx2v_platform.ops.utils.image import get_image_ops
+
+
+def _expand_tokens(tokens, batch, views):
+    first = tokens[:, :1].expand(batch, 1, *tokens.shape[2:])
+    others = tokens[:, 1:].expand(batch, views - 1, *tokens.shape[2:])
+    return torch.cat((first, others), dim=1).reshape(batch * views, *tokens.shape[2:])
+
+
+class VGGTTransformerInfer(VGGTTrackingInfer, BaseTransformerInfer):
+    """VGGT computation with explicit checkpoint-weight arguments."""
+
+    def __init__(self):
+        super().__init__()
+        self.position_getter = PositionGetter()
+        self.image_ops = get_image_ops()
+        self.resize_with_position = getattr(self.image_ops, "resize_with_position", None)
+
+    def _infer_blocks(self, weights, x):
+        for block in weights:
+            x = self.infer_block(block, x)
+        return x
+
+    def infer(self, weights, images, query_points=None):
+        if images.ndim == 4:
+            images = images.unsqueeze(0)
+        (tokens, patch_start) = self.infer_aggregator(weights.aggregator, images)
+        with torch.autocast(device_type=images.device.type, enabled=False):
+            poses = self.infer_camera(weights.camera_head, tokens)
+            (depth, depth_conf) = self.infer_dpt(weights.depth_head, tokens, images=images, patch_start_idx=patch_start)
+            (points, points_conf) = self.infer_dpt(weights.point_head, tokens, images=images, patch_start_idx=patch_start)
+        predictions = {"pose_enc": poses[-1], "pose_enc_list": poses, "depth": depth, "depth_conf": depth_conf, "world_points": points, "world_points_conf": points_conf}
+        if query_points is not None:
+            if query_points.ndim == 2:
+                query_points = query_points.unsqueeze(0)
+            features = self.infer_dpt(weights.track_head.feature_extractor, tokens, images, patch_start)
+            tracks, vis, conf = self.infer_tracker(weights.track_head.tracker, query_points, features)
+            predictions.update(track=tracks[-1], vis=vis, conf=conf)
+        predictions["images"] = images
+        return predictions
+
+    def infer_aggregator(self, weights, images):
+        (batch, views, channels, height, width) = images.shape
+        images = ((images - weights._resnet_mean) / weights._resnet_std).view(batch * views, channels, height, width)
+        patches = self.infer_vision_transformer(weights.patch_embed, images)["x_norm_patchtokens"]
+        camera = _expand_tokens(weights.camera_token.tensor, batch, views)
+        registers = _expand_tokens(weights.register_token.tensor, batch, views)
+        tokens = torch.cat((camera, registers, patches), dim=1)
+        (count, dim) = tokens.shape[1:]
+        rows, cols = height // weights.patch_size, width // weights.patch_size
+        positions = self.position_getter(batch * views, rows, cols, images.device) + 1
+        special = positions.new_zeros((batch * views, weights.patch_start_idx, 2))
+        # Index zero is reserved for special tokens. Both attention layouts use the same token order.
+        axis_dim = weights.frame_blocks[0].attn.head_dim // 2
+        frequencies = self._rope_compute_frequency_components(weights.rope, axis_dim, max(rows, cols) + 1, images.device, torch.float32)
+        rope = self.image_ops.RotaryEmbedding2D(torch.cat((special, positions), dim=1), frequencies)
+        output = []
+        for index, (frame, global_block) in enumerate(zip(weights.frame_blocks, weights.global_blocks)):
+            tokens = self.infer_block(frame, tokens.reshape(batch * views, count, dim), rope=rope)
+            frame_features = tokens.view(batch, views, count, dim)
+            tokens = self.infer_block(global_block, tokens.reshape(batch, views * count, dim), rope=rope)
+            output.append(torch.cat((frame_features, tokens.view(batch, views, count, dim)), dim=-1) if index in weights.cached_layers else None)
+        return (output, weights.patch_start_idx)
+
+    def _vision_transformer_interpolate_pos_encoding(self, weights, x, width, height):
+        patches = x.shape[1] - 1
+        if patches == weights.pos_embed.tensor.shape[1] - 1 and width == height:
+            return weights.pos_embed.tensor
+        positions = weights.pos_embed.tensor.float()
+        side = int(math.sqrt(positions.shape[1] - 1))
+        grid = positions[:, 1:].reshape(1, side, side, 1024).permute(0, 3, 1, 2)
+        grid = nn.functional.interpolate(grid, size=(width // weights.patch_size, height // weights.patch_size), mode="bicubic", antialias=True)
+        grid = grid.permute(0, 2, 3, 1).reshape(1, -1, 1024)
+        return torch.cat((positions[:, :1], grid), dim=1).to(x.dtype)
+
+    def infer_vision_transformer(self, weights, images):
+        (_, _, width, height) = images.shape
+        tokens = self.infer_patch_embed(weights.patch_embed, images)
+        tokens = torch.cat((weights.cls_token.tensor.expand(images.shape[0], -1, -1), tokens), dim=1)
+        tokens = tokens + self._vision_transformer_interpolate_pos_encoding(weights, tokens, width, height)
+        tokens = torch.cat((tokens[:, :1], weights.register_tokens.tensor.expand(images.shape[0], -1, -1), tokens[:, 1:]), dim=1)
+        for block in weights.blocks:
+            tokens = self.infer_block(block, tokens)
+        return {"x_norm_patchtokens": weights.norm.apply(tokens)[:, 5:]}
+
+    def infer_patch_embed(self, weights, x: Tensor) -> Tensor:
+        (_, _, H, W) = x.shape
+        (patch_H, patch_W) = weights.patch_size
+        assert H % patch_H == 0, f"Input image height {H} is not a multiple of patch height {patch_H}"
+        assert W % patch_W == 0, f"Input image width {W} is not a multiple of patch width: {patch_W}"
+        x = weights.proj.apply(x)
+        x = x.flatten(2).transpose(1, 2)
+        return x
+
+    def infer_block(self, weights, x, rope=None):
+        x = self.image_ops.scale_residual(x, self.infer_attention(weights.attn, weights.norm1.apply(x), rope), weights.ls1.gamma.tensor)
+        return self.image_ops.scale_residual(x, self.infer_mlp(weights.mlp, weights.norm2.apply(x)), weights.ls2.gamma.tensor)
+
+    def infer_linear(self, weights, x):
+        if weights.supports_nd_input:
+            return weights.apply(x)
+        shape = x.shape
+        x = x.reshape(-1, shape[-1]).to(weights.weight.dtype).contiguous()
+        return weights.apply(x).reshape(*shape[:-1], weights.weight.shape[1])
+
+    def infer_attention(self, weights, x, rope=None):
+        batch, tokens, channels = x.shape
+        qkv = self.infer_linear(weights.qkv, x).reshape(batch, tokens, 3, weights.num_heads, weights.head_dim)
+        if rope is None:
+            q, k, v = (t.contiguous() for t in qkv.unbind(2))
+        else:
+            q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+            q, k, v = rope.prepare_qkv(q, k, v, weights.q_norm.apply, weights.k_norm.apply)
+        out = weights.attention.apply(q, k, v).reshape(batch, tokens, channels)
+        return self.infer_linear(weights.proj, out)
+
+    def infer_mlp(self, weights, x: Tensor) -> Tensor:
+        x = self.infer_linear(weights.fc1, x)
+        x = weights.act(x)
+        x = self.infer_linear(weights.fc2, x)
+        return x
+
+    def _rope_compute_frequency_components(self, weights, dim: int, seq_len: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Computes frequency components for rotary embeddings."""
+        cache_key = (dim, seq_len, device, dtype)
+        if cache_key not in weights.frequency_cache:
+            exponents = torch.arange(0, dim, 2, device=device).float() / dim
+            inv_freq = 1.0 / weights.base_frequency**exponents
+            positions = torch.arange(seq_len, device=device, dtype=inv_freq.dtype)
+            angles = torch.einsum("i,j->ij", positions, inv_freq)
+            angles = angles.to(dtype)
+            angles = torch.cat((angles, angles), dim=-1)
+            cos_components = angles.cos().to(dtype)
+            sin_components = angles.sin().to(dtype)
+            weights.frequency_cache[cache_key] = (cos_components, sin_components)
+        return weights.frequency_cache[cache_key]
+
+    def infer_camera(self, weights, aggregated_tokens_list: list, num_iterations: int = 4) -> list:
+        """Forward pass to predict camera parameters."""
+        tokens = aggregated_tokens_list[-1]
+        pose_tokens = tokens[:, :, 0]
+        pose_tokens = weights.token_norm.apply(pose_tokens)
+        pred_pose_enc_list = self._camera_trunk_fn(weights, pose_tokens, num_iterations)
+        return pred_pose_enc_list
+
+    def _camera_trunk_fn(self, weights, pose_tokens: torch.Tensor, num_iterations: int) -> list:
+        """Iteratively refine camera pose predictions."""
+        (B, S, C) = pose_tokens.shape
+        pred_pose_enc = None
+        pred_pose_enc_list = []
+        for _ in range(num_iterations):
+            if pred_pose_enc is None:
+                module_input = self.infer_linear(weights.embed_pose, weights.empty_pose_tokens.tensor.expand(B, S, -1))
+            else:
+                pred_pose_enc = pred_pose_enc.detach()
+                module_input = self.infer_linear(weights.embed_pose, pred_pose_enc)
+            (shift_msa, scale_msa, gate_msa) = self.infer_linear(weights.poseLN_modulation, F.silu(module_input)).chunk(3, dim=-1)
+            pose_tokens_modulated = gate_msa * modulate(weights.adaln_norm.apply(pose_tokens), shift_msa, scale_msa)
+            pose_tokens_modulated = pose_tokens_modulated + pose_tokens
+            pose_tokens_modulated = self._infer_blocks(weights.trunk, pose_tokens_modulated)
+            pred_pose_enc_delta = self.infer_mlp(weights.pose_branch, weights.trunk_norm.apply(pose_tokens_modulated))
+            if pred_pose_enc is None:
+                pred_pose_enc = pred_pose_enc_delta
+            else:
+                pred_pose_enc = pred_pose_enc + pred_pose_enc_delta
+            activated_pose = activate_pose(pred_pose_enc, trans_act=weights.trans_act, quat_act=weights.quat_act, fl_act=weights.fl_act)
+            pred_pose_enc_list.append(activated_pose)
+        return pred_pose_enc_list
+
+    def infer_dpt(
+        self, weights, aggregated_tokens_list: List[torch.Tensor], images: torch.Tensor, patch_start_idx: int, frames_chunk_size: int = 8
+    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass through the DPT head, supports processing by chunking frames.
+        Args:
+            aggregated_tokens_list (List[Tensor]): List of token tensors from different transformer layers.
+            images (Tensor): Input images with shape [B, S, 3, H, W], in range [0, 1].
+            patch_start_idx (int): Starting index for patch tokens in the token sequence.
+                Used to separate patch tokens from other tokens (e.g., camera or register tokens).
+            frames_chunk_size (int, optional): Number of frames to process in each chunk.
+                If None or larger than S, all frames are processed at once. Default: 8."""
+        S = images.shape[1]
+        if frames_chunk_size is None or frames_chunk_size >= S:
+            return self._dpt_forward_impl(weights, aggregated_tokens_list, images, patch_start_idx)
+        assert frames_chunk_size > 0
+        all_preds = []
+        all_conf = []
+        for frames_start_idx in range(0, S, frames_chunk_size):
+            frames_end_idx = min(frames_start_idx + frames_chunk_size, S)
+            result = self._dpt_forward_impl(weights, aggregated_tokens_list, images, patch_start_idx, frames_start_idx, frames_end_idx)
+            if weights.feature_only:
+                all_preds.append(result)
+            else:
+                chunk_preds, chunk_conf = result
+                all_preds.append(chunk_preds)
+                all_conf.append(chunk_conf)
+        if weights.feature_only:
+            return torch.cat(all_preds, dim=1)
+        return (torch.cat(all_preds, dim=1), torch.cat(all_conf, dim=1))
+
+    def _dpt_forward_impl(
+        self, weights, aggregated_tokens_list: List[torch.Tensor], images: torch.Tensor, patch_start_idx: int, frames_start_idx: int = None, frames_end_idx: int = None
+    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
+        """Implementation of the forward pass through the DPT head."""
+        if frames_start_idx is not None and frames_end_idx is not None:
+            images = images[:, frames_start_idx:frames_end_idx].contiguous()
+        (B, S, _, H, W) = images.shape
+        (patch_h, patch_w) = (H // weights.patch_size, W // weights.patch_size)
+        out = []
+        for dpt_idx, layer_idx in enumerate(weights.intermediate_layer_idx):
+            x = aggregated_tokens_list[layer_idx][:, :, patch_start_idx:]
+            if frames_start_idx is not None and frames_end_idx is not None:
+                x = x[:, frames_start_idx:frames_end_idx]
+            x = x.reshape(B * S, -1, x.shape[-1])
+            x = weights.norm.apply(x)
+            x = x.permute(0, 2, 1).reshape((x.shape[0], x.shape[-1], patch_h, patch_w))
+            x = weights.projects[dpt_idx].apply(x)
+            if weights.pos_embed:
+                x = self._dpt_apply_pos_embed(x, W / H)
+            resize = weights.resize_layers[dpt_idx]
+            if dpt_idx < 2:
+                x = F.conv_transpose2d(x, resize.weight.tensor, resize.bias.tensor, stride=resize.stride)
+            elif resize is not None:
+                x = resize.apply(x)
+            out.append(x)
+        out = self._dpt_scratch_forward(weights, out)
+        size = (int(patch_h * weights.patch_size / weights.down_ratio), int(patch_w * weights.patch_size / weights.down_ratio))
+        out = self._dpt_resize(out, size, W / H if weights.pos_embed else None)
+        if weights.feature_only:
+            return out.view(B, S, *out.shape[1:])
+        out = weights.scratch.output_conv2[0].apply(out)
+        out = F.relu(out, inplace=True)
+        out = weights.scratch.output_conv2[1].apply(out)
+        (preds, conf) = activate_head(out, activation=weights.activation, conf_activation=weights.conf_activation)
+        preds = preds.view(B, S, *preds.shape[1:])
+        conf = conf.view(B, S, *conf.shape[1:])
+        return (preds, conf)
+
+    def _dpt_resize(self, x, size, aspect):
+        if aspect is not None and self.resize_with_position is not None:
+            fused = self.resize_with_position(x, size, aspect)
+            if fused is not None:
+                return fused
+        x = self.image_ops.interpolate(x, size, mode="bilinear", align_corners=True)
+        return self._dpt_apply_pos_embed(x, aspect) if aspect is not None else x
+
+    def _dpt_apply_pos_embed(self, x, aspect):
+        return x + self.image_ops.position_embedding(x.shape[-1], x.shape[-2], x.shape[1], aspect, x.dtype, x.device)
+
+    def _dpt_scratch_forward(self, weights, features: List[torch.Tensor]) -> torch.Tensor:
+        """Forward pass through the fusion blocks."""
+        (layer_1, layer_2, layer_3, layer_4) = features
+        layer_1_rn = weights.scratch.layer1_rn.apply(layer_1)
+        layer_2_rn = weights.scratch.layer2_rn.apply(layer_2)
+        layer_3_rn = weights.scratch.layer3_rn.apply(layer_3)
+        layer_4_rn = weights.scratch.layer4_rn.apply(layer_4)
+        out = self._feature_fusion(weights.scratch.refinenet4, layer_4_rn, size=layer_3_rn.shape[2:])
+        del layer_4_rn, layer_4
+        out = self._feature_fusion(weights.scratch.refinenet3, out, layer_3_rn, size=layer_2_rn.shape[2:])
+        del layer_3_rn, layer_3
+        out = self._feature_fusion(weights.scratch.refinenet2, out, layer_2_rn, size=layer_1_rn.shape[2:])
+        del layer_2_rn, layer_2
+        out = self._feature_fusion(weights.scratch.refinenet1, out, layer_1_rn)
+        del layer_1_rn, layer_1
+        out = weights.scratch.output_conv1.apply(out)
+        return out
+
+    def _residual_conv(self, weights, x):
+        """Forward pass."""
+        out = weights.activation(x)
+        out = weights.conv1.apply(out)
+        out = weights.activation(out)
+        out = weights.conv2.apply(out)
+        return torch.add(out, x)
+
+    def _feature_fusion(self, weights, *xs, size=None):
+        """Forward pass."""
+        output = xs[0]
+        if weights.has_residual:
+            res = self._residual_conv(weights.resConfUnit1, xs[1])
+            output = torch.add(output, res)
+        output = self._residual_conv(weights.resConfUnit2, output)
+        modifier = {"scale_factor": 2} if size is None else {"size": size}
+        output = self.image_ops.interpolate(output, **modifier, mode="bilinear", align_corners=weights.align_corners)
+        output = weights.out_conv.apply(output)
+        return output
