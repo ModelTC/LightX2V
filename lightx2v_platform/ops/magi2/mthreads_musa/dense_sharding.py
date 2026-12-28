@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sequence-parallel storage for resident MAGI-2 dense projections."""
 
+from functools import partial
+
 import torch
 import torch.distributed as dist
 
@@ -9,7 +11,19 @@ from lightx2v.models.networks.magi2.infer.offload.transformer_infer import Magi2
 from lightx2v.models.networks.magi2.infer.transformer_infer import Magi2TransformerInfer
 
 
-def shard_dense_weights(block, rank: int, world: int) -> None:
+def get_dense_sharder(config, group):
+    """Resolve the local shard once, before either weight loading path starts."""
+    if not config.get("dense_weight_sharding") or group is None:
+        return None
+    world = dist.get_world_size(group)
+    if world <= 1:
+        return None
+    if config.get("magi2_slot_graph"):
+        raise ValueError("dense_weight_sharding cannot use magi2_slot_graph")
+    return partial(_shard_dense_weights, rank=dist.get_rank(group), world=world)
+
+
+def _shard_dense_weights(block, rank: int, world: int) -> None:
     """Shard contiguous checkpoint rows and keep channel scales replicated."""
     entries, leaves = [], {}
     for name, leaf in block.named_weight_leaves():

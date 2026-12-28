@@ -112,12 +112,12 @@ def validate_fp8_weights(tensors):
 class MusaWeightLoader:
     """Each stream owns its mappings, so reopening a replaced shard reads the new file."""
 
-    def __init__(self, *, pin_cpu: bool, hybrid_host_offload: bool, workers: int, fp8: bool) -> None:
-        self.fp8 = fp8
+    def __init__(self, config: dict, *, pin_cpu: bool) -> None:
+        self.fp8 = config.get("dit_quant_scheme") == "fp8-triton"
         self._host_views: dict[str, torch.Tensor] = {}
-        self.hybrid = pin_cpu and (hybrid_host_offload or os.environ.get("MAGI2_HYBRID_HOST") == "1")
+        self.hybrid = pin_cpu and (config.get("hybrid_host_offload") or os.environ.get("MAGI2_HYBRID_HOST") == "1")
         self.exact_pin = self.hybrid or (pin_cpu and os.environ.get("MAGI2_EXACT_PIN", "1") == "1")
-        self.workers = workers
+        self.workers = int(config.get("load_workers", 8))
         self._files: dict[str, safe_open] | None = {} if self.hybrid or not pin_cpu else None
 
     def validate(self, weight_map):
