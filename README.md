@@ -48,7 +48,7 @@ We thank the following community developers for their contributions to LightX2V:
 
 ## :fire: Latest News
 
-- **December 28, 2026:** 🚀 LightX2V adds day-0 support for [MAGI-2](scripts/magi2/README.md) on **NVIDIA, Ascend, Moore Threads, Hygon, MetaX, Cambricon, and Biren** hardware. Generate video with synchronized audio from text, a first frame, or multimodal references. [Browse configurations by platform](scripts/magi2/README.md#inference-configurations-by-platform) or read our [MAGI-2 inference optimization blog post](https://light-ai.top/LightX2V-BLOG/posts/MAGI-2-Inference-Optimization/).
+- **December 29, 2026:** 🚀 LightX2V adds day-0 support for [MAGI-2](scripts/magi2/README.md) on **NVIDIA, Ascend, Moore Threads, Hygon, MetaX, Cambricon, and Biren** hardware. Generate video with synchronized audio from text, a first frame, or multimodal references. [Browse configurations by platform](scripts/magi2/README.md#inference-configurations-by-platform) or read our [MAGI-2 inference optimization blog post](https://light-ai.top/LightX2V-BLOG/posts/MAGI-2-Inference-Optimization/).
 
 - **December 18, 2026:** 🚀 LightX2V now supports text-to-image inference with [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) and [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT). [Try it out](scripts/moss_image/README.md)!
 
