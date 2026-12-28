@@ -6,7 +6,7 @@
 
 Codex 可根据任务自动选择 `skills/` 下的所有技能，包括嵌套目录中的 Intel XPU 和 GPU 内核技能。可在 Codex CLI 或 IDE 扩展中用 `/skills` 浏览全部入口，用 `$技能名` 指定任一技能，例如 `$convert-weights`。[调用说明](https://learn.chatgpt.com/docs/build-skills#how-chatgpt-and-codex-use-skills)
 
-## 代码、权重与视频工具
+## 代码、权重、视频与网格工具
 
 | 任务 | 入口 |
 |---|---|
@@ -15,8 +15,9 @@ Codex 可根据任务自动选择 `skills/` 下的所有技能，包括嵌套目
 | 权重键名映射、合并 LoRA、量化、按 block 分片、导出 dummy 元数据 | [convert-weights](skills/convert-weights/SKILL.md) |
 | 提取 LoRA、导出学生权重、采集轨迹和重建 Qwen-Image 2.1 LoRA | [extract-weights](skills/extract-weights/SKILL.md) |
 | 准备 Wan Animate 的姿态、人脸和替换蒙版，或 LTX-2.3 的姿态和边缘控制视频 | [preprocess-video](skills/preprocess-video/SKILL.md) |
+| 用 Hunyuan3D-2.1 根据参考图生成网格纹理 | [paint-mesh](skills/paint-mesh/SKILL.md) |
 
-任务脚本和指南分别位于 [权重转换](../tools/convert/)、[权重提取](../tools/extract/) 和 [视频预处理](../tools/preprocess/)。
+任务脚本和指南分别位于 [权重转换](../tools/convert/)、[权重提取](../tools/extract/)、[视频预处理](../tools/preprocess/) 和 [网格纹理生成](../tools/postprocess/hunyuan3d/)。
 
 ## 性能工具
 
