@@ -48,7 +48,7 @@ pre-commit run --all-files
 
 ## :fire: 最新动态
 
-- **2026年12月28日：** 🚀 LightX2V 已完成 [MAGI-2](scripts/magi2/README_zh.md) 的 Day 0 适配，支持文生音视频、首帧图生音视频和多模态参考生成。详见[多平台推理配置](configs/magi2)。
+- **2026年12月28日：** 🚀 LightX2V 已完成 [MAGI-2](scripts/magi2/README_zh.md) 的 Day 0 适配，覆盖 **NVIDIA、昇腾、摩尔线程、海光、沐曦（MetaX）、寒武纪和壁仞** 七个芯片平台。支持文生音视频、首帧图生音视频和多模态参考生成。查看[各平台推理配置](scripts/magi2/README_zh.md#各平台推理配置)。
 
 - **2026年12月18日：** 🚀 LightX2V 现已支持 [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) 和 [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) 的文生图推理，[快来试试吧](scripts/moss_image/README_zh.md)！
 

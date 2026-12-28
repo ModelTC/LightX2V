@@ -2,7 +2,9 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-MAGI-2 generates video with synchronized audio from a text prompt, a first frame or multimodal references. Run the commands below from the repository root.
+LightX2V supports MAGI-2 inference across **seven accelerator platforms**, including NVIDIA H100 and RTX 5090, Ascend 950 NPU, Moore Threads S5000, Hygon BW1000, MetaX C500, Cambricon MLU590, and Biren BR166M.
+
+Generate video with synchronized audio from a text prompt, a first frame, or multimodal references. [Choose a configuration for your hardware](#inference-configurations-by-platform). Run the commands below from the repository root.
 
 ## Download weights
 
