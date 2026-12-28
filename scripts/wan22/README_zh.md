@@ -129,7 +129,7 @@ I2V 完整权重或 LoRA 使用 CFG2 × SP4 时，在对应单卡 JSON 中修改
 
 ### RTX 4090D 配置
 
-在对应脚本中设置 `--config_json` 和本地权重路径。完整蒸馏权重使用各自的高噪声、低噪声文件。第一代 Animate 仅保留 [4090D 入口](run_wan22_animate.sh)，需要 Wan2.2-Animate-14B 和四步 LoRA。脚本已开启 `--retarget_flag`。
+在对应脚本中设置 `--config_json` 和本地权重路径。完整蒸馏权重使用各自的高噪声、低噪声文件。第一代 Animate 的 [4090D 脚本](run_wan22_animate.sh) 需要 Wan2.2-Animate-14B 和四步 LoRA。脚本通过 `--mode retarget` [准备条件视频](../../tools/preprocess/wan_animate/SKILL.md)，推理时传入原参考图。
 
 | 任务 | 配置 | 卡数 | 步数 |
 | --- | --- | --- | --- |

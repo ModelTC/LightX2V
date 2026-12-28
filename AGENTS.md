@@ -11,6 +11,7 @@ Read the `SKILL.md` for your task. Follow [contribute-code](.agents/skills/contr
 | Estimate how many blocks fit on the device or configure static block residency | [support-static-block-residency](.agents/skills/support-static-block-residency/SKILL.md) |
 | Map checkpoint keys, merge LoRA adapters, quantize weights, shard by block, or export dummy model metadata | [convert-weights](.agents/skills/convert-weights/SKILL.md) |
 | Extract a LoRA, export student weights or reconstruct a Qwen-Image 2.1 LoRA | [extract-weights](.agents/skills/extract-weights/SKILL.md) |
+| Prepare or reuse Wan Animate conditioning videos or LTX-2.3 motion controls | [preprocess-video](.agents/skills/preprocess-video/SKILL.md) |
 | Find performance bottlenecks in a real model function or module | [profile-model-module](.agents/skills/profile-model-module/SKILL.md) |
 | Compare operator backends or tune standalone SP attention | [benchmark-core-ops](.agents/skills/benchmark-core-ops/SKILL.md) |
 | Compare TP/SP strategies for the same complete module | [benchmark-module-parallelism](.agents/skills/benchmark-module-parallelism/SKILL.md) |
