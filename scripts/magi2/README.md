@@ -4,6 +4,8 @@
 
 LightX2V supports MAGI-2 inference across **seven accelerator platforms**, including NVIDIA H100 and RTX 5090, Ascend 950 NPU, Moore Threads S5000, Hygon BW1000, MetaX C500, Cambricon MLU590, and Biren BR166M.
 
+Our [MAGI-2 inference optimization blog post](https://light-ai.top/LightX2V-BLOG/posts/MAGI-2-Inference-Optimization/) covers sparse attention, GPU weight residency, and deployment across all seven platforms.
+
 Generate video with synchronized audio from a text prompt, a first frame, or multimodal references. [Choose a configuration for your hardware](#inference-configurations-by-platform). Run the commands below from the repository root.
 
 ## Download weights

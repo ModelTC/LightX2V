@@ -4,6 +4,8 @@
 
 LightX2V 支持在 **7 个芯片平台**上运行 MAGI-2，覆盖 NVIDIA H100 和 RTX 5090、昇腾 950 NPU、摩尔线程 S5000、海光 BW1000、沐曦（MetaX）C500、寒武纪 MLU590 和壁仞 BR166M。
 
+阅读 [MAGI-2 推理优化技术博客](https://light-ai.top/LightX2V-BLOG/posts/MAGI-2-Inference-Optimization/)，了解稀疏注意力、GPU 权重常驻和多平台部署的实现细节。
+
 MAGI-2 支持文生音视频、首帧图生音视频和多模态参考生成。请先在[各平台推理配置](#各平台推理配置)中选择与硬件匹配的配置，再从仓库根目录执行以下命令。
 
 ## 下载权重
