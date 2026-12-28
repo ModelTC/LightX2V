@@ -18,9 +18,7 @@ class PipelineComm:
     """P2P communication between adjacent pipeline stages.
 
     CUDA-only: receive buffers are allocated on the current CUDA device via
-    ``torch.cuda.current_device()``. PipeFusion is gated to CUDA at config time
-    (see ``parallel._validate_pipefusion_config``), so this is not reachable
-    on XPU/NPU platforms.
+    ``torch.cuda.current_device()`` after the CUDA check at pipeline initialization.
     """
 
     def __init__(self, pp_group: dist.ProcessGroup):
@@ -43,9 +41,7 @@ class PipelineComm:
     def pipeline_send(self, tensor: torch.Tensor):
         dist.send(tensor.contiguous(), dst=self.next_rank, group=self.pp_group)
 
-    def pipeline_recv(self, shape, dtype=None) -> torch.Tensor:
-        if dtype is None:
-            dtype = torch.bfloat16
+    def pipeline_recv(self, shape, dtype) -> torch.Tensor:
         buf = torch.empty(shape, dtype=dtype, device=torch.cuda.current_device())
         dist.recv(buf, src=self.prev_rank, group=self.pp_group)
         return buf
@@ -57,7 +53,7 @@ class PipelineComm:
     # dependency (non-blocking on CPU in the same-stream case).
     # ------------------------------------------------------------------
 
-    def pipeline_isend(self, tensor: torch.Tensor, name: str = "latent", segment_idx: int = 0):
+    def pipeline_isend(self, tensor: torch.Tensor):
         """Non-blocking send on the current (default) stream.
 
         Returns ``(Work, actual_send_tensor)``. ``actual_send_tensor`` is the
@@ -69,10 +65,9 @@ class PipelineComm:
         tensor = tensor.contiguous()
         return dist.isend(tensor, dst=self.next_rank, group=self.pp_group), tensor
 
-    def add_pipeline_recv_task(self, idx: int = 0, name: str = "latent", shape=None, dtype=None):
+    def add_pipeline_recv_task(self, idx: int, name: str, shape, dtype):
         self._recv_tasks_queue.append((name, idx))
         if (name, idx) not in self._recv_buffers:
-            assert shape is not None and dtype is not None
             self._recv_buffers[(name, idx)] = torch.empty(shape, dtype=dtype, device=torch.cuda.current_device())
 
     def recv_next(self):
@@ -81,22 +76,18 @@ class PipelineComm:
         Non-blocking on CPU: dist.irecv enqueues the work on NCCL's
         internal stream and returns immediately.
         """
-        if not self._recv_tasks_queue:
-            raise ValueError("No more tasks to receive")
         name, idx = self._recv_tasks_queue.pop(0)
-        buf = self._recv_buffers.get((name, idx))
-        assert buf is not None
+        buf = self._recv_buffers[(name, idx)]
         req = dist.irecv(buf, src=self.prev_rank, group=self.pp_group)
         self._receiving_tasks.append((req, name, idx))
 
-    def get_pipeline_recv_data(self, idx: int = 0, name: str = "latent") -> torch.Tensor:
+    def get_pipeline_recv_data(self, idx: int, name: str) -> torch.Tensor:
         """Wait for and return a previously posted async receive.
 
         In the single-stream model, req.wait() inserts a stream-side
         wait for the NCCL op's completion on the current stream. It
         does NOT block the CPU thread unless a timeout is set.
         """
-        assert self._receiving_tasks
         req, rname, ridx = self._receiving_tasks.pop(0)
         assert rname == name and ridx == idx
         req.wait()

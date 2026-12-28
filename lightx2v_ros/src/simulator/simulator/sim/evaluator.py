@@ -31,9 +31,9 @@ class ActionChunk:
 
 class NativeWAMAdapter:
     def __init__(self, cfg):
+        from lightx2v.models.runners.config import build_startup_config
         from lightx2v.models.runners.runner_factory import RUNNER_MODULES
         from lightx2v.utils.registry_factory import RUNNER_REGISTER
-        from lightx2v.utils.set_config import build_startup_config
 
         model = cfg["model"]
         native = build_startup_config(model["native_config"])

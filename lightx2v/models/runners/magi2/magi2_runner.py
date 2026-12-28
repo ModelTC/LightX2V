@@ -35,7 +35,7 @@ from lightx2v.models.video_encoders.hf.magi2 import Magi2WanImageVAE, load_magi2
 from lightx2v.utils.audio_io import Audio
 from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, atomic_video_output, write_video_chunks
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, direct_video_output, write_video_chunks
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -61,12 +61,12 @@ def _save_av_mp4(
     if height % 2 or width % 2:
         raise ValueError(f"H.264 requires even dimensions, got {width}x{height}")
 
-    with atomic_video_output(output_path) as temporary, av.open(temporary, mode="w") as container:
+    audio = Audio(audio_waveform, audio_sample_rate) if audio_waveform is not None else None
+    with direct_video_output(output_path) as output, av.open(output, mode="w") as container:
         options = DEFAULT_X264_OPTIONS if video_codec_options is None else video_codec_options
         stream = add_x264_stream(container, fps, width, height, options)
         stream.codec_context.thread_count = min(16, os.cpu_count() or 8)
         stream.codec_context.thread_type = "FRAME"
-        audio = Audio(audio_waveform, audio_sample_rate) if audio_waveform is not None else None
         write_video_chunks(container, stream, (frames_thwc,), audio)
 
 

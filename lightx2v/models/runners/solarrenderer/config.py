@@ -2,9 +2,8 @@
 
 import os
 
-from lightx2v.models.runners.config import read_config
+from lightx2v.models.runners.config import merge_config, read_config
 from lightx2v.models.runners.h3.config import VAE_CONFIG
-from lightx2v.utils.set_config import merge_config
 
 
 def load_config(deployment_config):

@@ -1,7 +1,6 @@
 import os
 
-from lightx2v.models.runners.config import CHECKPOINT_SUBFOLDERS, check_path_exists, load_quantized_config, load_vae_config, normalize_num_frames, read_config
-from lightx2v.utils.set_config import merge_config
+from lightx2v.models.runners.config import CHECKPOINT_SUBFOLDERS, check_path_exists, load_quantized_config, load_vae_config, merge_config, normalize_num_frames, read_config
 
 
 def _load_ltx25_config(model_config, deployment_config):

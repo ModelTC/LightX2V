@@ -4,14 +4,13 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
-from lightx2v.utils.set_config import build_startup_config
+from lightx2v.models.runners.config import build_startup_config, validate_config_paths
 
 
 class LightX2VPipeline:
     """Load a model from a config dictionary and reuse it across requests."""
 
     def __init__(self, config):
-        from lightx2v.models.runners.config import validate_config_paths
         from lightx2v.models.runners.runner_factory import build_runner
         from lightx2v.utils.config_logging import print_config
         from lightx2v.utils.parallel import init_parallel

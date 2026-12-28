@@ -200,7 +200,7 @@ def main():
     if min(args.counts) < 0 or not sum(args.counts) or args.seed < 0:
         parser.error("Use nonnegative counts and seed, with at least one request")
     if args.dry_run:
-        from lightx2v.utils.set_config import build_startup_config
+        from lightx2v.models.runners.config import build_startup_config
 
         selection = collection_plan(args, int(os.environ.get("WORLD_SIZE", "1")))
         config = build_startup_config(selection["config"], configure_runtime=False)

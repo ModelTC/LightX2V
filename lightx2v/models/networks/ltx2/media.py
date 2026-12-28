@@ -15,7 +15,7 @@ from einops import rearrange
 from tqdm import tqdm
 
 from lightx2v.utils.audio_io import Audio
-from lightx2v.utils.video_io import add_x264_stream, atomic_video_output, read_rgb_frames, video_size_and_chunks, write_video_chunks
+from lightx2v.utils.video_io import add_x264_stream, atomic_video_output, get_video_size_and_chunks, read_rgb_frames, write_video_chunks
 
 _ORIENTATION_EXIF_KEY = next(key for key, value in ExifTags.TAGS.items() if value == "Orientation")
 _ORIENTATION_TO_ROTATION = {3: 180, 6: 270, 8: 90}
@@ -183,7 +183,7 @@ def encode_video_ltx25(
     preset: str,
 ) -> None:
     """Encode the float DiffVAE stream with LTX-2.5 color metadata."""
-    height, width, chunks = video_size_and_chunks(video)
+    height, width, chunks = get_video_size_and_chunks(video)
 
     with atomic_video_output(output_path) as temporary, av.open(temporary, mode="w") as container:
         stream = add_x264_stream(container, fps, width, height, {"crf": str(crf), "preset": preset})

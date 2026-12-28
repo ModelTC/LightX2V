@@ -14,7 +14,7 @@ from lightx2v.models.schedulers.minimax_h3.edit.scheduler import H3ReferenceEdit
 from lightx2v.utils.audio_io import Audio
 from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import encode_video
+from lightx2v.utils.video_io import atomic_video_output, encode_video
 
 
 def restore_unedited_frames(video, frames, offset, edit_range):
@@ -122,14 +122,15 @@ class MiniMaxH3ReferenceEditRunner(MiniMaxH3Runner):
                 if Path(target).suffix.lower() != ".mp4":
                     raise ValueError("MiniMax-H3 save_result_path must end in .mp4")
                 audio = Audio(waveform=soundtrack, sampling_rate=rate) if soundtrack is not None else None
-                encode_video(
-                    video=(self.video_vae.rgb_to_uint8(chunk)[0].permute(1, 2, 3, 0).contiguous().cpu() for chunk in chunks),
-                    fps=FPS,
-                    audio=audio,
-                    output_path=target,
-                    video_chunks_number=len(windows),
-                    video_codec_options=self.config.get("video_codec_options"),
-                )
+                with atomic_video_output(target) as output:
+                    encode_video(
+                        video=(self.video_vae.rgb_to_uint8(chunk)[0].permute(1, 2, 3, 0).contiguous().cpu() for chunk in chunks),
+                        fps=FPS,
+                        audio=audio,
+                        output_path=output,
+                        video_chunks_number=len(windows),
+                        video_codec_options=self.config.get("video_codec_options"),
+                    )
                 logger.info("MiniMax-H3 output saved to {}", target)
             else:
                 # Non-writing ranks still participate in parallel denoising and VAE decode.

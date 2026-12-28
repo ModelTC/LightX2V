@@ -635,7 +635,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
     def _run_pipeline_local(self):
         self.prepare_reuse_output()
         try:
-            self.inputs = self.load_reused_inputs() if self.reuse else self.run_input_encoder()
+            self.inputs = self.prepare_pipeline_inputs()
             self.stage_reuse_cache()
             result = self.run_main()
             self.commit_reuse_result()

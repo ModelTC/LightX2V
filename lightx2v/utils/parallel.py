@@ -27,26 +27,38 @@ def sync_rank_errors(stage: str):
 
     All ranks in the default process group must enter these stages in the same order.
     """
-    import torch.distributed as dist
-
-    world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+    rank, world_size = get_rank_and_world_size()
     if world_size == 1:
         yield
         return
 
-    errors = [None] * world_size
+    import torch
+    import torch.distributed as dist
+
+    device = "cpu"
+    if dist.get_backend() != "gloo":
+        from lightx2v_platform.base.global_var import AI_DEVICE
+
+        device = AI_DEVICE
+
     error = None
     try:
         yield
     except BaseException as exc:
-        error = f"{type(exc).__name__}: {exc}"
-        raise
-    finally:
-        dist.all_gather_object(errors, error)
+        error = exc
 
-    for rank, detail in enumerate(errors):
-        if detail is not None:
-            raise RuntimeError(f"{stage} failed on rank {rank}: {detail}")
+    # The success path only reduces one integer. Broadcast details on failure.
+    failed_rank = torch.full((), rank if error is not None else world_size, dtype=torch.int32, device=device)
+    dist.all_reduce(failed_rank, op=dist.ReduceOp.MIN)
+    source = failed_rank.item()
+    if source == world_size:
+        return
+
+    detail = [f"{type(error).__name__}: {error}" if rank == source else None]
+    dist.broadcast_object_list(detail, src=source)
+    if error is not None:
+        raise error
+    raise RuntimeError(f"{stage} failed on rank {source}: {detail[0]}")
 
 
 def configure_nccl_graph(config):
@@ -71,51 +83,6 @@ def configure_nccl_graph(config):
         os.environ["NCCL_GRAPH_REGISTER"] = "0"
 
 
-def _validate_pipefusion_config(config):
-    """Reject unsupported PipeFusion combinations instead of silently misbehaving.
-
-    PipeFusion is currently a narrow feature: Flux2 Klein, T2I only, CUDA only,
-    no CFG, and no stacking with SP / TP / feature-caching / cpu-offload. The
-    pipeline driver only implements that slice; anything else must fail loudly
-    at config time rather than run incorrectly (e.g. dropping CFG) or crash.
-    """
-    from lightx2v_platform.base.global_var import AI_DEVICE
-
-    model_cls = config.get("model_cls")
-    is_klein = model_cls == "flux2_klein" or (model_cls == "flux2" and config.get("model_variant") == "klein")
-    if not is_klein:
-        raise ValueError(
-            "PipeFusion is only supported for the Flux2 Klein model "
-            "(model_cls='flux2_klein', or model_cls='flux2' with model_variant='klein'); "
-            f"got model_cls={model_cls!r}, model_variant={config.get('model_variant')!r}."
-        )
-    if config.get("task") not in (None, "t2i"):
-        raise ValueError(f"PipeFusion currently supports only the 't2i' task, got {config.get('task', 't2i')!r}.")
-    if AI_DEVICE != "cuda":
-        raise ValueError(f"PipeFusion requires CUDA, but AI_DEVICE={AI_DEVICE!r}.")
-    if config.get("feature_caching", "NoCaching") not in ("NoCaching", "None"):
-        raise ValueError(f"PipeFusion cannot be combined with feature_caching={config.get('feature_caching')!r}.")
-    if config.get("cpu_offload", False):
-        raise ValueError("PipeFusion cannot be combined with cpu_offload.")
-    if config.get("unload_modules", False) or config.get("lazy_load", False):
-        raise ValueError("PipeFusion does not support unload_modules / lazy_load.")
-    if config.get("fls", {}).get("enable", False):
-        raise ValueError("PipeFusion cannot be combined with FLS enhancement (fls.enable).")
-    if config.get("enable_cfg", False) and config.get("sample_guide_scale", 1.0) > 1.0:
-        raise ValueError("PipeFusion does not support CFG; set sample_guide_scale <= 1.0 or enable_cfg=False.")
-    if config["parallel"].get("seq_p_size", 1) > 1:
-        raise ValueError("PipeFusion cannot be combined with sequence parallel (seq_p_size > 1).")
-    if config["parallel"].get("cfg_p_size", 1) > 1:
-        raise ValueError("PipeFusion cannot be combined with CFG parallel (cfg_p_size > 1).")
-
-    num_patch = int(config["parallel"].get("num_pipeline_patch", 4))
-    if num_patch <= 0:
-        raise ValueError(f"num_pipeline_patch must be >= 1, got {num_patch}.")
-    warmup_steps = int(config["parallel"].get("pipeline_warmup_steps", 1))
-    if warmup_steps <= 0:
-        raise ValueError(f"pipeline_warmup_steps must be >= 1, got {warmup_steps}.")
-
-
 def init_parallel(config):
     """Create the model's parallel mesh and warm up its communication."""
     import torch
@@ -129,10 +96,10 @@ def init_parallel(config):
         # SwiftVR owns its chunk group and validates its parallel settings in the runner.
         return
 
-    tensor_p_size = int(parallel.get("tensor_p_size", 1))
-    cfg_p_size = int(parallel.get("cfg_p_size", 1))
-    seq_p_size = int(parallel.get("seq_p_size", 1))
-    pp_size = int(parallel.get("pp_size", 1))
+    tensor_p_size = parallel.get("tensor_p_size", 1)
+    cfg_p_size = parallel.get("cfg_p_size", 1)
+    seq_p_size = parallel.get("seq_p_size", 1)
+    pp_size = parallel.get("pp_size", 1)
     if cfg_p_size > 1 and not config.get("enable_cfg", False):
         raise ValueError("parallel.cfg_p_size > 1 requires enable_cfg=true")
     world_size = dist.get_world_size()
@@ -148,19 +115,9 @@ def init_parallel(config):
         initialize_hunyuan_image3_parallel_runtime(config)
         config["pipefusion_parallel"] = False
     elif pp_size > 1:
-        if tensor_p_size > 1:
-            raise ValueError("PipeFusion pipeline parallelism cannot be combined with tensor parallelism")
-        # PipeFusion pipeline parallelism: 3D mesh (cfg_p, pp, seq_p).
-        config["device_mesh"] = init_device_mesh(AI_DEVICE, (cfg_p_size, pp_size, seq_p_size), mesh_dim_names=("cfg_p", "pp", "seq_p"))
-        config["tensor_parallel"] = False
-        config["seq_parallel"] = seq_p_size > 1
-        config["cfg_parallel"] = bool(config.get("enable_cfg", False) and cfg_p_size > 1)
-        config["pipefusion_parallel"] = True
-        _validate_pipefusion_config(config)
         from lightx2v.models.networks.flux2.infer.pipefusion import init_pipeline_parallel_state
 
-        pp_group = config["device_mesh"].get_group(mesh_dim="pp")
-        init_pipeline_parallel_state(pp_group)
+        init_pipeline_parallel_state(config)
     else:
         # Keep the original CFG/SP dimensions without TP. With TP, omit unit
         # dimensions and place TP last so its ranks form contiguous groups.
@@ -175,7 +132,7 @@ def init_parallel(config):
         )
         config["tensor_parallel"] = tensor_p_size > 1
         config["seq_parallel"] = seq_p_size > 1
-        config["cfg_parallel"] = bool(config.get("enable_cfg", False) and cfg_p_size > 1)
+        config["cfg_parallel"] = cfg_p_size > 1
         config["pipefusion_parallel"] = False
 
     warmup_device = f"cuda:{torch.cuda.current_device()}" if AI_DEVICE == "cuda" else AI_DEVICE

@@ -9,7 +9,7 @@
 | [event_manager.py](../../../../lightx2v/common/offload/event_manager.py) | Two fixed slots, ready/free events, and `run_blocks()` in `EventSlotWeightAsyncStreamManager` |
 | [weight_module.py](../../../../lightx2v/common/modules/weight_module.py) | Weight-leaf traversal, CPU/device state, and loading interfaces |
 | [block_loader.py](../../../../lightx2v/common/offload/block_loader.py) | `OffloadGroup`, contiguous-layout preparation, and config validation |
-| [set_config.py](../../../../lightx2v/utils/set_config.py) | `build_startup_config()` merges and normalizes the runtime model config |
+| [config.py](../../../../lightx2v/models/runners/config.py) | `build_startup_config()` merges and normalizes the runtime model config |
 
 ## Standalone estimation flow
 

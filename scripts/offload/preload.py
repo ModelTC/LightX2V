@@ -9,9 +9,9 @@ import torch
 from loguru import logger
 
 from lightx2v.common.offload.cpu_weight_store import query_store_status, serve
+from lightx2v.models.runners.config import build_startup_config
 from lightx2v.models.runners.wan.config import find_torch_model_path, resolve_moe_paths
 from lightx2v.utils.envs import DTYPE_MAP, GET_DTYPE
-from lightx2v.utils.set_config import build_startup_config
 
 
 def checkpoint_files(path):

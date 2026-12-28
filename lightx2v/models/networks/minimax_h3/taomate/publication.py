@@ -25,7 +25,7 @@ class TaoMateVideoPublication:
                 raise RuntimeError("TaoMate decoder produced more native frames than planned")
             selected = self.indices[(self.indices >= self.offset) & (self.indices < stop)] - self.offset
             if selected.numel():
-                self.record(frames.index_select(2, selected.to(frames.device)), layout="BCTHW", value_range=(0, 1))
+                self.record(frames.index_select(2, selected.to(frames.device)), value_range=(0, 1))
                 self.written += selected.numel()
             self.offset = stop
 

@@ -315,7 +315,7 @@ class TaoMateH3Runner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
                     native_frames,
                     output_uint8=not self.input_info.return_result_tensor,
                 )
-                if getattr(self, "_streaming_video_output", None) is not None:
+                if self._streaming_video_output is not None:
                     publication = TaoMateVideoPublication(native_frames, self.frames_per_request * self.request_count, self.record_video_chunk)
                 async_decoder = AsyncVAEChunkDecoder(
                     self.config,

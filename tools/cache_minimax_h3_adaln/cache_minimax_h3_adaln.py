@@ -3,7 +3,7 @@ import argparse
 from loguru import logger
 
 from lightx2v.models.networks.minimax_h3 import EDIT_MODELS
-from lightx2v.utils.set_config import build_startup_config
+from lightx2v.models.runners.config import build_startup_config
 
 
 def parse_args():

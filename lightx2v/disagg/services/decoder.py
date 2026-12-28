@@ -19,7 +19,7 @@ from lightx2v.disagg.services.base import BaseService
 from lightx2v.disagg.services.data_mgr_sidecar import DataMgrSidecar
 from lightx2v.disagg.utils import estimate_transformer_buffer_sizes, load_wan_vae_decoder
 from lightx2v.utils.envs import GET_DTYPE, seed_all
-from lightx2v.utils.video_io import normalize_vae_frames_, save_to_video
+from lightx2v.utils.video_io import normalize_vae_frames_, save_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -306,7 +306,7 @@ class DecoderService(BaseService):
         decoder_metrics["compute_end_ts"] = time.time()
 
         self.logger.info(f"Saving video to {save_result_path}...")
-        save_to_video(gen_video_final, save_result_path, fps=config.get("fps", 16), method="ffmpeg")
+        save_video(gen_video_final, save_result_path, fps=config.get("fps", 16), method="ffmpeg")
         decoder_metrics["output_enqueued_ts"] = time.time()
         self.logger.info("Done!")
 

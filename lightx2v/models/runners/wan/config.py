@@ -1,7 +1,6 @@
 import os
 
-from lightx2v.models.runners.config import check_path_exists, load_checkpoint_config, normalize_num_frames
-from lightx2v.utils.set_config import merge_config
+from lightx2v.models.runners.config import check_path_exists, load_checkpoint_config, merge_config, normalize_num_frames
 
 WAN_DEFAULTS = {
     "vae_stride": (4, 8, 8),

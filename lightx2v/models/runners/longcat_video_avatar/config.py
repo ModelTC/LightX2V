@@ -1,8 +1,7 @@
 from os.path import abspath
 from pathlib import Path
 
-from lightx2v.models.runners.config import read_config
-from lightx2v.utils.set_config import merge_config
+from lightx2v.models.runners.config import merge_config, read_config
 
 
 def load_config(deployment_config):

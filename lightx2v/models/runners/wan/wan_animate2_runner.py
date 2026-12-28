@@ -2,7 +2,7 @@ import inspect
 import math
 import os
 import subprocess
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import timedelta
 
@@ -24,14 +24,14 @@ from lightx2v.models.schedulers.wan.animate2 import WanAnimate2Scheduler
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import atomic_video_output, mux_audio_from_video, normalize_vae_frames_
+from lightx2v.utils.video_io import atomic_video_output, normalize_vae_frames_, video_output_with_audio
 from lightx2v.utils.video_recorder import VideoRecorder, is_livestream
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
 class _Animate2VideoRecorder(VideoRecorder):
     def _local_output_options(self):
-        options = super()._local_output_options()
+        options = [*super()._local_output_options(), "-b:v", "4M", "-preset", "ultrafast"]
         if self.width % 2 or self.height % 2:
             logger.warning("Padding Wan-Animate-2 output {}x{} to even dimensions for yuv420p.", self.width, self.height)
             options.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
@@ -617,14 +617,13 @@ class WanAnimate2Runner(WanRunner):
 
     @contextmanager
     def _stream_output(self, path):
-        # end_run releases input_info before the recorder finishes.
-        input_video = self.input_info.video_path
-        live = is_livestream(path)
-        with nullcontext(path) if live else atomic_video_output(path) as output:
+        with ExitStack() as files:
+            output = path
+            if not is_livestream(path):
+                target = files.enter_context(atomic_video_output(path))
+                output = files.enter_context(video_output_with_audio(target, self.input_info.video_path, prefer_copy=self.config.get("audio_mux_prefer_copy", True)))
             with _Animate2VideoRecorder(output, fps=float(self.config.get("fps", 24))) as recorder:
                 yield recorder
-            if not live and input_video:
-                mux_audio_from_video(input_video, output, prefer_copy=self.config.get("audio_mux_prefer_copy", True))
         logger.info("Wan-Animate-2 finished writing {}", path)
 
     def run_main(self):

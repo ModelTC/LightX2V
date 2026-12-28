@@ -1,8 +1,7 @@
 import os
 
-from lightx2v.models.runners.config import load_vae_config
+from lightx2v.models.runners.config import load_vae_config, merge_config
 from lightx2v.models.runners.wan.config import WAN_DEFAULTS
-from lightx2v.utils.set_config import merge_config
 
 
 def load_config(deployment_config):
