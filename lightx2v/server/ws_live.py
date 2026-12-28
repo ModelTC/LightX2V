@@ -133,12 +133,22 @@ async def run_websocket_server(args, runner, input_info):
         state.websocket = websocket
         session = None
         pump_task = None
+        receive_task = None
         command_id = ""
         try:
             await websocket.accept()
             while True:
                 command_id = ""
-                data = await websocket.receive_bytes()
+                if pump_task is None:
+                    data = await websocket.receive_bytes()
+                else:
+                    receive_task = asyncio.create_task(websocket.receive_bytes())
+                    await asyncio.wait((receive_task, pump_task), return_when=asyncio.FIRST_COMPLETED)
+                    if pump_task.done():
+                        pump_task.result()
+                        break
+                    data = receive_task.result()
+                    receive_task = None
                 msg = ClientMessage.parse(data)
                 which = msg.which()
                 if which is not None:
@@ -147,15 +157,15 @@ async def run_websocket_server(args, runner, input_info):
                     async with session_lock:
                         # Ownership lasts through thread shutdown and rank sync.
                         if state.session is not None:
-                            await websocket.send_bytes(error_message("busy", "another session is running", True, request_id=msg.start.request_id))
+                            await ws_session.send_with_timeout(websocket, error_message("busy", "another session is running", True, request_id=msg.start.request_id))
                             continue
                         session = LiveSession(runner, input_info, RANK, asyncio.get_running_loop())
                         try:
                             cmd = session.apply_start(msg.start)
                         except Exception as e:
-                            await websocket.send_bytes(error_message("invalid_start", str(e), False, request_id=msg.start.request_id))
                             session.close()
                             session = None
+                            await ws_session.send_with_timeout(websocket, error_message("invalid_start", str(e), False, request_id=msg.start.request_id))
                             continue
                         state.session = session
                         await broadcast_obj(cmd)
@@ -163,7 +173,7 @@ async def run_websocket_server(args, runner, input_info):
                     try:
                         await session.wait_started()
                     except Exception as e:
-                        await websocket.send_bytes(error_message("start_failed", str(e), True, request_id=session.request_id))
+                        await ws_session.send_with_timeout(websocket, error_message("start_failed", str(e), True, request_id=session.request_id))
                         await session.stop_and_join()
                         await sync_ranks()
                         session.close()
@@ -178,15 +188,18 @@ async def run_websocket_server(args, runner, input_info):
                     continue
 
                 if session is None or not session.has_input:
-                    await websocket.send_bytes(error_message("no_session", "send Start first", True, request_id=session.request_id if session else "", command_id=command_id))
+                    await ws_session.send_with_timeout(websocket, error_message("no_session", "send Start first", True, request_id=session.request_id if session else "", command_id=command_id))
                     continue
                 if which is None:
-                    await websocket.send_bytes(error_message("invalid_message", "empty ClientMessage", False, request_id=session.request_id))
+                    await ws_session.send_with_timeout(websocket, error_message("invalid_message", "empty ClientMessage", False, request_id=session.request_id))
                     continue
                 try:
                     session.handle_client_body(msg)
                 except Exception as e:
-                    await websocket.send_bytes(error_message("bad_message", str(e), False, request_id=session.request_id, command_id=command_id))
+                    await ws_session.send_with_timeout(websocket, error_message("bad_message", str(e), False, request_id=session.request_id, command_id=command_id))
+
+        except asyncio.TimeoutError:
+            logger.warning("WS send timed out | request_id={} timeout={}s", session.request_id if session else "", ws_session.WS_SEND_TIMEOUT_S)
 
         except WebSocketDisconnect:
             logger.warning(f"Rank {RANK} websocket disconnected")
@@ -194,20 +207,27 @@ async def run_websocket_server(args, runner, input_info):
         except Exception:
             logger.error(f"Rank {RANK} websocket handler failed: {traceback.format_exc()}")
             try:
-                await websocket.send_bytes(error_message("internal", "websocket internal error", True, request_id=session.request_id if session else "", command_id=command_id))
+                await ws_session.send_with_timeout(websocket, error_message("internal", "websocket internal error", True, request_id=session.request_id if session else "", command_id=command_id))
             except Exception:
                 pass
+
         finally:
             try:
                 if session is not None:
                     if pump_task is not None:
                         session.mark_pipeline_done(True, "")
-                        pump_task.cancel()
+                    tasks = [t for t in (receive_task, pump_task) if t is not None]
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
                     await session.stop_and_join()
-                    try:
-                        await websocket.close()
-                    except Exception:
-                        pass
+                try:
+                    await asyncio.wait_for(websocket.close(), timeout=ws_session.WS_SEND_TIMEOUT_S)
+                except asyncio.TimeoutError:
+                    logger.warning("WS close timed out | request_id={} timeout={}s", session.request_id if session else "", ws_session.WS_SEND_TIMEOUT_S)
+                except Exception:
+                    pass
+                if session is not None:
                     session.close()
                     await sync_ranks()
                     if state.session is session:

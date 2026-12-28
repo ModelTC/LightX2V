@@ -40,9 +40,14 @@ ASPECT_RATIOS = {
         "9:16": [1280, 704],
     },
 }
+WS_SEND_TIMEOUT_S = 10.0
 DEFAULT_RESOLUTION = "480p"
 DEFAULT_ASPECT_RATIO = "16:9"
 DEFAULT_SET_PROMPT_DURATION = float(os.getenv("SET_PROMPT_DURATION", "3"))
+
+
+async def send_with_timeout(websocket, data):
+    await asyncio.wait_for(websocket.send_bytes(data), timeout=WS_SEND_TIMEOUT_S)
 
 
 def resolve_set_prompt_duration(value) -> float:
@@ -154,6 +159,7 @@ def apply_run_input(
     audio_source=None,
     video_source=None,
     on_output=None,
+    init_video_slots=None,
     chunk_frames=8,
     stream_config=None,
 ):
@@ -185,6 +191,7 @@ def apply_run_input(
         save_result_path = {
             "type": "ws",
             "on_output": on_output,
+            "init_video_slots": init_video_slots,
             "chunk_frames": int(chunk_frames or 8),
         }
     else:
@@ -285,6 +292,7 @@ class LiveSession:
         self.audio_source: Optional[WsAudioSource] = None
         self.video_source = None
         self.video_queue: queue.Queue = queue.Queue()
+        self.video_slots = None
         self.thread: Optional[RunnerThread] = None
         self.future: Optional[asyncio.Future] = None
         self.tmp_dir = None
@@ -292,6 +300,10 @@ class LiveSession:
         self.stream_config = {}
         self.video_input = False
         self.bilibili_input = False
+
+    def _init_video_slots(self, capacity):
+        self.video_slots = threading.BoundedSemaphore(capacity)
+        return self.video_slots
 
     def _on_output(self, item):
         self.video_queue.put(item)
@@ -376,6 +388,7 @@ class LiveSession:
             audio_source=self.audio_source,
             video_source=self.video_source,
             on_output=self._on_output,
+            init_video_slots=self._init_video_slots,
             chunk_frames=start.chunk_frames,
             stream_config=self.stream_config,
         )
@@ -509,8 +522,7 @@ class LiveSession:
     async def watch_pipeline(self, websocket):
         status, _ = await asyncio.shield(self.future)
         if not status:
-            await websocket.send_bytes(error_message("pipeline_failed", "Live pipeline failed; check server logs", True, request_id=self.request_id))
-        await websocket.close()
+            await send_with_timeout(websocket, error_message("pipeline_failed", "Live pipeline failed; check server logs", True, request_id=self.request_id))
 
     async def pump_video(self, websocket):
         while True:
@@ -518,21 +530,22 @@ class LiveSession:
             kind = item[0]
             if kind == "video_start":
                 _, width, height = item
-                await websocket.send_bytes(video_start_message(width, height))
+                await send_with_timeout(websocket, video_start_message(width, height))
             elif kind == "video":
                 _, seq, audio_data, video_data = item
-                await websocket.send_bytes(video_message(seq, audio_data, video_data))
+                await send_with_timeout(websocket, video_message(seq, audio_data, video_data))
+                if self.video_slots is not None:
+                    self.video_slots.release()
             elif kind == "event":
                 _, event_type, message, command_id = item
-                await websocket.send_bytes(event_message(event_type, message, request_id=self.request_id, command_id=command_id))
+                await send_with_timeout(websocket, event_message(event_type, message, request_id=self.request_id, command_id=command_id))
             elif kind == "error":
                 _, code, message, command_id = item
-                await websocket.send_bytes(error_message(code, message, False, request_id=self.request_id, command_id=command_id))
+                await send_with_timeout(websocket, error_message(code, message, False, request_id=self.request_id, command_id=command_id))
             elif kind == "done":
                 if not item[1]:
-                    await websocket.send_bytes(error_message("pipeline_failed", "Live pipeline failed; check server logs", True, request_id=self.request_id))
-                await websocket.close()
-                break
+                    await send_with_timeout(websocket, error_message("pipeline_failed", "Live pipeline failed; check server logs", True, request_id=self.request_id))
+                return
 
     def mark_pipeline_done(self, status: bool, err: str):
         self.video_queue.put(("done", status, err))

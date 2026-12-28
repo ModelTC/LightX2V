@@ -96,6 +96,7 @@ class WsVideoChunkRecorder:
         on_output: Optional[Callable] = None,
         stream_config: dict = None,
         chunk_frames: int = 0,
+        init_video_slots: Optional[Callable] = None,
         **_unused,
     ):
         self.fps = fps
@@ -119,6 +120,10 @@ class WsVideoChunkRecorder:
         self.video_start_sent = False
         frames = int(chunk_frames or self.stream_config.get("chunk_frames") or 8)
         self.send_slices = max(1, math.ceil(frames / max(self.slice_frame, 1)))
+        # Include the packet currently being written in the 100 ms media budget.
+        self.max_in_flight = max(1, math.ceil(0.1 * fps / (self.send_slices * self.slice_frame)))
+        self.video_slots = init_video_slots(self.max_in_flight) if init_video_slots is not None else None
+        self.dropped_frames = 0
         self.encoder: Optional[H264AnnexBEncoder] = None
         self.gop_size = 24  # Keyframe interval is independent of the WS fragment size.
 
@@ -145,6 +150,8 @@ class WsVideoChunkRecorder:
         try:
             self.on_output(item)
         except Exception:
+            if item[0] == "video":
+                raise
             logger.error(f"on_output failed: {traceback.format_exc()}")
 
     def emit_prompt_update(self, prompt: str = "", command_id: str = ""):
@@ -215,21 +222,39 @@ class WsVideoChunkRecorder:
             self._emit(("event", STOP_SPEAKING, "", ""))
             self.speaking = False
             logger.info(f"STOP_SPEAKING seq={self.sequence}")
+        if self.video_slots is not None and not self.video_slots.acquire(blocking=False):
+            batch_frames = len(batch) * self.slice_frame
+            self.dropped_frames += batch_frames
+            if self.dropped_frames == batch_frames:
+                logger.warning("WS media window full | next_seq={} max_in_flight={} dropped_frames={}", self.sequence, self.max_in_flight, self.dropped_frames)
+            return
+        if self.dropped_frames:
+            logger.debug("WS media resumed | next_seq={} dropped_frames={}", self.sequence, self.dropped_frames)
+            self.dropped_frames = 0
+        try:
+            self._publish_batch(batch)
+        except Exception as exc:
+            if self.video_slots is not None:
+                self.video_slots.release()
+            logger.error("WS media batch failed, skipping | seq={} frames={} error={!r}", self.sequence, len(batch) * self.slice_frame, exc)
+
+    def _publish_batch(self, batch):
         imgs = torch.cat([item[0] for item in batch], dim=0)
         auds = torch.cat([item[1].reshape(-1) for item in batch], dim=0)
         if self.encoder is None:
             raise RuntimeError("H.264 encoder is not initialized")
         video_data = encode_video_frames(imgs, self.encoder)
-        audio_data = encode_audio_pcm(auds)
         if not video_data:
-            logger.warning(f"empty H.264 output seq={self.sequence} frames={imgs.shape[0]}")
+            raise ValueError("H.264 encoder returned an empty batch")
+        audio_data = encode_audio_pcm(auds)
+        stoppable_t = time.time() + auds.numel() / self.sample_rate + 3
         self._emit(("video", self.sequence, audio_data, video_data))
         self.sequence += 1
-        self.stoppable_t = time.time() + auds.numel() / self.sample_rate + 3
+        self.stoppable_t = stoppable_t
 
     def schedule_stream_buffer(self):
         interval = self.slice_frame / self.fps
-        logger.info(f"Schedule stream buffer interval={interval:.3f}s send_slices={self.send_slices}")
+        logger.info(f"Schedule stream buffer interval={interval:.3f}s send_slices={self.send_slices} max_in_flight={self.max_in_flight if self.video_slots is not None else None}")
         deadline = time.monotonic()
         while not self.stop_schedule:
             try:

@@ -139,6 +139,7 @@ class VAController:
                 slice_frame=self.slice_frame,
                 prev_frame=self.prev_frame_length,
                 on_output=self.ws_output.get("on_output") or self.ws_output.get("on_chunk"),
+                init_video_slots=self.ws_output.get("init_video_slots"),
                 stream_config=self.stream_config,
                 chunk_frames=self.ws_output.get("chunk_frames"),
             )
