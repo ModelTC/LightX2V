@@ -2,7 +2,7 @@ import torch
 
 from lightx2v.models.networks.ltx2.infer.module_io import LTX2PreInferModuleOutput, TransformerArgs
 from lightx2v.models.networks.ltx2.infer.utils import *
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE
 
 
 class LTX2PreInfer:

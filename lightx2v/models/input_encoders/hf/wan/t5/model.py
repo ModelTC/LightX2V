@@ -39,7 +39,7 @@ from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearI
 
 from lightx2v.models.input_encoders.hf.wan.t5.checkpoint import remap_hf_umt5_weights  # noqa: E402
 from lightx2v.models.input_encoders.hf.wan.t5.tokenizer import HuggingfaceTokenizer  # noqa E402
-from lightx2v.utils.envs import *  # noqa E402
+from lightx2v.utils.envs import GET_DTYPE  # noqa E402
 from lightx2v.utils.registry_factory import (  # noqa E402
     EMBEDDING_WEIGHT_REGISTER,  # noqa E402
     MM_WEIGHT_REGISTER,  # noqa E402

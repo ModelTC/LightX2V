@@ -1,3 +1,4 @@
+import os
 import re
 from abc import ABCMeta
 from pathlib import Path
@@ -7,7 +8,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.registry_factory import EMBEDDING_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 

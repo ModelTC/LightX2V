@@ -14,11 +14,11 @@ from loguru import logger
 from lightx2v.common.request import ShapeState, get_input_value
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.global_paras import CALIB
 from lightx2v.utils.image_io import save_rgb_image
 from lightx2v.utils.parallel import is_main_process, sync_rank_errors
-from lightx2v.utils.profiler import *
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.video_io import normalize_vae_frames_, publish_video, resolve_video_output_path, save_video
 from lightx2v.utils.video_recorder import is_livestream
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -481,17 +481,22 @@ class DefaultRunner(BaseRunner):
             self.maybe_empty_cache()
         return images
 
-    @ProfilingContext4DebugL1("Run VAE Decoder Stream", recorder_mode=GET_RECORDER_MODE(), metrics_func=monitor_cli.lightx2v_run_vae_decode_duration, metrics_labels=["DefaultRunner"])
     def run_vae_decoder_stream(self, latents):
-        unload = self.config.get("lazy_load", False) or self.config.get("unload_modules", False)
-        if unload:
-            self.vae_decoder = self.load_vae_decoder()
-        try:
-            yield from self.vae_decoder.decode_stream(latents.to(GET_DTYPE()))
-        finally:
+        with ProfilingContext4DebugL1(
+            "Run VAE Decoder Stream",
+            recorder_mode=GET_RECORDER_MODE(),
+            metrics_func=monitor_cli.lightx2v_run_vae_decode_duration,
+            metrics_labels=["DefaultRunner"],
+        ):
+            unload = self.config.get("lazy_load", False) or self.config.get("unload_modules", False)
             if unload:
-                del self.vae_decoder
-                self.maybe_empty_cache()
+                self.vae_decoder = self.load_vae_decoder()
+            try:
+                yield from self.vae_decoder.decode_stream(latents.to(GET_DTYPE()))
+            finally:
+                if unload:
+                    del self.vae_decoder
+                    self.maybe_empty_cache()
 
     def get_output_fps(self):
         return getattr(self.input_info, "output_fps", None) or self.config.get("fps", 16)

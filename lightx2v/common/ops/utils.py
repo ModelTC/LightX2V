@@ -8,7 +8,7 @@ from safetensors import safe_open
 
 from lightx2v.common.offload.block_layout import BlockLoadContext
 from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.offload import copy_to_cpu, get_transposed_weight_copy
 

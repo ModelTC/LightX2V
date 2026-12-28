@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,6 @@ from lightx2v.models.runners.config import build_startup_config
 from lightx2v.models.runners.runner_factory import build_runner
 from lightx2v.utils.config_logging import print_config
 from lightx2v.utils.parallel import init_parallel
-from lightx2v.utils.profiler import *
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 

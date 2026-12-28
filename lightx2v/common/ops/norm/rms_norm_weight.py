@@ -5,7 +5,7 @@ import torch.distributed as dist
 from safetensors import safe_open
 
 from lightx2v.common.ops.utils import *
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.registry_factory import RMS_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.offload.weight_storage import FloatingWeightStorage, StorageDescription

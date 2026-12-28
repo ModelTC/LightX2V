@@ -3,7 +3,7 @@ import os
 
 import torch
 
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 try:
