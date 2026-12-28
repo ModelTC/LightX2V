@@ -5,13 +5,13 @@ build:
   os: ubuntu-24.04
   tools:
     python: "3.10"
+  jobs:
+    install:
+      - python -m pip install "pip>=25.1"
+      - python -m pip install --group docs
 
 formats:
     - epub
 
 sphinx:
   configuration: docs/PAPERS_ZH_CN/source/conf.py
-
-python:
-  install:
-    - requirements: requirements-docs.txt

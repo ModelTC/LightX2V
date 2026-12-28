@@ -83,6 +83,14 @@ Homepage = "https://github.com/ModelTC/LightX2V"
 Documentation = "https://lightx2v-en.readthedocs.io/en/latest/"
 Repository = "https://github.com/ModelTC/LightX2V"
 
+[dependency-groups]
+docs = [
+    "sphinx==6.2.1",
+    "sphinx-book-theme==1.0.1",
+    "sphinx-copybutton==0.5.2",
+    "myst-parser==2.0.0",
+]
+
 [tool.setuptools]
 include-package-data = true
 
