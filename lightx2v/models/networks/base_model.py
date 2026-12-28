@@ -155,6 +155,7 @@ class BaseTransformerModel(ABC):
             "int8-triton",
             "int8-metal",
             "int8-hygon-dcu",
+            "biren-w8a16-moe",
             "fp8-q8f",
             "int8-q8f",
             "int8-convrot",

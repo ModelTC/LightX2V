@@ -17,6 +17,7 @@ from torch.nn.utils import weight_norm
 
 from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import backend
 
 try:
     from flash_attn import flash_attn_func as _flash_attn_func
@@ -296,6 +297,10 @@ class Magi2EarVAE:
         device: torch.device,
         cpu_offload: bool = False,
     ) -> None:
+        if getattr(backend, "cpu_audio_vae", False):
+            # Run the codec on CPU when the accelerator lacks dilated Conv1d.
+            device = torch.device("cpu")
+            cpu_offload = False
         self.device = device
         self.cpu_offload = cpu_offload
         self.vae = EAR_VAE()

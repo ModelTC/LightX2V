@@ -12,6 +12,7 @@ from lightx2v.utils.registry_factory import (
     RMS_WEIGHT_REGISTER,
     TENSOR_REGISTER,
 )
+from lightx2v_platform.ops.magi2 import uses_online_expert_quantization
 
 
 def make_mm_weight(
@@ -24,6 +25,8 @@ def make_mm_weight(
 ):
     """Create a registered LightX2V MMWeight (quantization/LoRA/offload-ready)."""
     mm_type = "Default-ForceFp32" if force_fp32 else config.get("dit_quant_scheme", "Default")
+    if uses_online_expert_quantization(mm_type):
+        mm_type = "Default"
     mm = MM_WEIGHT_REGISTER[mm_type](
         weight_name,
         bias_name,
@@ -276,10 +279,11 @@ class Magi2DenseMLPWeights(WeightModule):
 class Magi2MultiHeadMoEWeights(WeightModule):
     """EP-sharded Multi-Head MoE router and expert tensor weights."""
 
-    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False, fp8: bool = False) -> None:
+    def __init__(self, prefix: str, *, create_cuda_buffer: bool = False, fp8: bool = False, online_quantization: bool = False) -> None:
         super().__init__()
         self.fp8 = fp8
-        if fp8:
+        self.has_scales = fp8 or online_quantization
+        if self.has_scales:
             self.register_parameter("w13_scale", make_tensor_weight(f"{prefix}.experts.w13_weight_scale", create_cuda_buffer=create_cuda_buffer))
             self.register_parameter("w2_scale", make_tensor_weight(f"{prefix}.experts.w2_scale", create_cuda_buffer=create_cuda_buffer))
         self.register_parameter("router_gate", make_tensor_weight(f"{prefix}.router.gate", create_cuda_buffer=create_cuda_buffer))
@@ -343,4 +347,13 @@ class Magi2MoEMLPWeights(WeightModule):
                 create_cuda_buffer=create_cuda_buffer,
             ),
         )
-        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") in ("fp8-triton", "fp8-f16-accum")))
+        scheme = config.get("dit_quant_scheme")
+        self.add_module(
+            "moe_mlp",
+            Magi2MultiHeadMoEWeights(
+                f"{prefix}.moe_mlp",
+                create_cuda_buffer=create_cuda_buffer,
+                fp8=scheme in ("fp8-triton", "fp8-f16-accum"),
+                online_quantization=uses_online_expert_quantization(scheme),
+            ),
+        )

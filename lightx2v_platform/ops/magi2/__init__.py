@@ -15,6 +15,11 @@ def get_extension(component, name, default=None):
     return getattr(getattr(backend, component, None), name, default)
 
 
+def uses_online_expert_quantization(scheme: str | None) -> bool:
+    """Only routed experts are quantized when loading a regular BF16 checkpoint."""
+    return scheme is not None and scheme == getattr(backend, "online_expert_scheme", None)
+
+
 def select_kernel(default, name=None):
     """Bind an operator once, before torch.library registration or graph capture."""
     return get_extension("kernels", name or default.__name__, default)

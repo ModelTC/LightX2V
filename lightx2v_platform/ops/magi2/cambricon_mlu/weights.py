@@ -79,6 +79,7 @@ def moe_weights(layer_idx, config, arch, *, create_cuda_buffer):
         expert_weight = Magi2ExpertWeight
     moe = WeightModule()
     moe.fp8 = False
+    moe.has_scales = False
     moe.register_parameter("router_gate", make_tensor_weight(f"{prefix}.moe_mlp.router.gate", create_cuda_buffer=create_cuda_buffer))
     moe.register_parameter("router_expert_bias", make_tensor_weight(f"{prefix}.moe_mlp.router.expert_bias", create_cuda_buffer=create_cuda_buffer))
     moe.register_parameter("experts_w13", expert_weight(f"{prefix}.moe_mlp.experts.w13_weight", create_cuda_buffer=create_cuda_buffer))

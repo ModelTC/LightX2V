@@ -299,6 +299,9 @@ class Magi2JointQwen35Encoder:
 
         for p in model.parameters():
             p.requires_grad = False
+        prepare_encoder = get_extension("weights", "prepare_text_encoder")
+        if prepare_encoder is not None:
+            prepare_encoder(model.language_model)
         self.model = model.eval()
         logger.info(
             f"[magi2] loaded multimodal Qwen3.5-27B encoder on rank 0 ({self.active_layers}/{full_layers} active layers + visual tower, "

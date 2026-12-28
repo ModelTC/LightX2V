@@ -51,7 +51,7 @@ def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
-    from lightx2v_platform.ops.magi2 import configure, get_extension
+    from lightx2v_platform.ops.magi2 import configure, get_extension, uses_online_expert_quantization
 
     model_path = deployment_config.get("model_path")
     if not model_path:
@@ -168,6 +168,9 @@ def load_config(deployment_config: dict) -> dict:
         elif scheme not in (None, "fp8-triton"):
             raise ValueError(f"Unsupported MAGI-2 {component} quantization scheme {scheme!r}")
         configured = config.get(scheme_key)
+        # Online expert quantization consumes a regular BF16 checkpoint.
+        if component == "dit" and scheme is None and uses_online_expert_quantization(configured):
+            continue
         if configured not in (None, "Default", scheme) or config.get(f"{component}_quantized", bool(scheme)) != bool(scheme):
             raise ValueError(f"{component} quantization settings do not match {index} (scheme={scheme!r})")
         if scheme:

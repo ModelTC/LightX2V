@@ -40,6 +40,9 @@ bash scripts/magi2/server/start_server_8gpu.sh # HTTP 服务
 | 海光 BW1000 | [8 卡 BF16](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 卡常驻服务](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_resident.json) · [16 卡常驻服务](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_16gpu_resident.json) |
 | MetaX C500 64 GiB × 16 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 | 寒武纪 MLU590 × 8 | [BF16 卸载](../../configs/magi2/platforms/mlu590/magi2_8gpu.json) |
+| 壁仞 BR166M | [540p · 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p · 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
+
+BR166M 使用 `PLATFORM=biren_supa`，需安装 `torch_br` 和 `lightx2v-patch-biren`。加载原始 BF16 权重时，仅对路由专家做 W8A16 量化。请移除脚本中的 `--seconds`、`--resolution` 和 `--fps`，以使用预设的 5 秒时长、分辨率和帧率。
 
 S5000 使用 `PLATFORM=musa`，将 `model_path` 指向模型根目录。FP8 预设要求 `base/` 和 `text_encoder/` 都已离线量化为 E4M3，每个输出通道对应一个 FP32 缩放因子。索引支持 `fp8-sgl` 和 `fp8-triton`。推理时，线性层和 MoE 逐 token 动态量化激活值，注意力使用 BF16。
 

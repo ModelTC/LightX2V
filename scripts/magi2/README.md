@@ -40,6 +40,9 @@ Set `--config_json` to the preset matching your GPU and weights. Adjust duration
 | Hygon BW1000 | [8 DCUs, BF16](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 DCUs, resident service](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_resident.json) · [16 DCUs, resident service](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_16gpu_resident.json) |
 | MetaX C500 64 GiB × 16 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 | Cambricon MLU590 × 8 | [BF16 offload](../../configs/magi2/platforms/mlu590/magi2_8gpu.json) |
+| Biren BR166M | [540p · 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p · 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
+
+For BR166M, install `torch_br` and `lightx2v-patch-biren` and set `PLATFORM=biren_supa`. The loader quantizes only routed experts to W8A16 from the original BF16 checkpoint. Omit `--seconds`, `--resolution` and `--fps` from the launcher to use the preset’s five-second duration, resolution and frame rate.
 
 For S5000, set `PLATFORM=musa` and point `model_path` at the model root. The FP8 presets require offline E4M3 weights in both `base/` and `text_encoder/`. Each output channel has one FP32 scale. The loader accepts `fp8-sgl` and `fp8-triton` metadata. Linear layers and MoE quantize activations per token at inference. Attention runs in BF16.
 

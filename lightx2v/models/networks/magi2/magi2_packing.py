@@ -8,12 +8,17 @@ from dataclasses import dataclass, field
 
 import torch
 
+from lightx2v_platform.ops.magi2 import backend
+
 from .output_spec import MAGI2_AUDIO_DOWNSAMPLE, MAGI2_AUDIO_LATENT_FPS, MAGI2_AUDIO_SAMPLE_RATE, MAGI2_FPS, MAGI2_FRAME_RATES, MAGI2_SIZES
 from .packing import MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT, MAGI2_MODALITY_VIDEO
 
 MAGI2_TIME_POS_FPS: float = 5.0
 MAGI2_REFERENCE_VIDEO_FPS: float = 12.5
 MAGI2_TIME_CHANNEL_DIM: int = 64
+_SEQUENCE_ALIGNMENT = getattr(backend, "sequence_alignment", 1)
+_CPU_COORDINATE_AXES = getattr(backend, "cpu_coordinate_axes", False)
+_SUPPORTS_REPEAT_INTERLEAVE = getattr(backend, "supports_repeat_interleave", True)
 
 
 def _snap_frames(frames: float) -> float:
@@ -85,13 +90,16 @@ def get_coords(
 ) -> torch.Tensor:
     """`[T*H*W, 9]` coords `(t, h, w, T, H, W, ref_T, ref_H, ref_W)`."""
     t_dim, h_dim, w_dim = shape
-    t_vals = torch.arange(t_dim, device=device, dtype=torch.float32) if time_positions is None else time_positions.float()
-    grid = torch.meshgrid(
-        t_vals,
-        torch.arange(h_dim, device=device, dtype=torch.float32),
-        torch.arange(w_dim, device=device, dtype=torch.float32),
-        indexing="ij",
-    )
+    if _CPU_COORDINATE_AXES and (t_dim == 0 or h_dim == 0 or w_dim == 0):
+        return torch.empty((0, 9), device=device, dtype=torch.float32)
+
+    def axis(length):
+        if _CPU_COORDINATE_AXES:
+            return torch.arange(length, dtype=torch.float32, device="cpu").to(device)
+        return torch.arange(length, dtype=torch.float32, device=device)
+
+    t_vals = axis(t_dim) if time_positions is None else time_positions.float()
+    grid = torch.meshgrid(t_vals, axis(h_dim), axis(w_dim), indexing="ij")
     flat = torch.stack(grid, dim=-1).reshape(-1, 3)
     meta = torch.tensor([t_dim, h_dim, w_dim, *ref_shape], device=device, dtype=torch.float32)
     return torch.cat([flat, meta.expand(flat.shape[0], -1)], dim=-1)
@@ -250,7 +258,8 @@ class Magi2OfficialSequence:
         self.segment_lengths = tuple(sizes)
         self.sparse_blocks: torch.Tensor | None = None
         self.valid = sum(sizes)
-        self.total = math.ceil(self.valid / sp_size) * sp_size
+        pad_unit = sp_size * _SEQUENCE_ALIGNMENT
+        self.total = math.ceil(self.valid / pad_unit) * pad_unit
         pad = self.total - self.valid
 
         modality_kinds = [MAGI2_MODALITY_VIDEO, MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT] + [m for m, _ in chunks] + [MAGI2_MODALITY_TEXT]
@@ -334,7 +343,8 @@ class Magi2OfficialSequence:
             v_slice = video_tokens[self._v_src_lo : self._v_src_hi]
             x_local[self._v_dst_lo : self._v_dst_hi, : v_slice.shape[1]] = v_slice.float()
             # Map token indices to frame indices via integer division by H*W.
-            v_all_t = video_t_per_frame.float().to(self.device).repeat_interleave(self.hw)
+            frame_times = video_t_per_frame.float().to(self.device)
+            v_all_t = frame_times.repeat_interleave(self.hw) if _SUPPORTS_REPEAT_INTERLEAVE else frame_times.unsqueeze(-1).expand(-1, self.hw).reshape(-1)
             raw_t[self._v_dst_lo : self._v_dst_hi] = v_all_t[self._v_src_lo : self._v_src_hi]
 
         if audio_tokens is not None and self._a_src_hi > self._a_src_lo:

@@ -11,7 +11,7 @@ from lightx2v.models.networks.magi2.infer.transformer_infer import (
     Magi2TransformerInfer,
 )
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.magi2.offload import EventSlotWeightAsyncStreamManager
+from lightx2v_platform.ops.magi2.offload import EventSlotWeightAsyncStreamManager, get_load_stream
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -62,8 +62,8 @@ class _Magi2TwoFamilyOffloadMixin:
     def init_offload_managers(self, block_weights, device: torch.device) -> None:
         if self.offload_granularity != "block":
             return
-        self.load_stream = torch_device_module.Stream(device=device)
         self.compute_stream = torch_device_module.default_stream(device=device)
+        self.load_stream = get_load_stream(device, self.compute_stream)
         self._family_managers = []
         self._block_to_family = {}
 

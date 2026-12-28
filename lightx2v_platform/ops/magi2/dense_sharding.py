@@ -10,6 +10,8 @@ from lightx2v.common.offload.block_layout import BlockBuffer, BlockLayout
 from lightx2v.models.networks.magi2.infer.offload.transformer_infer import Magi2OffloadTransformerInfer
 from lightx2v.models.networks.magi2.infer.transformer_infer import Magi2TransformerInfer
 
+from . import get_extension
+
 
 def get_dense_sharder(config, group):
     """Resolve the local shard once, before either weight loading path starts."""
@@ -52,16 +54,26 @@ class _ShardedBlocks:
 
         # Only one block is active at a time. All typed views share one allocation.
         largest = max((layout for layout, _ in blocks.values()), key=lambda layout: layout.nbytes)
-        storage = BlockBuffer.allocate(largest, device).storage
+        allocate_native = get_extension("offload", "allocate_dense_storage")
+        storage = allocate_native(blocks, largest, device) if allocate_native else BlockBuffer.allocate(largest, device).storage
         for i, (layout, leaves) in blocks.items():
-            buffer = BlockBuffer(layout, storage)
+            buffer = None if allocate_native else BlockBuffer(layout, storage)
             plan = []
             for spec in layout.tensors:
                 leaf = leaves[spec.name]
                 shard = leaf.weight.t() if spec.transpose else leaf.weight
-                src = shard.view(torch.uint8).view(-1)
-                dst = buffer.storage.narrow(0, spec.offset, spec.nbytes)
-                plan.append((leaf, leaf.weight, src, dst, buffer.view(spec, operator=True)))
+                if buffer is not None:
+                    src = shard.view(torch.uint8).view(-1)
+                    dst = buffer.storage.narrow(0, spec.offset, spec.nbytes)
+                    full = buffer.view(spec, operator=True)
+                else:
+                    unit = storage.element_size()
+                    src = shard.view(-1)
+                    dst = storage.narrow(0, spec.offset // unit, spec.nbytes // unit)
+                    full = dst.view(spec.shape)
+                    if spec.transpose:
+                        full = full.t()
+                plan.append((leaf, leaf.weight, src, dst, full))
             self._dense_plans[i] = plan
 
     def run_block(self, block_idx, block, *args):
