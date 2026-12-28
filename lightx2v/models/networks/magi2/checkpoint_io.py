@@ -645,7 +645,7 @@ def stream_magi2_units(
             if loader is not None:
                 # A backend can consume weights that require a different storage
                 # layout. Remaining keys follow the standard transforms below.
-                loader.prepare_unit(raw, unit_dict, block_idx, arch_config, unit_device, param_dtype, pool)
+                loader.prepare_unit(raw, unit_dict, unit_device, pool)
             for name in list(raw.keys()):
                 tensor = raw.pop(name)
                 dtype = torch.float32 if is_fp32_fn(name) else param_dtype

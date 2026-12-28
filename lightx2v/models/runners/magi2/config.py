@@ -51,7 +51,7 @@ def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
-    from lightx2v_platform.ops.magi2 import backend, configure
+    from lightx2v_platform.ops.magi2 import configure
 
     model_path = deployment_config.get("model_path")
     if not model_path:
@@ -92,7 +92,6 @@ def load_config(deployment_config: dict) -> dict:
         },
     }
     config = merge_config(config, deployment_config)
-    configure(config)
     if config.get("magi2_slot_graph"):
         if not config["use_compile"] or config.get("compile_backend", "default") != "default" or not config.get("magi2_fullgraph"):
             raise ValueError("magi2_slot_graph requires use_compile, magi2_fullgraph and the default backend")
@@ -102,8 +101,6 @@ def load_config(deployment_config: dict) -> dict:
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
     attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
-    if backend is not None:
-        attention_backends += backend.config.EXTRA_ATTENTION_BACKENDS
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
@@ -158,8 +155,6 @@ def load_config(deployment_config: dict) -> dict:
         with open(index, encoding="utf-8") as f:
             metadata = json.load(f).get("metadata", {})
         scheme = _normalize_quant_scheme(metadata.get("quant_scheme"))
-        if backend is not None and backend.config.use_online_quantization(config, component, scheme, index):
-            continue
         if scheme == "fp8-f16-accum":
             from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, WEIGHT_QMAX
             from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason
@@ -178,6 +173,7 @@ def load_config(deployment_config: dict) -> dict:
             config[scheme_key] = scheme
             config[f"{component}_quantized"] = True
 
+    configure(config)
     arch = resolve_magi2_arch_config(config["base_ckpt"], config)
 
     # Validate parallel topology (official MAGI-2 has no CFG; all GPUs run Ulysses SP + MoE EP).

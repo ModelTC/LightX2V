@@ -11,14 +11,21 @@ from lightx2v.models.networks.magi2.infer.transformer_infer import Magi2Transfor
 
 
 def shard_dense_weights(block, rank: int, world: int) -> None:
-    """Keep scales replicated. A shard must own its storage and be byte-viewable even for a transposed BF16 linear."""
+    """Shard contiguous checkpoint rows and keep the small channel scales replicated."""
     for _, leaf in block.named_weight_leaves():
         weight = getattr(leaf, "weight", None)
-        if not hasattr(leaf, "base_attrs") or weight is None or weight.ndim != 2 or weight.dtype == torch.float32 or weight.shape[0] % world:
+        if not hasattr(leaf, "base_attrs") or weight is None or weight.ndim != 2 or weight.dtype == torch.float32:
             continue
-        shard = weight.chunk(world, dim=0)[rank].clone(memory_format=torch.contiguous_format)
+        # A [K, N] linear can be a view of [N, K] storage. Preserve that
+        # layout so scaled MM can consume the gathered matrix without a copy.
+        transposed = not weight.is_contiguous() and weight.t().is_contiguous()
+        storage = weight.t() if transposed else weight
+        if storage.shape[0] % world:
+            continue
+        shard = storage.chunk(world, dim=0)[rank].clone(memory_format=torch.contiguous_format)
         leaf._dense_shard = shard
-        leaf.weight = shard
+        leaf._dense_transposed = transposed
+        leaf.weight = shard.t() if transposed else shard
 
 
 class DenseGather:
@@ -88,11 +95,13 @@ class DenseGather:
             self._gather(index)
         for leaf, offset, size in self.plans[index]:
             shard = leaf._dense_shard
-            leaf.weight = buf.narrow(0, offset, size).view(shard.dtype).view(-1, shard.shape[1])
+            full = buf.narrow(0, offset, size).view(shard.dtype).view(-1, shard.shape[1])
+            leaf.weight = full.t() if leaf._dense_transposed else full
 
     def release(self, index):
         for leaf, _, _ in self.plans[index]:
-            leaf.weight = leaf._dense_shard
+            shard = leaf._dense_shard
+            leaf.weight = shard.t() if leaf._dense_transposed else shard
         if self.overlap:
             slot = self.slots[index]
             if self.free[slot] is None:

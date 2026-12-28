@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MUSA host storage and online FP8 conversion for official MAGI-2 checkpoints."""
+"""Host storage and offline FP8 checkpoint loading for MAGI-2 on MUSA."""
 
 from __future__ import annotations
 
@@ -81,12 +81,29 @@ def _parallel_copy_(dst: torch.Tensor, src: torch.Tensor, pool: ThreadPoolExecut
     list(pool.map(copy_rows, range(0, dst.size(0), step)))
 
 
+def validate_fp8_weights(tensors):
+    """Check pairs before either tensor is popped, split by modality or interleaved."""
+    for name, weight in tensors.items():
+        if name.endswith("_scale"):
+            if name.removesuffix("_scale") not in tensors:
+                raise ValueError(f"Orphan FP8 scale {name}")
+            continue
+        # Direct weight dictionaries can already have separate modality gates.
+        if is_official_fp32_key(name) or ".attention.linear_g." in name:
+            continue
+        if weight.dtype != torch.float8_e4m3fn or weight.ndim not in (2, 3):
+            raise ValueError(f"{name} requires offline E4M3 weights, got {weight.dtype} {tuple(weight.shape)}")
+        scale = tensors.get(name + "_scale")
+        expected = (*weight.shape[:-1], 1)
+        if scale is None or scale.dtype != torch.float32 or scale.shape != expected:
+            raise ValueError(f"{name}_scale requires FP32 per-channel scales with shape {expected}")
+
+
 class MusaWeightLoader:
     """Each stream owns its mappings, so reopening a replaced shard reads the new file."""
 
-    def __init__(self, *, pin_cpu: bool, hybrid_host_offload: bool, workers: int, fp8_blockwise: bool, device: torch.device) -> None:
-        self.device = device
-        self.fp8_blockwise = fp8_blockwise
+    def __init__(self, *, pin_cpu: bool, hybrid_host_offload: bool, workers: int, fp8: bool) -> None:
+        self.fp8 = fp8
         self._shared = {}
         self._pinned = set()
         self.hybrid = pin_cpu and (hybrid_host_offload or os.environ.get("MAGI2_HYBRID_HOST") == "1")
@@ -96,8 +113,8 @@ class MusaWeightLoader:
         self._files: dict[str, dict[str, torch.Tensor]] = {}
 
     def validate(self, weight_map):
-        if self.fp8_blockwise and any(name.endswith("_scale") for name in weight_map):
-            raise ValueError("fp8-mate requires an unquantized official MAGI-2 BF16 checkpoint")
+        if self.fp8 != any(name.endswith("_scale") for name in weight_map):
+            raise ValueError("MAGI-2 checkpoint scales do not match the configured DiT precision. FP8 requires prequantized weights.")
 
     def read_shard(self, path, entries, row_range, ep_suffixes):
         # The streaming loop submits at most one job per path and joins all
@@ -116,29 +133,19 @@ class MusaWeightLoader:
             out[target_name] = tensor
         return out
 
-    def prepare_unit(self, raw, unit, block_idx, arch, unit_device, param_dtype, pool):
-        """Consume online FP8 and fused host copies before the common transformations."""
+    def prepare_unit(self, raw, unit, unit_device, pool):
+        """Keep per-channel weights and scales in the same row order through Gate/Up interleaving."""
+        if self.fp8:
+            validate_fp8_weights(raw)
         self._shared.clear()
         self._pinned.clear()
         for name in list(raw):
             tensor = raw[name]
-            keep_fp32 = is_official_fp32_key(name)
-            dtype = torch.float32 if keep_fp32 else param_dtype
-            if self.fp8_blockwise and tensor.dtype not in (torch.bfloat16, torch.float32):
-                raise ValueError(f"fp8-mate requires unquantized weights, got {tensor.dtype} for {name}")
-            if self.fp8_blockwise and not keep_fp32:
-                # The block scales must be computed from the final interleaved rows.
-                by_modality = (block_idx in arch.mm_layers and name.endswith(".mlp.up_gate_proj.weight")) or name.endswith(".mlp.modality_specific_shared_expert_fc1.weight")
-                q, scales = quantize_weight(name, raw.pop(name), self.device, num_modality=arch.num_modality if by_modality else 1)
-                unit[name] = q.to(unit_device)
-                unit[f"{name}_scale"] = scales.to(unit_device)
-                del q, scales
-            elif unit_device.type != "cpu":
-                # Run the common gate/up interleaving on the resident device.
-                if tensor.dtype in (torch.bfloat16, torch.float32) and not name.endswith("_scale"):
-                    raw[name] = tensor.to(device=unit_device, dtype=dtype)
-            elif self.exact_pin and name.endswith(".moe_mlp.experts.w13_weight") and tensor.dtype == torch.bfloat16:
-                unit[name] = self.pin(raw.pop(name), pool, interleave=True, dtype=dtype)
+            if unit_device.type != "cpu":
+                # The shared loader applies the same permutation to each weight and its scale.
+                raw[name] = tensor.to(unit_device)
+            elif self.exact_pin and name.removesuffix("_scale").endswith(".moe_mlp.experts.w13_weight"):
+                unit[name] = self.pin(raw.pop(name), pool, interleave=True)
                 self._pinned.add(name)
             elif self.hybrid and not name.removesuffix("_scale").endswith(_OFFICIAL_EP_SHARD_SUFFIXES):
                 self._shared[name] = tensor
@@ -151,9 +158,9 @@ class MusaWeightLoader:
                 unit[name] = self.pin(tensor, pool)
         return _UnpinnedCPUWeightMap(unit)
 
-    def pin(self, tensor: torch.Tensor, pool: ThreadPoolExecutor, *, interleave: bool = False, dtype: torch.dtype | None = None) -> torch.Tensor:
+    def pin(self, tensor: torch.Tensor, pool: ThreadPoolExecutor, *, interleave: bool = False) -> torch.Tensor:
         """Copy to page-locked storage, optionally interleaving expert gate/up in one pass."""
-        out = _empty_host(tensor.shape, dtype or tensor.dtype)
+        out = _empty_host(tensor.shape, tensor.dtype)
         if interleave:
             experts, rows, width = tensor.shape
             src = tensor.view(experts, 2, rows // 2, width).transpose(1, 2)
@@ -161,35 +168,3 @@ class MusaWeightLoader:
         else:
             _parallel_copy_(out, tensor, pool, self.workers)
         return out
-
-
-def quantize_experts(tensor: torch.Tensor, device: torch.device, *, interleave: bool) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convert a local EP slice in chunks, interleaving W13 before computing block scales."""
-    from lightx2v_platform.ops.magi2.mthreads_musa.kernels import quantize_weight_fp8_128x128
-
-    experts, rows, width = tensor.shape
-    q = torch.empty(tensor.shape, dtype=torch.float8_e4m3fn, device=device)
-    scales = torch.empty((experts, rows // 128, width // 128), dtype=torch.float32, device=device)
-    for start in range(0, experts, 128):
-        chunk = tensor[start : start + 128].to(device)
-        if interleave:
-            chunk = chunk.view(-1, 2, rows // 2, width).transpose(1, 2).reshape_as(chunk)
-        q[start : start + 128], scales[start : start + 128] = quantize_weight_fp8_128x128(chunk)
-        del chunk
-    return q, scales
-
-
-def quantize_weight(name: str, tensor: torch.Tensor, device: torch.device, *, num_modality: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Only original BF16 tensors can be safely interleaved and quantized online."""
-    from lightx2v_platform.ops.magi2.mthreads_musa.kernels import quantize_weight_fp8_128x128
-
-    if tensor.dtype != torch.bfloat16 or tensor.ndim not in (2, 3) or tensor.shape[-2] % 128 or tensor.shape[-1] % 128:
-        raise ValueError(f"fp8-mate requires BF16 weights with 128-aligned dimensions, got {name} {tensor.dtype} {tuple(tensor.shape)}")
-    if tensor.ndim == 3:
-        return quantize_experts(tensor, device, interleave=name.endswith(".moe_mlp.experts.w13_weight"))
-
-    tensor = tensor.to(device)
-    if name.endswith((".mlp.up_gate_proj.weight", ".mlp.shared_expert_fc1.weight", ".mlp.modality_specific_shared_expert_fc1.weight")):
-        rows, width = tensor.shape
-        tensor = tensor.view(num_modality, 2, -1, width).transpose(1, 2).reshape(rows, width)
-    return quantize_weight_fp8_128x128(tensor)

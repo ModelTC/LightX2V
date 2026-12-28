@@ -4,6 +4,9 @@ from lightx2v_platform.base import global_var
 
 if global_var.PLATFORM == "amd_rocm":
     from .amd_rocm.w8a8 import fp8_linear, fp8_quantize, fp8_scaled_mm, int8_linear, int8_quantize, int8_scaled_mm, validate_fp8
+elif global_var.PLATFORM == "musa":
+    from .mthreads_musa.w8a8 import fp8_linear, fp8_quantize, fp8_scaled_mm, validate_fp8
+    from .nvidia import int8_linear, int8_quantize, int8_scaled_mm
 else:
     from .nvidia import fp8_linear, fp8_quantize, fp8_scaled_mm, int8_linear, int8_quantize, int8_scaled_mm, validate_fp8
 

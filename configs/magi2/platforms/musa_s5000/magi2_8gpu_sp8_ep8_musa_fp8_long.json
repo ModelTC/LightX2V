@@ -1,7 +1,9 @@
 {
   "attn_type": "flash_attn3",
   "dit_quantized": true,
-  "dit_quant_scheme": "fp8-mate",
+  "dit_quant_scheme": "fp8-triton",
+  "text_encoder_quantized": true,
+  "text_encoder_quant_scheme": "fp8-triton",
   "dense_weight_sharding": true,
   "dense_shard_async": false,
   "use_turbo_vae": true,

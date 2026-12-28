@@ -15,7 +15,7 @@ from loguru import logger
 from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v.utils.parallel import is_main_process
-from lightx2v_platform.ops.magi2 import backend, select_kernel
+from lightx2v_platform.ops.magi2 import select_kernel
 from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
@@ -1223,26 +1223,6 @@ def _magi2_fp8_split_fake(h, weight, scale, bias, qmax):
     return h.new_empty((h.shape[0], weight.shape[1])), h.new_empty(h.shape, dtype=torch.float8_e4m3fn), h.new_empty(scale_shape, dtype=torch.float32)
 
 
-@select_kernel
-def _shared_fp8_mlp(h_norm, w1, s1, w2, s2, activation_qmax):
-    hidden = swiglu7_interleaved(_fp8_linear(h_norm, w1, s1, activation_qmax))
-    return _fp8_linear(hidden, w2, s2, activation_qmax)
-
-
-@select_kernel
-def _modality_shared_fp8_mlp(h_norm, w1, s1, w2, s2, modality_ids, activation_qmax, fc1, xq):
-    runs = cached_modality_runs(modality_ids)
-    if xq is not None and len(runs) == 1:
-        m = runs[0][2]
-        return _shared_down(fc1(w1[m], s1[m]), w2[m], s2[m], activation_qmax)
-    parts = [fc1(w1[m], s1[m], slice(i, i + n)) for i, n, m in runs]
-    hidden = swiglu7_interleaved(parts[0] if len(parts) == 1 else torch.cat(parts))
-    return magi2_modality_fp8_linear_op(hidden, w2, s2, modality_ids, activation_qmax)
-
-
-_merge_fp8 = select_kernel(_fp8_linear, "merge_fp8")
-
-
 @torch.library.custom_op("lightx2v::magi2_ep_moe_overlapped", mutates_args=())
 def magi2_ep_moe_overlapped_op(
     h_norm: torch.Tensor,
@@ -1291,7 +1271,7 @@ def magi2_ep_moe_overlapped_op(
 
     def _merge(x: torch.Tensor) -> torch.Tensor:
         if merge_scale is not None:
-            return _merge_fp8(x, merge_weight, merge_scale, activation_qmax)
+            return _fp8_linear(x, merge_weight, merge_scale, activation_qmax)
         return torch.mm(x.to(merge_weight.dtype), merge_weight)
 
     def _fc1(weight, scale, rows=slice(None)):
@@ -1308,12 +1288,19 @@ def magi2_ep_moe_overlapped_op(
         if shared_fc1_scale is not None:
             if xq is not None:
                 return _shared_down(_fc1(shared_fc1_weight, shared_fc1_scale), shared_fc2_weight, shared_fc2_scale, activation_qmax)
-            return _shared_fp8_mlp(h_norm, shared_fc1_weight, shared_fc1_scale, shared_fc2_weight, shared_fc2_scale, activation_qmax)
+            hidden = swiglu7_interleaved(_fc1(shared_fc1_weight, shared_fc1_scale))
+            return _fp8_linear(hidden, shared_fc2_weight, shared_fc2_scale, activation_qmax)
         return torch.mm(swiglu7_interleaved(torch.mm(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
 
     def _run_per_modality_shared() -> torch.Tensor:
         if mod_fc1_scales:
-            return _modality_shared_fp8_mlp(h_norm, mod_fc1_weights, mod_fc1_scales, mod_fc2_weights, mod_fc2_scales, modality_ids, activation_qmax, _fc1, xq)
+            runs = cached_modality_runs(modality_ids)
+            if xq is not None and len(runs) == 1:
+                m = runs[0][2]
+                return _shared_down(_fc1(mod_fc1_weights[m], mod_fc1_scales[m]), mod_fc2_weights[m], mod_fc2_scales[m], activation_qmax)
+            parts = [_fc1(mod_fc1_weights[m], mod_fc1_scales[m], slice(i, i + n)) for i, n, m in runs]
+            hidden = swiglu7_interleaved(parts[0] if len(parts) == 1 else torch.cat(parts))
+            return magi2_modality_fp8_linear_op(hidden, mod_fc2_weights, mod_fc2_scales, modality_ids, activation_qmax)
         return magi2_modality_linear_op(
             swiglu7_interleaved(magi2_modality_linear_op(h_norm, mod_fc1_weights, modality_ids)),
             mod_fc2_weights,
@@ -2699,7 +2686,6 @@ def _pipelined_sp_attention(send, gate, sinks, used_tokens, scale, group, scheme
 
 
 _flash_with_sinks = select_kernel(_run_fa_with_sinks, "flash_with_sinks")
-_extra_attention = backend.kernels.extra_attention if backend is not None else {}
 
 
 @torch.library.custom_op("lightx2v::magi2_sink_attn_qkv", mutates_args=())
@@ -2746,8 +2732,6 @@ def magi2_sink_attn_qkv_op(
         from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
 
         out = flashinfer_nvfp4_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, candidates=scale_candidates)
-    elif attn_type in _extra_attention:
-        out = _extra_attention[attn_type](q, k, v, sinks_arg, used_tokens, softmax_scale)
     else:
         raise ValueError(f"Unsupported MAGI-2 attn_type: {attn_type!r}")
     del q, k, v

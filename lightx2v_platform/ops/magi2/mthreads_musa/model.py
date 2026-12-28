@@ -8,8 +8,7 @@ import torch.distributed as dist
 from lightx2v.models.networks.magi2.base_model import Magi2BaseModel
 from lightx2v.models.networks.magi2.infer.post_infer import Magi2PostInfer
 
-from .config import FP8_SCHEME
-from .weights import MusaWeightLoader
+from .weights import MusaWeightLoader, validate_fp8_weights
 
 
 class PlatformPostInfer(Magi2PostInfer):
@@ -20,10 +19,6 @@ class PlatformPostInfer(Magi2PostInfer):
 
 class PlatformBaseModel(Magi2BaseModel):
     """Keep MUSA-specific layout, sharding and postprocessing local to this backend."""
-
-    def _check_dit_quantized(self):
-        if self.config.get("dit_quant_scheme") != FP8_SCHEME:
-            return super()._check_dit_quantized()
 
     def _configure_platform_infer(self):
         self.post_infer_class = PlatformPostInfer
@@ -49,8 +44,7 @@ class PlatformBaseModel(Magi2BaseModel):
             pin_cpu=self.pin_cpu_weights,
             hybrid_host_offload=bool(self.config.get("hybrid_host_offload", False)),
             workers=int(self.config.get("load_workers", 8)),
-            fp8_blockwise=self.config.get("dit_quant_scheme") == FP8_SCHEME,
-            device=self.device,
+            fp8=self.config.get("dit_quant_scheme") == "fp8-triton",
         )
 
     def _shard_dense_block(self, block_idx):
@@ -65,6 +59,8 @@ class PlatformBaseModel(Magi2BaseModel):
             self._shard_dense_block(block_idx)
 
     def _load_from_weight_dict(self, weight_dict):
+        if self.config.get("dit_quant_scheme") == "fp8-triton":
+            validate_fp8_weights(weight_dict)
         super()._load_from_weight_dict(weight_dict)
         if self.dense_weight_sharding:
             for idx in sorted(self.resident_block_indices):

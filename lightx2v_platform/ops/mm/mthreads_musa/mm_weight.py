@@ -8,15 +8,6 @@ from lightx2v_platform.registry_factory import PLATFORM_MM_WEIGHT_REGISTER
 from .fp8_scaled_mm import fp8_scaled_mm, per_token_quant_fp8
 
 
-@PLATFORM_MM_WEIGHT_REGISTER("fp8-mate")
-def make_fp8_mate(weight_name, bias_name=None, **kwargs):
-    # The framework imports the platform registry before defining its MMWeight
-    # classes. Delay the import so MATE can reuse the framework offload and LoRA paths.
-    from .fp8_mate import MMWeightFp8Mate
-
-    return MMWeightFp8Mate(weight_name, bias_name, **kwargs)
-
-
 @PLATFORM_MM_WEIGHT_REGISTER("fp8-musa")
 class MMWeightWfp8channelAfp8tokendynamicMusa(MMWeightPerChannelQuantTemplate):
     """W8A8 FP8 linear with per-channel weights and per-token activations."""

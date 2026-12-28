@@ -23,5 +23,3 @@ def configure(config: dict) -> None:
         backend.config.configure(config)
     elif config.get("hybrid_host_offload") or config.get("dense_weight_sharding") or config.get("single_shot_release"):
         raise ValueError(f"Platform {PLATFORM!r} does not support these MAGI-2 memory options")
-    elif "fp8-mate" in (config.get("dit_quant_scheme"), config.get("text_encoder_quant_scheme")):
-        raise ValueError("MAGI-2 fp8-mate requires PLATFORM=musa")

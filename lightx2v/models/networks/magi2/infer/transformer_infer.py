@@ -55,7 +55,6 @@ from lightx2v.models.networks.magi2.weights.transformer_weights import (
     Magi2RefinerTransformerWeights,
     Magi2TransformerWeights,
 )
-from lightx2v_platform.ops.magi2 import backend
 
 
 def _is_plain_bf16_mm(mm_w) -> bool:
@@ -311,9 +310,6 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
 
 class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
     """Official MAGI-2 transformer inference (4-stream v2 mHC + GQA with sinks + Dense/MoE MLP)."""
-
-    if backend is not None:
-        _infer_dense_mlp = backend.transformer.dense_mlp(_Magi2BaseTransformerInfer._infer_dense_mlp, apply_modality_rms_norm)
 
     def __init__(
         self,
