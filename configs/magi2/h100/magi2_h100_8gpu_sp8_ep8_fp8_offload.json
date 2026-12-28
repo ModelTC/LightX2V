@@ -10,6 +10,7 @@
   "vae_cpu_offload": true,
   "cpu_offload": true,
   "offload_granularity": "block",
+  "offload_resident_blocks": 25,
   "cpu_offload_block_contiguous": false,
   "pre_post_resident": true,
   "first_block_resident": true,
