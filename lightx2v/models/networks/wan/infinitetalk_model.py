@@ -5,6 +5,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from loguru import logger
 
+from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.models.networks.wan.infer.infinitetalk.pre_infer import WanInfiniteTalkPreInfer
 from lightx2v.models.networks.wan.infer.infinitetalk.transformer_infer import WanInfiniteTalkTransformerInfer
 from lightx2v.models.networks.wan.infer.post_infer import WanPostInfer
@@ -12,7 +13,6 @@ from lightx2v.models.networks.wan.model import WanModel
 from lightx2v.models.networks.wan.weights.infinitetalk.pre_weights import WanInfiniteTalkPreWeights
 from lightx2v.models.networks.wan.weights.infinitetalk.transformer_weights import WanInfiniteTalkTransformerWeights
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
-from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -41,7 +41,9 @@ class WanInfiniteTalkModel(WanModel):
 
         sensitive_layer = set(self.sensitive_layer)
         sensitive_layer.update({"audio_proj.norm", "norm_x"})
-        unified_dtype = GET_DTYPE() == GET_SENSITIVE_DTYPE()
+        if self.config.get("dummy_model", False):
+            metadata = self._read_safetensors_metadata(adapter_model_path)
+            return self._make_dummy_weights(metadata, sensitive_layer, "cpu" if to_cpu else self.device)
 
         if self.config.get("adapter_quantized", False):
             assert self.config["adapter_quant_scheme"] == self.config["dit_quant_scheme"]
@@ -57,7 +59,7 @@ class WanInfiniteTalkModel(WanModel):
                 adapter_weights_dict[key] = tensor.to(device=target_device, dtype=dtype)
             return adapter_weights_dict
         else:
-            return self._load_safetensor_to_dict(adapter_model_path, unified_dtype, sensitive_layer)
+            return self._load_safetensor_to_dict(adapter_model_path, GET_DTYPE() == GET_SENSITIVE_DTYPE(), sensitive_layer)
 
     def _adapter_layers(self):
         for name, layer in self.pre_weight._modules.items():

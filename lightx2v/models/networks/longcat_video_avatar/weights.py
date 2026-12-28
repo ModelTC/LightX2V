@@ -6,11 +6,11 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
 from lightx2v.common.ops.mm.mm_weight import MMWeight
 from lightx2v.models.schedulers.longcat_video_avatar.scheduler import lora_strengths_by_step
 from lightx2v.utils.registry_factory import CONV3D_WEIGHT_REGISTER, LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, RMS_WEIGHT_REGISTER
-from lightx2v.utils.utils import load_weights
 
 
 class AvatarLoRALinear(MMWeight):

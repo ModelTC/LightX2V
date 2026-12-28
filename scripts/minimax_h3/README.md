@@ -29,23 +29,22 @@ Choose the scene you want to keep, then use the matching `--model_cls` and JSON.
 | [`minimax_h3_subject_replace`](../../configs/minimax_h3/minimax_h3_subject_replace.json) | **Subject replacement** Change specific products, outfits, accessories, characters or backgrounds while keeping the shot. | [Subject replacement](run_minimax_h3_subject_replace.sh) |
 | [`minimax_h3_remake`](../../configs/minimax_h3/minimax_h3_remake.json) | **Creative remake** Reshoot the concept with new assets and follow the original camera, transitions and pace. | [Creative remake](run_minimax_h3_remake.sh) |
 
-### Prepare the shared weights
+### Editing weights and cache
 
-The four presets default to the FL2VA + Ref2VA hybrid with Pika Flex 1.0 at strength 1.0 and Character Swap v1.5 at 0.5, sampled in six LCM steps. Keep the native H3 `transformer_ref` shards and index. Run these commands once from the repository root to merge the LoRAs and build the shared AdaLN cache.
+Supply the converted BF16 checkpoint and matching AdaLN cache alongside the original H3 model. All four presets share these files. The default paths are relative to `H3_MODEL_PATH`.
+
+| Setting | Default path | Contents |
+| --- | --- | --- |
+| `dit_original_ckpt` | `editing/character_swap_pika6_bf16.safetensors` | BF16 checkpoint with both LoRAs merged |
+| `adaln_cache_dir` | `adaln/` | Root of the matching AdaLN cache |
+
+The six-step LCM presets use the FL2VA + Ref2VA hybrid with Pika Flex 1.0 at strength 1.0 and Character Swap v1.5 at 0.5.
+
+The [loader](../../lightx2v/models/runners/minimax_h3/edit/config.py) checks two safetensors metadata strings. Set `original` to the filename of `hybrid_checkpoint` without the directory. Set `lora` to the Python `repr` of the list of `(filename, float(strength))` pairs in `premerged_loras` order. Use `[]` when no LoRA was merged.
 
 ```bash
 export H3_MODEL_PATH=/path/to/MiniMax-H3
 export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
-
-hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
-  --local-dir "$H3_MODEL_PATH/editing"
-hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
-  --local-dir "$H3_MODEL_PATH"
-hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
-  --local-dir "$H3_MODEL_PATH/loras"
-
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" \
-  --config_json configs/minimax_h3/minimax_h3_animate.json
 ```
 
 ### Run an edit
@@ -120,22 +119,17 @@ python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2
 
 ### Singularity V3 BF16
 
-Keep the original MiniMax-H3 model directory including the `transformer_ref` shards and index. The converter reads their layout, maps the [full V3 BF16 weights](https://huggingface.co/DataifyResearch/Minimax-h3_Singularity_V3) into the native format and builds the AdaLN cache from V3. Allow about 62 GiB for the download and another 62 GiB per converted checkpoint. An absolute `dit_original_ckpt` can point to another disk.
-
-For **plain Ref2AV**, download V3 and use the unmerged [29-step preset](../../configs/minimax_h3/minimax_h3_singularity_v3.json).
+For the [29-step Ref2AV preset](../../configs/minimax_h3/minimax_h3_singularity_v3.json), supply the converted native-format V3 BF16 checkpoint at `editing/singularity_v3_bf16.safetensors` and its matching AdaLN cache. This preset uses no LoRAs.
 
 ```bash
-hf download DataifyResearch/Minimax-h3_Singularity_V3 Minimax-h3_Singularity_ref2va_v3_bf16.safetensors \
-  --local-dir "$H3_MODEL_PATH/editing"
 config=configs/minimax_h3/minimax_h3_singularity_v3.json
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$config"
 python -m lightx2v.infer --model_cls minimax_h3 --model-variant ref2av --task ref2av \
   --model_path "$H3_MODEL_PATH" --config_json "$config" \
   --image_path product.png --prompt 'A slow orbit around the product in <Picture 1>.' \
   --save_result_path product.mp4
 ```
 
-For **six-step edits**, download V3 and the two LoRAs above. Start from any of the four edit presets. This example preserves Pika 1.0 and Swap 0.5. All four modes can share the same converted file for a given recipe. Use distinct output names for different recipes.
+For **six-step edits**, supply a separate V3 checkpoint with both LoRAs merged and its matching cache. This example expects the checkpoint at `editing/singularity_v3_pika6_swap05_bf16.safetensors` and the cache under `adaln/`.
 
 ```bash
 export model=minimax_h3_subject_replace
@@ -148,7 +142,6 @@ config["hybrid_checkpoint"] = "editing/Minimax-h3_Singularity_ref2va_v3_bf16.saf
 config["dit_original_ckpt"] = "editing/singularity_v3_pika6_swap05_bf16.safetensors"
 Path("edit-v3.json").write_text(json.dumps(config, indent=2))
 PYTHON
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json edit-v3.json
 python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2av \
   --model_path "$H3_MODEL_PATH" --config_json edit-v3.json \
   --video_path ad.mp4 --image_path product.png --reference_roles 'the bottle on the table' \
@@ -157,7 +150,7 @@ python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2
 
 ### HTTP service
 
-Start the server in the same shell where you prepared the weights. This example serves character replacement.
+Start the server in the shell where you set `H3_MODEL_PATH`. This example serves character replacement.
 
 ```bash
 model=minimax_h3_replace
@@ -177,7 +170,9 @@ Poll `GET /v1/tasks/{task_id}/status` and download the MP4 from `GET /v1/tasks/{
 
 ## AdaLN cache
 
-The preparation command above builds the cache for all four editing modes. For standard `minimax_h3` inference or serving, follow the steps below if you need a new cache.
+The four editing presets share the cache supplied with the converted weights. The cache key includes the checkpoint's absolute path, size and modification time. Changing any of these invalidates the match.
+
+For standard `minimax_h3` inference or serving, follow the steps below if you need a new cache.
 
 1. **Check the cache settings.** Keep these fields in your inference JSON (already included in the example configs):
 

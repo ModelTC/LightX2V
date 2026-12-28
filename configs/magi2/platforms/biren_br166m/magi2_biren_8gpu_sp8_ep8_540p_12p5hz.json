@@ -1,0 +1,38 @@
+{
+  "attn_type": "supa_sdpa",
+  "use_turbo_vae": true,
+  "vae_decode_parallel": true,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": true,
+  "cpu_offload": true,
+  "offload_granularity": "block",
+  "cpu_offload_block_contiguous": false,
+  "pre_post_resident": true,
+  "offload_resident_blocks": 12,
+  "dense_weight_sharding": true,
+  "pin_cpu_weights": false,
+  "load_workers": 1,
+  "use_compile": false,
+  "warmup": false,
+  "parallel": {
+    "cfg_p_size": 1,
+    "seq_p_size": 8,
+    "seq_p_attn_type": "ulysses",
+    "ep_size": 8,
+    "overlap_ep": false
+  },
+  "request_defaults": {
+    "seconds": 5.0,
+    "resolution": "540p",
+    "aspect_ratio": "16:9",
+    "fps": 12.5,
+    "infer_steps": 16,
+    "video_shift": 7.0,
+    "audio_shift": 3.0,
+    "generate_audio": true,
+    "video_decoder": "turbo",
+    "seed": 42
+  },
+  "dit_quant_scheme": "biren-w8a16-moe",
+  "lazy_load": true
+}

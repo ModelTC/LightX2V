@@ -21,8 +21,14 @@ def _package_name() -> str:
             return name
 
     for name in _PACKAGES:
+        if name == "lightx2v_kernel":
+            # The in-tree package also exists without a CUDA wheel. Only the
+            # legacy extension supplies common_ops and registers the operators.
+            if find_spec("lightx2v_kernel.common_ops") is not None:
+                import_module("lightx2v_kernel.common_ops")
+                return name
+            continue
         spec = find_spec(name)
-        # Ignore the source tree's lightx2v_kernel/ namespace directory.
         if spec is not None and spec.origin is not None:
             return name
     raise ImportError("No LightX2V CUDA extension found. Install lightx2v-kernel-nvidia-cuda or use an image with a compatible CUDA wheel.")

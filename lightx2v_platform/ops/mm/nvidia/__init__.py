@@ -11,31 +11,31 @@ except ImportError:
 
 
 def validate_fp8(device=None):
-    from lightx2v_kernel_nvidia_triton import validate_fp8 as validate
+    from lightx2v_kernel.nvidia.triton import validate_fp8 as validate
 
     validate(device)
 
 
 def fp8_quantize(x, qmax=448.0, eps=1e-12):
-    from lightx2v_kernel_nvidia_triton import fp8_quantize as quantize
+    from lightx2v_kernel.nvidia.triton import fp8_quantize as quantize
 
     return quantize(x, qmax=qmax, eps=eps)
 
 
 def int8_quantize(x):
-    from lightx2v_kernel_nvidia_triton import int8_quantize as quantize
+    from lightx2v_kernel.nvidia.triton import int8_quantize as quantize
 
     return quantize(x)
 
 
 def fp8_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias=None):
-    from lightx2v_kernel_nvidia_triton import fp8_scaled_mm as scaled_mm
+    from lightx2v_kernel.nvidia.triton import fp8_scaled_mm as scaled_mm
 
     return scaled_mm(a, b, scale_a, scale_b, out_dtype, bias)
 
 
 def int8_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias=None):
-    from lightx2v_kernel_nvidia_triton import int8_scaled_mm as scaled_mm
+    from lightx2v_kernel.nvidia.triton import int8_scaled_mm as scaled_mm
 
     return scaled_mm(a, b, scale_a, scale_b, out_dtype, bias)
 
@@ -62,12 +62,12 @@ def fp8_linear(x, b, scale_b, bias=None, out_dtype=None):
         a, scale_a = fp8_quantize(x.reshape(-1, x.shape[-1]))
         y = torch.ops.lightx2v.fp8_scaled_mm(a, b, scale_a, scale_b, out_dtype or x.dtype, bias)
         return y.view(*x.shape[:-1], b.shape[1])
-    from lightx2v_kernel_nvidia_triton import fp8_linear as linear
+    from lightx2v_kernel.nvidia.triton import fp8_linear as linear
 
     return linear(x, b, scale_b, bias=bias, out_dtype=out_dtype)
 
 
 def int8_linear(x, b, scale_b, bias=None, out_dtype=None):
-    from lightx2v_kernel_nvidia_triton import int8_linear as linear
+    from lightx2v_kernel.nvidia.triton import int8_linear as linear
 
     return linear(x, b, scale_b, bias=bias, out_dtype=out_dtype)

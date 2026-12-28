@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import os
-from fractions import Fraction
+from contextlib import contextmanager
 
 import av
 import torch
@@ -12,13 +12,16 @@ import torch.distributed as dist
 from loguru import logger
 
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
+from lightx2v.models.networks.magi2.output_spec import MAGI2_AUDIO_SAMPLE_RATE
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
+from lightx2v.utils.audio_io import Audio
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
-from lightx2v.utils.ltx2_media_io import Audio, _prepare_audio_stream, _write_audio
+from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
-from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, atomic_video_output
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, atomic_video_output, write_video_chunks
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import get_extension, select_runner_method
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -33,34 +36,17 @@ def save_av_mp4(
     video_codec_options: dict[str, str] | None = None,
 ) -> None:
     """Encode `(F, H, W, 3)` uint8 frames + optional stereo waveform cleanly to H.264/AAC MP4."""
-    frames_np = frames_thwc.cpu().numpy() if isinstance(frames_thwc, torch.Tensor) else frames_thwc
-    num_frames, height, width, _ = frames_np.shape
+    _, height, width, _ = frames_thwc.shape
     if height % 2 or width % 2:
         raise ValueError(f"H.264 requires even dimensions, got {width}x{height}")
 
-    fps_frac = Fraction(25, 2) if abs(fps - 12.5) < 1e-3 else Fraction(int(round(fps)), 1)
-
     with atomic_video_output(output_path) as temporary, av.open(temporary, mode="w") as container:
-        options = dict(DEFAULT_X264_OPTIONS if video_codec_options is None else video_codec_options)
-        stream = container.add_stream("libx264", rate=fps_frac)
-        stream.width = width
-        stream.height = height
-        stream.pix_fmt = "yuv420p"
-        stream.options = options
+        options = DEFAULT_X264_OPTIONS if video_codec_options is None else video_codec_options
+        stream = add_x264_stream(container, fps, width, height, options)
         stream.codec_context.thread_count = min(16, os.cpu_count() or 8)
         stream.codec_context.thread_type = "FRAME"
-
-        audio_stream = _prepare_audio_stream(container, audio_sample_rate) if audio_waveform is not None else None
-
-        for i in range(num_frames):
-            frame = av.VideoFrame.from_ndarray(frames_np[i], format="rgb24")
-            for packet in stream.encode(frame):
-                container.mux(packet)
-        for packet in stream.encode():
-            container.mux(packet)
-
-        if audio_stream is not None and audio_waveform is not None:
-            _write_audio(container, audio_stream, Audio(waveform=audio_waveform.float().cpu(), sampling_rate=audio_sample_rate))
+        audio = Audio(audio_waveform, audio_sample_rate) if audio_waveform is not None else None
+        write_video_chunks(container, stream, (frames_thwc,), audio)
 
 
 class Magi2BaseRunner(BaseRunner):
@@ -74,8 +60,7 @@ class Magi2BaseRunner(BaseRunner):
 
         torch.set_float32_matmul_precision("high")
         self.device = torch.device(AI_DEVICE, int(torch_device_module.current_device()))
-        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
-        self.global_rank = dist.get_rank() if dist.is_initialized() else 0
+        self.global_rank, self.world_size = get_rank_and_world_size()
         self.is_main_process = self.global_rank == 0
 
         self.sp_group: dist.ProcessGroup | None = None
@@ -140,42 +125,49 @@ class Magi2BaseRunner(BaseRunner):
                 if self.global_rank in ep_ranks:
                     self.ep_group = pg_ep
 
-        if self.world_size > 1:
-            try:
-                self.host_group = dist.new_group(backend="gloo")
-            except Exception as exc:
-                logger.warning(f"[magi2] could not create gloo host_group ({exc}); using default process group")
-                self.host_group = None
+        create_host_group = get_extension("runner", "create_host_group")
+        if create_host_group is not None:
+            self.host_group = create_host_group(self.world_size)
 
         logger.info(f"[{self.config.get('model_cls', 'magi2')} rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
-
-    def _host_barrier(self) -> None:
-        if self.world_size <= 1:
-            return
-        if self.host_group is not None:
-            dist.barrier(group=self.host_group)
-        else:
-            dist.barrier()
 
     def init_modules(self) -> None:
         self._init_parallel_groups()
         self.init_scheduler()
+        with self._sync_stage("load_model"):
+            self.load_model()
+
+    @contextmanager
+    def _sync_stage(self, label: str):
+        """Propagate local failures before any rank enters the next collective."""
         error: Exception | None = None
         try:
-            self.load_model()
+            yield
         except Exception as exc:
             error = exc
         if self.world_size > 1:
             errors: list[str | None] = [None] * self.world_size
             local_msg = None if error is None else f"rank {self.global_rank}: {type(error).__name__}: {error}"
-            dist.all_gather_object(errors, local_msg)
+            dist.all_gather_object(errors, local_msg, group=self.host_group)
             if error is not None:
                 raise error
             failed = [msg for msg in errors if msg is not None]
             if failed:
-                raise RuntimeError("Distributed load_model failed: " + "; ".join(failed))
+                raise RuntimeError(f"Distributed {label} failed: " + "; ".join(failed))
         elif error is not None:
             raise error
+
+    @select_runner_method
+    def _run_and_sync(self, input_info):
+        result = self._run_generation(input_info)
+        if self.world_size > 1:
+            dist.barrier()
+        return result
+
+    @select_runner_method
+    def _save_on_main(self, save_output):
+        if self.is_main_process:
+            save_output()
 
     def run_pipeline(self, input_info):
         runner_name = self.__class__.__name__
@@ -189,17 +181,17 @@ class Magi2BaseRunner(BaseRunner):
                 monitor_cli.lightx2v_worker_request_count.inc()
             self.input_info = input_info
             try:
-                frames_thwc, audio_waveform, fps = self._run_generation(input_info)
-                if self.world_size > 1:
-                    self._host_barrier()
+                frames_thwc, audio_waveform, fps = self._run_and_sync(input_info)
 
+                # Silent requests may never initialize the audio codec.
+                sample_rate = self.audio_vae.sample_rate if self.audio_vae is not None else MAGI2_AUDIO_SAMPLE_RATE
                 if input_info.return_result_tensor:
                     result = (
                         {
                             "video": frames_thwc,
                             "audio": audio_waveform,
                             "fps": fps,
-                            "sampling_rate": int(self.config.get("audio_sampling_rate", 44100)),
+                            "sampling_rate": sample_rate,
                         }
                         if self.is_main_process
                         else {"video": None, "audio": None}
@@ -209,21 +201,24 @@ class Magi2BaseRunner(BaseRunner):
                     return result
 
                 out_path = input_info.save_result_path
-                if self.is_main_process and out_path:
+
+                def save_output():
+                    if not out_path:
+                        return
                     with ProfilingContext4DebugL2("Finish Audio-Video Output"):
                         logger.info("🎬 Start to save video 🎬")
                         save_av_mp4(
                             frames_thwc=frames_thwc,
                             fps=fps,
                             audio_waveform=audio_waveform,
-                            audio_sample_rate=int(self.config.get("audio_sampling_rate", 44100)),
+                            audio_sample_rate=sample_rate,
                             output_path=out_path,
                             video_codec_options=self.config.get("video_codec_options"),
                         )
                         self.record_output("video", out_path)
                     logger.info(f"✅ Video saved successfully to: {out_path} ✅")
-                if self.world_size > 1:
-                    self._host_barrier()
+
+                self._save_on_main(save_output)
                 if GET_RECORDER_MODE():
                     monitor_cli.lightx2v_worker_request_success.inc()
                 return {"video": None, "audio": None}

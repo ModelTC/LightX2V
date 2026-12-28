@@ -18,7 +18,7 @@ Welcome to LightX2V! This guide will help you quickly set up the environment and
 
 - **Operating System**: Linux (Ubuntu 18.04+) or Windows 10/11
 - **Python**: 3.10 or higher
-- **PyTorch** 2.11 or later. The standalone NVIDIA Triton package requires Triton 3.6 or later.
+- **PyTorch** 2.11 or later. The NVIDIA kernels require Triton 3.6 or later.
 - **GPU**: NVIDIA GPU with CUDA support; required VRAM depends on the model and configuration
 - **Memory**: Enough host RAM for the selected model, including CPU offload buffers
 - **Storage**: At least 50GB available space
@@ -67,7 +67,6 @@ Inside the container, install the current checkout, then continue with [Generate
 
 ```bash
 pip install -v -e .
-pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 Models and outputs stored in the repository directory persist on the host. After exiting, use `docker start -ai lightx2v` to enter the container again.
@@ -138,11 +137,10 @@ git clone https://github.com/thu-ml/SageAttention.git
 
 **Standard FP8 and INT8**
 
-Install the standalone NVIDIA Triton package from the repository root. It also provides RMSNorm. Standard quantization requires no manual CUDA extension build. Triton compiles kernels on first use.
+LightX2V includes NVIDIA Triton kernels for FP8, INT8 and RMSNorm. Standard quantization requires no manual CUDA extension build. Triton compiles kernels on first use.
 
 ```bash
-pip install -e lightx2v_kernel/nvidia/triton
-python -c "from lightx2v_kernel_nvidia_triton import fp8_linear, int8_linear"
+python -c "from lightx2v_kernel.nvidia.triton import fp8_linear, int8_linear"
 ```
 
 Select `fp8-triton` or `int8-triton` to match the weights. On A100, choose `int8-triton`. Requesting FP8 raises an error. Dedicated accumulation modes additionally require a matching `lightx2v-kernel-nvidia-cuda` build. See the [quantization guide](../method_tutorials/quantization.md).
@@ -157,7 +155,6 @@ git clone https://github.com/KONAKONA666/q8_kernels.git
 ```
 
 > 💡 **Note**:
-> - You can skip the standalone package when the configuration uses neither Triton quantization nor other operations from that package, such as RMSNorm.
 > - Quantized models can be downloaded from [LightX2V HuggingFace](https://huggingface.co/lightx2v)
 > - For more quantization information, please refer to the [Quantization Documentation](../method_tutorials/quantization.md)
 
@@ -259,12 +256,11 @@ pip install --no-index --find-links . sageattention
 
 **Standard FP8 and INT8**
 
-To try the Windows path, first install compatible builds of PyTorch 2.11+ and `triton-windows` 3.6+. The Windows Triton distribution has a different package name, so check the imports before installing the standalone package from the repository root. This path has not been verified on Windows.
+To try the Windows path, first install compatible builds of PyTorch 2.11+ and `triton-windows` 3.6+. Check the imports below from the repository root. This path has not been verified on Windows.
 
 ```bat
 python -c "import torch, triton; print(torch.__version__, triton.__version__)"
-pip install --no-deps -e lightx2v_kernel/nvidia/triton
-python -c "from lightx2v_kernel_nvidia_triton import fp8_linear, int8_linear"
+python -c "from lightx2v_kernel.nvidia.triton import fp8_linear, int8_linear"
 ```
 
 **Optional Q8 kernels**

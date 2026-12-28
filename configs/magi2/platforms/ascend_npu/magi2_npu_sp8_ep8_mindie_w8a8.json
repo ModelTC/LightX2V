@@ -1,0 +1,35 @@
+{
+  "model_cls": "magi2",
+  "magi2_moe_backend": "mindie_fused_w8a8",
+  "attn_type": "flash_attn3",
+  "use_turbo_vae": true,
+  "vae_decode_parallel": true,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": true,
+  "cpu_offload": true,
+  "offload_granularity": "block",
+  "cpu_offload_block_contiguous": false,
+  "pre_post_resident": true,
+  "first_block_resident": true,
+  "pin_cpu_weights": false,
+  "use_compile": false,
+  "warmup": true,
+  "enable_cfg": false,
+  "parallel": {
+    "cfg_p_size": 1,
+    "seq_p_size": 8,
+    "seq_p_attn_type": "ulysses",
+    "ep_size": 8,
+    "overlap_ep": true
+  },
+  "request_defaults": {
+    "seconds": 10.0,
+    "aspect_ratio": "16:9",
+    "infer_steps": 16,
+    "video_shift": 7.0,
+    "audio_shift": 3.0,
+    "generate_audio": true,
+    "video_decoder": "turbo",
+    "seed": 42
+  }
+}

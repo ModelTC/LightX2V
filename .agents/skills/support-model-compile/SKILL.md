@@ -5,8 +5,6 @@ description: Implement, review, debug, and benchmark `use_compile` and `torch.co
 
 # Support LightX2V Compile
 
-English | [简体中文](SKILL.md)
-
 ## Goal
 
 Use the shared LightX2V block compile mechanism with minimal changes. Add compile support for modes that already run in eager mode and preserve the behavior of `use_compile=false`.
@@ -17,7 +15,7 @@ Match the work to the task. A review provides code evidence and identifies verif
 
 This skill covers `torch.compile` through `use_compile`. Evaluate `use_magi_compile` and CUDA Graph separately if a comparison is requested.
 
-When the task also requires warmup, or a performance acceptance test depends on warmup that the target lacks, first use [support-model-warmup](../support-model-warmup/SKILL_EN.md) to implement eager warmup. Warmup and compile share the production operators and keep their lifecycle and dispatch logic separate.
+When the task also requires warmup, or a performance acceptance test depends on warmup that the target lacks, first use [support-model-warmup](../support-model-warmup/SKILL.md) to implement eager warmup. Warmup and compile share the production operators and keep their lifecycle and dispatch logic separate.
 
 ## 1. Audit the inference path
 
@@ -98,7 +96,7 @@ A cache entry also stores the identity of the block or phase object. Recreate th
 
 Keep layer-index state in the model’s own loop or specialized subclass when needed. The shared `run_block()` stays independent of `self.block_idx`.
 
-See [implementation patterns](references/implementation-patterns_en.md) for the shared structure and Wan, Qwen-Image, and LTX2/LTX2.3 examples.
+See [implementation patterns](references/implementation-patterns.md) for the shared structure and Wan, Qwen-Image, and LTX2/LTX2.3 examples.
 
 ## 3. Handle runtime state
 
@@ -113,7 +111,7 @@ rg -n "self\\.block_idx|self\\.[A-Za-z0-9_]+\\s*=|is_compiling|is_dynamo_compili
 - Compute small guider or branch flags in the loop and pass them explicitly to `infer_block` as booleans or small scalars.
 - Create or refresh request-specific tensors before the block loop when the first block currently writes them into `self`.
 - Resolve stable Python values such as dtype, dimensions, and config flags during initialization.
-- Standard requests use `prepare_request()` and store request fields in `InputInfo`. Check custom embedded callers and `LightX2VPipeline.modify_config()` for mutations to the shared config. Address this path when code or guard evidence shows a mutation. Cache only the initialization constants the graph needs.
+- [`LightX2VPipeline.generate()`](../../../lightx2v/pipeline.py) calls `prepare_request()` to build `InputInfo`. If guards fail on the shared config, trace actual writes by the caller or runner. Cache only the initialization constants the graph needs.
 - Override `run_block()` in the specific subclass if it alone needs layer-index state.
 
 Make state explicit where it enters the graph, affects correctness, or triggers recompiles.
@@ -136,7 +134,7 @@ Inspect attention, RoPE, RMSNorm, quantized matrix multiplication, and Triton or
 - Verify numerical agreement between eager and compile.
 - Check that performance comparisons use the same actual kernels.
 
-To isolate third-party code, define a module-level `torch.library.custom_op` and register its fake implementation. Dynamo treats the custom op as a graph boundary. Its kernel launches still run, and fusion stops at that boundary. Triton, CUDA extensions, and third-party JIT code inside the op may still compile or specialize on runtime signatures. See [compilation inside custom ops and dynamic Triton scalars](references/implementation-patterns_en.md#compilation-inside-custom-ops-and-dynamic-triton-scalars).
+To isolate third-party code, define a module-level `torch.library.custom_op` and register its fake implementation. Dynamo treats the custom op as a graph boundary. Its kernel launches still run, and fusion stops at that boundary. Triton, CUDA extensions, and third-party JIT code inside the op may still compile or specialize on runtime signatures. See [compilation inside custom ops and dynamic Triton scalars](references/implementation-patterns.md#compilation-inside-custom-ops-and-dynamic-triton-scalars).
 
 Reject confirmed incompatible combinations at initialization when a reliable fallback is unavailable. Change `lightx2v/common/ops` only after isolating the shared operator and validating all affected paths.
 
@@ -150,7 +148,7 @@ torch.compile(callable, dynamic=None)
 
 Keep `mode="reduce-overhead"` and CUDA Graph outside the default integration.
 
-For unexpected cache counts, recompiles, kernel dispatch changes, a slow Step 1, offload regressions, or OOM, follow the evidence in the [casebook](references/casebook_en.md).
+For unexpected cache counts, recompiles, kernel dispatch changes, a slow Step 1, offload regressions, or OOM, follow the evidence in the [casebook](references/casebook.md).
 
 ## 6. Validate correctness
 
@@ -174,7 +172,7 @@ Run the supported modes with the original user scripts. Keep the model, checkpoi
 
 If compatibility requires different kernels, report the result as a comparison of complete optimization stacks. Attribute a gain to compile alone only when the actual kernels match.
 
-If final diffusion outputs differ, establish eager reproducibility and then compare one block or the first denoising step before errors accumulate. Validate numerical agreement even when the images look similar. See [similar visuals with different numerical results](references/casebook_en.md#14-similar-visuals-with-different-numerical-results).
+If final diffusion outputs differ, establish eager reproducibility and then compare one block or the first denoising step before errors accumulate. Validate numerical agreement even when the images look similar. See [similar visuals with different numerical results](references/casebook.md#14-similar-visuals-with-different-numerical-results).
 
 Use two levels of evidence.
 
@@ -185,7 +183,7 @@ Check eager at the production shape before attributing an OOM. If eager fits and
 
 ## 7. Benchmark steady-state gains
 
-Enable warmup for both paths. Use the production call chain to cover the same graph signature, offload object lifecycle, and leaf-operator dispatch. Include original shapes, tokens, frames, dtype, layout, branch, and stage. For multimodal or sequence-parallel paths, also compare local tensors after packing, padding, and SP, especially the actual query and key lengths on each rank. Fix unreliable warmup using [support-model-warmup](../support-model-warmup/SKILL_EN.md) before benchmarking compile.
+Enable warmup for both paths. Use the production call chain to cover the same graph signature, offload object lifecycle, and leaf-operator dispatch. Include original shapes, tokens, frames, dtype, layout, branch, and stage. For multimodal or sequence-parallel paths, also compare local tensors after packing, padding, and SP, especially the actual query and key lengths on each rank. Fix unreliable warmup using [support-model-warmup](../support-model-warmup/SKILL.md) before benchmarking compile.
 
 - Complete a warmup and formal request for each mode as a functional check.
 - Run at least three trials per group.
@@ -213,7 +211,7 @@ relative Step 1 overhead = Step 1 / steady - 1
 
 Keep individual measurements and report their mean and spread. A faster steady state can make relative Step 1 overhead larger even when the absolute overhead falls. Check the denominator and the recompile logs before attributing the difference.
 
-For a slow Step 1 after warmup, use the [casebook](references/casebook_en.md#7-step-1-remains-slow-after-warmup) to distinguish graph or kernel compilation, first use of resources at the production shape, data-dependent work, and timing noise.
+For a slow Step 1 after warmup, use the [casebook](references/casebook.md#7-step-1-remains-slow-after-warmup) to distinguish graph or kernel compilation, first use of resources at the production shape, data-dependent work, and timing noise.
 
 Report first-request latency, steady-state throughput, and total cold-start cost separately. Measure total latency when compilation moves into warmup. Eager may still be suitable for one-shot use.
 

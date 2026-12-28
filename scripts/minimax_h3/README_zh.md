@@ -29,23 +29,22 @@
 | [`minimax_h3_subject_replace`](../../configs/minimax_h3/minimax_h3_subject_replace.json) | **主体替换** 保留原片镜头，同时替换指定商品、衣服、配饰、人物或背景。 | [主体替换](run_minimax_h3_subject_replace.sh) |
 | [`minimax_h3_remake`](../../configs/minimax_h3/minimax_h3_remake.json) | **创意复刻** 用新素材重新设计画面和动作，参考原片的运镜、转场和节奏。 | [创意复刻](run_minimax_h3_remake.sh) |
 
-### 准备共用权重
+### 编辑权重和缓存
 
-四个入口默认使用 FL2VA + Ref2VA 混合底模、Pika Flex 1.0（强度 1.0）和 Character Swap v1.5（强度 0.5），用 LCM 推理 6 步。保留原生 H3 的 `transformer_ref` 权重分片和索引。在仓库根目录执行一次以下命令，合并 LoRA 并生成共用的 AdaLN 缓存。
+四个编辑预设共用一份已转换的 BF16 权重和配套的 AdaLN 缓存。请自行提供权重和缓存，并保留原生 H3 模型目录。默认路径相对于 `H3_MODEL_PATH`。
+
+| 配置项 | 默认路径 | 用途 |
+| --- | --- | --- |
+| `dit_original_ckpt` | `editing/character_swap_pika6_bf16.safetensors` | 已合并 LoRA 的 BF16 权重 |
+| `adaln_cache_dir` | `adaln/` | 配套 AdaLN 缓存的根目录 |
+
+默认权重使用 FL2VA + Ref2VA 混合底模，已合并 Pika Flex 1.0（强度 1.0）和 Character Swap v1.5（强度 0.5），采用 6 步 LCM 推理。
+
+[加载器](../../lightx2v/models/runners/minimax_h3/edit/config.py)会核对 safetensors 元数据中的两个字符串。`original` 填写 `hybrid_checkpoint` 的文件名，不含目录。`lora` 按 `premerged_loras` 的顺序，将 `(文件名, float(强度))` 组成列表后取 Python `repr`。未合并 LoRA 时填写 `[]`。
 
 ```bash
 export H3_MODEL_PATH=/path/to/MiniMax-H3
 export DTYPE=BF16 SENSITIVE_LAYER_DTYPE=BF16
-
-hf download smhfacct/Minimax-H3-fl2va-ref2va-hybrid-models minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
-  --local-dir "$H3_MODEL_PATH/editing"
-hf download Comfy-Org/MiniMax-H3 loras/pika_h3_flex_ref2va_v1_bf16.safetensors \
-  --local-dir "$H3_MODEL_PATH"
-hf download akatz-ai/MiniMax-H3-Character-Swap-LoRA h3_character_swap_v1.5.safetensors \
-  --local-dir "$H3_MODEL_PATH/loras"
-
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" \
-  --config_json configs/minimax_h3/minimax_h3_animate.json
 ```
 
 ### 离线推理
@@ -120,22 +119,17 @@ python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2
 
 ### Singularity V3 BF16
 
-保留 MiniMax-H3 原目录及 `transformer_ref` 的权重分片和索引。转换工具读取其布局，将 [V3 完整版 BF16 权重](https://huggingface.co/DataifyResearch/Minimax-h3_Singularity_V3) 转成原生格式并用 V3 生成 AdaLN 缓存。下载和每份转换产物各占约 62 GiB，可将 `dit_original_ckpt` 设为其他磁盘上的绝对路径。
-
-**普通 Ref2AV** 直接下载 V3，使用[不合并 LoRA 的 29 步配置](../../configs/minimax_h3/minimax_h3_singularity_v3.json)。
+使用[普通 Ref2AV 的 29 步预设](../../configs/minimax_h3/minimax_h3_singularity_v3.json)时，请自行提供已转换为原生格式的 V3 BF16 权重 `editing/singularity_v3_bf16.safetensors` 和配套的 AdaLN 缓存。此预设不合并 LoRA。
 
 ```bash
-hf download DataifyResearch/Minimax-h3_Singularity_V3 Minimax-h3_Singularity_ref2va_v3_bf16.safetensors \
-  --local-dir "$H3_MODEL_PATH/editing"
 config=configs/minimax_h3/minimax_h3_singularity_v3.json
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json "$config"
 python -m lightx2v.infer --model_cls minimax_h3 --model-variant ref2av --task ref2av \
   --model_path "$H3_MODEL_PATH" --config_json "$config" \
   --image_path product.png --prompt 'A slow orbit around the product in <Picture 1>.' \
   --save_result_path product.mp4
 ```
 
-**六步编辑**只需下载 V3 和上文的两份 LoRA。从四个编辑配置中选一个，下面示例沿用 Pika 1.0 和 Swap 0.5。四个入口可以共用同一配方的转换产物，更换配方时请使用不同的输出文件名。
+**六步编辑**需要另一份已合并两份 LoRA 的 V3 权重和配套缓存。下面的示例假设权重已放在 `editing/singularity_v3_pika6_swap05_bf16.safetensors`，缓存根目录为 `adaln/`。
 
 ```bash
 export model=minimax_h3_subject_replace
@@ -148,7 +142,6 @@ config["hybrid_checkpoint"] = "editing/Minimax-h3_Singularity_ref2va_v3_bf16.saf
 config["dit_original_ckpt"] = "editing/singularity_v3_pika6_swap05_bf16.safetensors"
 Path("edit-v3.json").write_text(json.dumps(config, indent=2))
 PYTHON
-python -m tools.convert.prepare_minimax_h3_edit --model_path "$H3_MODEL_PATH" --config_json edit-v3.json
 python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2av \
   --model_path "$H3_MODEL_PATH" --config_json edit-v3.json \
   --video_path ad.mp4 --image_path product.png --reference_roles 'the bottle on the table' \
@@ -157,7 +150,7 @@ python -m lightx2v.infer --model_cls "$model" --task ref2av --model-variant ref2
 
 ### HTTP 服务
 
-在准备好权重的终端中启动服务。以下示例运行人物替换。
+在设置了 `H3_MODEL_PATH` 的终端中启动服务。以下示例运行人物替换。
 
 ```bash
 model=minimax_h3_replace
@@ -177,7 +170,9 @@ curl -sS http://127.0.0.1:8000/v1/tasks/video/ -H 'Content-Type: application/jso
 
 ## AdaLN 缓存
 
-上面的四个编辑入口共用准备命令生成的 AdaLN 缓存。普通 `minimax_h3` 推理和服务可按以下步骤生成缓存。已有匹配缓存时可跳过。
+四个编辑入口共用与转换权重配套的 AdaLN 缓存。缓存匹配时会检查权重文件的绝对路径、大小和修改时间。任一项变化都会导致原缓存不再匹配。
+
+普通 `minimax_h3` 推理和服务可按以下步骤生成缓存。已有匹配缓存时可跳过。
 
 1. **确认缓存配置。** 推理 JSON 中保留以下字段（示例配置已包含）：
 

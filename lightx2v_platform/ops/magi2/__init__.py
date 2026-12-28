@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Resolve optional MAGI-2 extensions once, before binding model classes and kernels."""
+
+from importlib import import_module
+
+from lightx2v_platform.base.global_var import PLATFORM
+from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
+
+_module = getattr(PLATFORM_DEVICE_REGISTER[PLATFORM], "magi2_backend", None)
+backend = import_module(_module) if _module else None
+
+
+def get_extension(component, name, default=None):
+    """A platform only needs to implement the operations it overrides."""
+    return getattr(getattr(backend, component, None), name, default)
+
+
+def select_kernel(default, name=None):
+    """Bind an operator once, before torch.library registration or graph capture."""
+    return get_extension("kernels", name or default.__name__, default)
+
+
+def select_runner_method(default):
+    """Bind platform-specific runner operations once at class definition."""
+    return get_extension("runner", default.__name__, default)
+
+
+def configure(config: dict) -> None:
+    """Validate platform-specific options before opening any checkpoint."""
+    if (config.get("hybrid_host_offload") or config.get("dense_weight_sharding")) and get_extension("offload", "StagedEventSlotManager") is None:
+        raise ValueError(f"Platform {PLATFORM!r} does not support these MAGI-2 memory options")
+    if not get_extension("runner", "supports_quant_overrides", False):
+        if config.get("magi2_moe_backend", "native") != "native" or config.get("magi2_moe_quant_ckpt") is not None:
+            raise ValueError(f"Platform {PLATFORM!r} does not support this MAGI-2 MoE configuration")
+        if config.get("attn_quant_scheme") not in (None, "Default") or config.get("magi2_attn_quant_ckpt") is not None:
+            raise ValueError(f"Platform {PLATFORM!r} does not support this MAGI-2 attention quantization configuration")
+    if backend is not None:
+        backend.runner.configure(config)

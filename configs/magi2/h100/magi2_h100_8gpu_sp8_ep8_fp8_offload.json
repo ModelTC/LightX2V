@@ -10,6 +10,7 @@
   "vae_cpu_offload": true,
   "cpu_offload": true,
   "offload_granularity": "block",
+  "offload_resident_blocks": 25,
   "cpu_offload_block_contiguous": false,
   "pre_post_resident": true,
   "first_block_resident": true,
@@ -25,6 +26,7 @@
   },
   "request_defaults": {
     "seconds": 10.0,
+    "resolution": "720p",
     "aspect_ratio": "16:9",
     "infer_steps": 16,
     "video_shift": 7.0,

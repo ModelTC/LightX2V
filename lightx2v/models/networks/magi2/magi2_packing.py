@@ -8,12 +8,16 @@ from dataclasses import dataclass, field
 
 import torch
 
+from lightx2v_platform.ops.magi2 import backend
+
 from .output_spec import MAGI2_AUDIO_DOWNSAMPLE, MAGI2_AUDIO_LATENT_FPS, MAGI2_AUDIO_SAMPLE_RATE, MAGI2_FPS, MAGI2_FRAME_RATES, MAGI2_SIZES
 from .packing import MAGI2_MODALITY_AUDIO, MAGI2_MODALITY_TEXT, MAGI2_MODALITY_VIDEO
 
 MAGI2_TIME_POS_FPS: float = 5.0
 MAGI2_REFERENCE_VIDEO_FPS: float = 12.5
 MAGI2_TIME_CHANNEL_DIM: int = 64
+_SEQUENCE_ALIGNMENT = getattr(backend, "sequence_alignment", 1)
+_CPU_COORDINATE_AXES = getattr(backend, "cpu_coordinate_axes", False)
 
 
 def _snap_frames(frames: float) -> float:
@@ -87,13 +91,14 @@ def get_coords(
     t_dim, h_dim, w_dim = shape
     if t_dim == 0 or h_dim == 0 or w_dim == 0:
         return torch.empty((0, 9), device=device, dtype=torch.float32)
-    t_vals = torch.arange(t_dim, dtype=torch.float32).to(device) if time_positions is None else time_positions.float()
-    grid = torch.meshgrid(
-        t_vals,
-        torch.arange(h_dim, dtype=torch.float32).to(device),
-        torch.arange(w_dim, dtype=torch.float32).to(device),
-        indexing="ij",
-    )
+
+    def axis(length):
+        if _CPU_COORDINATE_AXES:
+            return torch.arange(length, dtype=torch.float32, device="cpu").to(device)
+        return torch.arange(length, dtype=torch.float32, device=device)
+
+    t_vals = axis(t_dim) if time_positions is None else time_positions.float()
+    grid = torch.meshgrid(t_vals, axis(h_dim), axis(w_dim), indexing="ij")
     flat = torch.stack(grid, dim=-1).reshape(-1, 3)
     meta = torch.tensor([t_dim, h_dim, w_dim, *ref_shape], device=device, dtype=torch.float32)
     return torch.cat([flat, meta.expand(flat.shape[0], -1)], dim=-1)
@@ -247,8 +252,12 @@ class Magi2OfficialSequence:
         chunks += [(MAGI2_MODALITY_VIDEO, flatten_video_tokens(v)) for v in refs.videos]
 
         sizes = [self.V, self.A, self.L] + [rows.shape[0] for _, rows in chunks]
+        # These global boundaries survive the sequence-to-head exchange. Local
+        # modality IDs cannot distinguish a reference image from generated video.
+        self.segment_lengths = tuple(sizes)
+        self.sparse_blocks: torch.Tensor | None = None
         self.valid = sum(sizes)
-        pad_unit = sp_size * 16 if torch.device(device).type == 'supa' else sp_size
+        pad_unit = sp_size * _SEQUENCE_ALIGNMENT
         self.total = math.ceil(self.valid / pad_unit) * pad_unit
         pad = self.total - self.valid
 

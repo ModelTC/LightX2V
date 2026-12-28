@@ -14,10 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-try:
-    from triton.language.extra.cuda import libdevice
-except ModuleNotFoundError:  # non-NVIDIA Triton distributions (e.g. MUSA) expose it one level up
-    from triton.language.extra import libdevice
+from lightx2v_platform.ops.utils.triton_libdevice import libdevice
 
 # Validation and launch-shape helpers
 
@@ -30,7 +27,7 @@ def _unsupported(message):
 
 def _check_cuda_layout(*tensors, allow_strided=False):
     for tensor in tensors:
-        if tensor.device.type != "cuda":
+        if not tensor.is_cuda:
             _unsupported(f"layout kernels require CUDA tensors, got device={tensor.device}")
         if not allow_strided and not tensor.is_contiguous():
             _unsupported("layout kernels require contiguous tensors")

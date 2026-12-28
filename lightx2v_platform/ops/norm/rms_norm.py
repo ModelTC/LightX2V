@@ -15,6 +15,6 @@ def rms_norm(x, weight, eps):
                 return aiter_rms_norm(flat, weight, eps).view(x.shape)
         return torch.nn.functional.rms_norm(x, (x.shape[-1],), weight=weight, eps=eps)
 
-    from lightx2v_kernel_nvidia_triton import rms_norm as triton_rms_norm
+    from lightx2v_kernel.nvidia.triton import rms_norm as triton_rms_norm
 
     return triton_rms_norm(x, weight, eps)

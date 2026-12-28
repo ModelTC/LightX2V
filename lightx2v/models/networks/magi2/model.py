@@ -20,9 +20,12 @@ from lightx2v.models.networks.magi2.magi2_packing import Magi2OfficialSequence
 from lightx2v.models.networks.magi2.weights.post_weights import Magi2PostWeights
 from lightx2v.models.networks.magi2.weights.pre_weights import Magi2PreWeights
 from lightx2v.models.networks.magi2.weights.transformer_weights import Magi2TransformerWeights
+from lightx2v_platform.ops.magi2 import backend
+
+_ModelBase = backend.model.PlatformBaseModel if backend is not None else Magi2BaseModel
 
 
-class Magi2Model(Magi2BaseModel):
+class Magi2Model(_ModelBase):
     """40-layer GQA + Multi-Head MoE + 4-stream v2 mHC DiT for official MAGI-2."""
 
     pre_weight_class = Magi2PreWeights
@@ -70,6 +73,8 @@ class Magi2Model(Magi2BaseModel):
         self.pre_infer_class = Magi2PreInfer
         self.post_infer_class = Magi2PostInfer
         self.transformer_infer_class = Magi2OffloadTransformerInfer if self.cpu_offload else Magi2TransformerInfer
+        if backend is not None:
+            self._configure_platform_infer()
 
     def _init_infer(self) -> None:
         self.pre_infer = self.pre_infer_class(self.config, self.arch_config, param_dtype=self.param_dtype)

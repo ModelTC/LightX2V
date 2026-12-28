@@ -47,7 +47,7 @@ class Magi2PostInfer:
         local_out = torch.zeros(flat.shape[0], self.out_dim, dtype=torch.float32, device=flat.device)
 
         v_rows = seq.local_rows[MAGI2_MODALITY_VIDEO]
-        chunk = self.config.get("token_chunk_size") or 8192
+        chunk = self.config.get("token_chunk_size") or len(flat)
         for idx in v_rows.split(chunk) if v_rows.numel() else ():
             normed = self._unscaled_rms_norm(flat.index_select(0, idx))
             local_out[idx, : self.arch.video_in_channels] = weights.final_linear_video.apply(normed)

@@ -17,13 +17,14 @@ import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 from safetensors import safe_open
-from transformers import AutoProcessor, Qwen3_5Config, Qwen3_5Model
+from transformers import AutoProcessor, Qwen2Tokenizer, Qwen3_5Config, Qwen3_5Model
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5VisionRotaryEmbedding,
     create_causal_mask,
     create_recurrent_attention_mask,
 )
 
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager, record_stream
 from lightx2v.common.offload.module_adapter import (
     NativeModuleBlockSlot,
@@ -38,8 +39,9 @@ from lightx2v.models.networks.magi2.references import (
     media_seconds,
     video_size,
 )
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX
+from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import get_extension
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -50,7 +52,6 @@ USER_PROMPT_MARKER = "User Prompt:\n"
 AUDIO_PLACEHOLDER = "[音频素材]"
 QWEN_VIDEO_FPS = 2.0
 QWEN_MAX_VIDEO_FRAMES = 768
-TRANSFORMERS_VERSION = "5.17.0"
 MAX_PROMPT_TOKENS = 16384
 FEATURE_LAYER = 61  # output after layers[61] == hidden_states[-3] of 64 decoder layers
 FEATURE_DIM = 5120
@@ -164,33 +165,6 @@ def _install_fp8_linears(model: Qwen3_5Model, weight_map: dict[str, str], scheme
     return quantized
 
 
-
-def _ensure_biren_qwen35_gdn_cpu_patch(lm) -> None:
-    """Route Qwen3.5 reference chunk_gated_delta_rule (5D matmul + solve_triangular) to CPU on BR166M."""
-    import transformers.models.qwen3_5.modeling_qwen3_5 as q35
-
-    orig_fn = getattr(q35, "_biren_orig_gdn", q35.torch_chunk_gated_delta_rule)
-    q35._biren_orig_gdn = orig_fn
-
-    def _cpu_gdn(*args, **kwargs):
-        dev = None
-        for v in list(args) + list(kwargs.values()):
-            if isinstance(v, torch.Tensor) and v.device.type == "supa":
-                dev = v.device
-                break
-        if dev is None:
-            return orig_fn(*args, **kwargs)
-        c_args = tuple(v.cpu() if isinstance(v, torch.Tensor) else v for v in args)
-        c_kwargs = {k: (v.cpu() if isinstance(v, torch.Tensor) else v) for k, v in kwargs.items()}
-        out, state = orig_fn(*c_args, **c_kwargs)
-        return out.to(dev), (state.to(dev) if isinstance(state, torch.Tensor) else state)
-
-    q35.torch_chunk_gated_delta_rule = _cpu_gdn
-    for mod in lm.modules():
-        if hasattr(mod, "chunk_gated_delta_rule"):
-            mod.chunk_gated_delta_rule = _cpu_gdn
-
-
 class Magi2JointQwen35Encoder:
     """Official MAGI-2 joint prompt/reference Qwen3.5-27B encoder on rank 0 with low-VRAM block streaming.
 
@@ -208,13 +182,8 @@ class Magi2JointQwen35Encoder:
         pin_cpu_weights: bool = True,
         load_workers: int = 4,
         quant_scheme: str | None = None,
-        pin_memory: bool = True,
         host_group: dist.ProcessGroup | None = None,
     ) -> None:
-        import transformers
-
-        if transformers.__version__ != TRANSFORMERS_VERSION:
-            logger.warning(f"[magi2] official MAGI-2 text encoder expects transformers=={TRANSFORMERS_VERSION}, found {transformers.__version__}; features may differ across versions")
         if quant_scheme not in (None, "fp8-triton", "fp8-f16-accum"):
             raise ValueError(f"Unsupported MAGI-2 text_encoder_quant_scheme: {quant_scheme}")
         self.quant_scheme = quant_scheme
@@ -222,11 +191,11 @@ class Magi2JointQwen35Encoder:
         self.device = device
         self.param_dtype = param_dtype
         self.cpu_offload = bool(cpu_offload)
-        self.pin_cpu_weights = bool(pin_cpu_weights and pin_memory)
-        self.pin_memory = self.pin_cpu_weights
+        self.pin_cpu_weights = pin_cpu_weights
         self.host_group = host_group
-        self.is_distributed = dist.is_initialized() and dist.get_world_size() > 1
-        self.is_src_rank = (not dist.is_initialized()) or dist.get_rank() == 0
+        rank, world_size = get_rank_and_world_size()
+        self.is_distributed = world_size > 1
+        self.is_src_rank = rank == 0
 
         self.processor = None
         self.model: Qwen3_5Model | None = None
@@ -234,6 +203,9 @@ class Magi2JointQwen35Encoder:
 
         if self.is_src_rank:
             self.processor = AutoProcessor.from_pretrained(checkpoint_dir, local_files_only=True)
+            # Match MAGI-2's original prompt IDs even when AutoProcessor selects Qwen3_5Tokenizer.
+            if not isinstance(self.processor.tokenizer, Qwen2Tokenizer):
+                self.processor.tokenizer = Qwen2Tokenizer.from_pretrained(checkpoint_dir, local_files_only=True)
             self._load_rank0_model(load_workers=load_workers)
 
     def _load_rank0_model(self, *, load_workers: int) -> None:
@@ -292,6 +264,7 @@ class Magi2JointQwen35Encoder:
             raise ValueError(f"Qwen3.5-27B missing {len(missing)} tensor(s), first: {missing[:8]}")
 
         target_device = torch.device("cpu") if self.cpu_offload else self.device
+        pin_weight = get_extension("weights", "pin_encoder_weight")
         for k in list(state.keys()):
             t = state.pop(k)
             if (k in fp8_weights) != (t.dtype == torch.float8_e4m3fn):
@@ -299,13 +272,8 @@ class Magi2JointQwen35Encoder:
             # Slot copies must retain the FP8 weights and the corresponding FP32 scales.
             dtype = torch.float32 if k.endswith(".weight_scale") else self.param_dtype
             t = t.to(device=target_device, dtype=torch.float8_e4m3fn if k in fp8_weights else dtype)
-            if self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers.") and t.device.type == "cpu":
-                try:
-                    t = t.pin_memory()
-                except RuntimeError:
-                    logger.warning("[magi2] Qwen pin_memory failed; keeping remaining encoder layers pageable")
-                    self.pin_cpu_weights = False
-                    self.pin_memory = False
+            if self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers."):
+                t = t.pin_memory() if pin_weight is None else pin_weight(self, t)
             state[k] = t
 
         model.load_state_dict(state, strict=True, assign=True)
@@ -314,10 +282,20 @@ class Magi2JointQwen35Encoder:
         # Re-materialize non-persistent rotary buffers skipped during meta init.
         lm_rot_cls = type(model.language_model.rotary_emb)
         model.language_model.rotary_emb = lm_rot_cls(cfg.text_config).to(self.device)
-        model.visual.rotary_pos_emb = Qwen3_5VisionRotaryEmbedding(cfg.vision_config).to(target_device)
+        # Replace the module used by the vision forward pass. An extra attribute leaves its buffers on meta.
+        vision_rope = Qwen3_5VisionRotaryEmbedding(cfg.vision_config).to(target_device)
+        if hasattr(model.visual, "rotary_emb"):
+            model.visual.rotary_emb = vision_rope
+        elif hasattr(model.visual, "rotary_pos_emb"):
+            model.visual.rotary_pos_emb = vision_rope
+        else:
+            raise RuntimeError("Unsupported Qwen3.5 vision encoder: expected rotary_emb or rotary_pos_emb")
 
         for p in model.parameters():
             p.requires_grad = False
+        prepare_encoder = get_extension("weights", "prepare_text_encoder")
+        if prepare_encoder is not None:
+            prepare_encoder(model.language_model)
         self.model = model.eval()
         logger.info(
             f"[magi2] loaded multimodal Qwen3.5-27B encoder on rank 0 ({self.active_layers}/{full_layers} active layers + visual tower, "
@@ -434,8 +412,6 @@ class Magi2JointQwen35Encoder:
     ) -> torch.Tensor:
         assert self.model is not None
         lm = self.model.language_model
-        if self.device.type == "supa":
-            _ensure_biren_qwen35_gdn_cpu_patch(lm)
         layers = lm.layers
         layer_types = lm.config.layer_types
         num_layers = len(layers)
@@ -485,7 +461,6 @@ class Magi2JointQwen35Encoder:
                         position_embeddings=position_embeddings,
                         attention_mask=causal_mask_mapping[layer_types[b_idx]],
                         position_ids=text_position_ids,
-                        past_key_values=None,
                         use_cache=False,
                     )
                     pool["manager"].record_free(slot_idx, stream=compute_stream)
@@ -525,16 +500,10 @@ class Magi2JointQwen35Encoder:
             mrope_position_ids = position_ids
 
         attention_mask = inputs["attention_mask"].to(self.device)
-        mask_kwargs = {
-            "config": lm.config,
-            "inputs_embeds": embeds,
-            "attention_mask": attention_mask,
-            "past_key_values": None,
-            "position_ids": text_position_ids,
-        }
+        # Transformers renamed the fourth argument from past_key_values to cache.
         causal_mask_mapping = {
-            "full_attention": create_causal_mask(**mask_kwargs),
-            "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+            "full_attention": create_causal_mask(lm.config, embeds, attention_mask, None, position_ids=text_position_ids),
+            "linear_attention": create_recurrent_attention_mask(lm.config, embeds, attention_mask),
         }
         lm.rotary_emb = lm.rotary_emb.to(self.device)
         position_embeddings = lm.rotary_emb(embeds, mrope_position_ids)
@@ -550,18 +519,10 @@ class Magi2JointQwen35Encoder:
                     position_embeddings=position_embeddings,
                     attention_mask=causal_mask_mapping[layer_types[idx]],
                     position_ids=text_position_ids,
-                    past_key_values=None,
                     use_cache=False,
                 )
 
         feature = hidden_states[0, prompt_start:].to(dtype=torch.bfloat16).contiguous()
-        if self.cpu_offload and self.device.type != "cpu":
-            feature = feature.cpu()
-            lm.rotary_emb = lm.rotary_emb.to("cpu")
-            del hidden_states, embeds, position_embeddings, causal_mask_mapping, attention_mask
-            import gc
-            gc.collect()
-            torch_device_module.empty_cache()
         if not torch.isfinite(feature).all():
             raise ValueError("Magi2JointQwen35Encoder returned nonfinite features")
         return feature

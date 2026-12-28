@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import VIDEO, without
-from lightx2v.utils.request_spec import Argument, RequestSpec
+from lightx2v.models.runners.request_args import VIDEO, Argument, RequestSpec, without
 
 SPECS = {
     "longcat_video_avatar": RequestSpec(

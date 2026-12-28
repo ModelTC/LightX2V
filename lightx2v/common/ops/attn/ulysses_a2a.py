@@ -31,34 +31,18 @@ def _get_round_robin_schedule(world_size, rank):
     return tuple(schedule)
 
 
-class TorchUlyssesA2A:
+class _TorchUlyssesA2A:
     """Ulysses all-to-all implemented by ``torch.distributed``."""
 
     @staticmethod
     def exchange(input_tensor, group=None, async_op=False):
-        if input_tensor.device.type == "supa" and input_tensor.ndim > 2:
-            orig_shape = input_tensor.shape
-            flat = input_tensor.numel() // orig_shape[0]
-            inp_2d = torch.empty((orig_shape[0], flat), dtype=input_tensor.dtype, device=input_tensor.device)
-            inp_2d.copy_(input_tensor.contiguous().reshape(orig_shape[0], flat))
-            out_2d = torch.empty_like(inp_2d)
-            work = dist.all_to_all_single(out_2d, inp_2d, group=group, async_op=async_op)
-            if work is not None:
-                class _KeepAliveWork:
-                    def __init__(self, inner, keep):
-                        self._inner = inner
-                        self._keep = keep
-                    def wait(self, *args, **kwargs):
-                        res = self._inner.wait(*args, **kwargs)
-                        self._keep = None
-                        return res
-                    def __getattr__(self, name):
-                        return getattr(self._inner, name)
-                work = _KeepAliveWork(work, inp_2d)
-            return out_2d.view(orig_shape), work
         output_tensor = torch.empty_like(input_tensor)
         work = dist.all_to_all_single(output_tensor, input_tensor, group=group, async_op=async_op)
         return output_tensor, work
+
+
+# Bind once so direct SP/EP calls and the backend factory use the same collective.
+TorchUlyssesA2A = A2A_BACKEND_REGISTER.get("torch", _TorchUlyssesA2A)
 
 
 class RoundRobinUlyssesA2A:

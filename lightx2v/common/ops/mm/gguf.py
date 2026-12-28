@@ -4,7 +4,7 @@ import torch
 from gguf import GGML_QUANT_SIZES
 from torch import nn
 
-from lightx2v.utils.ggml_tensor import GGUF_BLOCK_TYPES, dequantize
+from lightx2v.common.checkpoint.ggml_tensor import GGUF_BLOCK_TYPES, dequantize
 from lightx2v_platform.base import global_var
 
 
@@ -17,7 +17,7 @@ def gguf_block_linear(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor 
     if weight.dtype != torch.uint8 or nbytes != blocks * size:
         raise ValueError(f"Invalid GGML type {qtype} weight {weight.shape} ({weight.dtype}) for input {x.shape} and block offset {offset}")
     if weight.is_cuda and global_var.PLATFORM == "cuda" and qtype in GGUF_BLOCK_TYPES.values():
-        from lightx2v_kernel_nvidia_triton.gguf import gguf_dequantize
+        from lightx2v_kernel.nvidia.triton.gguf import gguf_dequantize
 
         dense = gguf_dequantize(weight, int(qtype), width, offset, x.dtype)
     else:

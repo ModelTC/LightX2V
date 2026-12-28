@@ -8,15 +8,16 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
-try:
+
+try:  # HEIF support is optional.
     from pillow_heif import register_heif_opener
-except ImportError:
-    def register_heif_opener():
-        pass
+except ImportError:  # pragma: no cover - environment dependent
+    register_heif_opener = None
 
 # Pillow's AVIF decoder and HEIF both accept the generic mif1/msf1 brands.
 Image.init()
-register_heif_opener()
+if register_heif_opener is not None:
+    register_heif_opener()
 
 
 def load_rgb_image(source) -> Image.Image:

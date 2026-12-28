@@ -133,7 +133,7 @@ bash scripts/wan22/run_wan22_moe_i2v.sh
 
 ### Usage Tips
 
-> 💡 **Quantized Model Usage**: To use quantized models, refer to the [Model Conversion Script](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/readme_zh.md) for conversion, or directly use pre-converted quantized models in Format 2 below
+> 💡 **Quantized Model Usage**: To use quantized models, refer to the [quantization Skill](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/quantize/SKILL.md) for conversion, or directly use pre-converted quantized models in Format 2 below
 >
 > 💡 **Memory Optimization**: For devices with RTX 4090 24GB or smaller memory, it's recommended to combine quantization techniques with CPU offload features:
 > - Quantization Configuration: Refer to [Quantization Documentation](../method_tutorials/quantization.md)
@@ -463,7 +463,7 @@ LoRA (Low-Rank Adaptation) models provide a lightweight model fine-tuning soluti
 
 LoRA files require a matching base model and cannot run independently. Set the weight path and strength through `lora_configs`; Wan2.2 MoE also needs `name` to select the high-noise or low-noise model.
 
-See the [LoRA deployment guide](../deploy_guides/lora_deploy.md#configuration-file-method) for configuration examples, static merging versus dynamic loading, and supported combinations. To produce a merged model file, use the [conversion guide](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/readme.md).
+See the [LoRA deployment guide](../deploy_guides/lora_deploy.md#configuration-file-method) for configuration examples, static merging versus dynamic loading, and supported combinations. To produce a merged model file, use the [LoRA merging instructions](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/merge_lora/SKILL.md).
 
 ---
 

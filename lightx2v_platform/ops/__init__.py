@@ -62,6 +62,7 @@ elif PLATFORM == "biren_supa":
     # Biren's shallow platform operators live in the core platform package,
     # at the same layer as Ascend and MetaX. Model-specific patches are
     # supplied by the optional lightx2v-patch-biren package.
+    from .a2a.biren_supa import *
     from .attn.biren_supa import *
     from .mm.biren_supa import *
     from .norm.biren_supa import *

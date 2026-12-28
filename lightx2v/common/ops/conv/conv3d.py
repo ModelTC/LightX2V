@@ -5,7 +5,7 @@ from loguru import logger
 
 from lightx2v.common.ops.compute_stats import convolution_flops
 from lightx2v.common.ops.utils import *
-from lightx2v.utils.core_op_stats import CoreOpStatistics
+from lightx2v.common.workload_stats import CoreOpStatistics
 from lightx2v.utils.envs import *
 from lightx2v.utils.registry_factory import CONV3D_WEIGHT_REGISTER
 

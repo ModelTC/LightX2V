@@ -52,8 +52,7 @@ server/
 
 ## NVIDIA quantized inference
 
-Install the standalone Triton package from the repository root with
-`python -m pip install ./lightx2v_kernel/nvidia/triton`. For a supported DiT,
+LightX2V includes the NVIDIA Triton kernels. For a supported DiT,
 enable `dit_quantized`, point `dit_quantized_ckpt` at the matching per-channel
 checkpoint and set `dit_quant_scheme` to `fp8-triton` or `int8-triton`. Both use per-token
 activation quantization and apply the scales in the matrix multiplication

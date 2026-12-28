@@ -17,6 +17,7 @@ from torch.nn.utils import weight_norm
 
 from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import backend
 
 try:
     from flash_attn import flash_attn_func as _flash_attn_func
@@ -195,7 +196,7 @@ class EarAttention(nn.Module):
         q = _apply_rotary_pos_emb(q.to(torch.float32), freqs).to(dtype)
         k = _apply_rotary_pos_emb(k.to(torch.float32), freqs).to(dtype)
 
-        if _flash_attn_func is not None and x.device.type == "cuda":
+        if _flash_attn_func is not None and x.is_cuda:
             qf, kf, vf = (rearrange(t, "b h n d -> b n h d").to(torch.float16) for t in (q, k, v))
             out = _flash_attn_func(qf, kf, vf).to(dtype=x.dtype)
             out = rearrange(out, "b n h d -> b n (h d)")
@@ -296,8 +297,8 @@ class Magi2EarVAE:
         device: torch.device,
         cpu_offload: bool = False,
     ) -> None:
-        if torch.device(device).type == "supa":
-            # BR166M lacks dilated conv1d backend; EAR_VAE decodes 5s audio on CPU in ~1s.
+        if getattr(backend, "cpu_audio_vae", False):
+            # Run the codec on CPU when the accelerator lacks dilated Conv1d.
             device = torch.device("cpu")
             cpu_offload = False
         self.device = device

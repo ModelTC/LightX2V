@@ -3,17 +3,15 @@
 
 from __future__ import annotations
 
-import time
-
 import torch
 
-from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
 from lightx2v.models.networks.magi2.infer.transformer_infer import (
     Magi2PreviewTransformerInfer,
     Magi2RefinerTransformerInfer,
     Magi2TransformerInfer,
 )
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2.offload import EventSlotWeightAsyncStreamManager, get_load_stream
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -21,11 +19,12 @@ torch_device_module = getattr(torch, AI_DEVICE)
 class _SlotGraphs:
     """Capture compute only. Slot prefetch and its ready/free events stay on the host."""
 
-    def __init__(self, streams, rope, ids, used):
+    def __init__(self, streams, rope, ids, used, sparse_blocks):
         self.state = torch.empty_like(streams)
         self.rope = torch.empty_like(rope)
         self.ids = ids
         self.used = used
+        self.sparse_blocks = sparse_blocks
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs = {}
         self.warmed = set()
@@ -34,14 +33,14 @@ class _SlotGraphs:
         key = id(slot)
         if key not in self.warmed:
             self.warmed.add(key)
-            return infer.run_block(idx, slot, state, self.rope, self.ids, self.used)
+            return infer.run_block(idx, slot, state, self.rope, self.ids, self.used, self.sparse_blocks)
         if state is not self.state:
             self.state.copy_(state)
         if key not in self.graphs:
             graph = torch.cuda.CUDAGraph()
             # Scratch is shared across serial replays. No graph output escapes the pool.
             with torch.cuda.graph(graph, pool=self.pool):
-                self.state.copy_(infer.run_block(idx, slot, self.state, self.rope, self.ids, self.used))
+                self.state.copy_(infer.run_block(idx, slot, self.state, self.rope, self.ids, self.used, self.sparse_blocks))
             self.graphs[key] = graph
         self.graphs[key].replay()
         return self.state
@@ -64,9 +63,7 @@ class _Magi2TwoFamilyOffloadMixin:
         if self.offload_granularity != "block":
             return
         self.compute_stream = torch_device_module.default_stream(device=device)
-        # Biren SUPA dual-die DMA engine deadlocks when concurrent pageable H2D on a secondary stream
-        # overlaps with SCCL all_gather on the default stream. Run H2D serially on compute_stream on SUPA.
-        self.load_stream = self.compute_stream if device.type == "supa" else torch_device_module.Stream(device=device)
+        self.load_stream = get_load_stream(device, self.compute_stream)
         self._family_managers = []
         self._block_to_family = {}
 
@@ -107,54 +104,27 @@ class _Magi2TwoFamilyOffloadMixin:
         for _, mgr in self._family_managers:
             if mgr.contiguous_transfer is not None:
                 mgr.contiguous_transfer.close()
-            if hasattr(mgr, "cuda_buffers"):
-                mgr.cuda_buffers = None
-        self._family_managers.clear()
-        self._block_to_family.clear()
+            elif hasattr(mgr, "close"):
+                mgr.close()
         self._slot_graphs = None
         super().close()
 
     def _run_two_family_offload(self, block_weights, state: torch.Tensor, step_args: tuple) -> torch.Tensor:
-        prof = getattr(self, "_profile_block", False)
-        t_step0 = time.perf_counter() if prof else 0.0
-        if prof:
-            self._prof_reset()
         blocks = block_weights.blocks
         resident = block_weights.resident_block_indices
-        dmgr = getattr(self, "_dense_shard_mgr", None)
-        compute_stream = self.compute_stream if self.compute_stream is not None else torch_device_module.current_stream()
-
-        def _run_resident(b_idx: int, blk, st: torch.Tensor) -> torch.Tensor:
-            if dmgr is not None and b_idx in dmgr.block_plans:
-                ev_ag = self._prof_start() if prof else None
-                dmgr.prefetch(0, b_idx)
-                if prof:
-                    self._prof_end("dense_ag", ev_ag)
-                bound = dmgr.bind(0, b_idx, compute_stream)
-                try:
-                    return self.run_block(b_idx, blk, st, *step_args)
-                finally:
-                    dmgr.unbind(0, bound, compute_stream)
-            return self.run_block(b_idx, blk, st, *step_args)
-
         if not self._family_managers:
             for block_idx, block in enumerate(blocks):
-                state = _run_resident(block_idx, block, state)
-            if prof:
-                self._prof_flush(time.perf_counter() - t_step0)
+                state = self.run_block(block_idx, block, state, *step_args)
             return state
 
         caller = torch_device_module.current_stream(self.load_stream.device)
         self.load_stream.wait_stream(caller)
 
         def _prefetch(mgr: EventSlotWeightAsyncStreamManager, slot_idx: int, pos: int, indices: list[int]) -> None:
-            tp0 = time.perf_counter() if prof else 0.0
             if mgr.contiguous_transfer is not None:
                 mgr.prefetch_to_slot(slot_idx, pos, mgr.contiguous_group.blocks)
             else:
                 mgr.prefetch_to_slot(slot_idx, indices[pos], blocks)
-            if prof:
-                self._prof_record_cpu("h2d_prefetch_cpu", (time.perf_counter() - tp0) * 1000.0)
 
         assigned: dict[int, tuple[list[int], EventSlotWeightAsyncStreamManager, int]] = {}
         cursors: dict[int, int] = {}
@@ -169,13 +139,10 @@ class _Magi2TwoFamilyOffloadMixin:
         try:
             for block_idx in range(len(blocks)):
                 if block_idx in resident:
-                    state = _run_resident(block_idx, blocks[block_idx], state)
+                    state = self.run_block(block_idx, blocks[block_idx], state, *step_args)
                     continue
                 indices, mgr, slot_idx = assigned.pop(block_idx)
-                ev = self._prof_start() if prof else None
                 slot = mgr.wait_ready(slot_idx, stream=self.compute_stream)
-                if prof:
-                    self._prof_end("h2d_wait_gpu", ev)
                 if self._slot_graphs is None:
                     state = self.run_block(block_idx, slot, state, *step_args)
                 else:
@@ -187,8 +154,6 @@ class _Magi2TwoFamilyOffloadMixin:
                     cursors[id(mgr)] = next_pos + 1
                     _prefetch(mgr, slot_idx, next_pos, indices)
                     assigned[next_idx] = (indices, mgr, slot_idx)
-            if prof:
-                self._prof_flush(time.perf_counter() - t_step0)
             return state
         finally:
             self.reset_offload_managers()
@@ -210,14 +175,10 @@ class Magi2OffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2Transformer
                 raise ValueError("magi2_slot_graph requires token_chunk_size >= local token count or disabled chunking")
             # A new sequence can change the modality runs even with identical shapes.
             graphs = self._slot_graphs
-            if graphs is None or graphs.ids is not ids or graphs.used != used:
-                self._slot_graphs = _SlotGraphs(streams, rope, ids, used)
+            if graphs is None or graphs.ids is not ids or graphs.used != used or graphs.sparse_blocks is not pre_infer_out.sparse_blocks:
+                self._slot_graphs = _SlotGraphs(streams, rope, ids, used, pre_infer_out.sparse_blocks)
             self._slot_graphs.rope.copy_(rope)
-        return self._run_two_family_offload(
-            block_weights,
-            pre_infer_out.streams,
-            (pre_infer_out.rope, pre_infer_out.modality_ids, pre_infer_out.used_tokens),
-        )
+        return self._run_two_family_offload(block_weights, pre_infer_out.streams, self._block_args(pre_infer_out))
 
 
 class Magi2PreviewOffloadTransformerInfer(_Magi2TwoFamilyOffloadMixin, Magi2PreviewTransformerInfer):

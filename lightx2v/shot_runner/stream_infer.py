@@ -8,8 +8,8 @@ from loguru import logger
 from lightx2v.shot_runner.shot_base import ShotPipeline, load_clip_configs
 from lightx2v.shot_runner.utils import SlidingWindowReader, merge_and_save_clips
 from lightx2v.utils.audio_io import load_audio_file
+from lightx2v.utils.envs import seed_all
 from lightx2v.utils.profiler import *
-from lightx2v.utils.utils import seed_all
 
 
 class ShotStreamPipeline(ShotPipeline):  # type:ignore

@@ -8,6 +8,8 @@ import torch.nn.functional as F
 import torchvision.transforms as T
 from loguru import logger
 
+from lightx2v.common.checkpoint.weights import load_weights
+
 # from lightx2v.attentions import attention
 from lightx2v.common.ops.attn import TorchSDPAWeight
 from lightx2v.models.input_encoders.hf.q_linear import (
@@ -20,7 +22,6 @@ from lightx2v.models.input_encoders.hf.q_linear import (
     TorchaoQuantLinearInt8,
 )
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
-from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.mm.cambricon_mlu.q_linear import MluQuantLinearInt8
 from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearInt8
