@@ -86,15 +86,15 @@ python scripts/server/post_sync_i2i_base64.py --prompt "Turn the image into a wa
 
 在单卡基础 JSON 中添加 `"use_compile": true` 开启编译。如需复用输入编码，再添加 `"enable_reuse": true` 和 `"reuse_cache_path": "save_results/reuse_cache/qwen_image_i2i_2511"`，为不同任务设置独立缓存目录。重启服务后，首次请求设置 `reuse=False`，后续复用时设置 `reuse=True`，保持提示词和输入图片不变。
 
-### 蒸馏与线上配置
+### 蒸馏
 
 | 任务 | 脚本 | 配置 |
 | --- | --- | --- |
-| 2512 文生图，8 步 | [Lightning](inference/distill/qwen_image_t2i_2512_distill.sh) | [4090D 线上配置](../../configs/qwen_image/online/qwen_image_t2i_2512_4090d.json) |
-| 2511 图像编辑，8 步 | [Lightning](inference/distill/qwen_image_i2i_2511_distill.sh) | [4090D 线上配置](../../configs/qwen_image/online/qwen_image_i2i_2511_4090d.json) |
+| 2512 文生图，8 步 | [Lightning](inference/distill/qwen_image_t2i_2512_distill.sh) | [RTX 4090D 配置](../../configs/qwen_image/4090/qwen_image_t2i_2512_4090d.json) |
+| 2511 图像编辑，8 步 | [Lightning](inference/distill/qwen_image_i2i_2511_distill.sh) | [RTX 4090D 配置](../../configs/qwen_image/4090/qwen_image_i2i_2511_4090d.json) |
 | Zoe 文生图，4 步 | [Zoe](inference/distill/qwen_image_t2i_2512_distill_zoe.sh) | [Zoe 配置](../../configs/qwen_image/qwen_image_t2i_2512_distill_zoe.json) |
 
-使用 Lightning 时，`model_path` 指向完整基础模型，在 `lora_configs` 中填写对应的 8 步 LoRA 路径。两份线上配置均使用 SageAttention 2，文生图和图像编辑分别常驻 22 和 15 个 DiT block。关闭 CFG 时省略 `negative_prompt`。
+使用 Lightning 时，`model_path` 指向完整基础模型，在 `lora_configs` 中填写对应的 8 步 LoRA 路径。两份 RTX 4090D 配置均使用 SageAttention 2，文生图和图像编辑分别常驻 22 和 15 个 DiT block。关闭 CFG 时省略 `negative_prompt`。
 
 ### 其他加速方式
 
@@ -117,7 +117,7 @@ python scripts/server/post_sync_i2i_base64.py --prompt "Turn the image into a wa
 | 2512 LoRA | 8 | [qwen_2512_with_distill_lora.py](inference/qwen_2512_with_distill_lora.py) |
 | Qwen Image dynamic LoRA | 4 | [qwen_image_with_distill_lora_dynamic.py](inference/qwen_image_with_distill_lora_dynamic.py) |
 
-2511 和 2512 示例使用与线上配置匹配的八步 LoRA。原版 Qwen Image 的动态 LoRA 示例使用四步权重。
+2511 和 2512 示例使用与 RTX 4090D 配置匹配的八步 LoRA。原版 Qwen Image 的动态 LoRA 示例使用四步权重。
 
 ### 已记录的 DiT 耗时对比
 

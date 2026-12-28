@@ -24,12 +24,12 @@
 | --- | --- | --- | --- | --- |
 | [默认单卡](../../configs/minimax_h3/minimax_h3.json) | 1 × H100 | 29 步 BF16，整模型卸载 | 上述五种任务 | [`run_minimax_h3_t2av.sh`](run_minimax_h3_t2av.sh) |
 | [默认多卡](../../configs/minimax_h3/minimax_h3_sp.json) | 4 × H100 | 29 步 BF16，SP4 | 上述五种任务 | [`run_minimax_h3_t2av_parallel.sh`](run_minimax_h3_t2av_parallel.sh) |
-| [线上 I2AV](../../configs/minimax_h3/online/minimax_h3_i2av_4090d.json) | 8 × 4090D | 8 步，SP8，LoRA `consumer` | `i2av`，`--model-variant fl2av` | [`run_minimax_h3_i2av_4090d.sh`](online/run_minimax_h3_i2av_4090d.sh) |
-| [线上 Ref2AV](../../configs/minimax_h3/online/minimax_h3_ref2av_4090d.json) | 8 × 4090D | 8 步，TP2 × SP4，LoRA `merge` | `ref2av`，`--model-variant ref2av` | [`run_minimax_h3_ref2av_4090d.sh`](online/run_minimax_h3_ref2av_4090d.sh) |
+| [I2AV](../../configs/minimax_h3/4090/minimax_h3_i2av_4090d.json) | 8 × 4090D | 8 步，SP8，LoRA `consumer` | `i2av`，`--model-variant fl2av` | [`run_minimax_h3_i2av_4090d.sh`](4090/run_minimax_h3_i2av_4090d.sh) |
+| [Ref2AV](../../configs/minimax_h3/4090/minimax_h3_ref2av_4090d.json) | 8 × 4090D | 8 步，TP2 × SP4，LoRA `merge` | `ref2av`，`--model-variant ref2av` | [`run_minimax_h3_ref2av_4090d.sh`](4090/run_minimax_h3_ref2av_4090d.sh) |
 
 两份 H100 默认配置都使用 `rmsnorm-triton`。请在仓库根目录运行 `pip install -e lightx2v_kernel/nvidia/triton`。单卡使用 SageAttention2，四卡使用 FlashAttention 3 和 CUDA IPC。同一台主机上的四张卡需支持显存互访。两份默认配置都生成 124 帧、544 × 960 的视频。
 
-两份 4090D 线上配置保留了 `fp8-sgl` 和 `sgl-kernel`，需要支持这些算子的部署环境。线上配置默认 362 帧、768 × 1344。使用前将本地副本中的 `/path/to/` 换成实际的文本编码器、视频 VAE、LoRA 和缓存路径。两个分支的 LoRA 不同，分别生成缓存。用 `--config_json` 为缓存和推理指定同一份 JSON。
+两份 RTX 4090D 配置都需要运行环境支持 `fp8-sgl` 和 `sgl-kernel`，默认生成 362 帧、分辨率为 768 × 1344 的视频。使用前将本地副本中的 `/path/to/` 换成实际的文本编码器、视频 VAE、LoRA 和缓存路径。两个分支的 LoRA 不同，分别生成缓存。用 `--config_json` 为缓存和推理指定同一份 JSON。
 
 ## AdaLN 缓存
 
@@ -179,7 +179,7 @@ python -m lightx2v.infer --model_cls "$model" --model-variant ref2av --task ref2
 
 ## LoRA
 
-模式写在推理 JSON 的 `lora_mode` 中，不设置时默认 `merge`。线上 I2AV 使用 `consumer`。
+模式写在推理 JSON 的 `lora_mode` 中，不设置时默认 `merge`。RTX 4090D 的 I2AV 配置使用 `consumer`。
 
 ```json
 {
@@ -237,7 +237,7 @@ merge 最终转回基座权重 dtype；separate／consumer 在两路**相加后*
 文件 metadata 的 alpha → `lora_configs[].alpha`；内嵌 alpha 存在时忽略配置值。
 日志打印来源、数值和层数。rank 从权重形状读取，AdaLN 和 `norm_out.linear` 不用另配。
 
-线上 I2AV 使用 `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors`，8 步 Euler，shift 12/3，strength=1。alpha 直接读取权重中的逐层值。Ref2AV 使用独立的融合 LoRA，模式为 `merge`。
+RTX 4090D 的 I2AV 配置使用 `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors`，8 步 Euler，shift 12/3，strength=1。alpha 直接读取权重中的逐层值。Ref2AV 使用独立的融合 LoRA，模式为 `merge`。
 最早的 FL2V v0.1 没有内嵌 alpha，需要配置指定。仓库中的完整 FP8 transformer 不是 LoRA。
 
 ### 调度器与带 LoRA 的 AdaLN cache
@@ -269,7 +269,7 @@ PYTHONPATH=. python tools/cache_minimax_h3_adaln/cache_minimax_h3_adaln.py \
 
 Ref 基座改成 `--model-variant ref2av`。缓存标识包含基座、时间步、相关 LoRA、strength
 及合并精度；`separate`/`consumer` 的调制计算相同，可共用 cache，`merge` 单独导出。
-原有 H3 cache 需重新生成一次。已写进 cache 的 AdaLN／末层 LoRA 不会在线重复应用。
+原有 H3 cache 需重新生成一次。推理时不会重复应用已写入缓存的 AdaLN／末层 LoRA。
 运行时切换或移除 LoRA 前，先导出对应 cache；缺少 cache 时在更改当前 adapter 前报错。
 没有调制层更新的旧版 LoRA 可以共用基座 cache。
 

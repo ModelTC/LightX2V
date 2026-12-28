@@ -64,13 +64,13 @@ bash tools/cache_minimax_h3_adaln/run_cache_minimax_h3_image_adaln.sh
 | --- | --- | --- | --- | --- | --- |
 | [默认单卡](../../configs/minimax_h3_image/minimax_h3_image.json) | 1 × H100 | 单卡 | 整模型 | 2048 × 2048 | [`run_minimax_h3_image_t2i.sh`](run_minimax_h3_image_t2i.sh) |
 | [默认多卡](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | 4 × H100 | SP4 | 关闭 | 2048 × 2048 | [`run_minimax_h3_image_t2i_sp4.sh`](run_minimax_h3_image_t2i_sp4.sh) |
-| [线上 I2I](../../configs/minimax_h3_image/online/minimax_h3_image_i2i_5090.json) | 4 × 5090 | TP4 | DiT 分块 | 1024 × 1024 | [`run_minimax_h3_image_i2i_5090.sh`](online/run_minimax_h3_image_i2i_5090.sh) |
+| [I2I](../../configs/minimax_h3_image/5090/minimax_h3_image_i2i_5090.json) | 4 × 5090 | TP4 | DiT 分块 | 1024 × 1024 | [`run_minimax_h3_image_i2i_5090.sh`](5090/run_minimax_h3_image_i2i_5090.sh) |
 
-在仓库根目录运行表中对应的脚本，如 `bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh`。两个 T2I 脚本默认输出 4096 × 4096，线上 I2I 脚本默认读取 `$model_path/examples/reference1.png` 并输出 1024 × 1024。PNG 保存到 `save_results/`。
+在仓库根目录运行表中对应的脚本，如 `bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh`。两个 T2I 脚本默认输出 4096 × 4096，RTX 5090 的 I2I 脚本默认读取 `$model_path/examples/reference1.png` 并输出 1024 × 1024。PNG 保存到 `save_results/`。
 
 两份 H100 配置都支持 T2I 和 I2I，预热和编译默认开启。两份四卡配置都使用 Qwen3-VL TP4 和 VAE 分块并行，启动时设 `--nproc_per_node=4`。
 
-使用线上 I2I 配置时，先替换 `text_encoder_path` 和 `adaln_cache_dir` 中的 `/path/to/`，在缓存脚本及线上 I2I 脚本中将 `--config_json` 指向同一份本地配置。线上配置关闭预热，开启 VAE 解码 CUDA Graph。
+在 RTX 5090 上运行 I2I 时，先替换 `text_encoder_path` 和 `adaln_cache_dir` 中的 `/path/to/`，在缓存脚本和 I2I 脚本中将 `--config_json` 指向同一份本地配置。该配置关闭预热，开启 VAE 解码 CUDA Graph。
 
 保存 JPEG 或 WebP 时可以同时指定文件名和编码质量，例如 `--save_result_path result.webp --quality 80`。T2I 和 I2I 都接受 0 到 100 的整数。请求和部署都省略质量时，OpenCV 对 JPEG 使用质量 95，对 WebP 使用无损编码。显式指定 WebP 质量时使用有损编码，0 按 1 处理。选择 Pillow 保存文件时，省略质量会使用 Pillow 自身的默认值。PNG 忽略这个参数。Python 和 HTTP 请求使用同名字段 `quality`，部署 JSON 可通过 `request_defaults.quality` 设置默认值。
 

@@ -55,9 +55,9 @@ Select a configuration under `configs/swiftvr/` for your GPU:
 | GPU | Configuration |
 | --- | --- |
 | H100 | [`h100/swiftvr.json`](../../configs/swiftvr/h100/swiftvr.json) |
-| RTX 4090D | [`online/swiftvr_4090d.json`](../../configs/swiftvr/online/swiftvr_4090d.json) |
+| RTX 4090D | [`4090/swiftvr_4090d.json`](../../configs/swiftvr/4090/swiftvr_4090d.json) |
 
-Add `"use_compile": true` to the default config to enable compilation. The online config already enables it.
+Add `"use_compile": true` to the default config to enable compilation. The RTX 4090D config enables it by default.
 
 ```bash
 # Image super-resolution

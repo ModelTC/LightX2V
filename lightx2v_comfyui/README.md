@@ -165,8 +165,8 @@ Drag the `examples/*_workflow.json` canvas files into ComfyUI to open, edit and 
 | [H3 Image text-to-image](examples/h3_image_t2i_workflow.json) | minimax_h3_image/t2i | [minimax_h3_image.json](../configs/minimax_h3_image/minimax_h3_image.json) |
 | [H3 Image editing](examples/h3_image_i2i_workflow.json) | minimax_h3_image/i2i | [minimax_h3_image.json](../configs/minimax_h3_image/minimax_h3_image.json) |
 | [Wan](examples/wan_t2v_workflow.json) | wan2.1/t2v | [wan_t2v.json](../configs/wan/wan_t2v.json) |
-| [Qwen text-to-image](examples/qwen_t2i_workflow.json) | qwen_image/t2i | [2512 distill](../configs/qwen_image/online/qwen_image_t2i_2512_4090d.json) |
-| [Qwen editing](examples/qwen_i2i_workflow.json) | qwen_image/i2i | [2511 distill](../configs/qwen_image/online/qwen_image_i2i_2511_4090d.json) |
+| [Qwen text-to-image](examples/qwen_t2i_workflow.json) | qwen_image/t2i | [2512 distill](../configs/qwen_image/4090/qwen_image_t2i_2512_4090d.json) |
+| [Qwen editing](examples/qwen_i2i_workflow.json) | qwen_image/i2i | [2511 distill](../configs/qwen_image/4090/qwen_image_i2i_2511_4090d.json) |
 | [Standalone video upscaling](examples/relay_video_workflow.json) | relayvsr_x4/sr | relay.json |
 
 ## Config editing and paths

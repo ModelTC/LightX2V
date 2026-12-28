@@ -127,19 +127,19 @@ I2V 完整权重或 LoRA 使用 CFG2 × SP4 时，在对应单卡 JSON 中修改
 
 设置八张 GPU，将 `python -m lightx2v.infer` 改为 `torchrun --nproc_per_node=8 -m lightx2v.infer`。这些设置会同时开启 CFG 和并行推理，其他权重、采样设置沿用所选模型。
 
-### 4090D 线上配置
+### RTX 4090D 配置
 
 在对应脚本中设置 `--config_json` 和本地权重路径。完整蒸馏权重使用各自的高噪声、低噪声文件。第一代 Animate 仅保留 [4090D 入口](run_wan22_animate.sh)，需要 Wan2.2-Animate-14B 和四步 LoRA。脚本已开启 `--retarget_flag`。
 
 | 任务 | 配置 | 卡数 | 步数 |
 | --- | --- | --- | --- |
-| Animate | [wan22_animate_4090d.json](../../configs/wan22/online/wan22_animate_4090d.json) | 1 | 4 |
-| Animate2 | [wan22_animate2_distill_4090d.json](../../configs/wan22/online/wan22_animate2_distill_4090d.json) | 8 (TP8) | 10 |
-| FLF2V | [wan22_flf2v_distill_4090d.json](../../configs/wan22/online/wan22_flf2v_distill_4090d.json) | 1 | 4 |
-| I2V | [wan22_i2v_distill_4090d.json](../../configs/wan22/online/wan22_i2v_distill_4090d.json) | 1 | 4 |
-| T2V | [wan22_t2v_distill_4090d.json](../../configs/wan22/online/wan22_t2v_distill_4090d.json) | 1 | 4 |
+| Animate | [wan22_animate_4090d.json](../../configs/wan22/4090/wan22_animate_4090d.json) | 1 | 4 |
+| Animate2 | [wan22_animate2_distill_4090d.json](../../configs/wan22/4090/wan22_animate2_distill_4090d.json) | 8 (TP8) | 10 |
+| FLF2V | [wan22_flf2v_distill_4090d.json](../../configs/wan22/4090/wan22_flf2v_distill_4090d.json) | 1 | 4 |
+| I2V | [wan22_i2v_distill_4090d.json](../../configs/wan22/4090/wan22_i2v_distill_4090d.json) | 1 | 4 |
+| T2V | [wan22_t2v_distill_4090d.json](../../configs/wan22/4090/wan22_t2v_distill_4090d.json) | 1 | 4 |
 
-Animate2 线上配置使用 TP8 和 `sgl-kernel`，需要支持该算子的部署环境。使用当前主分支时请选择上文的单卡或八卡 SP8 配置。
+RTX 4090D 的 Animate2 配置使用 TP8 和 `sgl-kernel`，需要支持该算子的部署环境。使用当前主分支时请选择上文的单卡或八卡 SP8 配置。
 
 ### 其他示例
 

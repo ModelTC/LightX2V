@@ -55,9 +55,9 @@ python -m pip install "av>=17" decord imageio-ffmpeg huggingface_hub
 | GPU | 配置 |
 | --- | --- |
 | H100 | [`h100/swiftvr.json`](../../configs/swiftvr/h100/swiftvr.json) |
-| RTX 4090D | [`online/swiftvr_4090d.json`](../../configs/swiftvr/online/swiftvr_4090d.json) |
+| RTX 4090D | [`4090/swiftvr_4090d.json`](../../configs/swiftvr/4090/swiftvr_4090d.json) |
 
-在默认配置中添加 `"use_compile": true` 开启编译。线上配置已开启编译。
+在默认配置中添加 `"use_compile": true` 开启编译。RTX 4090D 配置默认开启编译。
 
 ```bash
 # 图像超分

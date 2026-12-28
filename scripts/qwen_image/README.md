@@ -88,15 +88,15 @@ When changing parallelism, update `CUDA_VISIBLE_DEVICES` and `--nproc_per_node` 
 
 Add `"use_compile": true` to the single-GPU base JSON to enable compilation. To reuse input encodings, also set `"enable_reuse": true` and `"reuse_cache_path": "save_results/reuse_cache/qwen_image_i2i_2511"`. Use a separate directory for each task. Restart the server, set `reuse=False` for the first request, then use `reuse=True` with the same prompts and images.
 
-### Distillation and online presets
+### Distillation
 
 | Task | Script | Config |
 | --- | --- | --- |
-| 2512 text to image, 8 steps | [Lightning](inference/distill/qwen_image_t2i_2512_distill.sh) | [Online 4090D](../../configs/qwen_image/online/qwen_image_t2i_2512_4090d.json) |
-| 2511 image editing, 8 steps | [Lightning](inference/distill/qwen_image_i2i_2511_distill.sh) | [Online 4090D](../../configs/qwen_image/online/qwen_image_i2i_2511_4090d.json) |
+| 2512 text to image, 8 steps | [Lightning](inference/distill/qwen_image_t2i_2512_distill.sh) | [RTX 4090D](../../configs/qwen_image/4090/qwen_image_t2i_2512_4090d.json) |
+| 2511 image editing, 8 steps | [Lightning](inference/distill/qwen_image_i2i_2511_distill.sh) | [RTX 4090D](../../configs/qwen_image/4090/qwen_image_i2i_2511_4090d.json) |
 | Zoe text to image, 4 steps | [Zoe](inference/distill/qwen_image_t2i_2512_distill_zoe.sh) | [Zoe config](../../configs/qwen_image/qwen_image_t2i_2512_distill_zoe.json) |
 
-For Lightning, point `model_path` at the complete base model and set the matching eight-step LoRA path in `lora_configs`. Both online presets use SageAttention 2 and keep 22 DiT blocks resident for generation or 15 for editing. Omit `negative_prompt` when CFG is disabled.
+For Lightning, point `model_path` at the complete base model and set the matching eight-step LoRA path in `lora_configs`. Both RTX 4090D configs use SageAttention 2 and keep 22 DiT blocks resident for generation or 15 for editing. Omit `negative_prompt` when CFG is disabled.
 
 ### Other acceleration options
 
@@ -121,7 +121,7 @@ script, then run it from the repository root after installation.
 | 2512 LoRA | 8 | [qwen_2512_with_distill_lora.py](inference/qwen_2512_with_distill_lora.py) |
 | Qwen Image dynamic LoRA | 4 | [qwen_image_with_distill_lora_dynamic.py](inference/qwen_image_with_distill_lora_dynamic.py) |
 
-The Edit-2511 and 2512 examples use the matching eight-step online presets. The original Qwen Image dynamic LoRA example uses four-step weights.
+The Edit-2511 and 2512 examples use the eight-step RTX 4090D configs. The original Qwen Image dynamic LoRA example uses four-step weights.
 
 ### Recorded DiT timing comparison
 
