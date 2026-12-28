@@ -78,7 +78,7 @@ Clients connect to `http://127.0.0.1:8000` by default; override it with `--url`.
 | Example | Parallelism | Script |
 | --- | --- | --- |
 | Image editing | Eight GPUs, CFG2 × SP4 | [qwen_image_i2i_2511_dist.sh](qwen_image_i2i_2511_dist.sh) |
-| Lightning text to image | Four GPUs, SP4 | [qwen_image_t2i_2512_distill_dist.sh](inference/distill/qwen_image_t2i_2512_distill_dist.sh) |
+| Text to image | Four GPUs, SP4 | [qwen_image_t2i_2512_dist.sh](qwen_image_t2i_2512_dist.sh) |
 
 When changing parallelism, update `CUDA_VISIBLE_DEVICES` and `--nproc_per_node` together. The process count is `cfg_p_size × seq_p_size`, with omitted dimensions treated as 1.
 
@@ -86,49 +86,17 @@ When changing parallelism, update `CUDA_VISIBLE_DEVICES` and `--nproc_per_node` 
 
 ### Compilation and reuse
 
-For text-to-image compilation, select [qwen_image_t2i_2512_compile.json](../../configs/qwen_image/qwen_image_t2i_2512_compile.json). For image editing, add these fields to the base JSON:
+Add `"use_compile": true` to the single-GPU base JSON to enable compilation. To reuse input encodings, also set `"enable_reuse": true` and `"reuse_cache_path": "save_results/reuse_cache/qwen_image_i2i_2511"`. Use a separate directory for each task. Restart the server, set `reuse=False` for the first request, then use `reuse=True` with the same prompts and images.
 
-```json
-{
-    "use_compile": true,
-    "rms_norm_type": "rmsnorm-triton"
-}
-```
+### Distillation and online presets
 
-To reuse encoded inputs for image editing:
-
-```bash
-bash scripts/qwen_image/server/start_server_i2i_reuse.sh
-```
-
-Set the prompt and image path in the client, then run it from another terminal:
-
-```bash
-python scripts/qwen_image/server/post_i2i_reuse.py
-```
-
-Use `reuse=False` for the first request and `True` for reuse requests. Keep prompts, image paths, and image contents unchanged; the seed may change. This server example also enables compilation.
-
-For text to image, add these fields to the compile config above and set `reuse` in requests. Use separate cache directories for different models and tasks:
-
-```json
-{
-    "enable_reuse": true,
-    "reuse_cache_path": "save_results/reuse_cache/qwen_image_t2i_2512"
-}
-```
-
-### Distillation and FP8
-
-| Example | Script | Optional FP8 config |
+| Task | Script | Config |
 | --- | --- | --- |
-| Lightning text to image, 8 steps | [qwen_image_t2i_2512_distill.sh](inference/distill/qwen_image_t2i_2512_distill.sh) | [qwen_image_t2i_2512_distill_fp8.json](../../configs/qwen_image/qwen_image_t2i_2512_distill_fp8.json) |
-| Lightning image editing, 8 steps | [qwen_image_i2i_2511_distill.sh](inference/distill/qwen_image_i2i_2511_distill.sh) | [qwen_image_i2i_2511_distill_fp8.json](../../configs/qwen_image/qwen_image_i2i_2511_distill_fp8.json) |
-| Zoe text to image, 4 steps | [qwen_image_t2i_2512_distill_zoe.sh](inference/distill/qwen_image_t2i_2512_distill_zoe.sh) | [qwen_image_t2i_2512_distill_zoe_fp8.json](../../configs/qwen_image/qwen_image_t2i_2512_distill_zoe_fp8.json) |
+| 2512 text to image, 8 steps | [Lightning](inference/distill/qwen_image_t2i_2512_distill.sh) | [Online 4090D](../../configs/qwen_image/online/qwen_image_t2i_2512_4090d.json) |
+| 2511 image editing, 8 steps | [Lightning](inference/distill/qwen_image_i2i_2511_distill.sh) | [Online 4090D](../../configs/qwen_image/online/qwen_image_i2i_2511_4090d.json) |
+| Zoe text to image, 4 steps | [Zoe](inference/distill/qwen_image_t2i_2512_distill_zoe.sh) | [Zoe config](../../configs/qwen_image/qwen_image_t2i_2512_distill_zoe.json) |
 
-Scripts default to BF16 LoRA or distilled weights. For FP8, use the same script and switch `--config_json` to the matching config. Keep `model_path` pointing to the complete base model directory and set local weight paths in `lora_configs`, `dit_original_ckpt`, or `dit_quantized_ckpt` as required by the selected JSON. Omit `negative_prompt`, including empty strings, when `enable_cfg` is `false`.
-
-For single-GPU RTX 4090D inference or serving, use `--config_json` to select the [T2I preset](../../configs/qwen_image/4090d/qwen_image_t2i_2512_distill.json) (22 resident DiT blocks at 1664×928) or the [I2I preset](../../configs/qwen_image/4090d/qwen_image_i2i_2511_distill.json) (15 at 1376×768).
+For Lightning, point `model_path` at the complete base model and set the matching eight-step LoRA path in `lora_configs`. Both online presets use SageAttention 2 and keep 22 DiT blocks resident for generation or 15 for editing. Omit `negative_prompt` when CFG is disabled.
 
 ### Other acceleration options
 
@@ -149,18 +117,11 @@ script, then run it from the repository root after installation.
 
 | Use case | Steps | Python entry |
 | --- | --- | --- |
-| Edit 2511 FP8 | 8 | [qwen_2511_fp8.py](inference/qwen_2511_fp8.py) |
 | Edit 2511 LoRA | 8 | [qwen_2511_with_distill_lora.py](inference/qwen_2511_with_distill_lora.py) |
-| Edit 2511 FP8 + dynamic LoRA | 8 | [qwen_2511_with_distill_lora_dynamic.py](inference/qwen_2511_with_distill_lora_dynamic.py) |
-| Edit 2511 switch LoRA | 8 | [qwen_2511_with_distill_lora_dynamic_switch_lora.py](inference/qwen_2511_with_distill_lora_dynamic_switch_lora.py) |
-| 2512 FP8 | 8 | [qwen_2512_fp8.py](inference/qwen_2512_fp8.py) |
 | 2512 LoRA | 8 | [qwen_2512_with_distill_lora.py](inference/qwen_2512_with_distill_lora.py) |
-| 2512 FP8 + dynamic LoRA | 8 | [qwen_2512_with_distill_lora_dynamic.py](inference/qwen_2512_with_distill_lora_dynamic.py) |
 | Qwen Image dynamic LoRA | 4 | [qwen_image_with_distill_lora_dynamic.py](inference/qwen_image_with_distill_lora_dynamic.py) |
 
-The Edit-2511 and 2512 examples use the matching eight-step JSON presets and weights.
-The original Qwen Image dynamic LoRA example uses a four-step preset. Choose LoRAs
-matching the configured step count when switching adapters at runtime.
+The Edit-2511 and 2512 examples use the matching eight-step online presets. The original Qwen Image dynamic LoRA example uses four-step weights.
 
 ### Recorded DiT timing comparison
 

@@ -1,0 +1,14 @@
+{
+  "lightx2v_path": "",
+  "video_duration": 300,
+  "clip_configs": [
+    {
+      "name": "rs2v_clip",
+      "path": "configs/seko_talk/online/rs2v_4090d.json"
+    }
+  ],
+  "parallel": {
+    "seq_p_size": 4,
+    "seq_p_attn_type": "ulysses-4090"
+  }
+}

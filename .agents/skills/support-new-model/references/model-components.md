@@ -34,6 +34,6 @@
 
 ## 编译与启动预热
 
-- Wan T2V 的启动 JSON 已启用 `use_compile` 和 `warmup`，可直接用于全开组。全关基线使用同一脚本、checkpoint、输入和 seed，只将这两个值改为 `false`。 [启动脚本](../../../../scripts/wan/inference/run_wan_t2v_compile.sh) · [启动配置](../../../../configs/wan/wan_t2v_compile.json)
+- 使用 [Wan T2V 启动脚本](../../../../scripts/wan/run_wan_t2v.sh) 和[默认配置](../../../../configs/wan/wan_t2v.json)。在本地副本中将 `use_compile` 和 `warmup` 同时设为 `true` 或 `false`，保持 checkpoint、输入和 seed 相同。
 - `WanTransformerInfer` 初始化时调用 `init_compile()`，执行每个 block 时调用 `run_block()`。公共实现按 block 缓存编译函数，命中时还核对权重对象身份。复用 offload 缓冲区时，若计算依赖逻辑层号，将层号计入缓存键。 [Wan block 循环](../../../../lightx2v/models/networks/wan/infer/transformer_infer.py) · [编译分派与缓存](../../../../lightx2v/common/transformer_infer/transformer_infer.py)
 - `BaseRunner` 在最外层 `init_modules()` 成功后调用一次 `warmup()`。Wan 的 `run_warmup()` 遍历代表性形状，准备条件输入，运行采样步与 VAE 解码，并清理每轮的临时状态。对多卡或 offload 组合，用正式请求的各 rank 输入形状、执行分支和权重调度核对预热覆盖范围。 [初始化钩子](../../../../lightx2v/models/runners/base_runner.py) · [Wan 预热实现](../../../../lightx2v/models/runners/wan/wan_runner.py)

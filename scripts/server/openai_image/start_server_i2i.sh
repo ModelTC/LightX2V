@@ -8,14 +8,13 @@ export CUDA_VISIBLE_DEVICES=0
 
 # set environment variables
 source ${lightx2v_path}/scripts/base/base.sh
-export LORA_DTYPE="${LORA_DTYPE:-FP32}"
 
 # Start API server with distributed inference service
 python -m lightx2v.server \
 --model_cls qwen_image \
 --task i2i \
 --model_path $model_path \
---config_json ${lightx2v_path}/configs/qwen_image/qwen_image_i2i_2511_distill.json \
+--config_json ${lightx2v_path}/configs/qwen_image/qwen_image_i2i_2511.json \
 --port 8000
 
 echo "Service stopped"

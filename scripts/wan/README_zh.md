@@ -12,6 +12,7 @@
 
 ```bash
 # 从huggingface下载
+hf download Wan-AI/Wan2.1-T2V-1.3B --local-dir Wan-AI/Wan2.1-T2V-1.3B
 hf download Wan-AI/Wan2.1-T2V-14B --local-dir Wan-AI/Wan2.1-T2V-14B
 hf download Wan-AI/Wan2.1-I2V-14B-480P --local-dir Wan-AI/Wan2.1-I2V-14B-480P
 hf download Wan-AI/Wan2.1-I2V-14B-720P --local-dir Wan-AI/Wan2.1-I2V-14B-720P
@@ -48,7 +49,6 @@ bash scripts/wan/run_wan_t2v.sh
 | I2V | `start_server_i2v.sh` | `post_i2v.py` |
 | FLF2V | `start_server_flf2v.sh` | `post_flf2v.py` |
 | VACE | `start_server_vace.sh` | `post_vace.py` |
-| T2V Reuse | `start_server_t2v_reuse.sh` | `post_t2v_reuse.py` |
 
 以 T2V 为例：
 
@@ -66,7 +66,7 @@ python scripts/wan/server/post_t2v.py
 
 ### Reuse：复用输入编码
 
-T2V 使用上表 Reuse 入口。I2V 在基础 JSON 中添加 `"enable_reuse": true`、`"reuse_cache_path": "save_results/reuse_cache/wan_i2v"`，使用普通服务，在客户端 `message` 中添加 `reuse`。不同模型或服务使用独立缓存目录。
+在 T2V 或 I2V 的基础 JSON 中添加 `"enable_reuse": true` 和 `"reuse_cache_path": "save_results/reuse_cache/wan_i2v"`，为每个任务指定独立目录。重启对应的服务，在客户端 `message` 中添加 `reuse`。
 
 首次请求 `reuse=False`，复用输入编码时 `reuse=True`。提示词、负面提示词、帧数、尺寸及 I2V 图片路径和内容保持一致，可修改 seed；更换输入先用 `False`。
 
@@ -86,7 +86,6 @@ bash scripts/wan/run_wan_t2v_parallel.sh
 
 | 功能 | 入口 |
 | --- | --- |
-| Compile | `run_wan_t2v_compile.sh` |
 | Lazy loading | `run_wan_i2v_lazy_load.sh` |
 | Sol-Attn | `run_wan_i2v_sol_attn.sh` |
 | 共享 CPU offload | [使用说明](inference/shared_offload/README_CN.md) |
@@ -96,16 +95,13 @@ T2V／I2V 在基础 JSON 中添加 `"use_compile": true` 开启编译、`"warmup
 
 ### 蒸馏
 
-`inference/distill/` 提供单卡 4 步示例，按权重形式选择；model、LoRA、FP8 的多卡设置参照上一节。
+`inference/distill/` 提供单卡 4 步示例。请按权重类型选择脚本，多卡运行方式见上一节。
 
 | 权重形式 | T2V | I2V |
 | --- | --- | --- |
 | 完整蒸馏 DiT | `run_wan_t2v_distill_model.sh` | `run_wan_i2v_distill_model.sh` |
 | 原始模型 + 蒸馏 LoRA | `run_wan_t2v_distill_lora.sh` | `run_wan_i2v_distill_lora.sh` |
-| FP8 蒸馏 DiT | `run_wan_t2v_distill_fp8.sh` | `run_wan_i2v_distill_fp8.sh` |
-| INT8 蒸馏 DiT | — | `run_wan_i2v_distill_int8.sh` |
 
-- `run_wan_i2v_distill_single_file.sh`：蒸馏 DiT 单文件与配置、编码器、VAE 位于同一模型目录。
 - `run_wan_t2v_distill_dynamic_cfg.sh`：dynamic CFG 模型，JSON 中的 `cfg_scale` 控制引导强度。
 - `run_wan_t2v_distill_model_ulysses.sh`：完整蒸馏 T2V 模型的 8 卡 Ulysses 示例。
 

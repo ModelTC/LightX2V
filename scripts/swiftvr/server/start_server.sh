@@ -1,17 +1,17 @@
 #!/bin/bash
 
 # set path firstly
-lightx2v_path=path/to/LightX2V
-model_path=path/to/SwiftVR_lightx2v
+lightx2v_path=/path/to/LightX2V
+model_path=/path/to/SwiftVR_lightx2v
 
-config_path=${lightx2v_path}/configs/swiftvr/h100/swiftvr_compile.json
+config_path=${lightx2v_path}/configs/swiftvr/h100/swiftvr.json
 
 export CUDA_VISIBLE_DEVICES=0
 
 # set environment variables
 source "${lightx2v_path}/scripts/base/base.sh"
 
-# The same SR service accepts either video_path or image_path. Compile during warmup before serving requests.
+# The same SR service accepts either video_path or image_path.
 python -m lightx2v.server \
   --model_cls swiftvr \
   --task sr \
