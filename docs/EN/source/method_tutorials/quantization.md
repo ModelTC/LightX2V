@@ -8,7 +8,7 @@ LightX2V supports quantized inference for DIT, VAE, T5, and CLIP models, reducin
 
 ## 🔧 Quantization Modes
 
-Run `pip install -e lightx2v_kernel/nvidia/triton` from the repository root. This package provides activation quantization, matrix multiplication, and fused dequantization for standard FP8 and INT8 on NVIDIA GPUs. Triton compiles on first use. No manual LightX2V CUDA extension build is required.
+The NVIDIA Triton kernels included with LightX2V provide activation quantization, matrix multiplication, and fused dequantization for standard FP8 and INT8 on NVIDIA GPUs. Triton compiles on first use. No manual LightX2V CUDA extension build is required.
 
 For standard W8A8, use the `kernel-implementation` naming convention. Select `fp8-triton` or `int8-triton` to match the weights. To migrate RMSNorm, set the relevant `rms_type`, `rms_norm_type`, or `t5_rms_norm_type` to `rmsnorm-triton`. A100 rejects FP8 during initialization. Select `int8-triton` with matching weights on A100. The table lists hardware targets. Measure performance on each device.
 
@@ -87,7 +87,7 @@ Use `fp8-triton` or `int8-triton` for standard `dit_quant_scheme` configurations
 
 #### MiniMax-H3 dedicated FP8 accumulation modes
 
-H100 and RTX 5090 can use `fp8-f16-accum`. H100 also supports `fp8-f32-accum`. Both modes require the NVIDIA Triton package and an architecture-matched `lightx2v-kernel-nvidia-cuda` build. See the [CUDA extension instructions](https://github.com/ModelTC/LightX2V/tree/main/lightx2v_kernel/nvidia/cuda).
+H100 and RTX 5090 can use `fp8-f16-accum`. H100 also supports `fp8-f32-accum`. Both modes require the included Triton kernels and an architecture-matched `lightx2v-kernel-nvidia-cuda` build. See the [CUDA extension instructions](https://github.com/ModelTC/LightX2V/tree/main/lightx2v_kernel/nvidia/cuda).
 
 Both accumulation modes use the checkpoints produced below. Start from the original floating-point DiT weights and run this command from the repository root. Use `transformer_ref` for the reference variant.
 

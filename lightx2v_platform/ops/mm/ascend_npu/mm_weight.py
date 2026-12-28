@@ -57,7 +57,14 @@ class MMWeightWint8channelAint8channeldynamicNpu(MMWeightPerChannelQuantTemplate
 
 @PLATFORM_MM_WEIGHT_REGISTER("mxfp8-npu")
 class MMWeightWmxfp8Amxfp8dynamicNpu(MMWeightQuantTemplate):
-    """Online W8A8 MXFP8 for Ascend NPU using group-32 E8M0 scales."""
+    """Online W8A8 MXFP8 for Ascend NPU using group-32 E8M0 scales.
+
+    Block CPU offload support: offloaded CPU blocks and their device slots store
+    the quantized FP8 weight (``[K, N]``) and E8M0 scale (``[ceil(K/64), N, 2]``
+    uint8) so prefetch only copies quantized tensors. The CPU block quantizes
+    its BF16/FP16 checkpoint tensor once during loading; device slots are
+    populated through the standard template ``load_state_dict`` copy path.
+    """
 
     @staticmethod
     def validate_runtime():
@@ -68,34 +75,193 @@ class MMWeightWmxfp8Amxfp8dynamicNpu(MMWeightQuantTemplate):
         if torch_npu is None or not all(hasattr(torch_npu, name) for name in required):
             raise RuntimeError("mxfp8-npu requires TorchNPU with MXFP8 quantization, matmul and E8M0 support")
 
-    def load(self, weight_dict):
-        if self.create_cuda_buffer or self.create_cpu_buffer or self.lazy_load or not isinstance(weight_dict, MutableMapping):
-            raise ValueError("mxfp8-npu supports online loading from resident BF16/FP16 checkpoints only")
-        self.validate_runtime()
-        weight = weight_dict[self.weight_name]
+    @staticmethod
+    def _pinned_copy(tensor: torch.Tensor) -> torch.Tensor:
+        """Copy a tensor to pinned CPU memory (falls back to plain CPU on failure)."""
+        try:
+            host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+        except Exception:
+            host = torch.empty(tensor.shape, dtype=tensor.dtype)
+        host.copy_(tensor)
+        return host
+
+    def _quantize_checkpoint_weight(self, weight: torch.Tensor):
+        """Quantize a 2D checkpoint weight ``[N, K]`` to final inference layout."""
         if weight.dim() != 2:
             raise ValueError(f"mxfp8-npu expects a 2D weight, got {tuple(weight.shape)} for {self.weight_name}")
         if weight.dtype not in (torch.bfloat16, torch.float16):
             raise TypeError(f"mxfp8-npu expects BF16/FP16 weights, got {weight.dtype} for {self.weight_name}")
         if weight.shape[1] % 32 != 0:
             raise ValueError(f"mxfp8-npu requires the K dimension to be divisible by 32 for {self.weight_name}")
-
-        bias = None
-        if self.bias_name is not None:
-            bias = weight_dict[self.bias_name].to(AI_DEVICE, dtype=torch.float32)
-        weight = weight.to(AI_DEVICE).contiguous()
-        weight_fp8, weight_scale = torch_npu.npu_dynamic_mx_quant(weight, dst_type=torch.float8_e4m3fn)
+        weight_dev = weight.to(AI_DEVICE).contiguous()
+        weight_fp8, weight_scale = torch_npu.npu_dynamic_mx_quant(weight_dev, dst_type=torch.float8_e4m3fn)
+        del weight_dev
         # TorchNPU returns padded scale pairs with shape [N, ceil(K / 64), 2].
         weight_fp8 = weight_fp8.transpose(0, 1).contiguous()
         weight_scale = weight_scale.transpose(0, 1).contiguous()
+        return weight_fp8, weight_scale
 
+    def _drop_source(self, weight_dict) -> None:
+        for name in (self.weight_name, self.bias_name):
+            if name is not None and name in weight_dict:
+                del weight_dict[name]
+
+    # ------------------------------------------------------------------
+    # Offline MXFP8 weights (pre-quantized msModelSlim checkpoint leaves)
+    # ------------------------------------------------------------------
+    def _get_offline_inputs(self, weight_dict):
+        weight = weight_dict[self.weight_name]
+        scale_key = self.weight_name + "_scale"
+        scale = weight_dict.get(scale_key)
+        if scale is None:
+            raise KeyError(f"offline mxfp8-npu requires {scale_key!r} alongside {self.weight_name!r}")
+        return weight, scale
+
+    @staticmethod
+    def _offline_runtime_layout(weight: torch.Tensor, scale: torch.Tensor, weight_name: str):
+        """Convert offline ``[N, K]`` fp8 weight + ``[N, K/32]`` E8M0 scale to runtime layout."""
+        if weight.dtype != torch.float8_e4m3fn:
+            raise TypeError(f"offline mxfp8-npu expects float8_e4m3fn weight, got {weight.dtype} for {weight_name}")
+        if weight.dim() != 2:
+            raise ValueError(f"offline mxfp8-npu expects a 2D weight, got {tuple(weight.shape)} for {weight_name}")
+        n, k = weight.shape
+        if k % 64 != 0:
+            raise ValueError(f"offline mxfp8-npu requires K divisible by 64 for {weight_name}, got {k}")
+        if scale.dim() != 2 or tuple(scale.shape) != (n, k // 32):
+            raise ValueError(f"offline mxfp8-npu expects weight_scale shape {(n, k // 32)} for {weight_name}, got {tuple(scale.shape)}")
+        if scale.dtype == torch.uint8:
+            s_u8 = scale
+        elif getattr(torch, "float8_e8m0fnu", None) is not None and scale.dtype == torch.float8_e8m0fnu:
+            s_u8 = scale.view(torch.uint8)
+        else:
+            raise TypeError(f"offline mxfp8-npu expects uint8/E8M0 weight_scale, got {scale.dtype} for {weight_name}")
+        # weight: [N, K] -> [K, N]; scale: [N, K/32] -> [N, K/64, 2] -> [K/64, N, 2] (pairs of E8M0 bytes).
+        weight_t = weight.transpose(0, 1).contiguous()
+        scale_t = s_u8.reshape(n, k // 64, 2).transpose(0, 1).contiguous()
+        return weight_t, scale_t
+
+    def _drop_offline_source(self, weight_dict) -> None:
+        for name in (self.weight_name, self.bias_name, self.weight_name + "_scale" if self.weight_name else None):
+            if name is not None and name in weight_dict:
+                del weight_dict[name]
+
+    def _load_offline_pinned_cpu(self, weight_dict) -> None:
+        """Offloaded CPU block: keep pre-quantized FP8 tensors in (pinned) host memory."""
+        weight, scale = self._get_offline_inputs(weight_dict)
+        if weight.device.type != "cpu":
+            weight = weight.cpu()
+        if scale.device.type != "cpu":
+            scale = scale.cpu()
+        weight_t, scale_t = self._offline_runtime_layout(weight, scale, self.weight_name)
+        pin_weight = self._pinned_copy(weight_t)
+        pin_weight_scale = self._pinned_copy(scale_t)
+        del weight_t, scale_t
+        pin_bias = None
+        if self.bias_name is not None:
+            bias = weight_dict[self.bias_name].to(torch.float32)
+            pin_bias = self._pinned_copy(bias)
+            del bias
+        self.weight = None
+        self.weight_scale = None
+        self.bias = None
+        self.pin_weight = pin_weight
+        self.pin_weight_scale = pin_weight_scale
+        self.pin_bias = pin_bias
+        self._drop_offline_source(weight_dict)
+
+    def _load_offline_device_buffers(self, weight_dict) -> None:
+        """Device slot (create_cuda_buffer=True): allocate FP8 buffers from offline tensors."""
+        weight, scale = self._get_offline_inputs(weight_dict)
+        if weight.device.type != "cpu":
+            weight = weight.cpu()
+        if scale.device.type != "cpu":
+            scale = scale.cpu()
+        weight_t, scale_t = self._offline_runtime_layout(weight, scale, self.weight_name)
+        self.weight_cuda_buffer = weight_t.to(AI_DEVICE)
+        self.weight_scale_cuda_buffer = scale_t.to(AI_DEVICE)
+        self.weight = self.weight_cuda_buffer
+        self.weight_scale = self.weight_scale_cuda_buffer
+        if self.bias_name is not None:
+            self.bias_cuda_buffer = weight_dict[self.bias_name].to(AI_DEVICE, dtype=torch.float32)
+            self.bias = self.bias_cuda_buffer
+        else:
+            self.bias_cuda_buffer = None
+            self.bias = None
+
+    def _load_offline_device(self, weight_dict) -> None:
+        """Resident / non-offload block from offline pre-quantized tensors."""
+        weight, scale = self._get_offline_inputs(weight_dict)
+        if weight.device.type != "cpu":
+            weight = weight.cpu()
+        if scale.device.type != "cpu":
+            scale = scale.cpu()
+        weight_t, scale_t = self._offline_runtime_layout(weight, scale, self.weight_name)
+        self.weight = weight_t.to(AI_DEVICE)
+        self.weight_scale = scale_t.to(AI_DEVICE)
+        self.bias = weight_dict[self.bias_name].to(AI_DEVICE, dtype=torch.float32) if self.bias_name is not None else None
+        self._drop_offline_source(weight_dict)
+
+    def _load_pinned_cpu(self, weight_dict) -> None:
+        """Offloaded CPU block: quantize once and keep FP8 tensors in pinned host memory."""
+        weight_fp8, weight_scale = self._quantize_checkpoint_weight(weight_dict[self.weight_name])
+        pin_weight = self._pinned_copy(weight_fp8)
+        pin_weight_scale = self._pinned_copy(weight_scale)
+        del weight_fp8, weight_scale
+        pin_bias = None
+        if self.bias_name is not None:
+            bias = weight_dict[self.bias_name].to(torch.float32)
+            pin_bias = self._pinned_copy(bias)
+            del bias
+        self.weight = None
+        self.weight_scale = None
+        self.bias = None
+        self.pin_weight = pin_weight
+        self.pin_weight_scale = pin_weight_scale
+        self.pin_bias = pin_bias
+        self._drop_source(weight_dict)
+
+    def _load_device_buffers(self, weight_dict) -> None:
+        """Device slot (create_cuda_buffer=True): allocate FP8 buffers and prefill from template block."""
+        weight_fp8, weight_scale = self._quantize_checkpoint_weight(weight_dict[self.weight_name])
+        self.weight_cuda_buffer = weight_fp8
+        self.weight_scale_cuda_buffer = weight_scale
+        self.weight = self.weight_cuda_buffer
+        self.weight_scale = self.weight_scale_cuda_buffer
+        if self.bias_name is not None:
+            self.bias_cuda_buffer = weight_dict[self.bias_name].to(AI_DEVICE, dtype=torch.float32)
+            self.bias = self.bias_cuda_buffer
+        else:
+            self.bias_cuda_buffer = None
+            self.bias = None
+
+    def _load_device(self, weight_dict) -> None:
+        """Resident / non-offload block: keep the original online device quantize path."""
+        weight_fp8, weight_scale = self._quantize_checkpoint_weight(weight_dict[self.weight_name])
         self.weight = weight_fp8
         self.weight_scale = weight_scale
-        self.bias = bias
-        # Release the checkpoint tensors once this layer's quantized weights are ready.
-        del weight_dict[self.weight_name]
-        if self.bias_name is not None:
-            del weight_dict[self.bias_name]
+        self.bias = weight_dict[self.bias_name].to(AI_DEVICE, dtype=torch.float32) if self.bias_name is not None else None
+        self._drop_source(weight_dict)
+
+    def load(self, weight_dict):
+        if self.create_cpu_buffer or self.lazy_load or not isinstance(weight_dict, MutableMapping):
+            raise ValueError("mxfp8-npu supports resident BF16/FP16 online checkpoints or offline MXFP8 leaves only (no lazy_load/cpu_buffer)")
+        self.validate_runtime()
+        weight = weight_dict[self.weight_name]
+        if weight.dtype == torch.float8_e4m3fn:
+            # Offline pre-quantized MXFP8 weight (+ E8M0 group-32 scale under ``<name>_scale``).
+            if self.create_cuda_buffer:
+                self._load_offline_device_buffers(weight_dict)
+            elif weight.device.type == "cpu":
+                self._load_offline_pinned_cpu(weight_dict)
+            else:
+                self._load_offline_device(weight_dict)
+            return
+        if self.create_cuda_buffer:
+            self._load_device_buffers(weight_dict)
+        elif weight.device.type == "cpu":
+            self._load_pinned_cpu(weight_dict)
+        else:
+            self._load_device(weight_dict)
 
     def apply(self, input_tensor):
         if input_tensor.dtype not in (torch.bfloat16, torch.float16):

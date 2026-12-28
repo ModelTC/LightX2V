@@ -9,13 +9,14 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 @PLATFORM_DEVICE_REGISTER("biren_supa")
 class BirenSupaDevice:
     name = "biren_supa"
+    magi2_backend = "lightx2v_platform.ops.magi2.biren_supa"
 
     @staticmethod
     def init_device_env():
         # Keep SUPA runtime defaults in the plugin so callers only need to set
         # PLATFORM=biren_supa. Explicit environment values always win.
         runtime_defaults = {
-            "BRTB_ENABLE_FORCE_UMA": "1",
+            "BRTB_SCCL_COLLECTIVE_USE_CURR_STREAM": "1",
             "BRTB_ENABLE_FORCE_SUDNN_CONV2d": "1",
             "BRTB_ENABLE_SUPA_FALLBACK": "1",
             "BRTB_ENABLE_NCDHW": "1",

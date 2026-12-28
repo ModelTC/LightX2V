@@ -48,6 +48,8 @@ pre-commit run --all-files
 
 ## :fire: 最新动态
 
+- **2026年12月29日：** 🚀 LightX2V 已完成 [MAGI-2](scripts/magi2/README_zh.md) 的 Day 0 适配，覆盖 **NVIDIA、昇腾、摩尔线程、海光、沐曦（MetaX）、寒武纪和壁仞** 七个芯片平台。支持文生音视频、首帧图生音视频和多模态参考生成。[从 Hugging Face 下载模型权重](https://huggingface.co/sand-ai/MAGI-2)，查看[各平台推理配置](scripts/magi2/README_zh.md#各平台推理配置)，或阅读 [MAGI-2 推理优化技术博客](https://light-ai.top/LightX2V-BLOG/posts/MAGI-2-Inference-Optimization/)。
+
 - **2026年12月18日：** 🚀 LightX2V 现已支持 [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) 和 [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) 的文生图推理，[快来试试吧](scripts/moss_image/README_zh.md)！
 
 - **2026年12月10日：** 🚀 LightX2V 现已支持 [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0)。支持让参考图中的人物用参考音色说出台词，也可用已有音频驱动人物说话。提供 [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) 和 [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) 量化权重。详见 [SenseNova-Realita 使用说明](scripts/minimax_h3_causal/README_zh.md)。
@@ -137,8 +139,6 @@ pre-commit run --all-files
 ```bash
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
-# NVIDIA Triton 算子，供 FP8、INT8 和 RMSNorm 使用
-pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 <details>
@@ -150,15 +150,12 @@ pip install -e lightx2v_kernel/nvidia/triton
 
 ```bash
 pip install -v git+https://github.com/ModelTC/LightX2V.git
-# NVIDIA Triton 算子，供 FP8、INT8 和 RMSNorm 使用
-pip install "git+https://github.com/ModelTC/LightX2V.git#subdirectory=lightx2v_kernel/nvidia/triton"
 ```
 
 #### 从源码安装（仓库根目录）
 
 ```bash
 uv pip install -v . # 或：pip install -v .
-uv pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 注意力与量化算子安装见 [环境准备指南](https://lightx2v-zhcn.readthedocs.io/zh-cn/latest/getting_started/quickstart.html#id9)。

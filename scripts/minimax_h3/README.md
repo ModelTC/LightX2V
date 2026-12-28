@@ -27,7 +27,7 @@ Set `--model-variant` at startup: `fl2av` supports the first four tasks in the t
 | [I2AV](../../configs/minimax_h3/4090/minimax_h3_i2av_4090d.json) | 8 × 4090D | 8 steps, SP8, LoRA `consumer` | `i2av` with `--model-variant fl2av` | [`run_minimax_h3_i2av_4090d.sh`](4090/run_minimax_h3_i2av_4090d.sh) |
 | [Ref2AV](../../configs/minimax_h3/4090/minimax_h3_ref2av_4090d.json) | 8 × 4090D | 8 steps, TP2 × SP4, LoRA `merge` | `ref2av` with `--model-variant ref2av` | [`run_minimax_h3_ref2av_4090d.sh`](4090/run_minimax_h3_ref2av_4090d.sh) |
 
-Both H100 defaults use `rmsnorm-triton`. Run `pip install -e lightx2v_kernel/nvidia/triton` from the repository root. The single-H100 config uses SageAttention2. The four-H100 config uses FlashAttention 3 and CUDA IPC, which requires peer access across the four GPUs on one host. Both default to 124 frames at 544 × 960.
+Both H100 defaults use `rmsnorm-triton`, which is included with LightX2V. The single-H100 config uses SageAttention2. The four-H100 config uses FlashAttention 3 and CUDA IPC, which requires peer access across the four GPUs on one host. Both default to 124 frames at 544 × 960.
 
 Both RTX 4090D configs require `fp8-sgl` and `sgl-kernel` support. They default to 362 frames at 768 × 1344. Replace `/path/to/` in a local copy with the text encoder, video VAE, LoRA and cache paths. The two variants use different LoRAs and need separate caches. Use the same `--config_json` for cache generation and inference.
 

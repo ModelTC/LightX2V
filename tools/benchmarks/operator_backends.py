@@ -462,8 +462,8 @@ MM_REGISTRY_CONTRACTS = (
         ("lightx2v", "q8_kernels"),
         ("lightx2v.common.ops.mm.mm_weight:q8_linear",),
     ),
-    MMRegistryContract("fp8-triton", "fp8_e4m3_per_channel", "fp8_e4m3", "n", "triton", ("lightx2v", "triton", "lightx2v_kernel_nvidia_triton")),
-    MMRegistryContract("int8-triton", "int8_per_channel", "int8", "n", "triton", ("lightx2v", "triton", "lightx2v_kernel_nvidia_triton")),
+    MMRegistryContract("fp8-triton", "fp8_e4m3_per_channel", "fp8_e4m3", "n", "triton", ("lightx2v", "triton", "lightx2v_kernel.nvidia.triton")),
+    MMRegistryContract("int8-triton", "int8_per_channel", "int8", "n", "triton", ("lightx2v", "triton", "lightx2v_kernel.nvidia.triton")),
 )
 
 

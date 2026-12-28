@@ -49,7 +49,7 @@ def validate_fp8_f16_accum_qmax(activation_qmax):
     return activation_qmax
 
 
-def fp8_f16_accum_linear(input_tensor, weight, weight_scale, bias, activation_qmax, gemm=None):
+def fp8_f16_accum_linear(input_tensor, weight, weight_scale, bias, activation_qmax, gemm=None, *, return_quantized=False):
     if gemm is None:
         gemm = fp8_accum_gemm()
     input_shape = input_tensor.shape
@@ -63,4 +63,7 @@ def fp8_f16_accum_linear(input_tensor, weight, weight_scale, bias, activation_qm
         input_tensor.dtype,
         bias,
     )
-    return output.view(*input_shape[:-1], weight.shape[1])
+    output = output.view(*input_shape[:-1], weight.shape[1])
+    if return_quantized:
+        return output, quantized.view(input_shape), activation_scale.view(input_shape[:-1])
+    return output

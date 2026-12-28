@@ -48,6 +48,8 @@ We thank the following community developers for their contributions to LightX2V:
 
 ## :fire: Latest News
 
+- **December 29, 2026:** 🚀 LightX2V adds day-0 support for [MAGI-2](scripts/magi2/README.md) on **NVIDIA, Ascend, Moore Threads, Hygon, MetaX, Cambricon, and Biren** hardware. Generate video with synchronized audio from text, a first frame, or multimodal references. [Download the weights from Hugging Face](https://huggingface.co/sand-ai/MAGI-2), [browse configurations by platform](scripts/magi2/README.md#inference-configurations-by-platform), or read our [MAGI-2 inference optimization blog post](https://light-ai.top/LightX2V-BLOG/posts/MAGI-2-Inference-Optimization/).
+
 - **December 18, 2026:** 🚀 LightX2V now supports text-to-image inference with [MOSS-Image-Base](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) and [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT). [Try it out](scripts/moss_image/README.md)!
 
 - **December 10, 2026:** 🚀 LightX2V now supports [SenseNova-Realita-V1.0](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0). The model animates a reference image with speech generated in a reference voice or with an existing audio track. [FP8](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-FP8) and [GGUF](https://huggingface.co/lightx2v/SenseNova-Realita-V1.0-GGUF) weights are available. See the [SenseNova-Realita guide](scripts/minimax_h3_causal/README.md).
@@ -137,8 +139,6 @@ We recommend the [Docker environment](https://lightx2v-en.readthedocs.io/en/late
 ```bash
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
-# NVIDIA Triton kernels for FP8/INT8 and RMSNorm
-pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 <details>
@@ -150,15 +150,12 @@ Run these commands in a prepared Python environment. The service example uses sc
 
 ```bash
 pip install -v git+https://github.com/ModelTC/LightX2V.git
-# NVIDIA Triton kernels for FP8/INT8 and RMSNorm
-pip install "git+https://github.com/ModelTC/LightX2V.git#subdirectory=lightx2v_kernel/nvidia/triton"
 ```
 
 #### Installation from Source (Repository Root)
 
 ```bash
 uv pip install -v . # or: pip install -v .
-uv pip install -e lightx2v_kernel/nvidia/triton
 ```
 
 See the [environment setup guide](https://lightx2v-en.readthedocs.io/en/latest/getting_started/quickstart.html#step-4-install-attention-operators) for attention and quantization kernel installation.

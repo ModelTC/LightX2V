@@ -61,6 +61,7 @@ class MluFlashAttnWeight(AttnWeightTemplate):
         window_size_left = kwds.get("window_size_left", -1)
         window_size_right = kwds.get("window_size_right", -1)
         compute_dtype = torch.bfloat16 if q.dtype == torch.bfloat16 else torch.half
+        return_lse = kwds.get("return_lse", False)
         x = tmo.flash_attention(
             q=q,
             k=k,
@@ -70,7 +71,7 @@ class MluFlashAttnWeight(AttnWeightTemplate):
             max_seq_len_q=max_seqlen_q,
             max_seq_len_kv=max_seqlen_kv,
             softmax_scale=softmax_scale,
-            return_lse=False,
+            return_lse=return_lse,
             out_dtype=q.dtype,
             is_causal=causal,
             out=None,
@@ -80,4 +81,10 @@ class MluFlashAttnWeight(AttnWeightTemplate):
             window_size_right=window_size_right,
             compute_dtype=compute_dtype,
         )
+        if return_lse:
+            out, lse = x
+            return out.reshape(total_seqlen, -1), lse.transpose(-2, -1).reshape(total_seqlen, q.size(-2))
         return x.reshape(total_seqlen, -1)
+
+    def apply_with_lse(self, q, k, v, softmax_scale=None):
+        return self.apply(q, k, v, softmax_scale=softmax_scale, return_lse=True)

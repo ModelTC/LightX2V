@@ -9,7 +9,7 @@ description: Quantize native Wan2.1 and MiniMax-H3 DiT checkpoints to FP8 or INT
 
 Run from the repository root. For DiT and video VAE, pass one unquantized safetensors file or a directory containing only its shards. Text requires an indexed directory. Choose a new output file outside the source directory. Scripts process one matrix at a time on CPU or `--device cuda:0` and keep the output in host memory.
 
-Standard FP8 conversion uses `qtorch`. For NVIDIA Triton inference, run `pip install -e lightx2v_kernel/nvidia/triton` from the repository root. Each quantized matrix gets an FP32 `.weight_scale` of shape `[out, 1]`. For DiT inference, set `dit_quantized=true`, select a matching `dit_quant_scheme` and point `dit_quantized_ckpt` at the output file.
+Standard FP8 conversion uses `qtorch`. LightX2V imports the NVIDIA Triton kernels directly from the repository. Each quantized matrix gets an FP32 `.weight_scale` of shape `[out, 1]`. For DiT inference, set `dit_quantized=true`, select a matching `dit_quant_scheme` and point `dit_quantized_ckpt` at the output file.
 
 ## Wan2.1 DiT
 

@@ -26,6 +26,12 @@ class BaseTransformerInfer(ABC):
             raise ValueError(f"Unknown compile_backend={self.compile_backend!r}; expected 'default' or a registered platform backend.")
         return backend_factory()
 
+    def _compile_block_fn(self, fn, *, fullgraph=False):
+        if self.compile_backend == "default":
+            options = {"options": self.compile_options} if self.compile_options else {}
+            return torch.compile(fn, dynamic=None, fullgraph=fullgraph, **options)
+        return torch.compile(fn, dynamic=None, backend=self._compile_backend_obj)
+
     def get_compiled_block(self, block_idx, block):
         key = self.get_compile_block_key(block_idx, block)
         cached = self.compiled_blocks.get(key)
@@ -35,11 +41,7 @@ class BaseTransformerInfer(ABC):
         def block_runner(*args):
             return self.infer_block(block, *args)
 
-        if self.compile_backend == "default":
-            options = {"options": self.compile_options} if self.compile_options else {}
-            compiled = torch.compile(block_runner, dynamic=None, **options)
-        else:
-            compiled = torch.compile(block_runner, dynamic=None, backend=self._compile_backend_obj)
+        compiled = self._compile_block_fn(block_runner)
         self.compiled_blocks[key] = (block, compiled)
         return compiled
 

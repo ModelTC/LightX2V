@@ -1,3 +1,5 @@
+import os
+
 import torch
 import torch.distributed as dist
 
@@ -14,6 +16,7 @@ class HygonDcuDevice:
     """
 
     name = "hygon_dcu"
+    magi2_backend = "lightx2v_platform.ops.magi2.hygon_dcu"
 
     @staticmethod
     def init_device_env():
@@ -54,6 +57,8 @@ class HygonDcuDevice:
         Uses RCCL (ROCm Collective Communications Library) which is
         compatible with NCCL APIs for multi-GPU communication.
         """
-        # RCCL is compatible with NCCL backend
-        dist.init_process_group(backend="nccl")
-        torch.cuda.set_device(dist.get_rank())
+        # Bind before RCCL initializes its communicator on the current device.
+        rank = dist.get_rank() if dist.is_initialized() else int(os.environ.get("RANK", "0"))
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", rank)))
+        if not dist.is_initialized():
+            dist.init_process_group(backend="nccl")
