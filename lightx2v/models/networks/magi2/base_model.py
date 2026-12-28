@@ -105,6 +105,8 @@ class Magi2BaseModel(BaseTransformerModel):
 
     _loader_mode: str = "official"
     _model_label: str = "magi2"
+    _validate_checkpoint_unit = None
+    _pin_host_unit = None
 
     def __init__(
         self,
@@ -309,6 +311,9 @@ class Magi2BaseModel(BaseTransformerModel):
 
         plan.load(block, unit_dict)
 
+    def _load_streamed_block(self, block_idx, unit_dict):
+        self.transformer_weights.blocks[block_idx].load(unit_dict)
+
     def _load_from_checkpoint_streaming(self) -> None:
         load_device = self.device if (not self._initially_on_cpu or self._use_hybrid) else torch.device("cpu")
         mm_template = self.transformer_weights.mm_offload_indices[0] if self.transformer_weights.mm_offload_indices else None
@@ -334,6 +339,8 @@ class Magi2BaseModel(BaseTransformerModel):
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             max_workers=int(self.config.get("load_workers", 8)),
+            validate_unit=self._validate_checkpoint_unit,
+            pin_host_unit=self._pin_host_unit,
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)
@@ -366,7 +373,7 @@ class Magi2BaseModel(BaseTransformerModel):
                             self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
                         if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
                             self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
-                    self.transformer_weights.blocks[block_idx].load(unit_dict)
+                    self._load_streamed_block(block_idx, unit_dict)
             del unit_dict
 
         if self.cpu_offload_block_contiguous:
@@ -440,6 +447,8 @@ class Magi2BaseModel(BaseTransformerModel):
         clear_magi2_runtime_caches()
         if self.transformer_infer is not None:
             self.transformer_infer.close()
+            if getattr(getattr(self, "scheduler", None), "transformer_infer", None) is self.transformer_infer:
+                self.scheduler.transformer_infer = None
         self.close_numa_cpu_weights()
         self.close_shared_cpu_weights()
 

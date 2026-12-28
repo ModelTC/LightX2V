@@ -41,6 +41,7 @@ from lightx2v.models.networks.magi2.references import (
 )
 from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import backend
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -181,6 +182,7 @@ class Magi2JointQwen35Encoder:
         pin_cpu_weights: bool = True,
         load_workers: int = 4,
         quant_scheme: str | None = None,
+        host_group: dist.ProcessGroup | None = None,
     ) -> None:
         if quant_scheme not in (None, "fp8-triton", "fp8-f16-accum"):
             raise ValueError(f"Unsupported MAGI-2 text_encoder_quant_scheme: {quant_scheme}")
@@ -190,6 +192,7 @@ class Magi2JointQwen35Encoder:
         self.param_dtype = param_dtype
         self.cpu_offload = bool(cpu_offload)
         self.pin_cpu_weights = pin_cpu_weights
+        self.host_group = host_group
         rank, world_size = get_rank_and_world_size()
         self.is_distributed = world_size > 1
         self.is_src_rank = rank == 0
@@ -269,7 +272,7 @@ class Magi2JointQwen35Encoder:
             dtype = torch.float32 if k.endswith(".weight_scale") else self.param_dtype
             t = t.to(device=target_device, dtype=torch.float8_e4m3fn if k in fp8_weights else dtype)
             if self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers."):
-                t = t.pin_memory()
+                t = t.pin_memory() if backend is None else backend.weights.pin_encoder_weight(self, t)
             state[k] = t
 
         model.load_state_dict(state, strict=True, assign=True)
@@ -534,7 +537,7 @@ class Magi2JointQwen35Encoder:
                 meta = [None, tuple(tensor.shape), tensor.dtype]
         else:
             meta = [None, None, None]
-        dist.broadcast_object_list(meta, src=0)
+        dist.broadcast_object_list(meta, src=0, group=self.host_group)
         err_msg, shape, dtype = meta
         if err_msg is not None:
             if error is not None:

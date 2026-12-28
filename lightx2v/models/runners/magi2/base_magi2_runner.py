@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 
 import av
 import torch
@@ -20,6 +21,7 @@ from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, atomic_video_output, write_video_chunks
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import backend, select_runner_method
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -64,6 +66,7 @@ class Magi2BaseRunner(BaseRunner):
         self.sp_group: dist.ProcessGroup | None = None
         self.ep_group: dist.ProcessGroup | None = None
         self.cfg_group: dist.ProcessGroup | None = None
+        self.host_group: dist.ProcessGroup | None = None
         self.cfg_p_size: int = 1
         self.cfg_rank: int = 0
         self.scheduler = None
@@ -85,7 +88,7 @@ class Magi2BaseRunner(BaseRunner):
                 raise error
             return value
         box = [f"{type(error).__name__}: {error}", None] if error is not None else [None, value]
-        dist.broadcast_object_list(box, src=0)
+        dist.broadcast_object_list(box, src=0, group=self.host_group)
         err_msg, result = box
         if err_msg is not None:
             if error is not None:
@@ -122,27 +125,48 @@ class Magi2BaseRunner(BaseRunner):
                 if self.global_rank in ep_ranks:
                     self.ep_group = pg_ep
 
+        if backend is not None:
+            self.host_group = backend.runner.create_host_group(self.world_size)
+
         logger.info(f"[{self.config.get('model_cls', 'magi2')} rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
 
     def init_modules(self) -> None:
         self._init_parallel_groups()
         self.init_scheduler()
+        with self._sync_stage("load_model"):
+            self.load_model()
+
+    @contextmanager
+    def _sync_stage(self, label: str):
+        """Propagate local failures before any rank enters the next collective."""
         error: Exception | None = None
         try:
-            self.load_model()
+            yield
         except Exception as exc:
             error = exc
         if self.world_size > 1:
             errors: list[str | None] = [None] * self.world_size
             local_msg = None if error is None else f"rank {self.global_rank}: {type(error).__name__}: {error}"
-            dist.all_gather_object(errors, local_msg)
+            dist.all_gather_object(errors, local_msg, group=self.host_group)
             if error is not None:
                 raise error
             failed = [msg for msg in errors if msg is not None]
             if failed:
-                raise RuntimeError("Distributed load_model failed: " + "; ".join(failed))
+                raise RuntimeError(f"Distributed {label} failed: " + "; ".join(failed))
         elif error is not None:
             raise error
+
+    @select_runner_method
+    def _run_and_sync(self, input_info):
+        result = self._run_generation(input_info)
+        if self.world_size > 1:
+            dist.barrier()
+        return result
+
+    @select_runner_method
+    def _save_on_main(self, save_output):
+        if self.is_main_process:
+            save_output()
 
     def run_pipeline(self, input_info):
         runner_name = self.__class__.__name__
@@ -156,9 +180,7 @@ class Magi2BaseRunner(BaseRunner):
                 monitor_cli.lightx2v_worker_request_count.inc()
             self.input_info = input_info
             try:
-                frames_thwc, audio_waveform, fps = self._run_generation(input_info)
-                if self.world_size > 1:
-                    dist.barrier()
+                frames_thwc, audio_waveform, fps = self._run_and_sync(input_info)
 
                 # Silent requests may never initialize the audio codec.
                 sample_rate = self.audio_vae.sample_rate if self.audio_vae is not None else MAGI2_AUDIO_SAMPLE_RATE
@@ -178,7 +200,10 @@ class Magi2BaseRunner(BaseRunner):
                     return result
 
                 out_path = input_info.save_result_path
-                if self.is_main_process and out_path:
+
+                def save_output():
+                    if not out_path:
+                        return
                     with ProfilingContext4DebugL2("Finish Audio-Video Output"):
                         logger.info("🎬 Start to save video 🎬")
                         save_av_mp4(
@@ -191,6 +216,8 @@ class Magi2BaseRunner(BaseRunner):
                         )
                         self.record_output("video", out_path)
                     logger.info(f"✅ Video saved successfully to: {out_path} ✅")
+
+                self._save_on_main(save_output)
                 if GET_RECORDER_MODE():
                     monitor_cli.lightx2v_worker_request_success.inc()
                 return {"video": None, "audio": None}

@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import torch
 
-from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
 from lightx2v.models.networks.magi2.infer.transformer_infer import (
     Magi2PreviewTransformerInfer,
     Magi2RefinerTransformerInfer,
     Magi2TransformerInfer,
 )
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2.offload import EventSlotWeightAsyncStreamManager
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -104,6 +104,8 @@ class _Magi2TwoFamilyOffloadMixin:
         for _, mgr in self._family_managers:
             if mgr.contiguous_transfer is not None:
                 mgr.contiguous_transfer.close()
+            elif hasattr(mgr, "close"):
+                mgr.close()
         self._slot_graphs = None
         super().close()
 

@@ -15,6 +15,7 @@ from loguru import logger
 from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v.utils.parallel import is_main_process
+from lightx2v_platform.ops.magi2 import select_kernel
 from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
@@ -174,15 +175,18 @@ def _swiglu7_interleaved_kernel(x_ptr, out_ptr, n_rows, half_cols: tl.constexpr,
     tl.store(out_ptr + row * half_cols + offs, val.to(out_ptr.dtype.element_ty), mask=mask)
 
 
+def _swiglu7_interleaved_torch(x: torch.Tensor) -> torch.Tensor:
+    xf = x.float()
+    gate = xf[..., ::2].clamp(max=SWIGLU7_LIMIT)
+    up = xf[..., 1::2].clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
+    return (gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1.0)).to(x.dtype)
+
+
 @torch.library.custom_op("lightx2v::magi2_swiglu7_interleaved", mutates_args=())
+@select_kernel
 def magi2_swiglu7_interleaved_op(x: torch.Tensor) -> torch.Tensor:
     if not x.is_cuda or x.numel() == 0:
-        dtype = x.dtype
-        xf = x.float()
-        gate, up = xf[..., ::2], xf[..., 1::2]
-        gate = gate.clamp(max=SWIGLU7_LIMIT)
-        up = up.clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
-        return (gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1.0)).to(dtype)
+        return _swiglu7_interleaved_torch(x)
     if not x.is_contiguous():
         x = x.contiguous()
     out_shape = (*x.shape[:-1], x.shape[-1] // 2)
@@ -316,6 +320,7 @@ def magi2_split_bf16x3(w: torch.Tensor) -> torch.Tensor:
     return torch.stack([hi, mid, lo]).contiguous()
 
 
+@select_kernel
 def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
     """Return cached BF16x3 decomposition of an FP32 router gate parameter."""
     try:
@@ -1055,6 +1060,21 @@ def _ranked_projections(a, a_scale, w13, w13_scale, w2, w2_scale, blk_e, npp, y,
     )
 
 
+def _route_tokens_torch(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts):
+    """Route unquantized tokens in FP32, using the bias only for expert selection."""
+    per_head = tokens.float().transpose(0, 1)
+    gate_t = gate.view(num_heads, num_experts, tokens.shape[2]).transpose(1, 2).float()
+    logits = torch.bmm(per_head, gate_t)
+    scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
+    biased = scores + expert_bias.view(num_heads, 1, num_experts)
+    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]
+    topk_weights = scores.gather(-1, topk_ids)
+    del per_head, gate_t, logits, scores, biased
+    if route_norm and top_k > 1:
+        topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
+    return topk_ids, (topk_weights * route_scale).contiguous()
+
+
 def _mh_moe_torch_fallback(
     tokens: torch.Tensor,
     gate: torch.Tensor,
@@ -1069,16 +1089,7 @@ def _mh_moe_torch_fallback(
     num_experts: int,
 ) -> torch.Tensor:
     num_tokens, _, head_dim = tokens.shape
-    per_head = tokens.float().transpose(0, 1)
-    gate_t = gate.view(num_heads, num_experts, head_dim).transpose(1, 2).float()
-    logits = torch.bmm(per_head, gate_t)
-    scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
-    biased = scores + expert_bias.view(num_heads, 1, num_experts)
-    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]
-    topk_weights = scores.gather(-1, topk_ids)
-    if route_norm and top_k > 1:
-        topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
-    topk_weights = topk_weights * route_scale
+    topk_ids, topk_weights = _route_tokens_torch(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
 
     out = torch.zeros((num_heads, num_tokens, head_dim), dtype=torch.float32, device=tokens.device)
     for h in range(num_heads):
@@ -1089,8 +1100,7 @@ def _mh_moe_torch_fallback(
         w2_h = w2[h * num_experts : (h + 1) * num_experts]
         flat_ids = h_ids.reshape(-1)
         order = torch.argsort(flat_ids, stable=True)
-        sorted_ids = flat_ids[order]
-        counts = torch.bincount(sorted_ids, minlength=num_experts).tolist()
+        counts = torch.bincount(flat_ids, minlength=num_experts).tolist()
         tok_idx = order // top_k
         gathered = h_tok.index_select(0, tok_idx).bfloat16()
         splits = torch.split(gathered, counts, dim=0)
@@ -1100,10 +1110,7 @@ def _mh_moe_torch_fallback(
                 res_chunks.append(chunk)
                 continue
             gu = F.linear(chunk, w13_h[e_idx].bfloat16()).float()
-            g, u = gu[..., ::2], gu[..., 1::2]
-            g = g.clamp(max=SWIGLU7_LIMIT)
-            u = u.clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
-            act = (g * torch.sigmoid(SWIGLU7_ALPHA * g) * (u + 1.0)).bfloat16()
+            act = _swiglu7_interleaved_torch(gu).bfloat16()
             res_chunks.append(F.linear(act, w2_h[e_idx].bfloat16()))
         y_sorted = torch.cat(res_chunks, dim=0)
         y_orig = torch.empty_like(y_sorted)
@@ -1114,6 +1121,7 @@ def _mh_moe_torch_fallback(
 
 
 @torch.library.custom_op("lightx2v::magi2_mh_moe_ranked", mutates_args=())
+@select_kernel
 def magi2_mh_moe_ranked_op(
     tokens: torch.Tensor,
     gate3: torch.Tensor,
@@ -2679,6 +2687,9 @@ def _pipelined_sp_attention(send, gate, sinks, used_tokens, scale, group, scheme
     return _gate_received(result, gate.contiguous())
 
 
+_flash_with_sinks = select_kernel(_run_fa_with_sinks, "flash_with_sinks")
+
+
 @torch.library.custom_op("lightx2v::magi2_sink_attn_qkv", mutates_args=())
 def magi2_sink_attn_qkv_op(
     qkv: torch.Tensor,
@@ -2713,7 +2724,7 @@ def magi2_sink_attn_qkv_op(
             return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
     if attn_type == "flash_attn3":
-        out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+        out = _flash_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
     elif attn_type == "sage_attn2_sparse":

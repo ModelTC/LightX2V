@@ -44,6 +44,7 @@ from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import DTYPE_MAP, GET_RECORDER_MODE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
+from lightx2v_platform.ops.magi2 import select_runner_method
 
 
 def _load_first_frame_image(image_input: str | Image.Image | None) -> Image.Image | None:
@@ -95,6 +96,7 @@ class Magi2Runner(Magi2BaseRunner):
         self.turbo_vae = None
         self.audio_vae: Magi2EarVAE | None = None
         self.scheduler: Magi2EulerScheduler | None = None
+        self._stages = None
 
     @property
     def _is_video_decode_rank(self) -> bool:
@@ -106,44 +108,61 @@ class Magi2Runner(Magi2BaseRunner):
             self.model.set_scheduler(self.scheduler)
 
     @ProfilingContext4DebugL2("Load models")
+    @select_runner_method
     def load_model(self) -> None:
+        self._load_dit()
+        self._load_text_encoder()
+        self._load_vaes()
+
+    def _load_vaes(self) -> None:
+        if self._is_video_decode_rank:
+            use_turbo = bool(self.config.get("use_turbo_vae", True))
+            self._load_video_vae(force_cpu_offload=use_turbo)
+            if use_turbo:
+                self._load_turbo_vae()
+
+    def _load_dit(self, *, arch_config=None) -> None:
         self.model = Magi2Model(
             model_path=self.config["base_ckpt"],
             config=self.config,
             device=self.device,
+            arch_config=arch_config,
             param_dtype=self.param_dtype,
             sp_group=self.sp_group,
             ep_group=self.ep_group,
         )
+        self.arch_config = self.model.arch_config
+
+    def _load_text_encoder(self, *, pin_cpu_weights: bool | None = None) -> None:
         self.text_encoder = Magi2JointQwen35Encoder(
             checkpoint_dir=self.config["text_encoder_ckpt"],
             device=self.device,
             param_dtype=self.param_dtype,
             cpu_offload=bool(self.config.get("text_encoder_cpu_offload", True)),
             quant_scheme=self.config.get("text_encoder_quant_scheme"),
-            pin_cpu_weights=self.config.get("pin_cpu_weights", True),
+            pin_cpu_weights=self.config.get("pin_cpu_weights", True) if pin_cpu_weights is None else pin_cpu_weights,
+            host_group=self.host_group,
         )
 
-        vae_offload = bool(self.config.get("vae_cpu_offload", True))
-        if self._is_video_decode_rank:
-            vae_dtype = self.config.get("vae_dtype") or self.param_dtype
-            self.video_vae = Magi2WanImageVAE(
-                vae_pth=self.config["video_vae_ckpt"],
-                device=self.device,
-                dtype=DTYPE_MAP[vae_dtype] if isinstance(vae_dtype, str) else vae_dtype,
-                cpu_offload=vae_offload or bool(self.config.get("use_turbo_vae", True)),
-            )
+    def _load_video_vae(self, *, force_cpu_offload: bool = False) -> None:
+        vae_dtype = self.config.get("vae_dtype") or self.param_dtype
+        self.video_vae = Magi2WanImageVAE(
+            vae_pth=self.config["video_vae_ckpt"],
+            device=self.device,
+            dtype=DTYPE_MAP[vae_dtype] if isinstance(vae_dtype, str) else vae_dtype,
+            cpu_offload=force_cpu_offload or bool(self.config.get("vae_cpu_offload", True)),
+        )
 
-        if self.config.get("use_turbo_vae", True) and self._is_video_decode_rank:
-            self.turbo_vae = load_magi2_turbo_vae(
-                component_path=self.config["turbo_vae_ckpt"],
-                device=self.device,
-                param_dtype=self.param_dtype,
-                cpu_offload=bool(self.config.get("vae_cpu_offload", True)),
-                use_compile=bool(self.config.get("use_compile", False)),
-                compile_backend=str(self.config.get("compile_backend", "default")),
-                compile_options=self.config.get("compile_options"),
-            )
+    def _load_turbo_vae(self) -> None:
+        self.turbo_vae = load_magi2_turbo_vae(
+            component_path=self.config["turbo_vae_ckpt"],
+            device=self.device,
+            param_dtype=self.param_dtype,
+            cpu_offload=bool(self.config.get("vae_cpu_offload", True)),
+            use_compile=bool(self.config.get("use_compile", False)),
+            compile_backend=str(self.config.get("compile_backend", "default")),
+            compile_options=self.config.get("compile_options"),
+        )
 
     def _get_audio_vae(self) -> Magi2EarVAE:
         # Silent requests with no audio references never need the audio codec.
@@ -155,6 +174,19 @@ class Magi2Runner(Magi2BaseRunner):
                 cpu_offload=bool(self.config.get("vae_cpu_offload", True)),
             )
         return self.audio_vae
+
+    def _encode_text(self, prompt, groups, sparse_lengths):
+        with ProfilingContext4DebugL1(
+            "Run Text Encoder",
+            recorder_mode=GET_RECORDER_MODE(),
+            metrics_func=monitor_cli.lightx2v_run_text_encode_duration,
+            metrics_labels=["Magi2Runner"],
+        ):
+            text_embeds = self.text_encoder.encode(prompt, groups)
+            if sparse_lengths is not None:
+                sparse_lengths["text"] = text_embeds.shape[0]
+                _check_sparse_length(**sparse_lengths)
+        return text_embeds
 
     def _encode_media_conditions(
         self,
@@ -171,6 +203,8 @@ class Magi2Runner(Magi2BaseRunner):
 
             first_frame = None
             pil_image = _load_first_frame_image(image_input)
+            if self.video_vae is None and (pil_image is not None or images or videos):
+                self._load_video_vae()
             if pil_image is not None:
                 assert self.video_vae is not None
                 first_frame = self.video_vae.encode_first_frame(pil_image, width=width, height=height)
@@ -216,7 +250,7 @@ class Magi2Runner(Magi2BaseRunner):
         return info
 
     def _run_generation(self, input_info, *, override_steps: int | None = None):
-        assert self.model is not None and self.text_encoder is not None and self.scheduler is not None
+        assert self.scheduler is not None
 
         prompt = _resolve_prompt(input_info)
         if not prompt.strip():
@@ -225,7 +259,7 @@ class Magi2Runner(Magi2BaseRunner):
         width, height = resolve_wh(resolution=input_info.resolution, aspect_ratio=input_info.aspect_ratio, size=input_info.size)
         fps = input_info.fps
         seconds = float(input_info.seconds)
-        arch = self.model.arch_config
+        arch = self.arch_config
         stride_t, stride_h, stride_w = arch.vae_stride
         video_t_len, audio_len = latent_lengths(seconds, stride=stride_t, fps=fps)
         if not input_info.generate_audio:
@@ -244,7 +278,7 @@ class Magi2Runner(Magi2BaseRunner):
         video_decoder = input_info.video_decoder
         if video_decoder == "turbo":
             # Reject a disabled decoder on every rank before entering the encoder collectives.
-            if not self.config.get("use_turbo_vae", True) or (self._is_video_decode_rank and self.turbo_vae is None):
+            if not self.config.get("use_turbo_vae", True) or (self._stages is None and self._is_video_decode_rank and self.turbo_vae is None):
                 raise ValueError("video_decoder='turbo' requested, but TurboVAE was not loaded at startup")
 
         groups = parse_groups(input_info.reference_groups)
@@ -252,16 +286,8 @@ class Magi2Runner(Magi2BaseRunner):
 
         # 1-2. Encode prompt + multimodal references on rank 0 -> broadcast.
         with ProfilingContext4DebugL2("Run Encoders"):
-            with ProfilingContext4DebugL1(
-                "Run Text Encoder",
-                recorder_mode=GET_RECORDER_MODE(),
-                metrics_func=monitor_cli.lightx2v_run_text_encode_duration,
-                metrics_labels=["Magi2Runner"],
-            ):
-                text_embeds = self.text_encoder.encode(prompt, groups)
-                if sparse_lengths is not None:
-                    sparse_lengths["text"] = text_embeds.shape[0]
-                    _check_sparse_length(**sparse_lengths)
+            encode_text = self._encode_text if self._stages is None else self._stages.encode_text
+            text_embeds = encode_text(prompt, groups, sparse_lengths)
 
             with ProfilingContext4DebugL1(
                 "Run VAE Encoder",
@@ -270,6 +296,9 @@ class Magi2Runner(Magi2BaseRunner):
                 metrics_labels=["Magi2Runner"],
             ):
                 cond = self._encode_media_conditions(image_input=image_input, groups=groups, width=width, height=height, sparse_lengths=sparse_lengths)
+
+        if self._stages is not None:
+            text_embeds = self._stages.load_dit(text_embeds)
 
         refs = Magi2References(
             audios=[t.to(self.device) for t in cond["ref_audios"]],
@@ -350,6 +379,10 @@ class Magi2Runner(Magi2BaseRunner):
         t_lat, h_lat, w_lat = grid
         assert self.scheduler.video_latents is not None
         video_grid_5d = self.scheduler.video_latents.reshape(t_lat, h_lat, w_lat, -1).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
+        audio_latents = self.scheduler.audio_latents
+        if self._stages is not None:
+            del cache, refs, text_embeds, first_frame_latent, cond
+            video_grid_5d, audio_latents = self._stages.load_decoder(video_decoder, video_grid_5d, audio_latents)
 
         with ProfilingContext4DebugL1(
             "Run VAE Decoder",
@@ -376,8 +409,8 @@ class Magi2Runner(Magi2BaseRunner):
 
             audio_waveform = None
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
-                if self.is_main_process and self.scheduler.audio_latents is not None and self.scheduler.audio_latents.numel() > 0:
-                    audio_waveform = self._get_audio_vae().decode(self.scheduler.audio_latents)
+                if self.is_main_process and audio_latents is not None and audio_latents.numel() > 0:
+                    audio_waveform = self._get_audio_vae().decode(audio_latents)
 
         return frames_thwc, audio_waveform, fps
 
@@ -418,12 +451,15 @@ class Magi2Runner(Magi2BaseRunner):
             finally:
                 self.clear_warmup_state()
 
-    def close(self) -> None:
-        clear_magi2_runtime_caches()
+    def _close_models(self) -> None:
         if self.model is not None:
             with suppress(Exception):
                 self.model.close()
         if self.turbo_vae is not None:
             with suppress(Exception):
                 self.turbo_vae.close()
+
+    def close(self) -> None:
+        clear_magi2_runtime_caches()
+        self._close_models()
         super().close()
