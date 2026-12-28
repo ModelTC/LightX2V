@@ -1,6 +1,5 @@
 import os
 import re
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
@@ -373,7 +372,7 @@ def load_state_dict(cls, base_attrs, lora_attrs, destination, block_index, adapt
         cuda_buffer_attr = f"{attr_name}_cuda_buffer"
         if actual_name in destination:
             if hasattr(cls, cuda_buffer_attr):
-                setattr(cls, attr_name, copy_weight_h2d(getattr(cls, cuda_buffer_attr), destination[actual_name]))
+                setattr(cls, attr_name, getattr(cls, cuda_buffer_attr).copy_(destination[actual_name], non_blocking=True))
         else:
             setattr(cls, attr_name, None)
     # Lora
@@ -381,129 +380,3 @@ def load_state_dict(cls, base_attrs, lora_attrs, destination, block_index, adapt
         name = resolve_block_name(getattr(cls, lora_attr_name), block_index)
         if name in destination:
             setattr(cls, lora_attr, getattr(cls, lora_attr).copy_(destination[name], non_blocking=True).to(AI_DEVICE))
-
-
-# Pageable-source H2D bounce: a non-pinned CPU weight (shared mmap view) copied with
-# copy_(non_blocking=True) makes the MUSA runtime cache a private pinned staging copy per
-# tensor (~28 GiB per rank per step on the 20s clip). Route such sources through a
-# per-destination-buffer reusable pinned staging tensor + completion event so double-buffered
-# offload slots overlap H2D with compute without stalling the host thread, and copy transposed
-# 2D views in their contiguous underlying layout to avoid slow CPU 2D transposes.
-_PAGEABLE_BOUNCE: dict = {}
-_BOUNCE_COPY_POOL: ThreadPoolExecutor | None = None
-_PIN_BOUNCE_DISABLED: bool = False
-
-
-def clear_pageable_bounce_cache() -> None:
-    """Release cached host bounce buffers (e.g. when unloading an offloaded model)."""
-    global _PIN_BOUNCE_DISABLED
-    _PAGEABLE_BOUNCE.clear()
-    _PIN_BOUNCE_DISABLED = False
-
-
-def _host_mem_available_gib() -> float | None:
-    try:
-        with open("/proc/meminfo", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) / (1024 * 1024)
-    except OSError:
-        return None
-    return None
-
-
-def _copy_cpu_bounce_(dst: torch.Tensor, src: torch.Tensor) -> None:
-    """Copy a large contiguous CPU weight into its pinned bounce buffer using a small thread pool."""
-    global _BOUNCE_COPY_POOL
-    if dst.dim() >= 1 and dst.shape[0] >= 4 and dst.numel() * dst.element_size() >= (16 << 20):
-        workers = int(os.environ.get("LIGHTX2V_BOUNCE_COPY_THREADS", "4"))
-        if workers > 1:
-            if _BOUNCE_COPY_POOL is None:
-                _BOUNCE_COPY_POOL = ThreadPoolExecutor(max_workers=workers)
-            step = (dst.shape[0] + workers - 1) // workers
-            ranges = [(s, min(s + step, dst.shape[0])) for s in range(0, dst.shape[0], step)]
-
-            def _slice(r: tuple[int, int]) -> None:
-                s, e = r
-                dst[s:e].copy_(src[s:e])
-
-            list(_BOUNCE_COPY_POOL.map(_slice, ranges))
-            return
-    dst.copy_(src)
-
-
-def _is_2d_transposed_contiguous(tensor: torch.Tensor) -> bool:
-    return tensor.dim() == 2 and not tensor.is_contiguous() and tensor.t().is_contiguous()
-
-
-def copy_weight_h2d(cuda_buf, src):
-    if _is_2d_transposed_contiguous(cuda_buf) and _is_2d_transposed_contiguous(src):
-        dst_view = cuda_buf.t()
-        src_view = src.t()
-    else:
-        dst_view = cuda_buf
-        src_view = src
-
-    if dst_view.device.type == "cpu":
-        dst_view.copy_(src_view)
-        return cuda_buf
-
-    try:
-        pageable = src_view.device.type == "cpu" and not src_view.is_pinned()
-    except (RuntimeError, AttributeError):
-        pageable = False
-    if not pageable:
-        dst_view.copy_(src_view, non_blocking=True)
-        return cuda_buf
-
-    global _PIN_BOUNCE_DISABLED
-    async_bounce = os.environ.get("LIGHTX2V_ASYNC_PAGEABLE_BOUNCE", "1") != "0"
-    if async_bounce and not _PIN_BOUNCE_DISABLED:
-        # Guard against exhausting the node's pinned/cgroup memory budget on very tight
-        # long-clip offload configurations (e.g. 30s with >700 GiB already page-locked).
-        min_headroom = float(os.environ.get("LIGHTX2V_ASYNC_BOUNCE_MIN_AVAIL_GIB", "80.0"))
-        avail_gib = _host_mem_available_gib()
-        if avail_gib is not None and avail_gib < min_headroom:
-            _PIN_BOUNCE_DISABLED = True
-
-    if async_bounce and not _PIN_BOUNCE_DISABLED:
-        key = ("async", dst_view.data_ptr(), src_view.dtype, tuple(src_view.shape))
-        entry = _PAGEABLE_BOUNCE.get(key)
-        if entry is None:
-            try:
-                buf = torch.empty(src_view.shape, dtype=src_view.dtype, pin_memory=True)
-                dev_mod = getattr(torch, AI_DEVICE)
-                ev = dev_mod.Event()
-                entry = [buf, ev, False]
-                _PAGEABLE_BOUNCE[key] = entry
-            except RuntimeError:
-                # Node hit the driver pinned-total ceiling: disable per-slot pinned bounce
-                # for the rest of this model lifecycle and fall back to compact (dtype, shape) reuse.
-                _PIN_BOUNCE_DISABLED = True
-                entry = None
-        if entry is not None:
-            buf, ev, ev_recorded = entry
-            if ev_recorded:
-                ev.synchronize()
-            _copy_cpu_bounce_(buf, src_view)
-            dst_view.copy_(buf, non_blocking=True)
-            dev_mod = getattr(torch, AI_DEVICE)
-            ev.record(dev_mod.current_stream(dst_view.device))
-            entry[2] = True
-            return cuda_buf
-
-    key = (src_view.dtype, tuple(src_view.shape))
-    buf = _PAGEABLE_BOUNCE.get(key)
-    if buf is None:
-        if _PIN_BOUNCE_DISABLED:
-            buf = torch.empty(src_view.shape, dtype=src_view.dtype)
-        else:
-            try:
-                buf = torch.empty(src_view.shape, dtype=src_view.dtype, pin_memory=True)
-            except RuntimeError:
-                _PIN_BOUNCE_DISABLED = True
-                buf = torch.empty(src_view.shape, dtype=src_view.dtype)
-        _PAGEABLE_BOUNCE[key] = buf
-    _copy_cpu_bounce_(buf, src_view)
-    dst_view.copy_(buf, non_blocking=False)
-    return cuda_buf

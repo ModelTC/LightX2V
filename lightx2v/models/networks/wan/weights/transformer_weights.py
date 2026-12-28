@@ -201,6 +201,7 @@ class WanTransformerWeights(WeightModule):
                                 block_prefix="blocks",
                                 lazy_load=self.lazy_load,
                                 lazy_load_path=lazy_load_path,
+                                lora_path=lora_path,
                             )
                             for i in range(self.offload_blocks_num)
                         ]

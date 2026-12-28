@@ -6,10 +6,10 @@ from loguru import logger
 
 from lightx2v.models.networks.worldplay.ar_model import WorldPlayARModel
 from lightx2v.models.networks.worldplay.pose_utils import load_pose, pose_to_input
+from lightx2v.models.runners.async_vae import AsyncVAEChunkDecoder
 from lightx2v.models.runners.hunyuan_video.hunyuan_video_15_runner import HunyuanVideo15Runner
 from lightx2v.models.runners.worldplay.input_info import WorldPlayState
 from lightx2v.models.schedulers.worldplay.ar_scheduler import WorldPlayARScheduler
-from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.profiler import ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
@@ -189,7 +189,7 @@ class WorldPlayARRunner(HunyuanVideo15Runner):
         lazy_vae = self.config.get("lazy_load", False) or self.config.get("unload_modules", False)
         if lazy_vae:
             self.vae_decoder = self.load_vae_decoder()
-        decoder = AsyncVAEChunkDecoder.from_config(self.config, device=AI_DEVICE, vae_decoder=self.vae_decoder, dispatch_in_worker=True)
+        decoder = AsyncVAEChunkDecoder(self.config, device=AI_DEVICE, vae_decoder=self.vae_decoder)
         try:
             with no_sync_profiling(enabled=decoder.is_async):
                 if self.sr_version:

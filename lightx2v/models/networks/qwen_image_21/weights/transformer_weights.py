@@ -1,10 +1,10 @@
 import torch
 import torch.distributed as dist
 
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
 from lightx2v.common.ops.mm.mm_weight import MMWeightTemplate, unwrap_tp_weight
 from lightx2v.common.ops.utils import resolve_block_name
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER, LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, RMS_WEIGHT_REGISTER
 
 

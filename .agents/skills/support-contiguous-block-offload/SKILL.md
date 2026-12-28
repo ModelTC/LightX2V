@@ -5,8 +5,6 @@ description: Integrate, review, and debug cpu_offload_block_contiguous=true for 
 
 # Integrating Contiguous CPU Block Offload
 
-English | [简体中文](SKILL.md)
-
 ## Purpose and scope
 
 Reuse the common infrastructure. During loading, write each block's main weights into their final contiguous pinned CPU storage. Create device tensor views with the same layout, transfer the entire block during inference, and preserve the model's existing computation and double-buffer scheduling. Inference does not repeatedly pack weights or allocate staging buffers.
@@ -15,15 +13,15 @@ Contiguity refers to virtual addresses within a block. Separate blocks need not 
 
 Follow the user's scope. Analysis requests produce proposals only; a local fix does not require repeating a complete model integration. For tasks covering both platforms, check NVIDIA GPU and Ascend NPU entry points and report implementation and validation status separately. Respect tasks limited to one platform. When hardware is unavailable, complete the feasible code and local checks and identify what remains unverified.
 
-This skill focuses on private contiguous weights within each rank. Consult [support-cpu-block-offload](../support-cpu-block-offload/SKILL_EN.md) only when shared weights or host/NUMA replicas are in scope; do not inherit its delivery requirements for a complete shared-weight integration.
+This skill focuses on private contiguous weights within each rank. Consult [support-cpu-block-offload](../support-cpu-block-offload/SKILL.md) only when shared weights or host/NUMA replicas are in scope; do not inherit its delivery requirements for a complete shared-weight integration.
 
 ## Read according to the task
 
-- Changing block declarations, loading, or scheduling: read [Common integration](references/common-integration_en.md).
-- Integrating CUDA or changing code shared by both platforms: read [NVIDIA GPU](references/cuda_en.md).
-- Integrating Ascend: read [Ascend NPU](references/ascend-npu_en.md), including CUDA regression requirements when shared code changes.
-- Reusing model definitions and configurations: read the relevant sections of [Wan, Qwen and H3 examples](references/model-examples_en.md).
-- Selecting tests or interpreting results: read [Validation](references/validation_en.md).
+- Changing block declarations, loading, or scheduling: read [Common integration](references/common-integration.md).
+- Integrating CUDA or changing code shared by both platforms: read [NVIDIA GPU](references/cuda.md).
+- Integrating Ascend: read [Ascend NPU](references/ascend-npu.md), including CUDA regression requirements when shared code changes.
+- Reusing model definitions and configurations: read the relevant sections of [Wan, Qwen and H3 examples](references/model-examples.md).
+- Selecting tests or interpreting results: read [Validation](references/validation.md).
 
 Use current source files and function names instead of historical line numbers. Repository links in this skill and its references are relative to the document containing each link.
 

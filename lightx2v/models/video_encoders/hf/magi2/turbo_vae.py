@@ -22,7 +22,7 @@ from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
 from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE, convert_to_channels_last_3d, get_wan22_vae_scale
 from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
 from lightx2v.utils.registry_factory import COMPILE_BACKEND_REGISTER
-from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -515,9 +515,53 @@ class Magi2TurboVAE(nn.Module):
         torch._dynamo.mark_dynamic(z_win, 4)
         return self._compiled_decoders[is_first_chunk](z_win)
 
+    def _collect_frames(
+        self,
+        chunks: list[torch.Tensor],
+        num_sample_frames: int,
+        num_padding: int,
+        *,
+        owned_output: bool,
+        repeat_last_frame: bool,
+    ) -> torch.Tensor:
+        """Concatenate the device windows once, then transfer the complete clip to the host."""
+        if owned_output:
+            # Only the last window contains padding. Trim it before selecting
+            # the last valid frame for the 25 fps preset.
+            last_count = num_sample_frames - sum(chunk.size(0) for chunk in chunks[:-1])
+            if not 0 < last_count <= chunks[-1].size(0):
+                raise RuntimeError("MAGI-2 TurboVAE decoded an unexpected number of frames")
+            last = chunks[-1][:last_count]
+            parts = [*chunks[:-1], last]
+            if repeat_last_frame:
+                parts.append(last[-1:])
+            frames = torch.cat(parts, dim=0)
+            # The pinned allocator can recycle storage once the caller releases
+            # its result. Never retain or overwrite a live response.
+            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=True)
+        else:
+            frames = torch.cat(chunks, dim=0)
+            if num_padding:
+                frames = frames[: -num_padding * self.temporal_compression_ratio]
+            frames = frames[:num_sample_frames]
+            needed = frames.numel()
+            if self._pinned_host_buf is None or self._pinned_host_buf.numel() < needed:
+                self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=True)
+            host_frames = self._pinned_host_buf[:needed].view(frames.shape)
+        return host_frames.copy_(frames, non_blocking=False)
+
     @torch.no_grad()
-    def decode_to_uint8(self, grid_5d: torch.Tensor, *, parallel: bool = True) -> torch.Tensor | None:
-        """Decode `(1, 48, T_lat, H_lat, W_lat)` latents into uint8 `(F, H, W, 3)` CPU tensor on rank 0."""
+    def decode_to_uint8(
+        self,
+        grid_5d: torch.Tensor,
+        *,
+        parallel: bool = True,
+        owned_output: bool = False,
+        repeat_last_frame: bool = False,
+    ) -> torch.Tensor | None:
+        """Decode to CPU uint8 THWC on rank 0. Use owned_output to retain frames across requests."""
+        if repeat_last_frame and not owned_output:
+            raise ValueError("repeat_last_frame requires owned_output=True")
         orig_t = grid_5d.shape[2]
         num_sample_frames = (orig_t - 1) * self.temporal_compression_ratio + 1
 
@@ -541,7 +585,6 @@ class Magi2TurboVAE(nn.Module):
                 for start, stop, is_first, tl, tr in specs:
                     out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
                     chunks.append(_to_thwc_uint8_gpu(out[:, :, tl:tr]))
-                frames = torch.cat(chunks, dim=0)
             else:
                 local_chunks: dict[int, torch.Tensor] = {}
                 for win_idx, (start, stop, is_first, tl, tr) in enumerate(specs):
@@ -550,102 +593,61 @@ class Magi2TurboVAE(nn.Module):
                     out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
                     local_chunks[win_idx] = _to_thwc_uint8_gpu(out[:, :, tl:tr]).contiguous()
 
-                # Ensure every local _to_thwc_uint8_gpu kernel finishes before P2P transfer, then
-                # stream windows one-by-one into CPU host_frames on rank 0. Avoids both MUSA MCCL
-                # multi-chunk uint8 batch_isend_irecv corruption (seen on 20s 18-window 720P runs)
-                # and the 1.38 GiB rank-0 GPU torch.cat staging spike.
-                if hasattr(torch_device_module, "synchronize"):
-                    torch_device_module.synchronize()
+                if PLATFORM == "musa":
+                    from lightx2v_platform.ops.magi2.mthreads_musa.turbo_vae import gather_windows
 
-                # Step 1: Gather exact per-window shapes sequentially (tiny 32-byte int64 tensors).
-                win_shapes: list[tuple[int, int, int, int]] = []
-                for win_idx in range(len(specs)):
-                    owner = win_idx % world_size
-                    if owner == 0:
-                        if rank == 0:
-                            win_shapes.append(tuple(int(x) for x in local_chunks[win_idx].shape))
-                    else:
-                        if rank == 0:
-                            s_buf = torch.empty(4, dtype=torch.int64, device=param.device)
-                            dist.recv(s_buf, src=owner, tag=win_idx)
-                            win_shapes.append(tuple(int(x) for x in s_buf.tolist()))
-                        elif rank == owner:
-                            s_t = torch.tensor(local_chunks[win_idx].shape, dtype=torch.int64, device=param.device)
-                            dist.send(s_t, dst=0, tag=win_idx)
+                    return gather_windows(local_chunks, len(specs), num_sample_frames, repeat_last_frame=repeat_last_frame, device=param.device, backend=torch_device_module)
 
-                # Step 2: Pre-allocate CPU destination on rank 0 and receive one window at a time
-                # (viewed as int32/int16 when byte-aligned to dodge uint8 collective bugs/slow paths).
-                host_frames = None
-                total_decoded_frames = 0
+                shape_ops: list[dist.P2POp] = []
+                shape_bufs: dict[int, torch.Tensor] = {}
                 if rank == 0:
-                    total_decoded_frames = sum(s[0] for s in win_shapes)
-                    h_out, w_out, c_out = win_shapes[0][1], win_shapes[0][2], win_shapes[0][3]
-                    full_elems = total_decoded_frames * h_out * w_out * c_out
-                    if self._pinned_host_buf is None or self._pinned_host_buf.numel() < full_elems:
-                        try:
-                            self._pinned_host_buf = torch.empty(full_elems, dtype=torch.uint8, device="cpu", pin_memory=True)
-                        except RuntimeError:
-                            self._pinned_host_buf = torch.empty(full_elems, dtype=torch.uint8, device="cpu")
-                    host_frames = self._pinned_host_buf[:full_elems].view(total_decoded_frames, h_out, w_out, c_out)
+                    for win_idx in range(len(specs)):
+                        owner = win_idx % world_size
+                        if owner != 0:
+                            buf = torch.empty(4, dtype=torch.int64, device=param.device)
+                            shape_bufs[win_idx] = buf
+                            shape_ops.append(dist.P2POp(dist.irecv, buf, owner))
+                else:
+                    for win_idx, chunk in local_chunks.items():
+                        s_t = torch.tensor(chunk.shape, dtype=torch.int64, device=param.device)
+                        shape_bufs[win_idx] = s_t
+                        shape_ops.append(dist.P2POp(dist.isend, s_t, 0))
+                if shape_ops:
+                    for req in dist.batch_isend_irecv(shape_ops):
+                        req.wait()
 
-                frame_cursor = 0
-                recv_buf: torch.Tensor | None = None
-                for win_idx in range(len(specs)):
-                    owner = win_idx % world_size
-                    if owner == 0:
-                        if rank == 0:
-                            chunk = local_chunks.pop(win_idx)
-                            n_f = chunk.shape[0]
-                            host_frames[frame_cursor : frame_cursor + n_f].copy_(chunk, non_blocking=False)
-                            frame_cursor += n_f
-                            del chunk
-                    else:
-                        if rank == 0:
-                            shp = win_shapes[win_idx]
-                            nbytes = shp[0] * shp[1] * shp[2] * shp[3]
-                            if recv_buf is None or recv_buf.numel() < nbytes:
-                                recv_buf = torch.empty(nbytes, dtype=torch.uint8, device=param.device)
-                            slot = recv_buf[:nbytes]
-                            if nbytes % 4 == 0:
-                                dist.recv(slot.view(torch.int32), src=owner, tag=10000 + win_idx)
-                            elif nbytes % 2 == 0:
-                                dist.recv(slot.view(torch.int16), src=owner, tag=10000 + win_idx)
-                            else:
-                                dist.recv(slot, src=owner, tag=10000 + win_idx)
-                            if hasattr(torch_device_module, "synchronize"):
-                                torch_device_module.synchronize()
-                            n_f = shp[0]
-                            host_frames[frame_cursor : frame_cursor + n_f].copy_(slot.view(shp), non_blocking=False)
-                            frame_cursor += n_f
-                        elif rank == owner:
-                            chunk = local_chunks.pop(win_idx).contiguous().view(-1)
-                            if chunk.numel() % 4 == 0:
-                                dist.send(chunk.view(torch.int32), dst=0, tag=10000 + win_idx)
-                            elif chunk.numel() % 2 == 0:
-                                dist.send(chunk.view(torch.int16), dst=0, tag=10000 + win_idx)
-                            else:
-                                dist.send(chunk, dst=0, tag=10000 + win_idx)
-                            del chunk
-
-                del recv_buf
+                data_ops: list[dist.P2POp] = []
+                ordered: list[torch.Tensor] = []
+                if rank == 0:
+                    for win_idx in range(len(specs)):
+                        owner = win_idx % world_size
+                        if owner == 0:
+                            ordered.append(local_chunks[win_idx])
+                        else:
+                            buf = torch.empty(tuple(shape_bufs[win_idx].tolist()), dtype=torch.uint8, device=param.device)
+                            ordered.append(buf)
+                            data_ops.append(dist.P2POp(dist.irecv, buf, owner))
+                else:
+                    for chunk in local_chunks.values():
+                        data_ops.append(dist.P2POp(dist.isend, chunk, 0))
+                if data_ops:
+                    for req in dist.batch_isend_irecv(data_ops):
+                        req.wait()
                 if rank != 0:
                     return None
-                if num_padding:
-                    host_frames = host_frames[: -num_padding * self.temporal_compression_ratio]
-                return host_frames[:num_sample_frames]
+                chunks = ordered
 
-            if num_padding:
-                frames = frames[: -num_padding * self.temporal_compression_ratio]
-            frames = frames[:num_sample_frames]
-            needed = frames.numel()
-            if self._pinned_host_buf is None or self._pinned_host_buf.numel() < needed:
-                try:
-                    self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=True)
-                except RuntimeError:
-                    self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu")
-            host_frames = self._pinned_host_buf[:needed].view(frames.shape)
-            host_frames.copy_(frames, non_blocking=False)
-            return host_frames
+            if PLATFORM == "musa":
+                from lightx2v_platform.ops.magi2.mthreads_musa.turbo_vae import host_buffer
+
+                frames = torch.cat(chunks, dim=0)[:num_sample_frames]
+                output = host_buffer((num_sample_frames + int(repeat_last_frame), *frames.shape[1:]))
+                output[:num_sample_frames].copy_(frames, non_blocking=False)
+                if repeat_last_frame:
+                    output[-1].copy_(output[-2])
+                return output
+
+            return self._collect_frames(chunks, num_sample_frames, num_padding, owned_output=owned_output, repeat_last_frame=repeat_last_frame)
         finally:
             if restore_cpu:
                 self.to("cpu")

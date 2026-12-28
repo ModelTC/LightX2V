@@ -6,17 +6,18 @@ from __future__ import annotations
 import torch
 
 from lightx2v.common.modules.weight_module import WeightModule
-from lightx2v.models.networks.magi2.kernels import (
-    cached_modality_runs,
-    magi2_modality_fp8_blockwise_linear_op,
-    magi2_modality_fp8_linear_op,
-    magi2_modality_linear_op,
-)
+from lightx2v.models.networks.magi2.kernels import cached_modality_runs, magi2_modality_fp8_linear_op, magi2_modality_linear_op
 from lightx2v.utils.registry_factory import (
     MM_WEIGHT_REGISTER,
     RMS_WEIGHT_REGISTER,
     TENSOR_REGISTER,
 )
+from lightx2v_platform.base.global_var import PLATFORM
+
+if PLATFORM == "musa":
+    from lightx2v_platform.ops.magi2.mthreads_musa.kernels import magi2_modality_fp8_blockwise_linear_op as _modality_fp8_op
+else:
+    _modality_fp8_op = magi2_modality_fp8_linear_op
 
 
 def make_mm_weight(
@@ -143,8 +144,8 @@ class Magi2ModalityLinearWeights(WeightModule):
         self.out_features = out_features
         self.num_modality = num_modality
         self.force_fp32 = force_fp32
-        self.fp8_triton = not force_fp32 and config.get("dit_quant_scheme") == "fp8-triton"
         self.fp8_mate = not force_fp32 and config.get("dit_quant_scheme") == "fp8-mate"
+        self.use_fp8_op = self.fp8_mate if PLATFORM == "musa" else not force_fp32 and config.get("dit_quant_scheme") == "fp8-triton"
         if num_modality == 1:
             self.add_module(
                 "linear",
@@ -180,23 +181,21 @@ class Magi2ModalityLinearWeights(WeightModule):
         if stacked.shape[0] != expected_rows:
             raise ValueError(f"{self.weight_name}: expected {expected_rows} stacked rows for {self.num_modality} modalities, got {tuple(stacked.shape)}")
         scales = weight_dict.pop(self.weight_name + "_scale", None)
-        blockwise_scale = False
+        scale_rows = self.out_features
         if scales is not None:
-            if scales.shape == (expected_rows, 1):
-                blockwise_scale = False
-            elif self.out_features % 128 == 0 and stacked.shape[1] % 128 == 0 and scales.shape == (expected_rows // 128, stacked.shape[1] // 128):
-                blockwise_scale = True
-            else:
-                raise ValueError(f"{self.weight_name}: expected ({expected_rows}, 1) per-channel or ({expected_rows // 128}, {stacked.shape[1] // 128}) blockwise scales, got {tuple(scales.shape)}")
+            expected_scales = (expected_rows, 1)
+            if self.fp8_mate:
+                if self.out_features % 128 or stacked.shape[1] % 128:
+                    raise ValueError(f"{self.weight_name}: fp8-mate requires 128-aligned per-modality projections")
+                scale_rows //= 128
+                expected_scales = (expected_rows // 128, stacked.shape[1] // 128)
+            if scales.shape != expected_scales:
+                raise ValueError(f"{self.weight_name}: expected scales of shape {expected_scales}, got {tuple(scales.shape)}")
         for m, chunk in enumerate(stacked.chunk(self.num_modality, dim=0)):
             key = modality_weight_name(self.weight_name, m)
-            weight_dict[key] = chunk.clone()
+            weight_dict[key] = chunk.contiguous()
             if scales is not None:
-                if blockwise_scale:
-                    sr = self.out_features // 128
-                    weight_dict[key + "_scale"] = scales.narrow(0, m * sr, sr).clone()
-                else:
-                    weight_dict[key + "_scale"] = scales.narrow(0, m * self.out_features, self.out_features)
+                weight_dict[key + "_scale"] = scales.narrow(0, m * scale_rows, scale_rows)
 
     def load(self, weight_dict):
         self.split_weight_dict(weight_dict)
@@ -239,10 +238,8 @@ class Magi2ModalityLinearWeights(WeightModule):
         if self.linear is not None:
             return self._apply_mm(self.linear, x)
         assert self.linears is not None and modality_ids is not None
-        if self.fp8_mate and not any(mm.has_lora_branch for mm in self.linears):
-            return magi2_modality_fp8_blockwise_linear_op(x, self.actual_weights, self.fp8_scales, modality_ids)
-        if self.fp8_triton and not any(mm.has_lora_branch for mm in self.linears):
-            return magi2_modality_fp8_linear_op(x, self.actual_weights, self.fp8_scales, modality_ids)
+        if self.use_fp8_op and not any(mm.has_lora_branch for mm in self.linears):
+            return _modality_fp8_op(x, self.actual_weights, self.fp8_scales, modality_ids)
         if all(is_plain_floating_mm(mm) for mm in self.linears):
             return magi2_modality_linear_op(x, [mm._get_actual_weight() for mm in self.linears], modality_ids)
         runs = cached_modality_runs(modality_ids)
@@ -366,6 +363,5 @@ class Magi2MoEMLPWeights(WeightModule):
                 create_cuda_buffer=create_cuda_buffer,
             ),
         )
-        self.add_module(
-            "moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=config.get("dit_quant_scheme") in ("fp8-triton", "fp8-f16-accum", "fp8-mate"))
-        )
+        fp8 = config.get("dit_quant_scheme") in ("fp8-triton", "fp8-f16-accum", "fp8-mate")
+        self.add_module("moe_mlp", Magi2MultiHeadMoEWeights(f"{prefix}.moe_mlp", create_cuda_buffer=create_cuda_buffer, fp8=fp8))

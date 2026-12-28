@@ -4,7 +4,7 @@ from pathlib import Path
 
 import torch
 
-from lightx2v.utils.request_defaults import get_input_value
+from lightx2v.common.request import get_input_value
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 from .model import TaoMateBase10Model

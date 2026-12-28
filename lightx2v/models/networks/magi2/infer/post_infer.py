@@ -19,6 +19,7 @@ from lightx2v.models.networks.magi2.magi2_packing import (
 from lightx2v.models.networks.magi2.packing import Magi2SegmentLayout, SpShardPlan, gather_packed_rows
 from lightx2v.models.networks.magi2.weights.common import apply_modality_rms_norm
 from lightx2v.models.networks.magi2.weights.post_weights import Magi2PostWeights, Magi2PreviewPostWeights
+from lightx2v_platform.base.global_var import PLATFORM
 
 
 class Magi2PostInfer:
@@ -29,6 +30,7 @@ class Magi2PostInfer:
         self.arch = arch
         self.sp_group = sp_group
         self.out_dim = max(arch.video_in_channels, arch.audio_in_channels)
+        self.chunk_size = config.get("token_chunk_size") or (8192 if PLATFORM == "musa" else None)
 
     @staticmethod
     def _unscaled_rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -47,7 +49,7 @@ class Magi2PostInfer:
         local_out = torch.zeros(flat.shape[0], self.out_dim, dtype=torch.float32, device=flat.device)
 
         v_rows = seq.local_rows[MAGI2_MODALITY_VIDEO]
-        chunk = self.config.get("token_chunk_size") or 8192
+        chunk = self.chunk_size or len(flat)
         for idx in v_rows.split(chunk) if v_rows.numel() else ():
             normed = self._unscaled_rms_norm(flat.index_select(0, idx))
             local_out[idx, : self.arch.video_in_channels] = weights.final_linear_video.apply(normed)

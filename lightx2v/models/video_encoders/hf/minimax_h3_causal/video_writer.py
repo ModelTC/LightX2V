@@ -1,14 +1,13 @@
 import queue
 import threading
-from pathlib import Path
-from uuid import uuid4
+from concurrent.futures import CancelledError
 
 import av
 import torch
 
 from lightx2v.models.networks.minimax_h3.packing import FRAMES_PER_CHUNK
-from lightx2v.utils.ltx2_media_io import _prepare_audio_stream, _write_audio, add_x264_stream
-from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS
+from lightx2v.utils.audio_io import add_aac_stream, write_stereo_audio
+from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, atomic_video_output
 
 
 class MiniMaxH3StreamingVideoWriter:
@@ -16,8 +15,6 @@ class MiniMaxH3StreamingVideoWriter:
 
     def __init__(self, output_path, num_frames, fps, *, audio_sampling_rate, pinned_memory=False, video_codec_options=DEFAULT_X264_OPTIONS):
         self.output_path = output_path
-        path = Path(output_path)
-        self.temporary_path = path.with_name(f".{path.stem}.{uuid4().hex}.streaming.mp4")
         self.num_frames = num_frames
         self.fps = fps
         self.audio = None
@@ -68,16 +65,15 @@ class MiniMaxH3StreamingVideoWriter:
     def _encode_audio(self, container, stream):
         if self.audio.sampling_rate != self.audio_sampling_rate:
             raise ValueError("Streaming AV output requires audio at the declared sampling rate")
-        _write_audio(container, stream, self.audio)
+        write_stereo_audio(container, stream, self.audio)
 
     def consume(self):
         try:
-            self.temporary_path.parent.mkdir(parents=True, exist_ok=True)
-            with av.open(str(self.temporary_path), mode="w") as container:
+            with atomic_video_output(self.output_path) as temporary, av.open(temporary, mode="w") as container:
                 height, width = self.buffers[0].shape[-2:]
                 stream = add_x264_stream(container, self.fps, width, height, self.video_codec_options)
                 # MP4 streams must exist before the first video packet is muxed.
-                audio_stream = _prepare_audio_stream(container, self.audio_sampling_rate)
+                audio_stream = add_aac_stream(container, self.audio_sampling_rate)
                 # Parallel VAE can supply audio before the first frame. Causal supplies it before EOS.
                 audio_ready = self.audio is not None
                 if audio_ready:
@@ -85,8 +81,9 @@ class MiniMaxH3StreamingVideoWriter:
                 encoded_frames = 0
                 while True:
                     item = self.pending.get()
-                    if self.cancelled.is_set():
-                        return
+                    if self.cancelled.is_set() or self.error is not None:
+                        # A normal exit would publish the partial file.
+                        raise CancelledError
                     if item is None:
                         break
                     index, frames = item
@@ -114,8 +111,6 @@ class MiniMaxH3StreamingVideoWriter:
         self.thread.join()
         if self.error is not None:
             raise self.error
-        # Publish only a complete file; failed requests leave existing output intact.
-        self.temporary_path.replace(self.output_path)
 
     def close(self):
         """Wake and join the consumer even when inference fails or is cancelled."""
@@ -127,4 +122,3 @@ class MiniMaxH3StreamingVideoWriter:
         self.audio = None
         self.on_rgb_ready = None
         self.error = None
-        self.temporary_path.unlink(missing_ok=True)

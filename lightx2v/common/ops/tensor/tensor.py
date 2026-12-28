@@ -7,7 +7,6 @@ from safetensors import safe_open
 
 from lightx2v.common.offload.block_layout import BlockLoadContext
 from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
-from lightx2v.common.ops.utils import copy_weight_h2d
 from lightx2v.utils.envs import *
 from lightx2v.utils.registry_factory import TENSOR_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -113,7 +112,7 @@ class DefaultTensor:
         if tensor_name not in destination:
             self.tensor = None
             return
-        self.tensor = copy_weight_h2d(self.tensor_cuda_buffer, destination[tensor_name])
+        self.tensor = self.tensor_cuda_buffer.copy_(destination[tensor_name], non_blocking=True)
 
     def load_state_dict_from_disk(self, block_index, adapter_block_index=None):
         if self.is_post_adapter:

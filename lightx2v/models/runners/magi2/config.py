@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import os
 
-from lightx2v.models.networks.magi2.output_spec import MAGI2_AUDIO_LATENT_FPS, MAGI2_AUDIO_SAMPLE_RATE, MAGI2_FPS
+from loguru import logger
+
+from lightx2v.models.networks.magi2.output_spec import MAGI2_AUDIO_LATENT_FPS, MAGI2_FPS
 from lightx2v.utils.set_config import merge_config
 
 
@@ -49,6 +51,7 @@ def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
+    from lightx2v_platform.base.global_var import PLATFORM
 
     model_path = deployment_config.get("model_path")
     if not model_path:
@@ -73,7 +76,6 @@ def load_config(deployment_config: dict) -> dict:
         "enable_cfg": False,
         "audio_latent_fps": MAGI2_AUDIO_LATENT_FPS,
         "time_pos_fps": 5.0,
-        "audio_sampling_rate": MAGI2_AUDIO_SAMPLE_RATE,
         "request_defaults": {
             "seed": 42,
             "seconds": 10.0,
@@ -90,6 +92,25 @@ def load_config(deployment_config: dict) -> dict:
         },
     }
     config = merge_config(config, deployment_config)
+    if PLATFORM == "musa" and config.get("single_shot_release"):
+        if config["warmup"]:
+            raise ValueError("single_shot_release requires warmup=false")
+        # Use the same exception-safe lifecycle if the runner is reused.
+        config["unload_modules"] = True
+    online_mate = config.get("dit_quant_scheme") == "fp8-mate"
+    if config.get("text_encoder_quant_scheme") == "fp8-mate":
+        raise ValueError("fp8-mate is only supported for online DiT quantization")
+    if online_mate or config["attn_type"] == "mate_fp8" or config.get("hybrid_host_offload"):
+        if PLATFORM != "musa":
+            raise ValueError("MAGI-2 MATE operators and hybrid_host_offload require PLATFORM=musa")
+    if online_mate:
+        if not config.get("dit_quantized", True):
+            raise ValueError("fp8-mate requires dit_quantized=true")
+        config["dit_quantized"] = True
+        if config["use_compile"] and config.get("magi2_fullgraph"):
+            raise ValueError("fp8-mate does not support magi2_fullgraph. Set use_compile=false for MUSA.")
+    if config.get("dense_weight_sharding") and config.get("magi2_slot_graph"):
+        raise ValueError("dense_weight_sharding cannot use magi2_slot_graph")
     if config.get("magi2_slot_graph"):
         if not config["use_compile"] or config.get("compile_backend", "default") != "default" or not config.get("magi2_fullgraph"):
             raise ValueError("magi2_slot_graph requires use_compile, magi2_fullgraph and the default backend")
@@ -98,14 +119,24 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "flashinfer_nvfp4", "mate_fp8")
+    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4", "mate_fp8")
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
     if not isinstance(config["sage2_load_balance"], bool):
         raise ValueError("MAGI-2 sage2_load_balance must be a boolean")
 
-    if config["attn_type"] in ("sage_attn2", "sage_attn2_triton", "flashinfer_nvfp4"):
+    if config["attn_type"] == "sage_attn2_sparse":
+        sparsity = config.get("sage2_sparsity", 0.8)
+        if type(sparsity) not in (float, int) or not (sparsity == 0 or 0.5 <= sparsity <= 0.95):
+            raise ValueError("MAGI-2 sage2_sparsity must be in [0.50, 0.95] or zero for a full-attention check")
+        config["sage2_sparsity"] = float(sparsity)
+        # Sparse block selections are local to each SP rank.
+        if deployment_config.get("sage2_load_balance") and os.environ.get("RANK", "0") == "0":
+            logger.warning("[magi2] sage_attn2_sparse does not support sage2_load_balance=True. Using sage2_load_balance=False.")
+        config["sage2_load_balance"] = False
+
+    if config["attn_type"] in ("sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4"):
         config.setdefault("token_chunk_size", 32768)
         config.setdefault("share_moe_input_quant", True)
 
@@ -143,27 +174,32 @@ def load_config(deployment_config: dict) -> dict:
         with open(index, encoding="utf-8") as f:
             metadata = json.load(f).get("metadata", {})
         scheme = _normalize_quant_scheme(metadata.get("quant_scheme"))
-        configured = config.get(scheme_key)
-        if component == "dit" and configured == "fp8-mate" and scheme is None:
-            config["dit_quant_scheme"] = "fp8-mate"
-            config["dit_quantized"] = True
+        if scheme == "fp8-mate":
+            raise ValueError(f"Prequantized fp8-mate is unsupported at {index}. Use the original BF16 {component} checkpoint.")
+        if component == "dit" and online_mate:
+            if scheme is not None:
+                raise ValueError(f"fp8-mate requires a BF16 DiT checkpoint, got {scheme!r} at {index}")
             continue
         if scheme == "fp8-f16-accum":
+            from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, WEIGHT_QMAX
             from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason
-            from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, WEIGHT_QMAX
 
             if (metadata.get("weight_qmax"), metadata.get("activation_qmax")) != (WEIGHT_QMAX, ACTIVATION_QMAX):
                 raise ValueError(f"Expected reduced-range MAGI-2 FP8 weights at {index}")
             if reason := fp8_f16_accum_mm_unavailable_reason():
                 raise RuntimeError(reason)
             config[f"{component}_fp8_activation_qmax"] = ACTIVATION_QMAX
-        elif scheme not in (None, "fp8-triton", "fp8-mate"):
+        elif scheme not in (None, "fp8-triton"):
             raise ValueError(f"Unsupported MAGI-2 {component} quantization scheme {scheme!r}")
+        configured = config.get(scheme_key)
         if configured not in (None, "Default", scheme) or config.get(f"{component}_quantized", bool(scheme)) != bool(scheme):
             raise ValueError(f"{component} quantization settings do not match {index} (scheme={scheme!r})")
         if scheme:
             config[scheme_key] = scheme
             config[f"{component}_quantized"] = True
+
+    if PLATFORM == "musa" and config.get("dit_quant_scheme") not in (None, "Default", "fp8-mate"):
+        raise ValueError("MAGI-2 on MUSA requires BF16 or online fp8-mate. Per-channel DiT scales are incompatible with MATE.")
 
     arch = resolve_magi2_arch_config(config["base_ckpt"], config)
 
@@ -176,6 +212,9 @@ def load_config(deployment_config: dict) -> dict:
         raise ValueError(f"MAGI-2 uses Ulysses SP + MoE EP and requires tensor_p_size=1, got {tensor_p_size}")
     if cfg_p_size != 1:
         raise ValueError(f"Official MAGI-2 does not use classifier-free guidance and requires cfg_p_size=1, got {cfg_p_size}")
+
+    if config["attn_type"] == "sage_attn2_sparse" and seq_p_size != 8:
+        raise ValueError("MAGI-2 sage_attn2_sparse requires parallel.seq_p_size=8")
 
     configure_expert_parallelism(config, seq_p_size, arch.moe_num_heads)
     if arch.num_attention_heads % seq_p_size != 0 or arch.num_query_groups % seq_p_size != 0:

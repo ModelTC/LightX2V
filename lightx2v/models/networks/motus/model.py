@@ -11,6 +11,7 @@ from PIL import Image
 from loguru import logger
 from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
 
+from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.motus.image_utils import resize_with_padding
 from lightx2v.models.networks.motus.infer.post_infer import MotusPostInfer
@@ -25,7 +26,6 @@ from lightx2v.models.networks.wan.weights.motus import (
 )
 from lightx2v.models.networks.wan.weights.motus._shared import apply_time_embedding
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
-from lightx2v.utils.utils import load_weights
 
 
 def unpatchify_video(x, grid_sizes, patch_size, out_dim):

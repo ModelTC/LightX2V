@@ -10,6 +10,7 @@ import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.audio_encoders.hf.magi2 import load_magi2_audio_vae
 from lightx2v.models.input_encoders.hf.magi2 import Magi2Qwen35Encoder, ensure_figure_phrase
 from lightx2v.models.networks.magi2.kernels import clear_magi2_runtime_caches
@@ -33,7 +34,6 @@ from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_RECORDER_MODE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
 
 _MAGI2_BASE_FRAMES = round(MAGI2_CLIP_SECONDS * MAGI2_REFINER_FPS)
 

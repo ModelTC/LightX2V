@@ -2,6 +2,7 @@
 
 import torch
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.matrix_game4.video import MatrixGame4ControlStream, create_streaming_encoder, encode_reference_image
 from lightx2v.models.networks.wan.matrix_game4_model import WanMatrixGame4Model
 from lightx2v.models.runners.base_runner import BaseRunner
@@ -13,7 +14,6 @@ from lightx2v.models.video_encoders.hf.wan.matrix_game4_vae import MatrixGame4TA
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.profiler import ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

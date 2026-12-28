@@ -19,7 +19,6 @@ class WanAutoregressiveRunnerMixin(WanStreamingVAERunnerMixin, AutoregressiveRun
 
     _WARMUP_SHAPES = ()
     _WARMUP_PROMPTS = ("A camera moves slowly along a forest path.",)
-    vae_decode_in_worker = True
 
     def validate_warmup(self):
         if not type(self).__dict__.get("_SUPPORTS_AUTOREGRESSIVE_WARMUP", False) or self.config["task"] not in self._WARMUP_TASKS:
@@ -108,7 +107,7 @@ class WanAutoregressiveRunnerMixin(WanStreamingVAERunnerMixin, AutoregressiveRun
         if lazy_vae:
             self.vae_decoder = self.load_vae_decoder()
         try:
-            with self.streaming_decode(dispatch_in_worker=self.vae_decode_in_worker) as vae_decoder:
+            with self.streaming_decode() as vae_decoder:
                 with ProfilingContext4DebugL1(
                     f"AR chunk total {self.video_segment_num} chunks",
                     recorder_mode=GET_RECORDER_MODE(),

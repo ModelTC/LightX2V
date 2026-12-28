@@ -7,9 +7,9 @@ import hashlib
 
 import torch
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.networks.magi2.magi2_packing import flatten_video_tokens
 from lightx2v.models.schedulers.scheduler import BaseScheduler
-from lightx2v.utils.request_defaults import get_input_value
 
 
 def sample_noise(shape: tuple[int, ...], *, seed: int, stream: str, device: torch.device) -> torch.Tensor:

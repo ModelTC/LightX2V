@@ -10,9 +10,9 @@ from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, Float32MultiArray, Int32, String
 
 from lightx2v.models.runners.cosmos3.cosmos3_runner import Cosmos3Policy
-from lightx2v.utils.parallel import init_parallel
+from lightx2v.utils.envs import seed_all
+from lightx2v.utils.parallel import get_rank_and_world_size, init_parallel
 from lightx2v.utils.set_config import build_startup_config
-from lightx2v.utils.utils import seed_all
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 
@@ -55,8 +55,7 @@ class Cosmos3Node(Node):
 
         self.policy_config = self._build_policy_config()
         self._initialize_parallel()
-        self.rank = dist.get_rank() if dist.is_initialized() else 0
-        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
+        self.rank, self.world_size = get_rank_and_world_size()
         self._broadcast_device = torch.device(f"cuda:{int(os.environ.get('LOCAL_RANK', self.rank))}") if dist.is_initialized() else None
 
         seed_all(self.policy_config["request_defaults"]["seed"])

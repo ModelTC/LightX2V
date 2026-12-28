@@ -2,7 +2,7 @@
 
 import torch
 
-from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
+from lightx2v.models.runners.async_vae import AsyncVAEChunkDecoder
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.profiler import no_sync_profiling
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -46,7 +46,7 @@ class WanStreamingVAERunnerMixin:
     def run_vae_decoder(self, latents):
         chunk_size = self.config["ar_config"]["num_frame_per_chunk"]
         chunks = latents.split(chunk_size, dim=1)
-        decoder = AsyncVAEChunkDecoder.from_config(self.config, device=AI_DEVICE, vae_decoder=self.vae_decoder, dispatch_in_worker=True)
+        decoder = AsyncVAEChunkDecoder(self.config, device=AI_DEVICE, vae_decoder=self.vae_decoder)
         try:
             with no_sync_profiling(enabled=decoder.is_async):
                 for index, chunk in enumerate(chunks):

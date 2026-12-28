@@ -76,30 +76,6 @@ def _offload_weight_module_to_cpu(root: WeightModule, *, pin_memory: bool = True
                 setattr(leaf, lora_attr, val.to("cpu"))
 
 
-def _shard_block_dense_weights(block: WeightModule, sp_rank: int, sp_size: int) -> int:
-    """Shard 2D non-FP32 Dense MMWeight tensors along dim 0 across sp_group, freeing (sp_size-1)/sp_size VRAM."""
-    saved_bytes = 0
-    for _, leaf in block.named_weight_leaves():
-        if not hasattr(leaf, "base_attrs"):
-            continue
-        w = getattr(leaf, "weight", None)
-        if w is None or w.device.type == "cpu" or w.ndim != 2 or w.dtype == torch.float32:
-            continue
-        if w.shape[0] % sp_size != 0:
-            continue
-        full_shape = tuple(w.shape)
-        full_nbytes = w.numel() * w.element_size()
-        # Use .clone() (not .contiguous()) so the 1/sp_size shard owns a fresh storage and frees the full weight.
-        shard = w.chunk(sp_size, dim=0)[sp_rank].clone()
-        leaf._dense_shard = shard
-        leaf._dense_shard_full_shape = full_shape
-        leaf._dense_shard_dtype = w.dtype
-        leaf.weight = shard
-        del w
-        saved_bytes += full_nbytes - shard.numel() * shard.element_size()
-    return saved_bytes
-
-
 def _validate_weight_module_loaded(name: str, roots: tuple[WeightModule, ...]) -> tuple[int, int]:
     """Verify all WeightModule leaves are populated and return (gpu_bytes, cpu_bytes)."""
     gpu_bytes = 0
@@ -156,15 +132,7 @@ class Magi2BaseModel(BaseTransformerModel):
         self.shard = self._build_expert_shard()
         self.pin_cpu_weights = bool(config.get("pin_cpu_weights", True))
         self.cpu_offload_block_contiguous = bool(config.get("cpu_offload_block_contiguous", False))
-        self.dense_weight_sharding = bool(config.get("dense_weight_sharding", False) and self.sp_group is not None and dist.get_world_size(self.sp_group) > 1)
-        self.dense_shard_async = bool(config.get("dense_shard_async", False))
-        self.dense_shard_group: dist.ProcessGroup | None = None
-        if self.dense_weight_sharding:
-            if self.dense_shard_async:
-                ranks = dist.get_process_group_ranks(self.sp_group)
-                self.dense_shard_group = dist.new_group(ranks=ranks)
-            else:
-                self.dense_shard_group = self.sp_group
+        self.dense_weight_sharding = bool(self._loader_mode == "official" and config.get("dense_weight_sharding") and self.sp_group is not None and dist.get_world_size(self.sp_group) > 1)
         self.resident_block_indices: frozenset[int] = frozenset()
         self.adapters_on_device: bool = False
         self._on_gpu: bool = False
@@ -218,13 +186,11 @@ class Magi2BaseModel(BaseTransformerModel):
             self.adapters_on_device = pre_post
             if "resident_blocks" in self.config:
                 spec = self.config["resident_blocks"]
-                if isinstance(spec, (list, tuple)):
-                    indices = {int(i) for i in spec}
-                else:
-                    indices = set(range(int(spec)))
-                if not all(0 <= i < self.arch_config.num_layers for i in indices):
-                    raise ValueError(f"resident_blocks indices must be in [0, {self.arch_config.num_layers})")
-                self.resident_block_indices = frozenset(indices)
+                if type(spec) is int and 0 <= spec <= self.arch_config.num_layers:
+                    spec = range(spec)
+                if not isinstance(spec, (list, tuple, range)) or any(type(i) is not int or not 0 <= i < self.arch_config.num_layers for i in spec):
+                    raise ValueError(f"resident_blocks must be a valid count or indices in [0, {self.arch_config.num_layers})")
+                self.resident_block_indices = frozenset(spec)
             else:
                 count = self.config.get("offload_resident_blocks", int(first_block))
                 # Keeping the entire multimodal family saves both of its staging slots.
@@ -318,11 +284,15 @@ class Magi2BaseModel(BaseTransformerModel):
                 _move_weight_module_to_device(self.post_weight, self.device)
             for idx in self.resident_block_indices:
                 _move_weight_module_to_device(self.transformer_weights.blocks[idx], self.device)
+
         if self.dense_weight_sharding:
-            sp_rank = dist.get_rank(self.sp_group)
-            sp_size = dist.get_world_size(self.sp_group)
             for idx in sorted(self.resident_block_indices):
-                _shard_block_dense_weights(self.transformer_weights.blocks[idx], sp_rank, sp_size)
+                self._shard_dense_block(idx)
+
+    def _shard_dense_block(self, block_idx):
+        from lightx2v.models.networks.magi2.infer.dense_sharding import shard_dense_weights
+
+        shard_dense_weights(self.transformer_weights.blocks[block_idx], dist.get_rank(self.sp_group), dist.get_world_size(self.sp_group))
 
     def _load_contiguous_streamed_block(
         self,
@@ -370,11 +340,6 @@ class Magi2BaseModel(BaseTransformerModel):
 
             get_block_offload_backend().prepare()
 
-        fp8_blockwise = self.config.get("dit_quant_scheme") == "fp8-mate"
-        dense_sharded_saved = 0
-        sp_rank = dist.get_rank(self.sp_group) if self.dense_weight_sharding else 0
-        sp_size = dist.get_world_size(self.sp_group) if self.dense_weight_sharding else 1
-
         for uname, unit_dict in stream_magi2_units(
             checkpoint_dir=self.model_path,
             mode=self._loader_mode,
@@ -388,7 +353,7 @@ class Magi2BaseModel(BaseTransformerModel):
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             max_workers=int(self.config.get("load_workers", 8)),
             hybrid_host_offload=bool(self.config.get("hybrid_host_offload", False)),
-            fp8_blockwise=fp8_blockwise,
+            fp8_blockwise=self.config.get("dit_quant_scheme") == "fp8-mate",
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)
@@ -422,13 +387,10 @@ class Magi2BaseModel(BaseTransformerModel):
                         if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
                             self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
                     self.transformer_weights.blocks[block_idx].load(unit_dict)
-                    unit_dict.clear()
                     if self.dense_weight_sharding and block_idx in self.resident_block_indices:
-                        dense_sharded_saved += _shard_block_dense_weights(self.transformer_weights.blocks[block_idx], sp_rank, sp_size)
+                        unit_dict.clear()
+                        self._shard_dense_block(block_idx)
             del unit_dict
-
-        if self.dense_weight_sharding and dense_sharded_saved > 0:
-            logger.info(f"[magi2] dense weight sharding across {sp_size} ranks saved {dense_sharded_saved / (1024**3):.2f} GiB/rank (async={self.dense_shard_async})")
 
         if self.cpu_offload_block_contiguous:
             if mm_offload_set and "mm" not in family_layouts:
@@ -438,13 +400,6 @@ class Magi2BaseModel(BaseTransformerModel):
 
     def _init_offload_manager(self) -> None:
         self.transformer_infer.init_offload_managers(self.transformer_weights, self.device)
-        if self.dense_weight_sharding:
-            self.transformer_infer.init_dense_shard_manager(
-                self.transformer_weights,
-                self.device,
-                gather_group=self.dense_shard_group,
-                async_gather=self.dense_shard_async,
-            )
 
     def set_scheduler(self, scheduler) -> None:
         self.scheduler = scheduler
@@ -508,14 +463,8 @@ class Magi2BaseModel(BaseTransformerModel):
         clear_magi2_runtime_caches()
         if self.transformer_infer is not None:
             self.transformer_infer.close()
-        tw = getattr(self, "transformer_weights", None)
-        if tw is not None:
-            for attr in ("offload_mm_block_cuda_buffers", "offload_main_block_cuda_buffers"):
-                if getattr(tw, attr, None) is not None:
-                    setattr(tw, attr, None)
-        for attr in ("transformer_weights", "pre_weight", "post_weight"):
-            if hasattr(self, attr):
-                setattr(self, attr, None)
+            if getattr(getattr(self, "scheduler", None), "transformer_infer", None) is self.transformer_infer:
+                self.scheduler.transformer_infer = None
         self.close_numa_cpu_weights()
         self.close_shared_cpu_weights()
 

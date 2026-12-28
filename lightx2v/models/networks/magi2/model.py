@@ -69,7 +69,12 @@ class Magi2Model(Magi2BaseModel):
     def _init_infer_class(self) -> None:
         self.pre_infer_class = Magi2PreInfer
         self.post_infer_class = Magi2PostInfer
-        self.transformer_infer_class = Magi2OffloadTransformerInfer if self.cpu_offload else Magi2TransformerInfer
+        if self.dense_weight_sharding:
+            from lightx2v.models.networks.magi2.infer.dense_sharding import ShardedMagi2OffloadTransformerInfer, ShardedMagi2TransformerInfer
+
+            self.transformer_infer_class = ShardedMagi2OffloadTransformerInfer if self.cpu_offload else ShardedMagi2TransformerInfer
+        else:
+            self.transformer_infer_class = Magi2OffloadTransformerInfer if self.cpu_offload else Magi2TransformerInfer
 
     def _init_infer(self) -> None:
         self.pre_infer = self.pre_infer_class(self.config, self.arch_config, param_dtype=self.param_dtype)
