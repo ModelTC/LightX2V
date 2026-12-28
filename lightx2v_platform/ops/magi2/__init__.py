@@ -17,6 +17,11 @@ def select_kernel(default, name=None):
     return getattr(backend.kernels, name or default.__name__)
 
 
+def select_runner_method(default):
+    """Bind platform-specific runner operations once at class definition."""
+    return default if backend is None else getattr(backend.runner, default.__name__)
+
+
 def configure(config: dict) -> None:
     """Validate platform-specific options before opening any checkpoint."""
     if backend is not None:

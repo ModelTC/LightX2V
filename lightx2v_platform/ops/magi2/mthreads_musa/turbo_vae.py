@@ -4,8 +4,12 @@
 import torch
 import torch.distributed as dist
 
+from lightx2v_platform.base.global_var import AI_DEVICE
 
-def host_buffer(shape):
+torch_device_module = getattr(torch, AI_DEVICE)
+
+
+def _host_buffer(shape):
     try:
         return torch.empty(shape, dtype=torch.uint8, device="cpu", pin_memory=True)
     except RuntimeError:
@@ -21,25 +25,25 @@ def _wire_view(chunk):
     return raw
 
 
-def gather_windows(local_chunks, window_count, frames, *, repeat_last_frame, device, backend):
+def collect_windows(local_chunks, window_count, frames, *, repeat_last_frame, rank, world_size):
     """Collect directly into a fresh CPU tensor, trimming padding before repeating the last frame."""
-    rank = dist.get_rank()
-    world = dist.get_world_size()
-    backend.synchronize()
+    if world_size > 1:
+        torch_device_module.synchronize()
     if rank:
         for i, chunk in local_chunks.items():
-            shape = torch.tensor(chunk.shape, dtype=torch.int64, device=device)
+            shape = torch.tensor(chunk.shape, dtype=torch.int64, device=chunk.device)
             dist.send(shape, dst=0, tag=i)
             dist.send(_wire_view(chunk), dst=0, tag=window_count + i)
         return None
 
     # Rank zero always owns window zero. Keep at most one remote window on device.
-    output = host_buffer((frames + int(repeat_last_frame), *local_chunks[0].shape[1:]))
+    output = _host_buffer((frames + int(repeat_last_frame), *local_chunks[0].shape[1:]))
     cursor = 0
-    shape = torch.empty(4, dtype=torch.int64, device=device)
+    device = local_chunks[0].device
+    shape = torch.empty(4, dtype=torch.int64, device=device) if world_size > 1 else None
     recv = None
     for i in range(window_count):
-        owner = i % world
+        owner = i % world_size
         if owner == 0:
             chunk = local_chunks.pop(i)
         else:
@@ -50,7 +54,7 @@ def gather_windows(local_chunks, window_count, frames, *, repeat_last_frame, dev
                 recv = torch.empty(count, dtype=torch.uint8, device=device)
             chunk = recv[:count].view(dims)
             dist.recv(_wire_view(chunk), src=owner, tag=window_count + i)
-            backend.synchronize()
+            torch_device_module.synchronize()
         take = min(frames - cursor, chunk.size(0))
         output[cursor : cursor + take].copy_(chunk[:take], non_blocking=False)
         cursor += take

@@ -26,6 +26,7 @@ from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.magi2 import backend
 
 torch_device_module = getattr(torch, AI_DEVICE)
+_collect_windows = backend.turbo_vae.collect_windows if backend is not None else None
 
 LATENTS_MEAN: tuple[float, ...] = (
     -0.2289,
@@ -539,7 +540,7 @@ class Magi2TurboVAE(nn.Module):
             frames = torch.cat(parts, dim=0)
             # The pinned allocator can recycle storage once the caller releases
             # its result. Never retain or overwrite a live response.
-            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=True) if backend is None else backend.turbo_vae.host_buffer(frames.shape)
+            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=True)
         else:
             frames = torch.cat(chunks, dim=0)
             if num_padding:
@@ -578,10 +579,11 @@ class Magi2TurboVAE(nn.Module):
             z, num_padding = self._pad_to_window_grid(z)
             specs = self._window_specs(z.shape[2])
 
-            world_size = dist.get_world_size() if (parallel and dist.is_initialized()) else 1
-            rank = dist.get_rank() if (parallel and dist.is_initialized()) else 0
+            parallel = parallel and len(specs) > 1 and dist.is_initialized()
+            world_size = dist.get_world_size() if parallel else 1
+            rank = dist.get_rank() if parallel else 0
 
-            if world_size == 1 or len(specs) == 1:
+            if world_size == 1 and _collect_windows is None:
                 chunks = []
                 for start, stop, is_first, tl, tr in specs:
                     out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
@@ -594,8 +596,8 @@ class Magi2TurboVAE(nn.Module):
                     out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
                     local_chunks[win_idx] = _to_thwc_uint8_gpu(out[:, :, tl:tr]).contiguous()
 
-                if backend is not None:
-                    return backend.turbo_vae.gather_windows(local_chunks, len(specs), num_sample_frames, repeat_last_frame=repeat_last_frame, device=param.device, backend=torch_device_module)
+                if _collect_windows is not None:
+                    return _collect_windows(local_chunks, len(specs), num_sample_frames, repeat_last_frame=repeat_last_frame, rank=rank, world_size=world_size)
 
                 shape_ops: list[dist.P2POp] = []
                 shape_bufs: dict[int, torch.Tensor] = {}
@@ -636,7 +638,7 @@ class Magi2TurboVAE(nn.Module):
                     return None
                 chunks = ordered
 
-            return self._collect_frames(chunks, num_sample_frames, num_padding, owned_output=owned_output or backend is not None, repeat_last_frame=repeat_last_frame)
+            return self._collect_frames(chunks, num_sample_frames, num_padding, owned_output=owned_output, repeat_last_frame=repeat_last_frame)
         finally:
             if restore_cpu:
                 self.to("cpu")

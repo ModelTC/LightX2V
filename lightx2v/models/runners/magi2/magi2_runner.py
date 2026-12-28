@@ -44,7 +44,7 @@ from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import DTYPE_MAP, GET_RECORDER_MODE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v_platform.ops.magi2 import backend
+from lightx2v_platform.ops.magi2 import select_runner_method
 
 
 def _load_first_frame_image(image_input: str | Image.Image | None) -> Image.Image | None:
@@ -108,10 +108,8 @@ class Magi2Runner(Magi2BaseRunner):
             self.model.set_scheduler(self.scheduler)
 
     @ProfilingContext4DebugL2("Load models")
+    @select_runner_method
     def load_model(self) -> None:
-        if backend is not None:
-            self._stages = backend.runner.load_model(self)
-            return
         self._load_dit()
         self._load_text_encoder()
         self._load_vaes()
@@ -119,7 +117,7 @@ class Magi2Runner(Magi2BaseRunner):
     def _load_vaes(self) -> None:
         if self._is_video_decode_rank:
             use_turbo = bool(self.config.get("use_turbo_vae", True))
-            self._load_video_vae(cpu_offload=use_turbo or bool(self.config.get("vae_cpu_offload", True)))
+            self._load_video_vae(force_cpu_offload=use_turbo)
             if use_turbo:
                 self._load_turbo_vae()
 
@@ -133,6 +131,7 @@ class Magi2Runner(Magi2BaseRunner):
             sp_group=self.sp_group,
             ep_group=self.ep_group,
         )
+        self.arch_config = self.model.arch_config
 
     def _load_text_encoder(self, *, pin_cpu_weights: bool | None = None) -> None:
         self.text_encoder = Magi2JointQwen35Encoder(
@@ -145,13 +144,13 @@ class Magi2Runner(Magi2BaseRunner):
             host_group=self.host_group,
         )
 
-    def _load_video_vae(self, *, cpu_offload: bool) -> None:
+    def _load_video_vae(self, *, force_cpu_offload: bool = False) -> None:
         vae_dtype = self.config.get("vae_dtype") or self.param_dtype
         self.video_vae = Magi2WanImageVAE(
             vae_pth=self.config["video_vae_ckpt"],
             device=self.device,
             dtype=DTYPE_MAP[vae_dtype] if isinstance(vae_dtype, str) else vae_dtype,
-            cpu_offload=cpu_offload,
+            cpu_offload=force_cpu_offload or bool(self.config.get("vae_cpu_offload", True)),
         )
 
     def _load_turbo_vae(self) -> None:
@@ -176,6 +175,19 @@ class Magi2Runner(Magi2BaseRunner):
             )
         return self.audio_vae
 
+    def _encode_text(self, prompt, groups, sparse_lengths):
+        with ProfilingContext4DebugL1(
+            "Run Text Encoder",
+            recorder_mode=GET_RECORDER_MODE(),
+            metrics_func=monitor_cli.lightx2v_run_text_encode_duration,
+            metrics_labels=["Magi2Runner"],
+        ):
+            text_embeds = self.text_encoder.encode(prompt, groups)
+            if sparse_lengths is not None:
+                sparse_lengths["text"] = text_embeds.shape[0]
+                _check_sparse_length(**sparse_lengths)
+        return text_embeds
+
     def _encode_media_conditions(
         self,
         *,
@@ -191,8 +203,8 @@ class Magi2Runner(Magi2BaseRunner):
 
             first_frame = None
             pil_image = _load_first_frame_image(image_input)
-            if self._stages is not None and (pil_image is not None or images or videos):
-                self._stages.load_video_vae()
+            if self.video_vae is None and (pil_image is not None or images or videos):
+                self._load_video_vae()
             if pil_image is not None:
                 assert self.video_vae is not None
                 first_frame = self.video_vae.encode_first_frame(pil_image, width=width, height=height)
@@ -238,13 +250,6 @@ class Magi2Runner(Magi2BaseRunner):
         return info
 
     def _run_generation(self, input_info, *, override_steps: int | None = None):
-        try:
-            return self._generate(input_info, override_steps=override_steps)
-        finally:
-            if self._stages is not None:
-                self._stages.release()
-
-    def _generate(self, input_info, *, override_steps: int | None):
         assert self.scheduler is not None
 
         prompt = _resolve_prompt(input_info)
@@ -254,7 +259,7 @@ class Magi2Runner(Magi2BaseRunner):
         width, height = resolve_wh(resolution=input_info.resolution, aspect_ratio=input_info.aspect_ratio, size=input_info.size)
         fps = input_info.fps
         seconds = float(input_info.seconds)
-        arch = self.model.arch_config if self._stages is None else self._stages.arch
+        arch = self.arch_config
         stride_t, stride_h, stride_w = arch.vae_stride
         video_t_len, audio_len = latent_lengths(seconds, stride=stride_t, fps=fps)
         if not input_info.generate_audio:
@@ -281,21 +286,8 @@ class Magi2Runner(Magi2BaseRunner):
 
         # 1-2. Encode prompt + multimodal references on rank 0 -> broadcast.
         with ProfilingContext4DebugL2("Run Encoders"):
-            if self._stages is not None:
-                self._stages.load_text_encoder()
-            with ProfilingContext4DebugL1(
-                "Run Text Encoder",
-                recorder_mode=GET_RECORDER_MODE(),
-                metrics_func=monitor_cli.lightx2v_run_text_encode_duration,
-                metrics_labels=["Magi2Runner"],
-            ):
-                text_embeds = self.text_encoder.encode(prompt, groups)
-                if sparse_lengths is not None:
-                    sparse_lengths["text"] = text_embeds.shape[0]
-                    _check_sparse_length(**sparse_lengths)
-
-            if self._stages is not None:
-                text_embeds = self._stages.unload_text_encoder(text_embeds)
+            encode_text = self._encode_text if self._stages is None else self._stages.encode_text
+            text_embeds = encode_text(prompt, groups, sparse_lengths)
 
             with ProfilingContext4DebugL1(
                 "Run VAE Encoder",
@@ -419,8 +411,6 @@ class Magi2Runner(Magi2BaseRunner):
             with ProfilingContext4DebugL1("Run Audio VAE Decoder"):
                 if self.is_main_process and audio_latents is not None and audio_latents.numel() > 0:
                     audio_waveform = self._get_audio_vae().decode(audio_latents)
-                    if self._stages is not None:
-                        self._audio_sample_rate = self.audio_vae.sample_rate
 
         return frames_thwc, audio_waveform, fps
 

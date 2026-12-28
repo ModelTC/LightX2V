@@ -21,7 +21,7 @@ from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, atomic_video_output, write_video_chunks
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.magi2 import backend
+from lightx2v_platform.ops.magi2 import backend, select_runner_method
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -156,6 +156,18 @@ class Magi2BaseRunner(BaseRunner):
         elif error is not None:
             raise error
 
+    @select_runner_method
+    def _run_and_sync(self, input_info):
+        result = self._run_generation(input_info)
+        if self.world_size > 1:
+            dist.barrier()
+        return result
+
+    @select_runner_method
+    def _save_on_main(self, save_output):
+        if self.is_main_process:
+            save_output()
+
     def run_pipeline(self, input_info):
         runner_name = self.__class__.__name__
         with ProfilingContext4DebugL1(
@@ -168,16 +180,10 @@ class Magi2BaseRunner(BaseRunner):
                 monitor_cli.lightx2v_worker_request_count.inc()
             self.input_info = input_info
             try:
-                if backend is None:
-                    frames_thwc, audio_waveform, fps = self._run_generation(input_info)
-                    if self.world_size > 1:
-                        dist.barrier()
-                else:
-                    with self._sync_stage("generation"):
-                        frames_thwc, audio_waveform, fps = self._run_generation(input_info)
+                frames_thwc, audio_waveform, fps = self._run_and_sync(input_info)
 
                 # Silent requests may never initialize the audio codec.
-                sample_rate = self.audio_vae.sample_rate if self.audio_vae is not None else getattr(self, "_audio_sample_rate", MAGI2_AUDIO_SAMPLE_RATE)
+                sample_rate = self.audio_vae.sample_rate if self.audio_vae is not None else MAGI2_AUDIO_SAMPLE_RATE
                 if input_info.return_result_tensor:
                     result = (
                         {
@@ -211,10 +217,7 @@ class Magi2BaseRunner(BaseRunner):
                         self.record_output("video", out_path)
                     logger.info(f"✅ Video saved successfully to: {out_path} ✅")
 
-                if backend is not None:
-                    self.broadcast_rank0_object(save_output, label="video output")
-                elif self.is_main_process:
-                    save_output()
+                self._save_on_main(save_output)
                 if GET_RECORDER_MODE():
                     monitor_cli.lightx2v_worker_request_success.inc()
                 return {"video": None, "audio": None}
