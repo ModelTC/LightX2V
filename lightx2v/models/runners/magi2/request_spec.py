@@ -40,7 +40,7 @@ MAGI2_OFFICIAL_COMMON = {
         help="Output aspect ratio preset (overridden if size [H, W] is specified).",
     ),
     "infer_steps": Argument(type=int, gt=0, strict=True, input_info_default=16, help="Euler denoising steps."),
-    "progressive_resolution": Argument(type=bool, input_info_default=False, help="Run 16 steps at 540p/12.5 fps, then RIFE and the final 4 steps at 720p/25 fps."),
+    "progressive_resolution": Argument(type=bool, input_info_default=False, help="Run 16 steps at 540p, resize in pixel space and refine at 720p for the last 4 steps, all at 25 fps."),
     "video_shift": Argument(type=float, gt=0.0, input_info_default=7.0, help="Flow-matching shift for video schedule."),
     "audio_shift": Argument(type=float, gt=0.0, input_info_default=3.0, help="Flow-matching shift for audio schedule."),
     "generate_audio": Argument(type=bool, input_info_default=True, help="Jointly generate and mux 44.1 kHz stereo audio."),

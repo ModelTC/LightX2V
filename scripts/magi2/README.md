@@ -64,27 +64,16 @@ For example, run `bash scripts/magi2/run_magi2_t2av_8gpu.sh` for text input. If 
 
 ### Progressive resolution for T2AV
 
-The standard launcher runs all 16 steps at 720p and 25 fps. Only progressive resolution requires the **RIFE 4.26** frame interpolation weights. Set `model_path` to the MAGI-2 directory used by the launcher, then download and verify the archive before extracting the checkpoint.
-
-```bash
-(
-  set -e
-  mkdir -p "${model_path:?}/rife"
-  cd "$model_path/rife"
-  curl -fL -o RIFEv4.26_0921.zip https://huggingface.co/hzwer/RIFE/resolve/01fdc7e97404120c243c3ea7b427046e5dc7643e/RIFEv4.26_0921.zip
-  echo "1fa9b9cda3d9b8c3e301359e2595960902f97bf926c08598b0e9957a3f3f760e  RIFEv4.26_0921.zip" | sha256sum -c -
-  unzip -j RIFEv4.26_0921.zip RIFEv4.26_0921/flownet.pkl
-)
-```
-
-The default checkpoint is `$model_path/rife/flownet.pkl`. To use a different location, set the top-level `rife_ckpt` field in the JSON preset to the full path to `flownet.pkl`.
+The standard launcher runs all 16 steps at 720p and 25 fps. Progressive resolution starts at 540p and keeps both stages at 25 fps.
 
 Run `MODEL_PATH="$model_path" bash scripts/magi2/run_magi2_t2av_8gpu_progressive.sh` or add `--progressive_resolution --infer_steps 16` to the standard command. To enable this mode by default, set `"progressive_resolution": true` under `request_defaults`. Progressive resolution runs every step even if the preset specifies Taylor step skipping.
 
-1. Run 16 steps at 540p and 12.5 fps. Decode the video and resize each frame to 720p using bilinear interpolation. RIFE 4.26 inserts one midpoint frame between each pair of consecutive frames to reach 25 fps. The Wan2.2 VAE then re-encodes the video in memory.
-2. Add noise to the video and audio latents using their respective noise levels at the start of step 13. Denoise them together at 720p and 25 fps for steps 13–16 of the original schedule.
+For the default 10-second, 16:9 clip, the two stages work as follows.
 
-The 10-second, 16:9 example goes from 125 frames at 896 × 512 to 249 frames at 1280 × 720 for the VAE. The final output repeats the last frame for a total of 250 frames. No intermediate MP4 or MAGI-2 Preview weights are required.
+1. Run 16 denoising steps at 540p (896 × 512). Decode 249 frames without repeating the last frame. Resize each frame to 720p (1280 × 720) using bilinear interpolation in pixel space. Re-encode all 249 frames in memory with the Wan2.2 VAE and keep the full audio latent sequence.
+2. Add noise to the video and audio latents using their respective noise levels at the start of step 13. Denoise them together at 720p for steps 13–16 of the original schedule. After the final decode, repeat the last frame once to produce 250 frames at 25 fps.
+
+No intermediate MP4 or MAGI-2 Preview weights are required.
 
 ### Set duration, resolution and frame rate
 

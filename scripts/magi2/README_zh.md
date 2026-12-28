@@ -64,27 +64,16 @@ torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
 
 ### 文生音视频变分辨率推理
 
-标准脚本默认在 720p、25 fps 下运行全部 16 步。只有变分辨率推理需要额外下载 **RIFE 4.26** 插帧权重。先将 `model_path` 设为启动脚本使用的 MAGI-2 权重目录，再执行以下命令下载、校验并解压权重。
-
-```bash
-(
-  set -e
-  mkdir -p "${model_path:?}/rife"
-  cd "$model_path/rife"
-  curl -fL -o RIFEv4.26_0921.zip https://huggingface.co/hzwer/RIFE/resolve/01fdc7e97404120c243c3ea7b427046e5dc7643e/RIFEv4.26_0921.zip
-  echo "1fa9b9cda3d9b8c3e301359e2595960902f97bf926c08598b0e9957a3f3f760e  RIFEv4.26_0921.zip" | sha256sum -c -
-  unzip -j RIFEv4.26_0921.zip RIFEv4.26_0921/flownet.pkl
-)
-```
-
-默认权重路径为 `$model_path/rife/flownet.pkl`。如果权重存放在其他位置，请在 JSON 配置顶层将 `rife_ckpt` 设为 `flownet.pkl` 的完整路径。
+标准脚本默认在 720p、25 fps 下运行全部 16 步。变分辨率模式从 540p 开始，两个阶段的帧率都保持在 25 fps。
 
 运行 `MODEL_PATH="$model_path" bash scripts/magi2/run_magi2_t2av_8gpu_progressive.sh`，或在标准命令中加入 `--progressive_resolution --infer_steps 16`，即可对单次请求启用变分辨率推理。如需默认启用，可在 `request_defaults` 中设置 `"progressive_resolution": true`。即使配置中指定了 Taylor 跳步，变分辨率模式也会执行全部 16 + 4 步。
 
-1. 在 540p、12.5 fps 下完成 16 步去噪。解码视频后，先在像素空间用双线性插值将每帧放大到 720p，再用 RIFE 4.26 在每对相邻帧之间插入一张中间帧，将帧率提高到 25 fps，最后用 Wan2.2 VAE 在内存中重新编码。
-2. 按原始时间表中第 13 步开始时各自的噪声强度，分别给视频和音频潜变量加噪，然后在 720p、25 fps 下联合执行第 13 至 16 步去噪。
+以默认的 10 秒、16:9 视频为例，两个阶段的处理流程如下。
 
-以默认的 10 秒、16:9 为例，第一阶段生成 125 帧（896 × 512），插帧后送入 VAE 的是 249 帧（1280 × 720）。最终输出时重复末帧一次，得到 250 帧。整个过程无需读写临时 MP4，也无需 MAGI-2 Preview 权重。
+1. 在 540p（896 × 512）下完成 16 步去噪，解码得到 249 帧，此时不重复末帧。在像素空间用双线性插值将每帧放大到 720p（1280 × 720），再用 Wan2.2 VAE 在内存中重新编码全部 249 帧。完整保留音频潜变量，无需裁剪。
+2. 按原始时间表中第 13 步开始时各自的噪声强度，分别给视频和音频潜变量加噪，然后在 720p 下联合执行第 13 至 16 步去噪。最终解码后重复末帧一次，输出 250 帧、25 fps 的视频。
+
+整个过程无需读写临时 MP4，也无需 MAGI-2 Preview 权重。
 
 ### 设置时长、分辨率和帧率
 

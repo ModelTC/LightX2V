@@ -137,7 +137,6 @@ def load_config(deployment_config: dict) -> dict:
         config.get("video_vae_ckpt") or os.path.join(model_path, "vae", "Wan2.2_VAE.pth"),
         "Wan2.2_VAE.pth",
     )
-    config["rife_ckpt"] = config.get("rife_ckpt") or os.path.join(model_path, "rife", "flownet.pkl")
     config["audio_vae_ckpt"] = config.get("audio_vae_ckpt") or os.path.join(model_path, "ear_vae")
     req_defaults = config["request_defaults"]
     if config.get("use_turbo_vae", True) or req_defaults.get("video_decoder", "turbo") == "turbo":

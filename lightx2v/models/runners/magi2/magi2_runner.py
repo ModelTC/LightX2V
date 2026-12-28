@@ -88,7 +88,6 @@ class Magi2Runner(Magi2BaseRunner):
         "A golden retriever sprints across wet sand along a wide ocean shoreline at golden hour while gentle waves break softly against the rocky coast, warm amber sunlight shimmering across shallow tidal pools and drifting sea mist while seabirds glide smoothly through the glowing evening sky above distant cliffs, tall swaying coastal grass, weathered wooden pier pilings, and softly rolling turquoise surf stretching steadily over calm coastal water toward the quiet distant horizon under glowing warm amber clouds.",
     )
     _WARMUP_STEP_COUNT = 1
-    _DRAFT_FPS = 12.5
     _REFINEMENT_STEPS = 4
 
     def __init__(self, config: dict) -> None:
@@ -261,8 +260,6 @@ class Magi2Runner(Magi2BaseRunner):
                 raise ValueError("MAGI-2 progressive_resolution requires resolution=720p, fps=25 and infer_steps=16")
             if info.size and tuple(reversed(info.size)) != resolve_wh(resolution="720p", aspect_ratio=info.aspect_ratio):
                 raise ValueError("MAGI-2 progressive_resolution requires the 720p preset size for the selected aspect_ratio")
-            if not os.path.isfile(self.config["rife_ckpt"]):
-                raise FileNotFoundError(f"MAGI-2 progressive_resolution requires RIFE v4.26 at {self.config['rife_ckpt']} (set rife_ckpt in the deployment config)")
         return info
 
     def _run_generation(self, input_info, *, override_steps: int | None = None):
@@ -323,28 +320,21 @@ class Magi2Runner(Magi2BaseRunner):
             text_embeds = self._stages.load_dit(text_embeds)
 
         schedule = dict(num_steps=steps, device=self.device, seed=seed, video_shift=float(input_info.video_shift), audio_shift=float(input_info.audio_shift))
-        initial_grid, initial_audio_len, initial_fps = grid, audio_len, fps
-        if progressive:
-            draft_t, draft_audio_len = latent_lengths(seconds, stride=stride_t, fps=self._DRAFT_FPS)
-            initial_grid = (draft_t, draft_size[1] // stride_h, draft_size[0] // stride_w)
-            initial_audio_len = draft_audio_len if input_info.generate_audio else 0
-            initial_fps = self._DRAFT_FPS
-
+        initial_grid = grid if draft_size is None else (video_t_len, draft_size[1] // stride_h, draft_size[0] // stride_w)
         self.scheduler.init_request(
             **schedule,
             video_thw=initial_grid,
             video_channels=arch.video_in_channels,
-            audio_tokens=initial_audio_len,
+            audio_tokens=audio_len,
             audio_dim=arch.audio_in_channels,
             first_frame_latent=cond["draft_first_frame" if progressive else "first_frame"],
         )
-        video_grid_5d, dit_start, dit_end = self._denoise(text_embeds, cond, fps=initial_fps, seed=seed, skip_steps=skip_steps)
+        video_grid_5d, dit_start, dit_end = self._denoise(text_embeds, cond, fps=fps, seed=seed, skip_steps=skip_steps)
         refinement_seconds = 0.0
         if progressive:
             self.check_stop()
-            # Rounding to the causal VAE stride may give the draft a slightly longer audio track.
-            clean_audio = self.scheduler.audio_latents[:audio_len] if audio_len else None
-            with ProfilingContext4DebugL1("MAGI-2 video resize, RIFE and VAE encode"):
+            clean_audio = self.scheduler.audio_latents
+            with ProfilingContext4DebugL1("MAGI-2 draft decode, resize and VAE encode"):
                 clean_video = self._encode_refinement(video_grid_5d, video_decoder, grid)
             del video_grid_5d
             if self._stages is not None:
@@ -376,7 +366,7 @@ class Magi2Runner(Magi2BaseRunner):
             metrics_labels=["Magi2Runner"],
         ):
             with ProfilingContext4DebugL1("Run Video VAE Decoder"):
-                frames_thwc = self._decode_video(video_grid_5d, video_decoder, fps=fps, return_result_tensor=input_info.return_result_tensor)
+                frames_thwc = self._decode_video(video_grid_5d, video_decoder, repeat_last_frame=bool(tail_frames(fps)), return_result_tensor=input_info.return_result_tensor)
 
             if measure_dit:
                 video_end = time.perf_counter()
@@ -395,7 +385,7 @@ class Magi2Runner(Magi2BaseRunner):
                 audio_decode=time.perf_counter() - video_end,
             )
             if progressive:
-                self.last_stage_seconds["resize_rife_encode_and_setup"] = refinement_seconds
+                self.last_stage_seconds["resize_encode_and_setup"] = refinement_seconds
         return frames_thwc, audio_waveform, fps
 
     def _denoise(self, text_embeds, cond, *, fps, seed, skip_steps, start_step=0):
@@ -483,26 +473,19 @@ class Magi2Runner(Magi2BaseRunner):
 
     def _encode_refinement(self, video_grid_5d, video_decoder, target_grid):
         """Re-encode the upsampled RGB clip once and share only normalized latents across ranks."""
-        from lightx2v.models.video_encoders.hf.magi2.rife import load_rife
-
         if self._stages is not None:
             video_grid_5d, _ = self._stages.load_decoder(video_decoder, video_grid_5d, None)
-        frames = self._decode_video(video_grid_5d, video_decoder, fps=self._DRAFT_FPS)
+        # Only the final output needs the repeated last frame. Wan encodes 4k+1 frames.
+        frames = self._decode_video(video_grid_5d, video_decoder)
         shape = (self.arch_config.video_in_channels, *target_grid)
-        with self._sync_stage("MAGI-2 RIFE interpolation and video encoding"):
+        with self._sync_stage("MAGI-2 video resize and encoding"):
             if self.is_main_process:
                 if self.video_vae is None:
                     self._load_video_vae(force_cpu_offload=True)
-                stride_t, stride_h, stride_w = self.arch_config.vae_stride
-                num_frames = 1 + (target_grid[0] - 1) * stride_t
-                logger.info(f"[magi2] RIFE v4.26: {len(frames)} draft frames -> {num_frames} frames before final decode")
-                clean_video = self.video_vae.encode_refinement(
-                    frames,
-                    rife=load_rife(self.config["rife_ckpt"], self.device),
-                    width=target_grid[2] * stride_w,
-                    height=target_grid[1] * stride_h,
-                    num_frames=num_frames,
-                )
+                _, stride_h, stride_w = self.arch_config.vae_stride
+                width, height = target_grid[2] * stride_w, target_grid[1] * stride_h
+                logger.info(f"[magi2] Resizing {len(frames)} draft frames to {width}x{height} before VAE encoding")
+                clean_video = self.video_vae.encode_refinement(frames, width=width, height=height)
                 if clean_video.shape != shape or clean_video.dtype != torch.float32:
                     raise ValueError(f"Expected FP32 refinement latents {shape}, got {clean_video.dtype} {clean_video.shape}")
             else:
@@ -511,7 +494,7 @@ class Magi2Runner(Magi2BaseRunner):
             dist.broadcast(clean_video, src=0, group=self.sp_group)
         return clean_video
 
-    def _decode_video(self, video_grid_5d, video_decoder, *, fps, return_result_tensor=False):
+    def _decode_video(self, video_grid_5d, video_decoder, *, repeat_last_frame=False, return_result_tensor=False):
         frames_thwc = None
         if self._is_video_decode_rank:
             decoder = self.turbo_vae if video_decoder == "turbo" else self.video_vae
@@ -519,11 +502,11 @@ class Magi2Runner(Magi2BaseRunner):
             parallel = bool(self.config.get("vae_decode_parallel", True))
             decode_kwargs = {"reference_precision": self.config.get("magi2_reference_precision", False)} if video_decoder == "turbo" else {}
             if video_decoder == "turbo" and self.config.get("magi2_direct_video_output", False):
-                frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel, owned_output=True, repeat_last_frame=bool(tail_frames(fps)), **decode_kwargs)
+                frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel, owned_output=True, repeat_last_frame=repeat_last_frame, **decode_kwargs)
             else:
                 frames_thwc = decoder.decode_to_uint8(video_grid_5d, parallel=parallel, **decode_kwargs)
                 if frames_thwc is not None:
-                    if tail_frames(fps):
+                    if repeat_last_frame:
                         frames_thwc = torch.cat([frames_thwc, frames_thwc[-1:]], dim=0)
                     elif return_result_tensor and video_decoder == "turbo":
                         # The decoder reuses its output buffer on the next request.
