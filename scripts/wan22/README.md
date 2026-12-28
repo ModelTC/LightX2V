@@ -127,19 +127,19 @@ To run I2V full weights or LoRA with CFG2 × SP4, update the corresponding singl
 
 Set eight GPUs and replace `python -m lightx2v.infer` with `torchrun --nproc_per_node=8 -m lightx2v.infer`. This enables CFG as well as parallel inference; keep the selected model's weights and sampling settings.
 
-### Online 4090D presets
+### RTX 4090D configs
 
 Set `--config_json` and the local weight paths in the matching script. Use the corresponding high-noise and low-noise checkpoints for distilled MoE. The [4090D script](run_wan22_animate.sh) for the original Animate model uses Wan2.2-Animate-14B and a four-step LoRA. It sets `--retarget_flag` during preprocessing.
 
 | Task | Config | GPUs | Steps |
 | --- | --- | --- | --- |
-| Animate | [wan22_animate_4090d.json](../../configs/wan22/online/wan22_animate_4090d.json) | 1 | 4 |
-| Animate2 | [wan22_animate2_distill_4090d.json](../../configs/wan22/online/wan22_animate2_distill_4090d.json) | 8 (TP8) | 10 |
-| FLF2V | [wan22_flf2v_distill_4090d.json](../../configs/wan22/online/wan22_flf2v_distill_4090d.json) | 1 | 4 |
-| I2V | [wan22_i2v_distill_4090d.json](../../configs/wan22/online/wan22_i2v_distill_4090d.json) | 1 | 4 |
-| T2V | [wan22_t2v_distill_4090d.json](../../configs/wan22/online/wan22_t2v_distill_4090d.json) | 1 | 4 |
+| Animate | [wan22_animate_4090d.json](../../configs/wan22/4090/wan22_animate_4090d.json) | 1 | 4 |
+| Animate2 | [wan22_animate2_distill_4090d.json](../../configs/wan22/4090/wan22_animate2_distill_4090d.json) | 8 (TP8) | 10 |
+| FLF2V | [wan22_flf2v_distill_4090d.json](../../configs/wan22/4090/wan22_flf2v_distill_4090d.json) | 1 | 4 |
+| I2V | [wan22_i2v_distill_4090d.json](../../configs/wan22/4090/wan22_i2v_distill_4090d.json) | 1 | 4 |
+| T2V | [wan22_t2v_distill_4090d.json](../../configs/wan22/4090/wan22_t2v_distill_4090d.json) | 1 | 4 |
 
-The online Animate2 preset uses TP8 and requires a runtime with `sgl-kernel` support. For the current main branch, use the single-GPU or SP8 config above.
+The RTX 4090D Animate2 config uses TP8 and requires a runtime with `sgl-kernel` support. For the current main branch, use the single-GPU or SP8 config above.
 
 ### Other examples
 

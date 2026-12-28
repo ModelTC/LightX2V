@@ -26,7 +26,7 @@ python -m lightx2v.infer \
 --model_cls wan2.2_animate \
 --task animate \
 --model_path $model_path \
---config_json ${lightx2v_path}/configs/wan22/online/wan22_animate_4090d.json \
+--config_json ${lightx2v_path}/configs/wan22/4090/wan22_animate_4090d.json \
 --pose_video_path ${lightx2v_path}/save_results/animate/process_results/src_pose.mp4 \
 --face_video_path ${lightx2v_path}/save_results/animate/process_results/src_face.mp4 \
 --ref_image_paths ${lightx2v_path}/save_results/animate/process_results/src_ref.png \

@@ -12,7 +12,7 @@ H800 示例使用 BF16、FlashAttention 3 和 FFmpeg。在仓库根目录运行 
 
 [H800 四卡配置](../../configs/longcat_video_avatar/h800/s2v_bf16_sp4.json) 通过 `parallel.seq_p_nvlink` 启用 Ulysses 直写，使用 Triton 和 PyTorch CUDA 对称显存，要求同机各卡支持显存互访。
 
-[线上配置](../../configs/longcat_video_avatar/online/s2v_bf16_4090d.json) 使用 8 张 4090D 和 FlashAttention 2。填写 VAE、T5 和 tokenizer 路径，把四卡脚本的 `CUDA_VISIBLE_DEVICES` 和 `--nproc_per_node` 同步改为八卡，并将 `--config_json` 指向该文件。
+[RTX 4090D 配置](../../configs/longcat_video_avatar/4090/s2v_bf16_4090d.json) 使用 8 张卡和 FlashAttention 2。填写 VAE、T5 和 tokenizer 路径，把四卡脚本的 `CUDA_VISIBLE_DEVICES` 和 `--nproc_per_node` 同步改为八卡，并将 `--config_json` 指向该文件。
 
 开启 `audio_vocal_separation` 时需要 `onnxruntime-gpu` 的 CUDA provider。请选择与 PyTorch 的 CUDA 和 cuDNN 版本匹配的包。升级装有 CPU 版 `onnxruntime` 的旧环境时，先卸载 CPU 版，再安装上述依赖。
 

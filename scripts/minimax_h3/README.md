@@ -24,12 +24,12 @@ Set `--model-variant` at startup: `fl2av` supports the first four tasks in the t
 | --- | --- | --- | --- | --- |
 | [Default single GPU](../../configs/minimax_h3/minimax_h3.json) | 1 × H100 | 29 steps, BF16, model offload | All five tasks above | [`run_minimax_h3_t2av.sh`](run_minimax_h3_t2av.sh) |
 | [Default multi-GPU](../../configs/minimax_h3/minimax_h3_sp.json) | 4 × H100 | 29 steps, BF16, SP4 | All five tasks above | [`run_minimax_h3_t2av_parallel.sh`](run_minimax_h3_t2av_parallel.sh) |
-| [Online I2AV](../../configs/minimax_h3/online/minimax_h3_i2av_4090d.json) | 8 × 4090D | 8 steps, SP8, LoRA `consumer` | `i2av` with `--model-variant fl2av` | [`run_minimax_h3_i2av_4090d.sh`](online/run_minimax_h3_i2av_4090d.sh) |
-| [Online Ref2AV](../../configs/minimax_h3/online/minimax_h3_ref2av_4090d.json) | 8 × 4090D | 8 steps, TP2 × SP4, LoRA `merge` | `ref2av` with `--model-variant ref2av` | [`run_minimax_h3_ref2av_4090d.sh`](online/run_minimax_h3_ref2av_4090d.sh) |
+| [I2AV](../../configs/minimax_h3/4090/minimax_h3_i2av_4090d.json) | 8 × 4090D | 8 steps, SP8, LoRA `consumer` | `i2av` with `--model-variant fl2av` | [`run_minimax_h3_i2av_4090d.sh`](4090/run_minimax_h3_i2av_4090d.sh) |
+| [Ref2AV](../../configs/minimax_h3/4090/minimax_h3_ref2av_4090d.json) | 8 × 4090D | 8 steps, TP2 × SP4, LoRA `merge` | `ref2av` with `--model-variant ref2av` | [`run_minimax_h3_ref2av_4090d.sh`](4090/run_minimax_h3_ref2av_4090d.sh) |
 
 Both H100 defaults use `rmsnorm-triton`. Run `pip install -e lightx2v_kernel/nvidia/triton` from the repository root. The single-H100 config uses SageAttention2. The four-H100 config uses FlashAttention 3 and CUDA IPC, which requires peer access across the four GPUs on one host. Both default to 124 frames at 544 × 960.
 
-Both online 4090D configs retain `fp8-sgl` and `sgl-kernel` and require a deployment runtime that supports them. Online configs default to 362 frames at 768 × 1344. Replace `/path/to/` in a local copy with the text encoder, video VAE, LoRA and cache paths. The two variants use different LoRAs and need separate caches. Use the same `--config_json` for cache generation and inference.
+Both RTX 4090D configs require `fp8-sgl` and `sgl-kernel` support. They default to 362 frames at 768 × 1344. Replace `/path/to/` in a local copy with the text encoder, video VAE, LoRA and cache paths. The two variants use different LoRAs and need separate caches. Use the same `--config_json` for cache generation and inference.
 
 ## AdaLN cache
 
@@ -180,7 +180,7 @@ For low-resolution drafts, candidate selection, and higher-resolution regenerati
 
 ## LoRA
 
-Set `lora_mode` in the inference JSON (`merge` by default). Online I2AV uses `consumer`.
+Set `lora_mode` in the inference JSON (`merge` by default). The RTX 4090D I2AV config uses `consumer`.
 
 ```json
 {
@@ -244,7 +244,7 @@ metadata alpha second, and `lora_configs[].alpha` only if neither is embedded.
 The loader logs each alpha's source, value and layer count. Rank comes from the
 factor shapes; AdaLN and `norm_out.linear` need no special configuration.
 
-Online I2AV uses `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors` with eight Euler steps, shifts 12/3, strength 1 and per-layer alpha from the checkpoint. Ref2AV uses a different fusion LoRA in `merge` mode.
+The RTX 4090D I2AV config uses `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors` with eight Euler steps, shifts 12/3, strength 1 and per-layer alpha from the checkpoint. Ref2AV uses a different fusion LoRA in `merge` mode.
 The earliest FL2V v0.1 has no embedded alpha and requires an explicit configuration.
 The repository's FP8 full transformer checkpoint is not a LoRA.
 
@@ -281,7 +281,7 @@ Use `--model-variant ref2av` for the reference transformer. Cache identity inclu
 the base checkpoint, timestep grid, affected LoRA projections, strength, and
 merge arithmetic. `separate`/`consumer` share modulation arithmetic and caches;
 `merge` has its own. Existing H3 caches need regeneration once. Cached modulation
-LoRAs are not applied a second time online. Before switching/removing a LoRA,
+LoRAs are not applied a second time during inference. Before switching/removing a LoRA,
 export its corresponding cache; a missing cache fails before changing the active
 adapter. LoRAs without modulation updates can share the base cache.
 

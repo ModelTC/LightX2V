@@ -64,13 +64,13 @@ The generation tool raises `FileExistsError` if the target directory already exi
 | --- | --- | --- | --- | --- | --- |
 | [Default single GPU](../../configs/minimax_h3_image/minimax_h3_image.json) | 1 × H100 | Single GPU | Model | 2048 × 2048 | [`run_minimax_h3_image_t2i.sh`](run_minimax_h3_image_t2i.sh) |
 | [Default multi-GPU](../../configs/minimax_h3_image/minimax_h3_image_sp4.json) | 4 × H100 | SP4 | Disabled | 2048 × 2048 | [`run_minimax_h3_image_t2i_sp4.sh`](run_minimax_h3_image_t2i_sp4.sh) |
-| [Online I2I](../../configs/minimax_h3_image/online/minimax_h3_image_i2i_5090.json) | 4 × 5090 | TP4 | DiT blocks | 1024 × 1024 | [`run_minimax_h3_image_i2i_5090.sh`](online/run_minimax_h3_image_i2i_5090.sh) |
+| [I2I](../../configs/minimax_h3_image/5090/minimax_h3_image_i2i_5090.json) | 4 × 5090 | TP4 | DiT blocks | 1024 × 1024 | [`run_minimax_h3_image_i2i_5090.sh`](5090/run_minimax_h3_image_i2i_5090.sh) |
 
-Run the selected script from the repository root, e.g. `bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh`. Both T2I scripts request 4096 × 4096 output. Online I2I uses `$model_path/examples/reference1.png` and requests 1024 × 1024. The scripts save PNGs under `save_results/`.
+Run the selected script from the repository root, e.g. `bash scripts/minimax_h3_image/run_minimax_h3_image_t2i.sh`. Both T2I scripts request 4096 × 4096 output. The RTX 5090 I2I script uses `$model_path/examples/reference1.png` and requests 1024 × 1024. The scripts save PNGs under `save_results/`.
 
 Both H100 configs support T2I and I2I with compilation and warmup enabled. Both four-GPU configs use Qwen3-VL TP4 and parallel VAE tiles. Launch with `--nproc_per_node=4`.
 
-For online I2I, replace `/path/to/` in `text_encoder_path` and `adaln_cache_dir`. Point `--config_json` in the cache script and the online I2I script to this local copy. This config disables warmup and enables CUDA graphs for VAE decoding.
+For I2I on RTX 5090, replace `/path/to/` in `text_encoder_path` and `adaln_cache_dir`. Point `--config_json` in the cache script and the I2I script to this local copy. This config disables warmup and enables CUDA graphs for VAE decoding.
 
 For JPEG or WebP, set the filename and quality together, for example `--save_result_path result.webp --quality 80`. T2I and I2I accept integer quality values from 0 to 100. When quality is omitted from both the request and the deployment defaults, OpenCV uses quality 95 for JPEG and lossless encoding for WebP. An explicit WebP quality selects lossy encoding, with 0 treated as 1. For file output with Pillow, omitting quality uses Pillow’s defaults. PNG ignores this setting. Python and HTTP requests use the same `quality` field. Set `request_defaults.quality` in the deployment JSON to change the default.
 

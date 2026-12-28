@@ -22,7 +22,7 @@ torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
   --model-variant ref2av \
   --task ref2av \
   --model_path "${model_path}" \
-  --config_json "${lightx2v_path}/configs/minimax_h3/online/minimax_h3_ref2av_4090d.json" \
+  --config_json "${lightx2v_path}/configs/minimax_h3/4090/minimax_h3_ref2av_4090d.json" \
   --prompt "Generate an audio-video scene following the references." \
   --image_path "${lightx2v_path}/assets/inputs/imgs/img_0.jpg" \
   --save_result_path "${lightx2v_path}/save_results/output_lightx2v_minimax_h3_ref2av_4090d.mp4" \
