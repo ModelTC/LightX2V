@@ -169,7 +169,7 @@ FP8 Conv3D 当前仅支持 SM120。请安装包含该算子的 `lightx2v-kernel-
 
 ### MiniMax-H3 文本编码器
 
-输入带索引的 BF16 `text_encoder` 目录。脚本导出 Qwen3-VL 语言模型第 0–49 层，投影使用 FP8，词嵌入和归一化权重保持 BF16。将 [FP8 文本编码器预设](https://github.com/ModelTC/LightX2V/blob/main/configs/minimax_h3/fp8/minimax_h3_encoder_fp8.json)中的 `text_encoder_quantized_ckpt` 指向输出文件。
+输入带索引的 BF16 `text_encoder` 目录。脚本导出 Qwen3-VL 语言模型第 0–49 层，投影使用 FP8，词嵌入和归一化权重保持 BF16。在[默认配置](../../../../configs/minimax_h3/minimax_h3.json)的本地副本中设置 `"text_encoder_quantized": true` 和 `"text_encoder_quant_scheme": "fp8-triton"`，并将 `text_encoder_quantized_ckpt` 指向输出文件。
 
 ```bash
 python tools/convert/quantize/quantize_minimax_h3_text.py \
