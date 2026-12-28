@@ -7,14 +7,12 @@ import ctypes
 import mmap
 import os
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from functools import lru_cache
 
 import torch
 from loguru import logger
-from safetensors import safe_open
 
-from lightx2v.models.networks.magi2.checkpoint_io import _OFFICIAL_EP_SHARD_SUFFIXES, _UnpinnedCPUWeightMap, is_official_fp32_key
+from lightx2v.models.networks.magi2.checkpoint_io import _OFFICIAL_EP_SHARD_SUFFIXES, is_official_fp32_key
 
 
 @lru_cache(maxsize=1)
@@ -109,66 +107,19 @@ def validate_fp8_weights(tensors):
             raise ValueError(f"{name}_scale requires FP32 per-channel scales with shape {expected}")
 
 
-class MusaWeightLoader:
-    """Each stream owns its mappings, so reopening a replaced shard reads the new file."""
+def get_host_pinner(config):
+    """Keep non-expert weights pageable in hybrid mode. The offload manager stages them on demand."""
+    hybrid = config.get("hybrid_host_offload") or os.environ.get("MAGI2_HYBRID_HOST") == "1"
+    if not hybrid and os.environ.get("MAGI2_EXACT_PIN", "1") != "1":
+        return None
+    workers = int(config.get("load_workers", 8))
 
-    def __init__(self, config: dict, *, pin_cpu: bool) -> None:
-        self.fp8 = config.get("dit_quant_scheme") == "fp8-triton"
-        self._host_views: dict[str, torch.Tensor] = {}
-        self.hybrid = pin_cpu and (config.get("hybrid_host_offload") or os.environ.get("MAGI2_HYBRID_HOST") == "1")
-        self.exact_pin = self.hybrid or (pin_cpu and os.environ.get("MAGI2_EXACT_PIN", "1") == "1")
-        self.workers = int(config.get("load_workers", 8))
-        self._files: dict[str, safe_open] | None = {} if self.hybrid or not pin_cpu else None
-
-    def validate(self, weight_map):
-        if self.fp8 != any(name.endswith("_scale") for name in weight_map):
-            raise ValueError("MAGI-2 checkpoint scales do not match the configured DiT precision. FP8 requires prequantized weights.")
-
-    def open_shard(self, path, *, framework):
-        if self._files is None:
-            return safe_open(path, framework=framework)
-        # One reader per path and stream. Keep the mapping across units without
-        # materializing views for every tensor in the file.
-        if path not in self._files:
-            self._files[path] = safe_open(path, framework=framework, device="cpu")
-        return nullcontext(self._files[path])
-
-    def prepare_unit(self, raw, unit, unit_device, pool):
-        """Keep per-channel weights and scales in the same row order through Gate/Up interleaving."""
-        if self.fp8:
-            validate_fp8_weights(raw)
-        if unit_device.type != "cpu":
-            # Run the shared gate/up permutation on the resident device.
-            for name, tensor in raw.items():
-                raw[name] = tensor.to(unit_device)
-            return
-        if not self.exact_pin:
-            return
-        for name in list(raw):
-            weight_key = name.removesuffix("_scale")
-            if weight_key.endswith(".moe_mlp.experts.w13_weight"):
-                unit[name] = self.pin(raw.pop(name), pool, interleave=True)
-                self._host_views[name] = unit[name]
-            elif self.hybrid and not weight_key.endswith(_OFFICIAL_EP_SHARD_SUFFIXES):
-                self._host_views[name] = raw[name]
-
-    def prepare_host_unit(self, unit, pool):
-        if not self.exact_pin:
-            return unit
-        # Interleaving and dtype casts replace views, so compare identity, not keys.
+    def pin_host_unit(unit, pool):
         for name, tensor in unit.items():
-            if self._host_views.get(name) is not tensor:
-                unit[name] = self.pin(tensor, pool)
-        self._host_views.clear()
-        return _UnpinnedCPUWeightMap(unit)
+            if hybrid and not name.removesuffix("_scale").endswith(_OFFICIAL_EP_SHARD_SUFFIXES):
+                continue
+            host = _empty_host(tensor.shape, tensor.dtype)
+            _parallel_copy_(host, tensor, pool, workers)
+            unit[name] = host
 
-    def pin(self, tensor: torch.Tensor, pool: ThreadPoolExecutor, *, interleave: bool = False) -> torch.Tensor:
-        """Copy to page-locked storage, optionally interleaving expert gate/up in one pass."""
-        out = _empty_host(tensor.shape, tensor.dtype)
-        if interleave:
-            experts, rows, width = tensor.shape
-            src = tensor.view(experts, 2, rows // 2, width).transpose(1, 2)
-            _parallel_copy_(out.view_as(src), src, pool, self.workers)
-        else:
-            _parallel_copy_(out, tensor, pool, self.workers)
-        return out
+    return pin_host_unit

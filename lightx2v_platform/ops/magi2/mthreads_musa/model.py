@@ -5,7 +5,7 @@ from lightx2v.models.networks.magi2.base_model import Magi2BaseModel
 from lightx2v.models.networks.magi2.infer.post_infer import Magi2PostInfer
 
 from .dense_sharding import ShardedMagi2OffloadTransformerInfer, ShardedMagi2TransformerInfer, get_dense_sharder
-from .weights import MusaWeightLoader, validate_fp8_weights
+from .weights import get_host_pinner, validate_fp8_weights
 
 
 def _post_infer(config, arch, *, sp_group):
@@ -16,12 +16,16 @@ def _post_infer(config, arch, *, sp_group):
 class PlatformBaseModel(Magi2BaseModel):
     def _configure_platform_infer(self):
         self.post_infer_class = _post_infer
+        self._pin_host_unit = get_host_pinner(self.config)
         self._shard_dense = get_dense_sharder(self.config, self.sp_group)
         if self._shard_dense is not None:
             self.transformer_infer_class = ShardedMagi2OffloadTransformerInfer if self.cpu_offload else ShardedMagi2TransformerInfer
 
-    def _checkpoint_loader(self):
-        return MusaWeightLoader(self.config, pin_cpu=self.pin_cpu_weights)
+    def _validate_checkpoint_unit(self, tensors):
+        if self.config.get("dit_quant_scheme") == "fp8-triton":
+            validate_fp8_weights(tensors)
+        elif any(name.endswith("_scale") for name in tensors):
+            raise ValueError("MAGI-2 BF16 was configured but the checkpoint contains quantization scales")
 
     def _load_streamed_block(self, block_idx, unit_dict):
         super()._load_streamed_block(block_idx, unit_dict)
@@ -30,9 +34,7 @@ class PlatformBaseModel(Magi2BaseModel):
             self._shard_dense(self.transformer_weights.blocks[block_idx])
 
     def _load_from_weight_dict(self, weight_dict):
-        # Direct dictionaries bypass both streaming hooks above.
-        if self.config.get("dit_quant_scheme") == "fp8-triton":
-            validate_fp8_weights(weight_dict)
+        self._validate_checkpoint_unit(weight_dict)
         super()._load_from_weight_dict(weight_dict)
         if self._shard_dense is not None:
             for idx in self.resident_block_indices:

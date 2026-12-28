@@ -8,7 +8,7 @@ import os
 import re
 import time
 from collections import defaultdict
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from typing import Any, Iterator
@@ -565,7 +565,8 @@ def stream_magi2_units(
     pin_cpu: bool = True,
     pin_expert_down_blocks: int = 0,
     max_workers: int = 8,
-    loader=None,
+    validate_unit: Callable[[dict[str, torch.Tensor]], None] | None = None,
+    pin_host_unit: Callable[[dict[str, torch.Tensor], ThreadPoolExecutor], None] | None = None,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
     if mode == "official":
@@ -584,8 +585,6 @@ def stream_magi2_units(
         raise ValueError(f"Unsupported MAGI-2 loader mode: {mode!r}")
 
     weight_map = read_weight_map(checkpoint_dir)
-    if loader is not None:
-        loader.validate(weight_map)
     units: dict[str, dict[str, list[tuple[str, str]]]] = defaultdict(lambda: defaultdict(list))
     dropped = 0
     for source_name, path in weight_map.items():
@@ -609,12 +608,11 @@ def stream_magi2_units(
     unit_names = sorted(units, key=unit_sort_key)
     total_units = len(unit_names)
     t_start = time.perf_counter()
-    open_shard = loader.open_shard if loader is not None else safe_open
 
     def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
         path, entries = item
         out: dict[str, torch.Tensor] = {}
-        with open_shard(path, framework="pt") as handle:
+        with safe_open(path, framework="pt") as handle:
             for source_name, target_name in entries:
                 row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
                 out[target_name] = _read_rows(handle, source_name, row_range=row_range)
@@ -640,11 +638,10 @@ def stream_magi2_units(
             if mode == "preview":
                 raw = _relayout_preview_experts(raw)
 
+            if validate_unit is not None:
+                validate_unit(raw)
+
             unit_dict: dict[str, torch.Tensor] = {}
-            if loader is not None:
-                # A backend can consume weights that require a different storage
-                # layout. Remaining keys follow the standard transforms below.
-                loader.prepare_unit(raw, unit_dict, unit_device, pool)
             for name in list(raw.keys()):
                 tensor = raw.pop(name)
                 dtype = torch.float32 if is_fp32_fn(name) else param_dtype
@@ -678,10 +675,10 @@ def stream_magi2_units(
                 unit_dict[name] = tensor.to(device=unit_device, dtype=dtype)
             del raw
 
-            if unit_device.type == "cpu" and not pin_cpu:
+            if unit_device.type == "cpu" and (not pin_cpu or pin_host_unit is not None):
+                if pin_cpu:
+                    pin_host_unit(unit_dict, pool)
                 yield uname, _UnpinnedCPUWeightMap(unit_dict)
-            elif unit_device.type == "cpu" and loader is not None:
-                yield uname, loader.prepare_host_unit(unit_dict, pool)
             else:
                 yield uname, unit_dict
 

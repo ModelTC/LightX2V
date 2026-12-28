@@ -105,6 +105,8 @@ class Magi2BaseModel(BaseTransformerModel):
 
     _loader_mode: str = "official"
     _model_label: str = "magi2"
+    _validate_checkpoint_unit = None
+    _pin_host_unit = None
 
     def __init__(
         self,
@@ -309,9 +311,6 @@ class Magi2BaseModel(BaseTransformerModel):
 
         plan.load(block, unit_dict)
 
-    def _checkpoint_loader(self):
-        return None
-
     def _load_streamed_block(self, block_idx, unit_dict):
         self.transformer_weights.blocks[block_idx].load(unit_dict)
 
@@ -340,7 +339,8 @@ class Magi2BaseModel(BaseTransformerModel):
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             max_workers=int(self.config.get("load_workers", 8)),
-            loader=self._checkpoint_loader(),
+            validate_unit=self._validate_checkpoint_unit,
+            pin_host_unit=self._pin_host_unit,
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)
