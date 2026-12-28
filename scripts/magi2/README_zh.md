@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-使用 8 张 GPU，需 PyTorch 2.11+ 和 Triton 3.6+。已验证 Transformers 5.17.0 和 5.27.1。以下命令在仓库根目录执行。
+以下命令在仓库根目录执行。8 卡 NVIDIA 预设需要 PyTorch 2.11+ 和 Triton 3.6+，已验证 Transformers 5.17.0 和 5.27.1。16 卡 MetaX 环境见下方 C500 说明。
 
 ## 下载权重
 
@@ -16,7 +16,7 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$src/e
 
 ## 启动推理
 
-在启动脚本中将 `lightx2v_path` 设为仓库根目录，`model_path` 设为权重目录，然后运行对应命令。默认使用 H100 BF16 配置。
+以下脚本适用于 8 卡 NVIDIA 环境。在启动脚本中将 `lightx2v_path` 设为仓库根目录，`model_path` 设为权重目录，然后运行对应命令。默认使用 H100 BF16 配置。
 
 ```bash
 bash scripts/magi2/run_magi2_t2av_8gpu.sh      # 文生音视频
@@ -38,6 +38,7 @@ bash scripts/magi2/server/start_server_8gpu.sh # HTTP 服务
 | 单卡 240 GB | [BF16 全常驻](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
 | Moore Threads S5000 | [BF16 卸载](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_offload.json) · [FP8](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8.json) · [FP8 卸载](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8_offload.json) |
 | 海光 BW1000 | [8 卡 BF16](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 卡常驻服务](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_resident.json) · [16 卡常驻服务](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_16gpu_resident.json) |
+| MetaX C500 64 GiB × 16 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 
 S5000 使用 `PLATFORM=musa`，将 `model_path` 指向模型根目录。FP8 预设要求 `base/` 和 `text_encoder/` 都已离线量化为 E4M3，每个输出通道对应一个 FP32 缩放因子。索引支持 `fp8-sgl` 和 `fp8-triton`。推理时，线性层和 MoE 逐 token 动态量化激活值，注意力使用 BF16。
 
@@ -48,3 +49,36 @@ BW1000 将 `MODEL_PATH` 设为模型根目录后，可运行 [8 卡推理](run_m
 ## 量化权重
 
 准备 FP8 或 NVFP4 权重时，请参考[量化 Skill](../../tools/convert/quantize/SKILL.md#other-models-and-backends)。
+
+## 16 × MetaX C500（64 GiB）
+
+[单机 BF16 配置](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json)默认生成 10 秒 720p 音视频，使用 16 步 Euler 和并行 Turbo VAE 解码。请在仓库根目录运行，按上文准备完整权重。
+
+- 本配置已在 MetaX 版 PyTorch 2.10 和 Transformers 5.17.0 上验证。还需要 FlashAttention 2.6.3（需返回 LSE）、`mcoplib` 和 `mctlassEx`。选择与 MACA 和 PyTorch 兼容的版本。音视频读写需要 PyAV、FFmpeg、OpenCV、Pillow 和 pillow-heif。
+- 按高速互连域排列可见设备。SP16 将进程 0–7 和 8–15 分为两组，各自做 8 路 Ulysses，同列进程交换 KV。`parallel.ep_use_attn_mesh` 让 EP16 复用这张通信网格，每个进程负责一个 MoE 头。
+- 22 层常驻，每层的 BF16 稠密投影在 8 卡组内分片。其余 18 层使用锁页内存预取，整机仅这部分权重就需要约 630 GiB。请为加载、编码器和运行时预留额外内存，并允许锁页。
+- `MAGI2_MOE_MAX_H_GB` 控制每卡本地 MoE 每块的 Gate/Up 中间张量大小。MetaX 默认使用 0.5 GiB（8,192 个 token），设为 `0.25` 可降到 4,096 个 token。该预算只覆盖这个张量，独立于 EP 通信分块。
+- 本配置开启 DiT 编译和逐层同步，单独关闭 Turbo VAE 编译。请保持权重和通信未量化，关闭 EP 分块、slot graph 与 LoRA。
+
+```bash
+export PLATFORM=metax_cuda DTYPE=BF16
+export TORCHINDUCTOR_COMPILE_THREADS=1
+torchrun --standalone --nproc_per_node=16 -m lightx2v.infer \
+  --model_cls magi2 --task t2av --model_path "$src" \
+  --config_json configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json \
+  --prompt "A red sailboat crosses an alpine lake. Soft wind and rippling water." \
+  --seconds 10 --aspect_ratio 16:9 --seed 42 \
+  --save_result_path ./magi2-c500.mp4
+```
+
+测试 5–30 秒文生音视频和 10 秒多模态参考时，服务使用 18 层常驻，给长序列留出显存。下面用 `jq` 生成配置副本，仅修改 `offload_resident_blocks`。其余 22 层约需 770 GiB 锁页主机内存。启动服务后，通过 [T2AV 客户端](server/post_magi2_t2av.py) 提交请求。参考生成沿用 `task="t2av"`，在请求中按顺序添加 `reference_groups`，每组指定一个 `image_path` 或 `video_path`。请使用服务进程可读的路径。
+
+```bash
+jq '.offload_resident_blocks = 18' configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json > ./c500-service.json
+PLATFORM=metax_cuda DTYPE=BF16 TORCHINDUCTOR_COMPILE_THREADS=1 \
+  torchrun --standalone --nproc_per_node=16 -m lightx2v.server \
+  --model_cls magi2 --model_path "$src" \
+  --config_json ./c500-service.json --host 127.0.0.1 --port 8000
+```
+
+在安装 PyTorch 的 CPU 环境中运行 `python -m unittest discover -s tests/magi2` 检查分片和通信顺序。设置 `PLATFORM=metax_cuda DTYPE=BF16` 后，同一命令还会在单卡上检查配置加载、FA2、MoE 和 GELU，无需下载权重。

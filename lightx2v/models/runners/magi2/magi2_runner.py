@@ -162,7 +162,7 @@ class Magi2Runner(Magi2BaseRunner):
             param_dtype=self.param_dtype,
             cpu_offload=bool(self.config.get("vae_cpu_offload", True)),
             pin_output=bool(self.config.get("magi2_pin_video_output", True)),
-            use_compile=bool(self.config.get("use_compile", False)),
+            use_compile=bool(self.config.get("vae_use_compile", self.config.get("use_compile", False))),
             compile_backend=str(self.config.get("compile_backend", "default")),
             compile_options=self.config.get("compile_options"),
         )

@@ -12,6 +12,8 @@ import torch.distributed as dist
 
 from lightx2v_platform.base.global_var import AI_DEVICE
 
+supports_dense_weight_sharding = True
+
 
 def configure(config: dict) -> None:
     if config.get("text_encoder_quant_scheme") == "Default":

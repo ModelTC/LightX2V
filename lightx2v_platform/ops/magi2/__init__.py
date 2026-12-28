@@ -27,8 +27,12 @@ def select_runner_method(default):
 
 def configure(config: dict) -> None:
     """Validate platform-specific options before opening any checkpoint."""
-    if (config.get("hybrid_host_offload") or config.get("dense_weight_sharding")) and get_extension("offload", "StagedEventSlotManager") is None:
-        raise ValueError(f"Platform {PLATFORM!r} does not support these MAGI-2 memory options")
+    if config.get("hybrid_host_offload") and get_extension("offload", "StagedEventSlotManager") is None:
+        raise ValueError(f"Platform {PLATFORM!r} does not support hybrid_host_offload")
+    if config.get("dense_weight_sharding") and not get_extension("runner", "supports_dense_weight_sharding", False):
+        raise ValueError(f"Platform {PLATFORM!r} does not support dense_weight_sharding")
+    if config.get("moe_backend", "auto") != "auto" and config["moe_backend"] not in get_extension("runner", "moe_backends", ()):
+        raise ValueError(f"Platform {PLATFORM!r} does not support moe_backend={config['moe_backend']!r}")
     if config.get("magi2_reference_precision") and not get_extension("runner", "supports_reference_precision", False):
         raise ValueError(f"Platform {PLATFORM!r} does not support magi2_reference_precision")
     if not get_extension("runner", "supports_quant_overrides", False):

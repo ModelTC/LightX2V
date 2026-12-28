@@ -36,7 +36,7 @@ def configure_expert_parallelism(config: dict, seq_p_size: int, moe_num_heads: i
         raise ValueError("parallel.ep_chunk_size must be positive")
 
     ep_size = int(parallel.get("ep_size", seq_p_size))
-    if ep_size < 1 or seq_p_size % ep_size != 0 or moe_num_heads % ep_size != 0:
+    if seq_p_size < 1 or ep_size < 1 or seq_p_size % ep_size != 0 or moe_num_heads % ep_size != 0:
         raise ValueError(f"parallel.ep_size ({ep_size}) must divide parallel.seq_p_size ({seq_p_size}) and moe_num_heads ({moe_num_heads})")
     parallel["ep_size"] = ep_size
     parallel.setdefault("overlap_ep", True)
