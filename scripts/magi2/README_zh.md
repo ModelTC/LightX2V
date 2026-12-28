@@ -46,7 +46,7 @@ BR166M 使用 `PLATFORM=biren_supa`，需安装 `torch_br` 和 `lightx2v-patch-b
 
 S5000 使用 `PLATFORM=musa`，将 `model_path` 指向模型根目录。FP8 预设要求 `base/` 和 `text_encoder/` 都已离线量化为 E4M3，每个输出通道对应一个 FP32 缩放因子。索引支持 `fp8-sgl` 和 `fp8-triton`。推理时，线性层和 MoE 逐 token 动态量化激活值，注意力使用 BF16。
 
-BW1000 将 `MODEL_PATH` 设为模型根目录后，可运行 [8 卡推理](run_magi2_t2av_hygon_8gpu.sh)或[常驻服务](server/start_hygon_resident.sh)。使用 16 卡时，两台机器都需设置 `NNODES=2` 和主节点地址 `MASTER_ADDR`，并分别将 `NODE_RANK` 设为 0 和 1。
+BW1000 将 `MODEL_PATH` 设为模型根目录后，可启动[常驻服务](server/start_hygon_resident.sh)。使用 16 卡时，两台机器都需设置 `NNODES=2` 和主节点地址 `MASTER_ADDR`，并分别将 `NODE_RANK` 设为 0 和 1。
 
 MLU590 使用单机 8 卡、SP8 和 EP8。安装寒武纪版 PyTorch 和 `torch_mlu_ops` 后，设置 `MAGI2_MODEL_PATH` 为模型根目录，运行 [8 卡推理脚本](../platforms/mlu/run_magi2_8card.sh)。配置中的 `flash_attn3` 与 MUSA 使用相同的入口，在 MLU 上调用 `torch_mlu_ops` 的 FlashAttention。
 

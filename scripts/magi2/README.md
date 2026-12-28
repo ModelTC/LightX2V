@@ -46,7 +46,7 @@ For BR166M, install `torch_br` and `lightx2v-patch-biren` and set `PLATFORM=bire
 
 For S5000, set `PLATFORM=musa` and point `model_path` at the model root. The FP8 presets require offline E4M3 weights in both `base/` and `text_encoder/`. Each output channel has one FP32 scale. The loader accepts `fp8-sgl` and `fp8-triton` metadata. Linear layers and MoE quantize activations per token at inference. Attention runs in BF16.
 
-For BW1000, set `MODEL_PATH` to the model root and run [8-DCU inference](run_magi2_t2av_hygon_8gpu.sh) or the [resident service](server/start_hygon_resident.sh). For 16 DCUs, set `NNODES=2`, `MASTER_ADDR` and `NODE_RANK` (0 or 1) on each node.
+For BW1000, set `MODEL_PATH` to the model root and start the [resident service](server/start_hygon_resident.sh). For 16 DCUs, set `NNODES=2`, `MASTER_ADDR` and `NODE_RANK` (0 or 1) on each node.
 
 For eight MLU590s on one node (SP8 and EP8), install Cambricon PyTorch and `torch_mlu_ops`, set `MAGI2_MODEL_PATH` to the model root and run the [8-MLU inference script](../platforms/mlu/run_magi2_8card.sh). The `flash_attn3` setting uses the same entry point as MUSA and dispatches to FlashAttention from `torch_mlu_ops` on MLU.
 
