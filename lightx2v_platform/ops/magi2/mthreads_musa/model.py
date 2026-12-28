@@ -20,17 +20,6 @@ class PlatformBaseModel(Magi2BaseModel):
         if self._shard_dense is not None:
             self.transformer_infer_class = ShardedMagi2OffloadTransformerInfer if self.cpu_offload else ShardedMagi2TransformerInfer
 
-    def _select_resident_blocks(self, count: int) -> frozenset[int]:
-        if "resident_blocks" not in self.config:
-            return super()._select_resident_blocks(count)
-        spec = self.config["resident_blocks"]
-        layers = self.arch_config.num_layers
-        if type(spec) is int and 0 <= spec <= layers:
-            spec = range(spec)
-        if not isinstance(spec, (list, tuple, range)) or any(type(i) is not int or not 0 <= i < layers for i in spec):
-            raise ValueError(f"resident_blocks must be a valid count or indices in [0, {layers})")
-        return frozenset(spec)
-
     def _checkpoint_loader(self):
         return MusaWeightLoader(self.config, pin_cpu=self.pin_cpu_weights)
 

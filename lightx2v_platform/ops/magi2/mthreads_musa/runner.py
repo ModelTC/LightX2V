@@ -40,7 +40,7 @@ def load_model(runner):
         return StagedGeneration(runner)
 
     _load_text_encoder(runner)
-    runner._load_dit(runner.config)
+    runner._load_dit()
     runner._load_vaes()
     return None
 
@@ -78,22 +78,13 @@ class StagedGeneration:
     def load_video_vae(self):
         self.runner._load_video_vae(cpu_offload=bool(self.runner.config.get("vae_cpu_offload", True)))
 
-    def _dit_config(self, seconds):
-        config = self.runner.config
-        by_duration = config.get("resident_blocks_by_seconds")
-        if not by_duration:
-            return config
-        limits = sorted(by_duration, key=float)
-        limit = next((key for key in limits if seconds <= float(key) + 1e-6), limits[-1])
-        return {**config, "resident_blocks": by_duration[limit]}
-
-    def load_dit(self, seconds, text_embeds):
+    def load_dit(self, text_embeds):
         runner = self.runner
         with runner._sync_stage("DiT loading"):
             # Reference encoders already return CPU tensors.
             if runner.video_vae is not None or runner.audio_vae is not None:
                 self.release()
-            runner._load_dit(self._dit_config(seconds), arch_config=self.arch)
+            runner._load_dit(arch_config=self.arch)
             runner.model.set_scheduler(runner.scheduler)
             return text_embeds.to(runner.device)
 

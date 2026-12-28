@@ -11,16 +11,11 @@
   "cpu_offload_block_contiguous": false,
   "hybrid_host_offload": true,
   "pre_post_resident": true,
-  "first_block_resident": true,
+  "offload_resident_blocks": 9,
   "pin_cpu_weights": true,
   "use_compile": false,
   "warmup": false,
   "load_workers": 4,
-  "resident_blocks_by_seconds": {
-    "10": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 38, 39],
-    "20": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 38, 39],
-    "30": [0, 1, 2, 3, 4, 5, 6, 38, 39]
-  },
   "parallel": {
     "cfg_p_size": 1,
     "seq_p_size": 8,

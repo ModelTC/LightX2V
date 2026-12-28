@@ -112,7 +112,7 @@ class Magi2Runner(Magi2BaseRunner):
         if backend is not None:
             self._stages = backend.runner.load_model(self)
             return
-        self._load_dit(self.config)
+        self._load_dit()
         self._load_text_encoder()
         self._load_vaes()
 
@@ -123,10 +123,10 @@ class Magi2Runner(Magi2BaseRunner):
             if use_turbo:
                 self._load_turbo_vae()
 
-    def _load_dit(self, config: dict, *, arch_config=None) -> None:
+    def _load_dit(self, *, arch_config=None) -> None:
         self.model = Magi2Model(
-            model_path=config["base_ckpt"],
-            config=config,
+            model_path=self.config["base_ckpt"],
+            config=self.config,
             device=self.device,
             arch_config=arch_config,
             param_dtype=self.param_dtype,
@@ -306,7 +306,7 @@ class Magi2Runner(Magi2BaseRunner):
                 cond = self._encode_media_conditions(image_input=image_input, groups=groups, width=width, height=height, sparse_lengths=sparse_lengths)
 
         if self._stages is not None:
-            text_embeds = self._stages.load_dit(seconds, text_embeds)
+            text_embeds = self._stages.load_dit(text_embeds)
 
         refs = Magi2References(
             audios=[t.to(self.device) for t in cond["ref_audios"]],

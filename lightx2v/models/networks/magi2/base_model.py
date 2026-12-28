@@ -175,15 +175,6 @@ class Magi2BaseModel(BaseTransformerModel):
             num_experts=self.arch_config.moe_num_experts,
         )
 
-    def _select_resident_blocks(self, count: int) -> frozenset[int]:
-        # Keeping the entire multimodal family saves both of its staging slots.
-        arch = self.arch_config
-        if arch.mm_layers and count >= len(arch.mm_layers):
-            main = [i for i in range(arch.num_layers) if i not in arch.mm_layers]
-            selected = uniform_resident_indices(len(main), count - len(arch.mm_layers))
-            return frozenset(arch.mm_layers).union(main[i] for i in selected)
-        return frozenset(uniform_resident_indices(arch.num_layers, count))
-
     def _plan_residency(self, *, initially_on_cpu: bool | None) -> None:
         block_offload = self.cpu_offload and self.offload_granularity == "block"
         if block_offload:
@@ -193,7 +184,14 @@ class Magi2BaseModel(BaseTransformerModel):
                 raise ValueError("pre_post_resident and first_block_resident must be booleans")
             self.adapters_on_device = pre_post
             count = self.config.get("offload_resident_blocks", int(first_block))
-            self.resident_block_indices = self._select_resident_blocks(count)
+            # Keeping the entire multimodal family saves both of its staging slots.
+            arch = self.arch_config
+            if arch.mm_layers and count >= len(arch.mm_layers):
+                main = [i for i in range(arch.num_layers) if i not in arch.mm_layers]
+                selected = uniform_resident_indices(len(main), count - len(arch.mm_layers))
+                self.resident_block_indices = frozenset(arch.mm_layers).union(main[i] for i in selected)
+            else:
+                self.resident_block_indices = frozenset(uniform_resident_indices(arch.num_layers, count))
             logger.info(f"[magi2] {self._model_label} block offload: pre/post resident={pre_post}, resident blocks={sorted(self.resident_block_indices)}")
         elif not self.cpu_offload:
             self.resident_block_indices = frozenset(range(self.arch_config.num_layers))
