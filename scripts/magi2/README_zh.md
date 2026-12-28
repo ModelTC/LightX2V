@@ -10,7 +10,7 @@ MAGI-2 支持文生音视频、首帧图生音视频和多模态参考生成。�
 
 ## 下载权重
 
-将 `model_path` 设为模型根目录，下载 MAGI-2、文本编码器和音视频 VAE 权重。
+将 `model_path` 设为模型根目录，然后运行以下命令，从 Hugging Face 下载 [MAGI-2 权重](https://huggingface.co/sand-ai/MAGI-2)、文本编码器和音视频 VAE 权重。
 
 ```bash
 model_path=/path/to/MAGI-2

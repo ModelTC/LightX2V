@@ -10,7 +10,7 @@ Generate video with synchronized audio from a text prompt, a first frame, or mul
 
 ## Download weights
 
-Set `model_path` to the directory that will contain the model and its encoders and decoders.
+Set `model_path` to the model directory. Run the commands below to download the [MAGI-2 weights](https://huggingface.co/sand-ai/MAGI-2) from Hugging Face along with the text encoder and the audio and video VAEs.
 
 ```bash
 model_path=/path/to/MAGI-2
