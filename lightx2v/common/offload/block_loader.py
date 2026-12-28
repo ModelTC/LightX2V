@@ -51,7 +51,6 @@ def validate_contiguous_config(config, lora_path=None):
         "use_compile",
         "enable_cuda_graph",
         "dummy_model",
-        "do_mm_calib",
         "weight_auto_quant",
         "quant_method",
         "adapter_model_path",

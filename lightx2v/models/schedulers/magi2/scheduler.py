@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import torch
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.networks.magi2.packing import renoise, upsample_latent
 from lightx2v.models.schedulers.scheduler import BaseScheduler
 from lightx2v.models.schedulers.wan.s2v.fm_solvers_unipc import FlowUniPCMultistepScheduler
@@ -69,7 +70,7 @@ class Magi2Scheduler(BaseScheduler):
     def __init__(self, config: dict) -> None:
         base_cfg = {
             **config,
-            "infer_steps": int(config.get("infer_steps", config.get("request_defaults", {}).get("infer_steps", 100))),
+            "infer_steps": get_input_value(config, "infer_steps", 100),
         }
         super().__init__(base_cfg)
         self.preview_flow_shift = float(config.get("preview_flow_shift", 7.0))

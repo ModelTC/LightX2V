@@ -2080,7 +2080,7 @@ class ControllerService(BaseService):
                 workload_config = self._to_plain(workload_config)
                 request_config = dict(config)
                 defaults = dict(config.get("request_defaults", {})) | dict(workload_config.get("request_defaults", {}))
-                request_config.update(self._to_plain(workload_config))
+                request_config.update(workload_config)
                 request_config["request_defaults"] = defaults
                 seed = get_input_value(workload_config, "seed", get_input_value(config, "seed", None))
                 request_config["seed"] = 42 if seed is None else seed

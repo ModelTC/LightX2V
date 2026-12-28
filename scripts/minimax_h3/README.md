@@ -200,10 +200,9 @@ export LORA_DTYPE=BF16  # BF16, FP16, FP32; unset follows DTYPE
 | Quantized FP8 or INT8, including ConvRot | `separate`, `consumer` | Retain the existing quantized GEMM and a floating-point LoRA branch; merging into quantized DiT weights is unsupported. |
 
 `consumer` is implemented only for `minimax_h3` on CUDA. It supports eager and
-`use_compile: true`, but not tensor parallelism or GEMM calibration; sequence parallelism
-and model/block offload remain available. Unsupported combinations raise an
-error rather than switching modes. The fused kernels retain intermediate dtype
-rounding, including BF16 projections with FP32 gates/residuals. Numerical parity
+`use_compile: true`, including sequence parallelism and model/block offload.
+The fused kernels retain intermediate dtype rounding, including BF16
+projections with FP32 gates/residuals. Numerical parity
 and speed must be checked on the chosen backend; no universal speedup is implied.
 Compilation can change rounding elsewhere in the block, so eager/compiled outputs
 are not guaranteed to be bitwise equal. Quantized compilation also requires the

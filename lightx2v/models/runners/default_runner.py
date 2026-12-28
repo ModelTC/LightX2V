@@ -15,7 +15,6 @@ from lightx2v.common.request import ShapeState, get_input_value
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
-from lightx2v.utils.global_paras import CALIB
 from lightx2v.utils.image_io import save_rgb_image
 from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
@@ -325,6 +324,9 @@ class DefaultRunner(BaseRunner):
 
         return False
 
+    def get_transformer_models(self):
+        return (self.model,) if self.model is not None else ()
+
     def end_run(self):
         release_transformer = self.config.get("lazy_load", False) or self.config.get("unload_modules", False)
         if self.model is not None:
@@ -334,18 +336,13 @@ class DefaultRunner(BaseRunner):
         if hasattr(self, "inputs"):
             del self.inputs
         self.input_info = None
+
         if release_transformer:
             self.scheduler.transformer_infer = None
-            models = self.model.model if hasattr(self.model, "model") and len(self.model.model) == 2 else (self.model,)
-            for model in filter(None, models):
+            for model in self.get_transformer_models():
                 if hasattr(model.transformer_infer, "offload_manager"):
                     del model.transformer_infer.offload_manager
-            self.model = None
-            models = model = None
-        if self.config.get("do_mm_calib", False):
-            calib_path = os.path.join(os.getcwd(), "calib.pt")
-            torch.save(CALIB, calib_path)
-            logger.info(f"[CALIB] Saved calibration data successfully to: {calib_path}")
+            self.model = model = None
         self.maybe_empty_cache(collect_garbage=release_transformer)
 
     def read_image_input(self, img_path):

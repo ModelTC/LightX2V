@@ -198,9 +198,8 @@ export LORA_DTYPE=BF16  # BF16、FP16、FP32；不设置时跟随 DTYPE
 | 原始 BF16 | `merge`（默认）、`separate`、`consumer` | 分别表示加载时合并、独立分支计算、将分支相加融合进 H3 的激活/残差算子。 |
 | 量化 FP8 或 INT8，包括 ConvRot | `separate`、`consumer` | 保留现有量化 GEMM 和浮点 LoRA 分支，不支持将 LoRA 合并进量化 DiT 权重。 |
 
-`consumer` 目前只支持 CUDA 上的 `minimax_h3`，支持 eager 和 `use_compile: true`，不支持 TP
-归约或 GEMM 校准；可以使用序列并行和 model/block offload。不支持的组合直接
-报错，不切换模式。融合算子保留中间 dtype 舍入，也支持 BF16 投影搭配 FP32
+`consumer` 目前只支持 CUDA 上的 `minimax_h3`，支持 eager 和 `use_compile: true`，可使用
+序列并行和 model/block offload。融合算子保留中间 dtype 舍入，也支持 BF16 投影搭配 FP32
 gate/residual。具体后端的数值一致性和速度需要实测，不承诺统一加速幅度。
 编译可能改变 block 其他计算的舍入方式，因此不保证 eager/compile 逐位一致。
 量化编译还要求所选 GEMM/attention 后端支持 tracing；consumer 不替换这些后端。

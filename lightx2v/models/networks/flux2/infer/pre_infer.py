@@ -17,7 +17,7 @@ class Flux2PreInfer:
     - Embed image latents via x_embedder
     - Embed text embeddings via context_embedder
     - Compute timestep embeddings
-    - Collect position IDs and rotary embeddings from scheduler
+    - Prepare rotary embeddings from text and image position IDs
     """
 
     def __init__(self, config):
@@ -106,34 +106,26 @@ class Flux2PreInfer:
         self._rope_cache[infer_condition] = ((txt_ids, img_ids, num_txt_tokens), rope_cache)
         return rope_cache
 
-    def infer(self, weights, hidden_states, encoder_hidden_states, txt_ids=None, img_ids=None):
-        hidden_states = weights.x_embedder.apply(hidden_states.squeeze(0))
-
-        encoder_hidden_states = weights.context_embedder.apply(encoder_hidden_states.squeeze(0))
-
-        timesteps_proj = self.scheduler.timesteps_proj
-        timestep_embed = weights.timestep_embedder_linear_1.apply(timesteps_proj)
-        timestep_embed = F.silu(timestep_embed)
-        timestep_embed = weights.timestep_embedder_linear_2.apply(timestep_embed)
-
-        txt_ids_final = txt_ids if txt_ids is not None else getattr(self.scheduler, "txt_ids", None)
-        img_ids_final = img_ids if img_ids is not None else getattr(self.scheduler, "latent_image_ids", None)
-
-        image_rotary_emb, image_rotary_positions = self.get_rope_cache(txt_ids_final, img_ids_final, encoder_hidden_states.shape[0])
-        if img_ids_final is not None and img_ids_final.ndim == 3:
-            img_ids_final = img_ids_final[0]
-        if txt_ids_final is not None and txt_ids_final.ndim == 3:
-            txt_ids_final = txt_ids_final[0]
+    def _build_output(self, hidden_states, encoder_hidden_states, timestep_embed, txt_ids, img_ids):
+        if img_ids is None:
+            img_ids = getattr(self.scheduler, "latent_image_ids", None)
+        num_txt_tokens = encoder_hidden_states.shape[0] if encoder_hidden_states is not None else 0
+        image_rotary_emb, image_rotary_positions = self.get_rope_cache(txt_ids, img_ids, num_txt_tokens)
 
         return Flux2PreInferModuleOutput(
             hidden_states=hidden_states,
             encoder_hidden_states=encoder_hidden_states,
             timestep=timestep_embed,
-            txt_ids=txt_ids_final,
-            img_ids=img_ids_final,
+            txt_ids=txt_ids[0] if txt_ids is not None and txt_ids.ndim == 3 else txt_ids,
+            img_ids=img_ids[0] if img_ids is not None and img_ids.ndim == 3 else img_ids,
             image_rotary_emb=image_rotary_emb,
             image_rotary_positions=image_rotary_positions,
         )
+
+    def infer(self, weights, hidden_states, encoder_hidden_states, txt_ids=None, img_ids=None):
+        hidden_states = weights.x_embedder.apply(hidden_states.squeeze(0))
+        encoder_hidden_states = weights.context_embedder.apply(encoder_hidden_states.squeeze(0))
+        return self.infer_partial(weights, hidden_states, encoder_hidden_states, txt_ids, img_ids)
 
     def infer_partial(self, weights, hidden_states, encoder_hidden_states, txt_ids=None, img_ids=None):
         """Compute timestep embedding and RoPE only (skip x_embedder / context_embedder).
@@ -146,25 +138,7 @@ class Flux2PreInfer:
         timestep_embed = F.silu(timestep_embed)
         timestep_embed = weights.timestep_embedder_linear_2.apply(timestep_embed)
 
-        txt_ids_final = txt_ids if txt_ids is not None else getattr(self.scheduler, "txt_ids", None)
-        img_ids_final = img_ids if img_ids is not None else getattr(self.scheduler, "latent_image_ids", None)
-
-        num_txt_tokens = encoder_hidden_states.shape[0] if encoder_hidden_states is not None else 0
-        image_rotary_emb, image_rotary_positions = self.get_rope_cache(txt_ids_final, img_ids_final, num_txt_tokens)
-        if img_ids_final is not None and img_ids_final.ndim == 3:
-            img_ids_final = img_ids_final[0]
-        if txt_ids_final is not None and txt_ids_final.ndim == 3:
-            txt_ids_final = txt_ids_final[0]
-
-        return Flux2PreInferModuleOutput(
-            hidden_states=hidden_states,
-            encoder_hidden_states=encoder_hidden_states,
-            timestep=timestep_embed,
-            txt_ids=txt_ids_final,
-            img_ids=img_ids_final,
-            image_rotary_emb=image_rotary_emb,
-            image_rotary_positions=image_rotary_positions,
-        )
+        return self._build_output(hidden_states, encoder_hidden_states, timestep_embed, txt_ids, img_ids)
 
 
 class Flux2DevPreInfer(Flux2PreInfer):
@@ -192,24 +166,7 @@ class Flux2DevPreInfer(Flux2PreInfer):
 
         timestep_embed = timestep_embed + guidance_embed
 
-        txt_ids_final = txt_ids if txt_ids is not None else getattr(self.scheduler, "txt_ids", None)
-        img_ids_final = img_ids if img_ids is not None else getattr(self.scheduler, "latent_image_ids", None)
-
-        image_rotary_emb, image_rotary_positions = self.get_rope_cache(txt_ids_final, img_ids_final, encoder_hidden_states.shape[0])
-        if img_ids_final is not None and img_ids_final.ndim == 3:
-            img_ids_final = img_ids_final[0]
-        if txt_ids_final is not None and txt_ids_final.ndim == 3:
-            txt_ids_final = txt_ids_final[0]
-
-        return Flux2PreInferModuleOutput(
-            hidden_states=hidden_states,
-            encoder_hidden_states=encoder_hidden_states,
-            timestep=timestep_embed,
-            txt_ids=txt_ids_final,
-            img_ids=img_ids_final,
-            image_rotary_emb=image_rotary_emb,
-            image_rotary_positions=image_rotary_positions,
-        )
+        return self._build_output(hidden_states, encoder_hidden_states, timestep_embed, txt_ids, img_ids)
 
 
 # Backward-compatible aliases
