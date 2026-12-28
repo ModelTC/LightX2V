@@ -1,4 +1,5 @@
 import asyncio
+import os
 import threading
 import time
 from contextlib import contextmanager
@@ -8,29 +9,19 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
-from lightx2v.utils.envs import *
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
-_excluded_time_local = threading.local()
-_no_sync_local = threading.local()
-_memory_profile_local = threading.local()
 
 
-def _get_excluded_time_stack():
-    if not hasattr(_excluded_time_local, "stack"):
-        _excluded_time_local.stack = []
-    return _excluded_time_local.stack
+class _ProfilerState(threading.local):
+    def __init__(self):
+        self.no_sync = False
+        self.excluded_times = []
+        self.memory_stack = []
 
 
-def _is_profiler_no_sync_active() -> bool:
-    return getattr(_no_sync_local, "active", False)
-
-
-def _get_memory_profile_stack():
-    if not hasattr(_memory_profile_local, "stack"):
-        _memory_profile_local.stack = []
-    return _memory_profile_local.stack
+_state = _ProfilerState()
 
 
 @contextmanager
@@ -45,15 +36,40 @@ def no_sync_profiling(enabled: bool = True):
     if not enabled:
         yield
         return
-    prev = getattr(_no_sync_local, "active", False)
-    _no_sync_local.active = True
+    prev = _state.no_sync
+    _state.no_sync = True
     try:
         yield
     finally:
-        _no_sync_local.active = prev
+        _state.no_sync = prev
+
+
+def _record_and_reset_memory_peaks():
+    # A device reset also clears the peaks of every enclosing scope.
+    stack = _state.memory_stack
+    if stack:
+        peak_allocated = torch_device_module.max_memory_allocated()
+        max_memory_reserved = getattr(torch_device_module, "max_memory_reserved", None)
+        peak_reserved = max_memory_reserved() if max_memory_reserved is not None else None
+        for context in stack:
+            context.peak_memory_allocated = max(context.peak_memory_allocated, peak_allocated)
+            if peak_reserved is not None:
+                context.peak_memory_reserved = max(context.peak_memory_reserved or 0, peak_reserved)
+    torch_device_module.reset_peak_memory_stats()
 
 
 class _ProfilingScope:
+    def _prepare_timer(self):
+        self.rank_info = f"Rank {dist.get_rank()}" if dist.is_initialized() else "Single GPU"
+        self._skip_sync = _state.no_sync
+        if not self._skip_sync:
+            torch_device_module.synchronize()
+
+    def _elapsed(self):
+        if not self._skip_sync:
+            torch_device_module.synchronize()
+        return time.perf_counter() - self.start_time
+
     async def __aenter__(self):
         return self.__enter__()
 
@@ -92,71 +108,38 @@ class _ProfilingContext(_ProfilingScope):
             raise ValueError(f"Unsupported time_unit: {time_unit!r}; expected 'seconds' or 'ms'.")
         self.time_unit = time_unit
         self.name = f"{self.prefix}{name}"
-        self.rank_info = "Single GPU"
         self.enable_recorder = recorder_mode > 0
         self.enable_logger = recorder_mode <= 1
         self.metrics_func = metrics_func
         self.metrics_labels = metrics_labels
         self.profile_memory = profile_memory
 
-    def _record_memory_peak(self, peak_allocated, peak_reserved):
-        self.peak_memory_allocated = max(self.peak_memory_allocated, peak_allocated)
-        if peak_reserved is not None:
-            self.peak_memory_reserved = max(self.peak_memory_reserved or 0, peak_reserved)
-
-    def _read_memory_peak(self):
-        peak_allocated = torch_device_module.max_memory_allocated()
-        max_memory_reserved = getattr(torch_device_module, "max_memory_reserved", None)
-        peak_reserved = max_memory_reserved() if max_memory_reserved is not None else None
-        return peak_allocated, peak_reserved
-
     def _begin_memory_profile(self):
-        stack = _get_memory_profile_stack()
-        self._memory_profile_active = False
-        if not self.profile_memory:
-            return
-
-        reset_peak_memory_stats = getattr(torch_device_module, "reset_peak_memory_stats", None)
-        max_memory_allocated = getattr(torch_device_module, "max_memory_allocated", None)
-        if reset_peak_memory_stats is None or max_memory_allocated is None:
-            return
+        if getattr(torch_device_module, "reset_peak_memory_stats", None) is None or getattr(torch_device_module, "max_memory_allocated", None) is None:
+            return False
 
         try:
-            if stack:
-                peak_allocated, peak_reserved = self._read_memory_peak()
-                for context in stack:
-                    context._record_memory_peak(peak_allocated, peak_reserved)
-            reset_peak_memory_stats()
-        except (RuntimeError, NotImplementedError):
-            return
+            _record_and_reset_memory_peaks()
+        except RuntimeError:
+            return False
 
         memory_allocated = getattr(torch_device_module, "memory_allocated", None)
         try:
             self.start_memory_allocated = memory_allocated() if memory_allocated is not None else 0
-        except (RuntimeError, NotImplementedError):
+        except RuntimeError:
             self.start_memory_allocated = 0
         self.peak_memory_allocated = 0
         self.peak_memory_reserved = None
-        self._memory_profile_active = True
-        stack.append(self)
+        _state.memory_stack.append(self)
+        return True
 
     def _end_memory_profile(self):
-        if not self._memory_profile_active:
-            return ""
-
-        stack = _get_memory_profile_stack()
         try:
-            peak_allocated, peak_reserved = self._read_memory_peak()
-            for context in stack:
-                context._record_memory_peak(peak_allocated, peak_reserved)
-            torch_device_module.reset_peak_memory_stats()
-        except (RuntimeError, NotImplementedError):
+            _record_and_reset_memory_peaks()
+        except RuntimeError:
             pass
         finally:
-            if stack and stack[-1] is self:
-                stack.pop()
-            elif self in stack:
-                stack.remove(self)
+            _state.memory_stack.remove(self)
             self._memory_profile_active = False
 
         peak_allocated = self.peak_memory_allocated
@@ -170,28 +153,23 @@ class _ProfilingContext(_ProfilingScope):
         return memory_suffix
 
     def __enter__(self):
-        self.rank_info = f"Rank {dist.get_rank()}" if dist.is_initialized() else "Single GPU"
-        self._skip_sync = _is_profiler_no_sync_active()
-        if not self._skip_sync:
-            torch_device_module.synchronize()
-        self._begin_memory_profile()
+        self._prepare_timer()
+        self._memory_profile_active = self.profile_memory and self._begin_memory_profile()
         self.start_time = time.perf_counter()
-        _get_excluded_time_stack().append(0.0)
+        _state.excluded_times.append(0.0)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
-            if not self._skip_sync:
-                torch_device_module.synchronize()
-            total_elapsed = time.perf_counter() - self.start_time
+            total_elapsed = self._elapsed()
         except RuntimeError as error:
             if exc_type is None:
                 raise
             logger.warning("Profiler synchronization failed while handling {}: {}", exc_type.__name__, error)
             return False
         finally:
-            excluded = _get_excluded_time_stack().pop()
-            memory_suffix = self._end_memory_profile()
+            excluded = _state.excluded_times.pop()
+            memory_suffix = self._end_memory_profile() if self._memory_profile_active else ""
         elapsed = total_elapsed - excluded
         if self.enable_recorder and self.metrics_func:
             if self.metrics_labels:
@@ -225,24 +203,18 @@ class _ExcludedProfilingContext(_ProfilingScope):
 
     def __init__(self, name=None):
         self.name = name
-        self.rank_info = "Single GPU"
 
     def __enter__(self):
-        self.rank_info = f"Rank {dist.get_rank()}" if dist.is_initialized() else "Single GPU"
-        self._skip_sync = _is_profiler_no_sync_active()
-        if not self._skip_sync:
-            torch_device_module.synchronize()
+        self._prepare_timer()
         self.start_time = time.perf_counter()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if not self._skip_sync:
-            torch_device_module.synchronize()
-        elapsed = time.perf_counter() - self.start_time
-        stack = _get_excluded_time_stack()
+        elapsed = self._elapsed()
+        stack = _state.excluded_times
         for i in range(len(stack)):
             stack[i] += elapsed
-        if self.name and CHECK_PROFILING_DEBUG_LEVEL(1):
+        if self.name:
             suffix = " (non-sync)" if self._skip_sync else ""
             logger.info(f"[Profile-Excluded] {self.rank_info} - {self.name} cost {elapsed:.6f} seconds (excluded from outer profiling){suffix}")
         return False
@@ -256,6 +228,7 @@ class _ProfilingContextL2(_ProfilingContext):
     prefix = "Level2_Log "
 
 
-ProfilingContext4DebugL1 = _ProfilingContextL1 if CHECK_PROFILING_DEBUG_LEVEL(1) else _NullContext  # if user >= 1, enable profiling
-ProfilingContext4DebugL2 = _ProfilingContextL2 if CHECK_PROFILING_DEBUG_LEVEL(2) else _NullContext  # if user >= 2, enable profiling
-ExcludedProfilingContext = _ExcludedProfilingContext if CHECK_PROFILING_DEBUG_LEVEL(1) else _NullContext
+_PROFILING_DEBUG_LEVEL = int(os.getenv("PROFILING_DEBUG_LEVEL", "0"))
+ProfilingContext4DebugL1 = _ProfilingContextL1 if _PROFILING_DEBUG_LEVEL >= 1 else _NullContext
+ProfilingContext4DebugL2 = _ProfilingContextL2 if _PROFILING_DEBUG_LEVEL >= 2 else _NullContext
+ExcludedProfilingContext = _ExcludedProfilingContext if _PROFILING_DEBUG_LEVEL >= 1 else _NullContext

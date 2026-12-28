@@ -1,8 +1,6 @@
 import torch
 import torch.nn.functional as F
 
-from lightx2v.utils.envs import *
-
 from .module_io import ZPreInferModuleOutput
 from .utils import patchify
 

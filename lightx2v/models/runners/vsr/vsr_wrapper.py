@@ -4,7 +4,7 @@ from typing import Optional
 import torch
 from torch.nn import functional as F
 
-from lightx2v.utils.profiler import *
+from lightx2v.utils.profiler import ProfilingContext4DebugL2
 
 try:
     from diffsynth import FlashVSRTinyPipeline, ModelManager

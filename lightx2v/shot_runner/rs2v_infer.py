@@ -4,6 +4,7 @@ import os
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torchaudio as ta
 from loguru import logger
 
@@ -16,7 +17,7 @@ from lightx2v.utils.audio_io import load_audio_file
 from lightx2v.utils.cli import build_cli_inputs
 from lightx2v.utils.envs import seed_all
 from lightx2v.utils.parallel import init_parallel, sync_rank_errors
-from lightx2v.utils.profiler import *
+from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.video_io import normalize_vae_frames_
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 

@@ -2,7 +2,7 @@ import numpy as np
 import torch
 
 from lightx2v.models.schedulers.wan.scheduler import WanScheduler
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

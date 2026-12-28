@@ -7,7 +7,6 @@ See docs/ZH_CN/source/method_tutorials/torch_profiling.md for usage.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
 from typing import Callable, Literal, Optional, TypeVar
 
 from loguru import logger
@@ -21,113 +20,34 @@ def _resolve_path(path: str) -> str:
     return path if os.path.isabs(path) else os.path.abspath(path)
 
 
-def _default_tb_dir() -> str:
-    return os.path.join(os.getcwd(), "save_results", "torch_profile")
-
-
-def _default_chrome_path() -> str:
-    return os.path.join(os.getcwd(), "save_results", "trace.json")
-
-
 def _func_label(func) -> str:
     qualname = getattr(func, "__qualname__", func.__name__)
     module = getattr(func, "__module__", "")
     return f"{module}.{qualname}" if module else qualname
 
 
-@dataclass
-class TorchTraceProfileConfig:
-    profile_format: ProfileFormat = "tensorboard"
-    tb_dir: str = field(default_factory=_default_tb_dir)
-    chrome_path: str = field(default_factory=_default_chrome_path)
-    wait: int = 1
-    warmup: int = 3
-    active: int = 1
-    with_stack: bool = False
-    tensorboard_port: int = 16006
-    exported_chrome_path: str = field(default="", init=False)
-
-    def __post_init__(self) -> None:
-        self.tb_dir = _resolve_path(self.tb_dir)
-        self.chrome_path = _resolve_path(self.chrome_path)
-
-    @property
-    def steps(self) -> int:
-        return self.wait + self.warmup + self.active
-
-
-def make_on_trace_ready(cfg: TorchTraceProfileConfig) -> Optional[Callable]:
-    if cfg.profile_format == "tensorboard":
-        from torch.profiler import tensorboard_trace_handler
-
-        os.makedirs(cfg.tb_dir, exist_ok=True)
-        return tensorboard_trace_handler(cfg.tb_dir)
-
-    def handler(prof) -> None:
-        step = prof.step_num
-        chrome_path = cfg.chrome_path
-        os.makedirs(os.path.dirname(chrome_path) or ".", exist_ok=True)
-        prof.export_chrome_trace(chrome_path)
-        cfg.exported_chrome_path = chrome_path
-        logger.info(f"[Profile] step={step} chrome={chrome_path}")
-
-    return handler
-
-
-def log_profile_start(cfg: TorchTraceProfileConfig, name: Optional[str] = None) -> None:
-    label = f"{name}: " if name else ""
-    logger.info(
-        f"[Profile] {label}torch trace start: format={cfg.profile_format}, "
-        f"tb_dir={cfg.tb_dir}, chrome={cfg.chrome_path}, "
-        f"steps={cfg.steps}, "
-        f"schedule=wait{cfg.wait}_warmup{cfg.warmup}_active{cfg.active}, "
-        f"with_stack={cfg.with_stack}"
-    )
-
-
-def log_profile_done(cfg: TorchTraceProfileConfig) -> None:
-    lines = ["[Profile] torch trace export finished."]
-
-    if cfg.profile_format == "tensorboard":
-        lines.extend(
-            [
-                f"  TensorBoard logdir: {cfg.tb_dir}",
-                f"  tensorboard --logdir {cfg.tb_dir} --port {cfg.tensorboard_port} --bind_all",
-                f"  Open PYTORCH PROFILER: http://127.0.0.1:{cfg.tensorboard_port}/#pytorch_profiler",
-                "  (Remote SSH: forward this port in your IDE and open the URL locally)",
-            ]
-        )
-    else:
-        chrome_path = cfg.exported_chrome_path or cfg.chrome_path
-        lines.extend(
-            [
-                f"  Chrome trace: {chrome_path}",
-                "  Open in Perfetto: https://ui.perfetto.dev/",
-            ]
-        )
-
-    logger.info("\n".join(lines))
-
-
 class TorchTraceProfiler:
+    """Track the first invoked call site across all contexts in a process."""
+
     _session_done = False
     _profile_owner: Optional[str] = None
+    _registered_labels: set[str] = set()
     _warned_skipped: set[str] = set()
-
-    def __init__(self, cfg: TorchTraceProfileConfig):
-        self.cfg = cfg
-        self._ran = False
 
     @classmethod
     def reset_session(cls) -> None:
         cls._session_done = False
         cls._profile_owner = None
-        cls._warned_skipped = set()
-        TorchTraceProfileContext._registered_labels.clear()
+        cls._registered_labels.clear()
+        cls._warned_skipped.clear()
 
-    @property
-    def ran(self) -> bool:
-        return self._ran
+    @classmethod
+    def _register_label(cls, label: str) -> None:
+        if cls._session_done or label in cls._registered_labels:
+            return
+        cls._registered_labels.add(label)
+        if len(cls._registered_labels) > 1:
+            logger.warning(f"[Profile] Multiple TorchTraceProfileContext call sites detected: {sorted(cls._registered_labels)}. Only the first invoked site will be profiled once.")
 
     @classmethod
     def try_claim(cls, label: str) -> bool:
@@ -141,40 +61,9 @@ class TorchTraceProfiler:
             cls._warned_skipped.add(label)
         return False
 
-    def run(self, step_fn: Callable[[], T]) -> T:
-        import torch.profiler as torch_profiler
-        from torch.profiler import ProfilerActivity, schedule
-
-        cfg = self.cfg
-        if cfg.profile_format == "tensorboard":
-            os.makedirs(cfg.tb_dir, exist_ok=True)
-
-        on_trace_ready = make_on_trace_ready(cfg)
-        my_schedule = schedule(wait=cfg.wait, warmup=cfg.warmup, active=cfg.active, repeat=1)
-        result: T
-
-        with torch_profiler.profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-            schedule=my_schedule,
-            record_shapes=False,
-            profile_memory=False,
-            with_stack=cfg.with_stack,
-            on_trace_ready=on_trace_ready,
-        ) as prof:
-            for _ in range(cfg.steps):
-                result = step_fn()
-                prof.step()
-
-        self._ran = True
-        type(self)._session_done = True
-        log_profile_done(cfg)
-        return result
-
 
 class TorchTraceProfileContext:
-    """Call-site context for torch trace profiling."""
-
-    _registered_labels: set[str] = set()
+    """The first run in a session repeats the target according to the schedule and returns its last result."""
 
     def __init__(
         self,
@@ -203,27 +92,15 @@ class TorchTraceProfileContext:
             tensorboard_port: Port shown in post-profile log hints.
         """
         self.label = name
-        cfg = TorchTraceProfileConfig(
-            profile_format=profile_format,
-            tb_dir=tb_dir or _default_tb_dir(),
-            chrome_path=chrome_path or _default_chrome_path(),
-            wait=wait,
-            warmup=warmup,
-            active=active,
-            with_stack=with_stack,
-            tensorboard_port=tensorboard_port,
-        )
-        self._profiler = TorchTraceProfiler(cfg)
-        if not TorchTraceProfiler._session_done:
-            self._register_label()
-
-    def _register_label(self) -> None:
-        label = self.label or "torch_trace"
-        if label in self._registered_labels:
-            return
-        self._registered_labels.add(label)
-        if len(self._registered_labels) > 1:
-            logger.warning(f"[Profile] Multiple TorchTraceProfileContext call sites detected: {sorted(self._registered_labels)}. Only the first invoked site will be profiled once.")
+        self.profile_format = profile_format
+        self.tb_dir = _resolve_path(tb_dir or "save_results/torch_profile")
+        self.chrome_path = _resolve_path(chrome_path or "save_results/trace.json")
+        self.wait = wait
+        self.warmup = warmup
+        self.active = active
+        self.with_stack = with_stack
+        self.tensorboard_port = tensorboard_port
+        TorchTraceProfiler._register_label(name or "torch_trace")
 
     def __enter__(self):
         return self
@@ -231,10 +108,54 @@ class TorchTraceProfileContext:
     def __exit__(self, exc_type, exc_val, exc_tb):
         return False
 
+    def _export_chrome(self, prof) -> None:
+        os.makedirs(os.path.dirname(self.chrome_path), exist_ok=True)
+        prof.export_chrome_trace(self.chrome_path)
+        logger.info(f"[Profile] step={prof.step_num} chrome={self.chrome_path}")
+
+    def _log_done(self) -> None:
+        if self.profile_format == "tensorboard":
+            hints = (
+                f"  TensorBoard logdir: {self.tb_dir}\n"
+                f"  tensorboard --logdir {self.tb_dir} --port {self.tensorboard_port} --bind_all\n"
+                f"  Open PYTORCH PROFILER: http://127.0.0.1:{self.tensorboard_port}/#pytorch_profiler\n"
+                "  (Remote SSH: forward this port in your IDE and open the URL locally)"
+            )
+        else:
+            hints = f"  Chrome trace: {self.chrome_path}\n  Open in Perfetto: https://ui.perfetto.dev/"
+        logger.info(f"[Profile] torch trace export finished.\n{hints}")
+
     def run(self, func: Callable[..., T], /, *args, **kwargs) -> T:
         label = self.label or _func_label(func)
-        if not self._profiler.try_claim(label):
+        if not TorchTraceProfiler.try_claim(label):
             return func(*args, **kwargs)
 
-        log_profile_start(self._profiler.cfg, name=label)
-        return self._profiler.run(lambda: func(*args, **kwargs))
+        steps = self.wait + self.warmup + self.active
+        logger.info(
+            f"[Profile] {label}: torch trace start: format={self.profile_format}, "
+            f"tb_dir={self.tb_dir}, chrome={self.chrome_path}, steps={steps}, "
+            f"schedule=wait{self.wait}_warmup{self.warmup}_active{self.active}, "
+            f"with_stack={self.with_stack}"
+        )
+
+        from torch.profiler import ProfilerActivity, profile, schedule, tensorboard_trace_handler
+
+        if self.profile_format == "tensorboard":
+            os.makedirs(self.tb_dir, exist_ok=True)
+            on_trace_ready = tensorboard_trace_handler(self.tb_dir)
+        else:
+            on_trace_ready = self._export_chrome
+
+        with profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+            schedule=schedule(wait=self.wait, warmup=self.warmup, active=self.active, repeat=1),
+            with_stack=self.with_stack,
+            on_trace_ready=on_trace_ready,
+        ) as prof:
+            for _ in range(steps):
+                result = func(*args, **kwargs)
+                prof.step()
+
+        TorchTraceProfiler._session_done = True
+        self._log_done()
+        return result

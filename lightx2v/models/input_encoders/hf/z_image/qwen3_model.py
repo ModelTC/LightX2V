@@ -4,7 +4,7 @@ import os
 import torch
 from PIL import Image
 
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE
 
 try:
     from transformers import Qwen2Tokenizer, Qwen3Model

@@ -4,7 +4,6 @@ import torch
 import torch.nn.functional as F
 
 from lightx2v.models.networks.neopp.infer.module_io import NeoppPreInferModuleOutput
-from lightx2v.utils.envs import *
 
 
 def precompute_rope_freqs_sincos(dim: int, max_position: int, base: float = 10000.0, device=None):

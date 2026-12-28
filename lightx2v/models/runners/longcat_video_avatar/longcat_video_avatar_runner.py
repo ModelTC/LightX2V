@@ -15,7 +15,8 @@ from lightx2v.models.networks.longcat_video_avatar.model import LongCatVideoAvat
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.runners.longcat_video_avatar.buckets import select_image_size
 from lightx2v.models.schedulers.longcat_video_avatar.scheduler import LongCatVideoAvatarScheduler
-from lightx2v.models.video_encoders.hf.wan.vae import WanVAE, convert_to_channels_last_3d
+from lightx2v.models.video_encoders.hf.wan.checkpoint import convert_to_channels_last_3d
+from lightx2v.models.video_encoders.hf.wan.vae import WanVAE
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1

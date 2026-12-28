@@ -1,7 +1,6 @@
 import torch
 from transformers.activations import ACT2FN
 
-from lightx2v.utils.envs import *
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
