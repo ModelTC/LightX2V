@@ -14,9 +14,9 @@ python -m lightx2v.infer \
 --model_cls infinitetalk \
 --task s2v \
 --model_path $model_path \
---config_json ${lightx2v_path}/configs/infinitetalk/infinitetalk_480p_single_distilled.json \
+--config_json ${lightx2v_path}/configs/infinitetalk/h100/infinitetalk_single_distilled.json \
 --prompt "A man is talking" \
 --video_path /path/to/ref_video.mp4 \
 --audio_path /path/to/audio.wav \
---save_result_path ${lightx2v_path}/save_results/infinitetalk_single_video_480p.mp4 \
+--save_result_path ${lightx2v_path}/save_results/infinitetalk_single_video_720p.mp4 \
 --seed 42

@@ -1,7 +1,6 @@
-import os
-import tempfile
+import subprocess
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing, nullcontext
 from fractions import Fraction
 from itertools import islice, repeat
 from pathlib import Path
@@ -24,10 +23,10 @@ from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.relayvsr.scheduler import RelayVSRScheduler
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v.utils.image_io import save_rgb_image
-from lightx2v.utils.parallel import get_rank_and_world_size
+from lightx2v.utils.parallel import get_rank_and_world_size, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import mux_audio_from_video
+from lightx2v.utils.video_io import atomic_video_output, mux_video_and_audio
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 from .video_io import AsyncVideoWriter, prefetch_frames
@@ -262,16 +261,8 @@ class RelayVSRRunner(DefaultRunner):
 
     def run_video(self, input_info):
         source, destination = Path(input_info.video_path), Path(input_info.save_result_path)
-        if source.resolve() == destination.resolve():
-            raise ValueError("RelayVSR output must differ from its source video")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        writer = None
         output_frames = 0
-        try:
-            if self.main_rank:
-                fd, temporary = tempfile.mkstemp(prefix=".relayvsr-", suffix=destination.suffix or ".mp4", dir=destination.parent)
-                os.close(fd)
+        with ExitStack() as files:
             with av.open(str(source)) as container:
                 if not container.streams.video:
                     raise ValueError("RelayVSR input contains no video stream")
@@ -285,9 +276,17 @@ class RelayVSRRunner(DefaultRunner):
                 # Fractional ratios may produce odd dimensions; YUV420 needs even sizes.
                 target = tuple(max(2, size // 2 * 2) for size in target)
                 input_info.output_fps = float(fps)
-                if self.main_rank:
-                    writer = AsyncVideoWriter(temporary, fps, self.config)
-                with closing(prefetch_frames(container, self.config.get("clip_len", 16))) as frames, closing(self.restore_frames(frames, input_info.seed)) as predictions:
+                encoder = nullcontext()
+                with sync_rank_errors("RelayVSR output setup"):
+                    if self.main_rank:
+                        output = files.enter_context(atomic_video_output(input_info.save_result_path))
+                        video = output.with_name(f"video{destination.suffix or '.mp4'}")
+                        encoder = closing(AsyncVideoWriter(video, fps, self.config))
+                with (
+                    encoder as writer,
+                    closing(prefetch_frames(container, self.config.get("clip_len", 16))) as frames,
+                    closing(self.restore_frames(frames, input_info.seed)) as predictions,
+                ):
                     for prediction in predictions:
                         if self.main_rank:
                             pixels = self.postprocess(prediction, target)
@@ -295,23 +294,16 @@ class RelayVSRRunner(DefaultRunner):
                         output_frames += 1
                         if self.main_rank and output_frames % 30 == 0:
                             logger.info("RelayVSR: {} frames written to encoder queue", output_frames)
-            if writer is not None:
-                writer.close()
             if self.main_rank:
-                if mux_audio_from_video(str(source), temporary, prefer_copy=True, trim_to_shortest=False) is None:
-                    raise RuntimeError("RelayVSR could not mux the source audio")
-                os.replace(temporary, destination)
-                temporary = None
-                logger.info("RelayVSR video saved to: {}", destination.resolve())
-            return {"video": None}
-        finally:
-            if writer is not None and temporary is not None:
+                # New recordings are private unless replacing an existing output.
+                output.touch(mode=0o600)
                 try:
-                    writer.close()
-                except (RuntimeError, ValueError, OSError):
-                    logger.exception("RelayVSR encoder cleanup failed")
-            if temporary is not None:
-                Path(temporary).unlink(missing_ok=True)
+                    mux_video_and_audio(video, source, output, audio_map="1:a?", trim_to_shortest=False)
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(f"RelayVSR could not mux the source audio: {exc.stderr.decode(errors='replace')}") from exc
+        if self.main_rank:
+            logger.info("RelayVSR video saved to: {}", destination.resolve())
+        return {"video": None}
 
 
 @RUNNER_REGISTER("relayvsr_x4")

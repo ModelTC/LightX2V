@@ -171,7 +171,7 @@ FP8 Conv3D requires SM120 and a `lightx2v-kernel-nvidia-cuda` build containing t
 
 ### MiniMax-H3 Text Encoder
 
-Start with the indexed BF16 `text_encoder` directory. The script exports Qwen3-VL language layers 0–49 with FP8 projections and BF16 embeddings and norms. In the [FP8 text encoder preset](https://github.com/ModelTC/LightX2V/blob/main/configs/minimax_h3/fp8/minimax_h3_encoder_fp8.json), set `text_encoder_quantized_ckpt` to the output path.
+Start with the indexed BF16 `text_encoder` directory. The script exports Qwen3-VL language layers 0–49 with FP8 projections and BF16 embeddings and norms. In a local copy of the [default config](../../../../configs/minimax_h3/minimax_h3.json), set `"text_encoder_quantized": true` and `"text_encoder_quant_scheme": "fp8-triton"`. Point `text_encoder_quantized_ckpt` to the output file.
 
 ```bash
 python tools/convert/quantize/quantize_minimax_h3_text.py \

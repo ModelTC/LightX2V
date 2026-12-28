@@ -195,7 +195,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
                     finally:
                         self.release_resident_blocks()
                         if self.config.get("cpu_offload", False) and self.config.get("offload_granularity") == "model":
-                            for model in filter(None, self.get_warmup_models()):
+                            for model in self.get_transformer_models():
                                 model.to_cpu()
                     self.run_vae_decoder(scheduler.latents)
                     torch_device_module.synchronize()
@@ -235,8 +235,10 @@ class WanRunner(DisaggMixin, DefaultRunner):
     def get_warmup_step_indices(self, scheduler):
         return (0,)
 
-    def get_warmup_models(self):
-        return (self.model,)
+    def get_transformer_models(self):
+        if isinstance(self.model, MultiModelStruct):
+            return tuple(model for model in self.model.model if model is not None)
+        return super().get_transformer_models()
 
     def get_warmup_image_encoder_output(self, latent_shape):
         task = self.config["task"]
@@ -279,7 +281,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
             self.model.cur_model_index = -1
 
     def clean_lazy_load_warmup(self):
-        models = tuple(filter(None, self.get_warmup_models())) if getattr(self, "model", None) is not None else ()
+        models = self.get_transformer_models() if getattr(self, "model", None) is not None else ()
 
         if models:
             torch_device_module.synchronize()
@@ -635,7 +637,7 @@ class WanRunner(DisaggMixin, DefaultRunner):
     def _run_pipeline_local(self):
         self.prepare_reuse_output()
         try:
-            self.inputs = self.load_reused_inputs() if self.reuse else self.run_input_encoder()
+            self.inputs = self.prepare_pipeline_inputs()
             self.stage_reuse_cache()
             result = self.run_main()
             self.commit_reuse_result()
@@ -1227,9 +1229,6 @@ class Wan22MoeRunner(WanRunner):
         step_count = len(scheduler.timesteps)
         switch_step_index = self.model.get_switch_step_index()
         return (0, switch_step_index) if 0 < switch_step_index < step_count else (0,)
-
-    def get_warmup_models(self):
-        return tuple(self.model.model)
 
     def load_transformer(self):
         # encoder -> high_noise_model -> low_noise_model -> vae -> video_output

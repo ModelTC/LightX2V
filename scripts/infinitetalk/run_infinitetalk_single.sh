@@ -4,7 +4,7 @@
 lightx2v_path=/path/to/LightX2V
 model_path=/path/to/InfiniteTalk
 
-export CUDA_VISIBLE_DEVICES=7
+export CUDA_VISIBLE_DEVICES=0
 
 
 # set environment variables

@@ -4,6 +4,7 @@ from contextlib import closing
 from math import gcd as _gcd
 
 import torch
+from loguru import logger
 
 from lightx2v.common.request import AudioVideoState, get_input_value
 from lightx2v.models.input_encoders.hf.ltx2.model import LTX2TextEncoder
@@ -18,11 +19,11 @@ from lightx2v.models.video_encoders.hf.ltx2.model import LTX2AudioVAE, LTX2Upsam
 from lightx2v.models.video_encoders.hf.ltx2.video_vae import TilingConfig, get_video_chunks_number
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.audio_io import Audio, decode_audio_from_file
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.parallel import is_main_process
-from lightx2v.utils.profiler import *
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import encode_video, mux_audio_from_video
+from lightx2v.utils.video_io import atomic_video_output, encode_video, video_output_with_audio
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -907,22 +908,16 @@ class LTX2Runner(DefaultRunner):
                 out_path = self.input_info.save_result_path
                 num_frames = self.input_info.num_frames or get_input_value(self.config, "num_frames")
                 tiling = TilingConfig.default() if self.config.get("use_tiling_vae", False) else None
-                with closing(self.gen_video_final) as video:
+                mux_src = (self.input_info.mux_audio_video_path or "").strip() if self.input_info.task == "v2av" else None
+                # A silent reference must leave the generated soundtrack intact.
+                with closing(self.gen_video_final) as video, atomic_video_output(out_path) as output, video_output_with_audio(output, mux_src, audio_map="1:a") as target:
                     encode_video(
                         video=video,
                         fps=self.config["fps"],
                         audio=self.gen_audio_final,
-                        output_path=out_path,
+                        output_path=target,
                         video_chunks_number=get_video_chunks_number(num_frames, tiling),
                     )
-
-                mux_src = (getattr(self.input_info, "mux_audio_video_path", None) or "").strip()
-                if self.input_info.task == "v2av" and mux_src:
-                    muxed = mux_audio_from_video(mux_src, out_path)
-                    if muxed:
-                        logger.info(f"Audio muxed from --mux_audio_video_path: {mux_src}")
-                    else:
-                        logger.warning("v2av: --mux_audio_video_path was set but mux failed or source had no audio; output keeps audio from generation only.")
 
                 logger.info(f"✅ Video saved successfully to: {out_path} ✅")
             return {"video": None}

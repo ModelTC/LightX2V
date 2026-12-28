@@ -7,7 +7,8 @@ Paths are relative to the repository root. This is a guide to the existing imple
 ```text
 model shared-offload launcher (see SKILL directory table)
   → lightx2v/infer.py
-  → utils/set_config.py: build_cli_inputs → build_startup_config
+  → utils/cli.py: parse_cli_inputs
+  → models/runners/config.py: build_startup_config
   → init_parallel
   → models/runners/runner_factory.py: build_runner
   → runner.init_modules / load_model / load_transformer
@@ -23,9 +24,9 @@ model shared-offload launcher (see SKILL directory table)
   → model._init_infer → _init_offload_manager
 ```
 
-See `lightx2v/utils/set_config.py` and `lightx2v/models/runners/default_runner.py` for configuration and device initialization. `set_init_device()` selects CPU according to offload settings. The runner handles orchestration; model and component loaders own weights. Preserve checkpoint formats already supported by the family; adding sharing should not require converting every model to a different format.
+See `lightx2v/models/runners/config.py` and `lightx2v/models/runners/default_runner.py` for configuration and device initialization. `set_init_device()` selects CPU according to offload settings. The runner handles orchestration; model and component loaders own weights. Preserve checkpoint formats already supported by the family; adding sharing should not require converting every model to a different format.
 
-`build_startup_config()` reads `shared_cpu_weight_scope` from JSON, overriding the internal `auto` default. Wan currently uses `numa`; the other three models use `host`. Change this field in JSON to switch sharing modes. There is no CLI option for this field. The startup configuration returned by `build_cli_inputs()` contains the value; per-request inputs do not.
+`build_startup_config()` reads `shared_cpu_weight_scope` from JSON, overriding the internal `auto` default. Wan currently uses `numa`; the other three models use `host`. Change this field in JSON to switch sharing modes. There is no CLI option for this field. The startup configuration returned by `parse_cli_inputs()` contains the value; per-request inputs do not.
 
 Key contracts in [base_model.py](../../../../lightx2v/models/networks/base_model.py):
 

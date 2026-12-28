@@ -202,9 +202,9 @@ def main():
     import torch
     import torch.distributed as dist
 
+    from lightx2v.models.runners.config import build_startup_config
     from lightx2v.models.runners.runner_factory import build_runner
     from lightx2v.models.runners.worldmirror.worldmirror_runner import _broadcast_string
-    from lightx2v.utils.set_config import build_startup_config
 
     config_dict = build_config(args)
     runner = build_runner(build_startup_config(config_dict))

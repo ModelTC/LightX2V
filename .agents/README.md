@@ -6,15 +6,18 @@ Start Codex in the LightX2V checkout or a subdirectory. Discovery walks up to th
 
 Codex can automatically select any skill under `skills/`, including the nested Intel XPU and GPU kernel skills. In Codex CLI or the IDE extension, use `/skills` to browse all entries or type `$skill-name` to select one, for example `$convert-weights`. [Invocation guide](https://learn.chatgpt.com/docs/build-skills#how-chatgpt-and-codex-use-skills)
 
-## Code and checkpoint tools
+## Code, checkpoint, video and mesh tools
 
 | Task | Skill |
 |---|---|
 | Code contributions and delivery checks | [contribute-code](skills/contribute-code/SKILL.md) |
 | Remove redundant code and excessive defensive checks | [remove-ai-code-smell](skills/remove-ai-code-smell/SKILL.md) |
 | Map keys, merge LoRA, quantize, shard by block or export dummy metadata | [convert-weights](skills/convert-weights/SKILL.md) |
+| Extract a LoRA, export student weights or reconstruct a Qwen-Image 2.1 LoRA | [extract-weights](skills/extract-weights/SKILL.md) |
+| Prepare Wan Animate pose, face and replacement inputs or LTX-2.3 pose and edge controls | [preprocess-video](skills/preprocess-video/SKILL.md) |
+| Texture a mesh from a reference image with Hunyuan3D-2.1 | [paint-mesh](skills/paint-mesh/SKILL.md) |
 
-`convert-weights` links to the five task guides in [`tools/convert/`](../tools/convert/). Each guide points to the relevant scripts. Only `convert-weights` is registered as a skill.
+Find task guides and scripts under [weight conversion](../tools/convert/), [weight extraction](../tools/extract/), [video preprocessing](../tools/preprocess/) and [mesh texturing](../tools/postprocess/hunyuan3d/).
 
 ## Performance tools
 

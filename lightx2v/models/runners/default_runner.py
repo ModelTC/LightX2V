@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 from pathlib import Path
+from uuid import uuid4
 
 import torch
 import torch.distributed as dist
@@ -13,13 +14,13 @@ from loguru import logger
 from lightx2v.common.request import ShapeState, get_input_value
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.envs import *
-from lightx2v.utils.global_paras import CALIB
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.image_io import save_rgb_image
 from lightx2v.utils.memory import maybe_empty_cache
-from lightx2v.utils.parallel import is_main_process
-from lightx2v.utils.profiler import *
-from lightx2v.utils.video_io import mux_audio_from_video, normalize_vae_frames_, publish_video, save_to_video
+from lightx2v.utils.parallel import is_main_process, sync_rank_errors
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
+from lightx2v.utils.video_io import normalize_vae_frames_, publish_video, resolve_video_output_path, save_video
+from lightx2v.utils.video_recorder import is_livestream
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -76,9 +77,12 @@ class DefaultRunner(BaseRunner):
             self.reuse_inputs_path(self.reuse_cache_stage_dir),
         )
 
+    def copy_reuse_inputs(self):
+        shutil.copy2(self.reuse_inputs_path(self.reuse_cache_dir), self.reuse_inputs_path(self.reuse_cache_stage_dir))
+
     def get_local_output_path(self):
         path = self.input_info.save_result_path
-        if self.input_info.return_result_tensor or not path or path.startswith(("http://", "https://", "rtmp://")):
+        if self.input_info.return_result_tensor or not path or is_livestream(path):
             return None
         return path
 
@@ -100,34 +104,38 @@ class DefaultRunner(BaseRunner):
         elif self.reuse:
             raise ValueError(f"{type(self).__name__} reuse requires a local output and return_result_tensor=false")
 
+    def prepare_reuse_video(self, path):
+        """Stage only videos that must be published with the reuse cache."""
+        if self.reuse_cache_dir is None:
+            return path
+        output = resolve_video_output_path(path)
+        self.work_result_path = output.with_name(f".lightx2v-{uuid4().hex}{Path(path).suffix}")
+        return self.work_result_path
+
+    def prepare_pipeline_inputs(self):
+        if self.reuse_cache_dir is not None:
+            with sync_rank_errors("Reuse cache setup"):
+                if is_main_process():
+                    shutil.rmtree(self.reuse_cache_stage_dir, ignore_errors=True)
+                    os.makedirs(self.reuse_cache_stage_dir)
+                if self.reuse:
+                    return self.load_reused_inputs()
+        return self.run_input_encoder()
+
     def stage_reuse_cache(self):
         if self.reuse_cache_dir is None:
             return
 
-        if is_main_process():
-            shutil.rmtree(self.reuse_cache_stage_dir, ignore_errors=True)
-            os.makedirs(self.reuse_cache_stage_dir)
-        if dist.is_initialized():
-            dist.barrier()
+        with sync_rank_errors("Reuse cache write"):
+            if self.reuse:
+                self.copy_reuse_inputs()
+            else:
+                self.save_reuse_inputs()
 
-        if self.reuse:
-            shutil.copy2(
-                self.reuse_inputs_path(self.reuse_cache_dir),
-                self.reuse_inputs_path(self.reuse_cache_stage_dir),
-            )
-        else:
-            self.save_reuse_inputs()
-
-        if dist.is_initialized():
-            dist.barrier()
-        if is_main_process():
-            with open(os.path.join(self.reuse_cache_stage_dir, "manifest.json"), "w", encoding="utf-8") as f:
-                json.dump(
-                    {"reuse_key": self.reuse_key(), "result_path": str(self.final_result_path)},
-                    f,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
+            if is_main_process():
+                manifest = {"reuse_key": self.reuse_key(), "result_path": str(self.final_result_path)}
+                with open(os.path.join(self.reuse_cache_stage_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                    json.dump(manifest, f, ensure_ascii=False, sort_keys=True)
 
     def commit_reuse_result(self):
         if self.reuse_cache_dir is None or not is_main_process():
@@ -142,7 +150,7 @@ class DefaultRunner(BaseRunner):
             os.replace(self.reuse_cache_stage_dir, self.reuse_cache_dir)
             if self.work_result_path is not None:
                 publish_video(self.work_result_path, self.final_result_path)
-        except Exception:
+        except BaseException:
             shutil.rmtree(self.reuse_cache_dir, ignore_errors=True)
             if cache_backed_up:
                 os.replace(cache_backup_dir, self.reuse_cache_dir)
@@ -283,6 +291,9 @@ class DefaultRunner(BaseRunner):
         """Collect Python garbage when requested and release cached device memory under pressure."""
         return maybe_empty_cache(self.config, force=force, collect_garbage=collect_garbage)
 
+    def get_transformer_models(self):
+        return (self.model,) if self.model is not None else ()
+
     def end_run(self):
         release_transformer = self.config.get("lazy_load", False) or self.config.get("unload_modules", False)
         if self.model is not None:
@@ -292,18 +303,13 @@ class DefaultRunner(BaseRunner):
         if hasattr(self, "inputs"):
             del self.inputs
         self.input_info = None
+
         if release_transformer:
             self.scheduler.transformer_infer = None
-            models = self.model.model if hasattr(self.model, "model") and len(self.model.model) == 2 else (self.model,)
-            for model in filter(None, models):
+            for model in self.get_transformer_models():
                 if hasattr(model.transformer_infer, "offload_manager"):
                     del model.transformer_infer.offload_manager
-            self.model = None
-            models = model = None
-        if self.config.get("do_mm_calib", False):
-            calib_path = os.path.join(os.getcwd(), "calib.pt")
-            torch.save(CALIB, calib_path)
-            logger.info(f"[CALIB] Saved calibration data successfully to: {calib_path}")
+            self.model = model = None
         self.maybe_empty_cache(collect_garbage=release_transformer)
 
     def read_image_input(self, img_path):
@@ -439,17 +445,22 @@ class DefaultRunner(BaseRunner):
             self.maybe_empty_cache()
         return images
 
-    @ProfilingContext4DebugL1("Run VAE Decoder Stream", recorder_mode=GET_RECORDER_MODE(), metrics_func=monitor_cli.lightx2v_run_vae_decode_duration, metrics_labels=["DefaultRunner"])
     def run_vae_decoder_stream(self, latents):
-        unload = self.config.get("lazy_load", False) or self.config.get("unload_modules", False)
-        if unload:
-            self.vae_decoder = self.load_vae_decoder()
-        try:
-            yield from self.vae_decoder.decode_stream(latents.to(GET_DTYPE()))
-        finally:
+        with ProfilingContext4DebugL1(
+            "Run VAE Decoder Stream",
+            recorder_mode=GET_RECORDER_MODE(),
+            metrics_func=monitor_cli.lightx2v_run_vae_decode_duration,
+            metrics_labels=["DefaultRunner"],
+        ):
+            unload = self.config.get("lazy_load", False) or self.config.get("unload_modules", False)
             if unload:
-                del self.vae_decoder
-                self.maybe_empty_cache()
+                self.vae_decoder = self.load_vae_decoder()
+            try:
+                yield from self.vae_decoder.decode_stream(latents.to(GET_DTYPE()))
+            finally:
+                if unload:
+                    del self.vae_decoder
+                    self.maybe_empty_cache()
 
     def get_output_fps(self):
         return getattr(self.input_info, "output_fps", None) or self.config.get("fps", 16)
@@ -468,50 +479,33 @@ class DefaultRunner(BaseRunner):
             save_rgb_image(pixels.cpu().numpy(), output_path, method)
 
     def process_images_after_vae_decoder(self):
-        return_result_tensor = self.input_info.return_result_tensor
-        save_result = self.input_info.save_result_path is not None
-        main_process = is_main_process()
-
-        should_process = return_result_tensor or (save_result and main_process)
-        if not should_process:
+        info = self.input_info
+        if not info.return_result_tensor and (not info.save_result_path or not is_main_process()):
             self.gen_video_final = None
             return {"video": None}
 
         with ProfilingContext4DebugL2("Normalize VAE frames"):
             self.gen_video_final = normalize_vae_frames_(self.gen_video_final)
 
-        if return_result_tensor:
+        if info.return_result_tensor:
             self.gen_video_final = self.gen_video_final.cpu()
             return {"video": self.gen_video_final}
 
-        # Reaching here means should_process was true because this is the main
-        # process and a save path was provided.
-        fps = self.get_output_fps()
-
-        out_path = self.input_info.save_result_path
-        img_in = (getattr(self.input_info, "image_path", None) or "").strip()
-        vid_in = (getattr(self.input_info, "video_path", None) or "").strip()
-        sr_from_image_only = self.input_info.task == "sr" and bool(img_in) and not bool(vid_in)
-
-        if sr_from_image_only:
-            logger.info("🖼 Start to save SR image (image_path input, no video_path) 🖼")
-            self.save_image_tensor(self.gen_video_final[0], out_path, channels_first=False)
-            logger.info(f"✅ Image saved successfully to: {out_path} ✅")
+        source_video = (info.video_path or "").strip() if info.task in ("sr", "animate") else None
+        if info.task == "sr" and (info.image_path or "").strip() and not source_video:
+            self.save_image_tensor(self.gen_video_final[0], info.save_result_path, channels_first=False)
+            logger.info("Image saved to {}", info.save_result_path)
         else:
-            logger.info(f"🎬 Start to save video 🎬")
-
-            save_to_video(self.gen_video_final, out_path, fps=fps, method="ffmpeg")
-            if self.input_info.task in ("sr", "animate"):
-                input_video_path = getattr(self.input_info, "video_path", "")
-                if input_video_path:
-                    muxed_path = mux_audio_from_video(
-                        input_video_path,
-                        out_path,
-                        prefer_copy=self.config.get("audio_mux_prefer_copy", True),
-                    )
-                    if muxed_path:
-                        logger.info(f"Audio muxed from input video: {input_video_path}")
-            logger.info(f"✅ Video saved successfully to: {out_path} ✅")
+            output = self.prepare_reuse_video(info.save_result_path)
+            save_video(
+                self.gen_video_final,
+                output,
+                self.get_output_fps(),
+                method="ffmpeg",
+                audio_path=source_video,
+                prefer_copy=self.config.get("audio_mux_prefer_copy", True),
+            )
+            logger.info("Video saved to {}", output)
         return {"video": None}
 
     @ProfilingContext4DebugL1("RUN pipeline", recorder_mode=GET_RECORDER_MODE(), metrics_func=monitor_cli.lightx2v_worker_request_duration, metrics_labels=["DefaultRunner"])

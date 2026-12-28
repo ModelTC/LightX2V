@@ -13,7 +13,7 @@ from lightx2v.models.networks.worldplay.infer.pre_infer import WorldPlayPreInfer
 from lightx2v.models.networks.worldplay.weights.post_weights import WorldPlayPostWeights
 from lightx2v.models.networks.worldplay.weights.pre_weights import WorldPlayPreWeights
 from lightx2v.models.networks.worldplay.weights.transformer_weights import WorldPlayTransformerWeights
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 
 
 class WorldPlayBIModel(HunyuanVideo15Model):

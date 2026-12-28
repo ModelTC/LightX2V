@@ -19,7 +19,7 @@ from lightx2v.models.video_encoders.hf.wan.tbdub_vae import TBDubVAE
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import atomic_video_output, write_rgb_video
+from lightx2v.utils.video_io import direct_video_output, write_rgb_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -195,8 +195,8 @@ class TBDubRunner(Wan22DenseRunner):
                 else:
                     frames = torch.from_numpy(match_reference_colors(frames.cpu().numpy(), output_reference[:frame_count]))
             if is_main_process() and input_info.save_result_path:
-                with atomic_video_output(input_info.save_result_path) as temporary:
-                    write_rgb_video(frames.cpu().numpy(), temporary, self.fps, ffmpeg_exe=ffmpeg.get_ffmpeg_exe(), lossless=self.config.get("save_lossless", False), audio_path=input_info.audio_path)
+                with direct_video_output(input_info.save_result_path) as output:
+                    write_rgb_video(frames.cpu().numpy(), output, self.fps, ffmpeg_exe=ffmpeg.get_ffmpeg_exe(), lossless=self.config.get("save_lossless", False), audio_path=input_info.audio_path)
             return {"video": frames.cpu().float().div_(255) if input_info.return_result_tensor else None, "audio": None}
         except BaseException as error:
             self._cleanup_failed_request(error)

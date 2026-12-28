@@ -22,7 +22,7 @@ from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import save_to_video
+from lightx2v.utils.video_io import save_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -504,7 +504,7 @@ class LingbotVARunner(WanStreamingVAERunnerMixin, Wan22DenseRunner):
             raise ValueError("LingBot-VA requires save_result_path from input_info.")
         if is_main_process():
             action_path = Path(video_path).with_suffix(".actions.npy")
-            save_to_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10))
+            save_video(self.gen_video_final, video_path, fps=self.config.get("fps", 10))
             np.save(action_path, self.pred_action.flatten(1).numpy())
             self.record_output("video", video_path)
             self.record_output("action", action_path)

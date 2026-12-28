@@ -2,8 +2,6 @@ import math
 
 import torch
 
-from lightx2v.utils.envs import *
-
 
 class WanPostInfer:
     def __init__(self, config):

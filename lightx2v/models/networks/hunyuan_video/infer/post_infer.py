@@ -1,7 +1,5 @@
 import torch
 
-from lightx2v.utils.envs import *
-
 
 class HunyuanVideo15PostInfer:
     def __init__(self, config):

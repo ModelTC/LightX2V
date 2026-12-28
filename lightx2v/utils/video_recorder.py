@@ -12,7 +12,7 @@ import torch
 from loguru import logger
 
 from lightx2v.utils.audio_io import float_to_pcm16
-from lightx2v.utils.video_io import get_videostream_metadata
+from lightx2v.utils.video_io import get_video_metadata
 
 
 def is_livestream(path: str | Path) -> bool:
@@ -90,8 +90,10 @@ class VideoRecorder:
         connection.sendall(float_to_pcm16(audio).cpu().numpy().tobytes())
 
     def _local_output_options(self):
-        options = ["-b:v", "4M", "-preset", "ultrafast"] if self.sample_rate is None else ["-preset", "medium"]
-        return ["-pix_fmt", "yuv420p", *options, "-tune", "zerolatency", "-g", str(max(1, round(self.fps))), "-f", "mp4"]
+        options = ["-pix_fmt", "yuv420p", "-tune", "zerolatency", "-g", str(max(1, round(self.fps)))]
+        if not Path(self.livestream_url).suffix:
+            options.extend(["-f", "mp4"])
+        return options
 
     def _start_ffmpeg(self):
         local = not self.realtime
@@ -219,7 +221,7 @@ class VideoRecorder:
             raise RuntimeError(f"FFmpeg exited with code {self.returncode}")
         if local_recording:
             # A successful FFmpeg exit can still leave an empty or truncated file.
-            _, frame_count, _, _ = get_videostream_metadata(self.livestream_url)
+            _, frame_count, _, _ = get_video_metadata(self.livestream_url)
             if not frame_count or frame_count != self._submitted_frames:
                 raise RuntimeError(f"Expected {self._submitted_frames} video frames, got {frame_count}")
         return self.returncode

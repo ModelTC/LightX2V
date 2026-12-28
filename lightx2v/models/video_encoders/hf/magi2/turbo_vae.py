@@ -19,8 +19,8 @@ from torch import nn
 
 from lightx2v.common.offload.module_adapter import temporary_device_weights
 from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
-from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE, convert_to_channels_last_3d, get_wan22_vae_scale
-from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
+from lightx2v.models.video_encoders.hf.wan.checkpoint import convert_to_channels_last_3d, use_channels_last_3d
+from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE, get_wan22_vae_scale
 from lightx2v.utils.registry_factory import COMPILE_BACKEND_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.magi2 import get_extension
@@ -764,7 +764,7 @@ def _load_wan_vae(path: str, device: torch.device, cpu_offload: bool, dtype: tor
             vae = Wan2_2_VAE(z_dim=48, dtype=dtype, device="meta", cpu_offload=cpu_offload, dummy_model=True)
         vae.model.load_state_dict(state, assign=True)
         vae.model.to(device=target, dtype=vae.dtype)
-        if GET_USE_CHANNELS_LAST_3D():
+        if use_channels_last_3d():
             convert_to_channels_last_3d(vae.model)
         vae.device = target
         vae.mean, vae.std, vae.inv_std = get_wan22_vae_scale(vae.dtype, target)

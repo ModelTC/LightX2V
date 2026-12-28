@@ -4,7 +4,7 @@ import torch
 import torch.distributed as dist
 
 from lightx2v.common.ops.rope import RopeTemplate, TorchComplexRope
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_SENSITIVE_DTYPE
 from lightx2v.utils.registry_factory import ROPE_REGISTER
 
 

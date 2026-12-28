@@ -88,7 +88,6 @@ Edit the selected Python file's model/input/output paths before running it. Keep
 | Qwen Image / LoRA | [scripts/qwen_image](https://github.com/ModelTC/LightX2V/blob/main/scripts/qwen_image/README.md) |
 | HunyuanVideo-1.5 | [scripts/hunyuan_video_15](https://github.com/ModelTC/LightX2V/tree/main/scripts/hunyuan_video_15/inference) |
 | LTX-2 | [scripts/ltx2](https://github.com/ModelTC/LightX2V/blob/main/scripts/ltx2/README.md) |
-| MiniMax-H3 DMD | [scripts/minimax_h3](https://github.com/ModelTC/LightX2V/blob/main/scripts/minimax_h3/inference/distill/minimax_h3_t2av_dmd.py) |
 | LongCat Image | [scripts/longcat](https://github.com/ModelTC/LightX2V/blob/main/scripts/longcat/README.md) |
 | SeedVR2 | [scripts/seedvr2](https://github.com/ModelTC/LightX2V/blob/main/scripts/seedvr2/README.md) |
 | Z-Image-Turbo | [scripts/z_image](https://github.com/ModelTC/LightX2V/blob/main/scripts/z_image/README.md) |

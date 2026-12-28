@@ -1,10 +1,9 @@
 import os
 
 from lightx2v.models.networks.minimax_h3 import EDIT_MODELS
-from lightx2v.models.runners.config import read_config
+from lightx2v.models.runners.config import merge_config, read_config
 from lightx2v.models.runners.h3.config import VAE_CONFIG, prepare_h3_config
 from lightx2v.models.runners.minimax_h3.edit.config import resolve_prepared_weights
-from lightx2v.utils.set_config import merge_config
 
 
 def load_config(deployment_config):

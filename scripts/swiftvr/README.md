@@ -54,11 +54,10 @@ Select a configuration under `configs/swiftvr/` for your GPU:
 
 | GPU | Configuration |
 | --- | --- |
-| H100 | `h100/swiftvr.json` |
-| A800 | `a800/swiftvr.json` |
-| RTX 5090 | `5090/swiftvr.json` |
+| H100 | [`h100/swiftvr.json`](../../configs/swiftvr/h100/swiftvr.json) |
+| RTX 4090D | [`4090/swiftvr_4090d.json`](../../configs/swiftvr/4090/swiftvr_4090d.json) |
 
-To enable compilation, add `"use_compile": true` to the configuration file or use the corresponding `swiftvr_compile.json`.
+Add `"use_compile": true` to the default config to enable compilation. The RTX 4090D config enables it by default.
 
 ```bash
 # Image super-resolution
@@ -81,7 +80,7 @@ bash scripts/swiftvr/inference/run_swiftvr_video_sr_4gpu.sh
 Set the repository path, model path, configuration path, and GPU IDs in the corresponding server script, then choose a single-GPU or four-GPU launch:
 
 ```bash
-# Single GPU; uses the H100 compile configuration by default
+# Single GPU with the default H100 configuration
 bash scripts/swiftvr/server/start_server.sh
 
 # Four GPUs; match the parallel settings as described above

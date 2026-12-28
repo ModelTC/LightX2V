@@ -105,8 +105,6 @@ ATTENTION_SCOPE_HINTS = {
 }
 
 PRODUCTION_MM_EXCLUSIONS = {
-    "Calib": "calibration wrapper rather than an inference GEMM backend",
-    "CalibMax": "calibration wrapper rather than an inference GEMM backend",
     "Default-ForceFp32": "FP32-sensitive model path requires a separate input precision contract",
     "TensorParallel": "distributed tensor-parallel wrapper is outside the single-card scope",
     "fp8-b128-deepgemm": "block-scaled weight layout requires a separate synthetic weight contract",

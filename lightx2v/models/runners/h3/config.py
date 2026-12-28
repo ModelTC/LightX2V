@@ -1,4 +1,4 @@
-from lightx2v.utils.set_config import merge_config
+from lightx2v.models.runners.config import merge_config
 
 VAE_CONFIG = {"vae_spatial_scale_factor": 16, "vae_scale_factor": 16}
 

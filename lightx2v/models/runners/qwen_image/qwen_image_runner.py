@@ -1,4 +1,5 @@
 import math
+import os
 
 import torch
 import torchvision.transforms.functional as TF
@@ -16,10 +17,10 @@ from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.qwen_image.scheduler import QwenImageScheduler
 from lightx2v.models.video_encoders.hf.qwen_image.vae import AutoencoderKLQwenImageVAE
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.image_io import resolve_image_output_path
 from lightx2v.utils.parallel import is_main_process
-from lightx2v.utils.profiler import *
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 
 # from lightx2v.utils.torch_trace_profiler import TorchTraceProfileContext
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
@@ -566,7 +567,7 @@ class QwenImageRunner(DisaggMixin, DefaultRunner):
     def _run_pipeline_local(self, input_info):
         self.prepare_reuse_output()
         try:
-            self.inputs = self.load_reused_inputs() if self.reuse else self.run_input_encoder()
+            self.inputs = self.prepare_pipeline_inputs()
             self.stage_reuse_cache()
             if self.config["task"] == "i2i" and "image_encoder_output" in self.inputs:
                 self.input_info.image_encoder_output = self.inputs["image_encoder_output"]

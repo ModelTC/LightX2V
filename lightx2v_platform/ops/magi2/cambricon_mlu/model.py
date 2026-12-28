@@ -19,7 +19,7 @@ class PlatformBaseModel(Magi2BaseModel):
             parallel = config.get("parallel") or {}
             self.linear_group = self.sp_group if parallel.get("shard_linear") else None
             self.pin_cpu_weights = bool(config.get("magi2_pin_cpu_weights", config.get("pin_cpu_memory", True)))
-            if self.param_dtype != torch.bfloat16 or self.dit_quantized or config.get("dit_quant_scheme") not in (None, "Default") or config.get("do_mm_calib") or self.lora_path:
+            if self.param_dtype != torch.bfloat16 or self.dit_quantized or config.get("dit_quant_scheme") not in (None, "Default") or self.lora_path:
                 raise ValueError("MAGI-2 stacked weights require plain BF16")
             if config.get("use_compile") or config.get("magi2_slot_graph") or config.get("token_chunk_size"):
                 raise ValueError("Stacked MAGI-2 requires eager inference without token_chunk_size")

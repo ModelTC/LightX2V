@@ -17,7 +17,7 @@ import torch
 from loguru import logger
 
 from lightx2v.models.schedulers.scheduler import BaseScheduler
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 

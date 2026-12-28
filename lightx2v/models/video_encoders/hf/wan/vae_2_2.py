@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from einops import rearrange
 
 from lightx2v.common.checkpoint.weights import load_weights
-from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
+from lightx2v.models.video_encoders.hf.wan.checkpoint import convert_to_channels_last_3d, use_channels_last_3d
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -146,10 +146,9 @@ def infer_lightvae_pruning_rate_from_ckpt(vae_pth, full_decoder_conv1_out=1024):
     if weight is None or not hasattr(weight, "shape") or len(weight.shape) < 1:
         return None
 
-    student_out = int(weight.shape[0])
     if full_decoder_conv1_out <= 0:
         return None
-    pruning_rate = 1.0 - (float(student_out) / float(full_decoder_conv1_out))
+    pruning_rate = 1.0 - weight.shape[0] / full_decoder_conv1_out
     pruning_rate = max(0.0, min(0.99, pruning_rate))
     return round(pruning_rate, 6)
 
@@ -180,18 +179,6 @@ class CausalConv3d(nn.Conv3d):
         x = F.pad(x, padding)
 
         return super().forward(x)
-
-
-def convert_to_channels_last_3d(module):
-    """
-    Recursively convert all Conv3d weights in module to channels_last_3d format.
-    This eliminates NCHW<->NHWC format conversion overhead in cuDNN.
-    """
-    for child in module.children():
-        if isinstance(child, nn.Conv3d):
-            child.weight.data = child.weight.data.to(memory_format=torch.channels_last_3d)
-        else:
-            convert_to_channels_last_3d(child)
 
 
 class RMS_norm(nn.Module):
@@ -899,8 +886,8 @@ class WanVAE_(nn.Module):
         self.temperal_downsample = temperal_downsample
         self.temperal_upsample = temperal_downsample[::-1]
 
-        dim = max(1, int(round(dim * (1.0 - pruning_rate))))
-        dec_dim = max(1, int(round(dec_dim * (1.0 - pruning_rate))))
+        dim = max(1, round(dim * (1.0 - pruning_rate)))
+        dec_dim = max(1, round(dec_dim * (1.0 - pruning_rate)))
 
         # modules
         self.encoder = Encoder3d(
@@ -1083,8 +1070,7 @@ def _video_vae(
             missing, unexpected = model.load_state_dict(weights_dict, strict=False, assign=True)
             logging.info(f"VAE checkpoint loaded with strict=False (missing={len(missing)}, unexpected={len(unexpected)})")
 
-    # Convert Conv3d weights to channels_last_3d for cuDNN optimization
-    if GET_USE_CHANNELS_LAST_3D():
+    if use_channels_last_3d():
         convert_to_channels_last_3d(model)
         logging.info("VAE: Converted Conv3d weights to channels_last_3d format")
 

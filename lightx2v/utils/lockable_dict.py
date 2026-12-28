@@ -1,5 +1,23 @@
 from contextlib import contextmanager
-from typing import Any
+
+
+def _lock_targets(pending, recursive):
+    if not recursive:
+        yield from pending
+        return
+
+    seen = set()
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        if isinstance(value, LockableDict):
+            seen.add(id(value))
+            yield value
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            seen.add(id(value))
+            pending.extend(value)
 
 
 class LockableDict(dict):
@@ -18,51 +36,41 @@ class LockableDict(dict):
     def locked(self) -> bool:
         return self._locked
 
-    def _lock_targets(self, recursive):
-        pending = [self]
-        seen = set()
-        while pending:
-            value = pending.pop()
-            if id(value) in seen:
-                continue
-            if isinstance(value, LockableDict):
-                seen.add(id(value))
-                yield value
-                if recursive:
-                    pending.extend(value.values())
-            elif isinstance(value, (list, tuple, set)):
-                seen.add(id(value))
-                pending.extend(value)
-
     def lock(self, recursive: bool = True) -> None:
-        for target in self._lock_targets(recursive):
+        for target in _lock_targets([self], recursive):
             target._locked = True
 
     def unlock(self, recursive: bool = True) -> None:
-        for target in self._lock_targets(recursive):
+        for target in _lock_targets([self], recursive):
             target._locked = False
 
     @contextmanager
     def temporarily_unlocked(self, recursive: bool = True):
         recursive = recursive and self._locked
-        # A shallow copy may share children even after a key is replaced.
-        states = [(target, target._locked) for target in self._lock_targets(recursive)]
-        for target, _ in states:
-            target._locked = False
+        locked = []
+        unlocked = []
+        for target in _lock_targets([self], recursive):
+            if target._locked:
+                locked.append(target)
+                target._locked = False
+            else:
+                unlocked.append(target)
         try:
             yield self
         finally:
-            if recursive:
-                # Include children added during the context before restoring shared nodes.
-                self.lock()
-            for target, locked in states:
-                target._locked = locked
+            # Replaced children can still be shared by a shallow copy and have new descendants.
+            for target in _lock_targets(locked, recursive):
+                target._locked = True
+            for target in unlocked:
+                target._locked = False
 
     def copy(self) -> "LockableDict":
         new = LockableDict(auto_wrap=self._auto_wrap)
         dict.update(new, self)
         new._locked = self._locked
         return new
+
+    __copy__ = copy
 
     def __setitem__(self, key, value) -> None:
         self._ensure_unlocked()
@@ -76,11 +84,9 @@ class LockableDict(dict):
         self._ensure_unlocked()
         dict.clear(self)
 
-    def pop(self, k, d: Any = ...):
+    def pop(self, *args):
         self._ensure_unlocked()
-        if d is ...:
-            return dict.pop(self, k)
-        return dict.pop(self, k, d)
+        return dict.pop(self, *args)
 
     def popitem(self):
         self._ensure_unlocked()
@@ -118,11 +124,12 @@ class LockableDict(dict):
         if not self._auto_wrap or isinstance(value, LockableDict):
             return value
         if isinstance(value, dict):
-            return LockableDict(value, auto_wrap=True)
+            return LockableDict(value)
         if isinstance(value, list):
             return [self._wrap(v) for v in value]
         if isinstance(value, tuple):
             return tuple(self._wrap(v) for v in value)
         if isinstance(value, set):
-            return {self._wrap(v) for v in value}
+            # Set elements must be hashable, so they cannot contain a LockableDict.
+            return set(value)
         return value

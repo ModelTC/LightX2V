@@ -16,7 +16,7 @@
 
 ## MiniMax-H3
 
-- `--model-variant fl2av` 加载 `transformer/`，仓库示例用于 `t2av`、`i2av`、`l2av`、`fl2av`。`--model-variant ref2av` 加载 `transformer_ref/`，用于 `ref2av`。runner 按 `input_info.task` 选条件编码，权重分区在启动时确定。 [配置 loader](../../../../lightx2v/models/runners/minimax_h3/config.py) · [runner](../../../../lightx2v/models/runners/minimax_h3/minimax_h3_runner.py) · [FL2AV 脚本](../../../../scripts/minimax_h3/run_minimax_h3_fl2av.sh) · [Ref2AV 脚本](../../../../scripts/minimax_h3/run_minimax_h3_ref2av.sh)
+- `--model-variant fl2av` 加载 `transformer/`，用于 `t2av`、`i2av`、`l2av`、`fl2av`。`--model-variant ref2av` 加载 `transformer_ref/`，用于 `ref2av`。runner 按 `input_info.task` 选条件编码，权重分区在启动时确定。 [配置 loader](../../../../lightx2v/models/runners/minimax_h3/config.py) · [runner](../../../../lightx2v/models/runners/minimax_h3/minimax_h3_runner.py) · [T2AV 脚本](../../../../scripts/minimax_h3/run_minimax_h3_t2av.sh) · [Ref2AV 脚本](../../../../scripts/minimax_h3/4090/run_minimax_h3_ref2av_4090d.sh)
 - 文本、音频、视频和条件行共享 packed 序列，按 layout 对齐 token tag、位置、模态索引和每行 timestep。guidance-distilled 路径每步执行一次 DiT 前向，写入 `video_noise_pred` 与 `audio_noise_pred`。scheduler 对两种 data-ward velocity 使用各自的 sigma，并只更新目标行。解码前去掉条件行。 [packing](../../../../lightx2v/models/networks/minimax_h3/packing.py) · [参考输入 packing](../../../../lightx2v/models/networks/minimax_h3/packing_ref2av.py) · [model](../../../../lightx2v/models/networks/minimax_h3/model.py) · [scheduler](../../../../lightx2v/models/schedulers/minimax_h3/scheduler.py)
 - 使用现有 CPU offload 示例时，按脚本准备与权重变体、配置匹配的 AdaLN cache。 [配置](../../../../configs/minimax_h3/minimax_h3.json) · [模型运行说明](../../../../scripts/minimax_h3/README_zh.md)
 
@@ -34,6 +34,6 @@
 
 ## 编译与启动预热
 
-- Wan T2V 的启动 JSON 已启用 `use_compile` 和 `warmup`，可直接用于全开组。全关基线使用同一脚本、checkpoint、输入和 seed，只将这两个值改为 `false`。 [启动脚本](../../../../scripts/wan/inference/run_wan_t2v_compile.sh) · [启动配置](../../../../configs/wan/wan_t2v_compile.json)
+- 使用 [Wan T2V 启动脚本](../../../../scripts/wan/run_wan_t2v.sh) 和[默认配置](../../../../configs/wan/wan_t2v.json)。在本地副本中将 `use_compile` 和 `warmup` 同时设为 `true` 或 `false`，保持 checkpoint、输入和 seed 相同。
 - `WanTransformerInfer` 初始化时调用 `init_compile()`，执行每个 block 时调用 `run_block()`。公共实现按 block 缓存编译函数，命中时还核对权重对象身份。复用 offload 缓冲区时，若计算依赖逻辑层号，将层号计入缓存键。 [Wan block 循环](../../../../lightx2v/models/networks/wan/infer/transformer_infer.py) · [编译分派与缓存](../../../../lightx2v/common/transformer_infer/transformer_infer.py)
 - `BaseRunner` 在最外层 `init_modules()` 成功后调用一次 `warmup()`。Wan 的 `run_warmup()` 遍历代表性形状，准备条件输入，运行采样步与 VAE 解码，并清理每轮的临时状态。对多卡或 offload 组合，用正式请求的各 rank 输入形状、执行分支和权重调度核对预热覆盖范围。 [初始化钩子](../../../../lightx2v/models/runners/base_runner.py) · [Wan 预热实现](../../../../lightx2v/models/runners/wan/wan_runner.py)

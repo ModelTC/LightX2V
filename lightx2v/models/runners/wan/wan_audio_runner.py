@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import time
 import warnings
 from collections import deque
 from contextlib import nullcontext, suppress
@@ -35,12 +36,14 @@ from lightx2v.models.runners.wan.wan_runner import WanRunner, build_wan_model_wi
 from lightx2v.models.schedulers.wan.audio.scheduler import EulerScheduler, WanAudioARScheduler
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.audio_io import load_audio_file
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.parallel import sync_rank_errors
-from lightx2v.utils.profiler import *
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.video_io import normalize_vae_frames_
 from lightx2v_platform.base.global_var import AI_DEVICE
+
+torch_device_module = getattr(torch, AI_DEVICE)
 
 warnings.filterwarnings("ignore", category=UserWarning, module="torchaudio")
 warnings.filterwarnings("ignore", category=UserWarning, module="torchvision.io")
@@ -380,8 +383,9 @@ class WanAudioRunner(WanRunner):  # type:ignore
             monitor_cli.lightx2v_input_audio_len.observe(audio_len)
 
         video_duration = self.input_info.video_duration or self.video_duration
-        expected_frames = min(max(1, int(video_duration * target_fps)), audio_len)
-        if expected_frames < int(video_duration * target_fps):
+        requested_frames = int(video_duration * target_fps)
+        expected_frames = min(max(1, requested_frames), audio_len)
+        if expected_frames < requested_frames:
             logger.warning(f"Input video duration is greater than actual audio duration, using audio duration instead: audio_duration={audio_len / target_fps}, video_duration={video_duration}")
 
         # Segment audio (CLI / input_info wins over config_json; num_frames is not merged into config)
@@ -1319,7 +1323,6 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
     def _apply_prompt_travel_for_latent(self, latent_idx):
         if not self.prompt_travel_text_encoder_outputs:
             return
-        latent_idx = int(latent_idx)
         prompt_idx = self._select_prompt_travel_index(self.prompt_travel_segments, latent_idx)
         self.inputs["text_encoder_output"] = self.prompt_travel_text_encoder_outputs[prompt_idx]
         self.input_info.prompt = self.prompt_travel_segments[prompt_idx].text
@@ -1455,7 +1458,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
     )
     def prefill_reference_kv(self):
         ref_latents = self.inputs["image_encoder_output"]["vae_encoder_out"]
-        ref_frames = 1 if ref_latents is None else int(ref_latents.shape[1])
+        ref_frames = 1 if ref_latents is None else ref_latents.shape[1]
         self.inputs["_ar_ref_prefill"] = True
         try:
             for step_index in range(self.model.scheduler.infer_steps):
@@ -1466,7 +1469,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
 
     def run_segment(self, segment_idx=0):
         infer_steps = self.model.scheduler.infer_steps
-        chunk_size = int(self.model.scheduler.chunk_size)
+        chunk_size = self.model.scheduler.chunk_size
         start = segment_idx * chunk_size
         end = start + chunk_size
         self.model.scheduler.set_timesteps(infer_steps, device=AI_DEVICE)
@@ -1512,7 +1515,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
     @ProfilingContext4DebugL1("init kv cache manager")
     def init_kv_cache_manager(self):
         ref_latents = self.inputs["image_encoder_output"]["vae_encoder_out"]
-        ref_num_frames = 0 if ref_latents is None else int(ref_latents.shape[1])
+        ref_num_frames = 0 if ref_latents is None else ref_latents.shape[1]
         self.model.transformer_infer.initialize_kv_cache(self.input_info.latent_shape, ref_num_frames=ref_num_frames)
 
     def _align_fixed_audio_output(self, latent_frames):
@@ -1582,8 +1585,7 @@ class WanAudioARRunner(AutoregressiveRunnerMixin, WanStreamingVAERunnerMixin, Wa
                 ):
                     for segment_idx in range(self.video_segment_num):
                         logger.info(f"start chunk {segment_idx + 1}/{self.video_segment_num}")
-                        chunk_size = int(self.model.scheduler.chunk_size)
-                        chunk_start_latent = segment_idx * chunk_size
+                        chunk_start_latent = segment_idx * self.model.scheduler.chunk_size
                         self._apply_prompt_travel_for_latent(chunk_start_latent)
                         with ProfilingContext4DebugL1(
                             f"chunk end2end {segment_idx + 1}/{self.video_segment_num}",

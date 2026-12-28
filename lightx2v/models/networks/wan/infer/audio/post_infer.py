@@ -1,7 +1,6 @@
 import torch
 
 from lightx2v.models.networks.wan.infer.post_infer import WanPostInfer
-from lightx2v.utils.envs import *
 
 
 class WanAudioPostInfer(WanPostInfer):

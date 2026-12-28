@@ -165,8 +165,8 @@ python main.py --cpu --listen 0.0.0.0 --port 8188
 | [H3 Image 文生图](examples/h3_image_t2i_workflow.json) | minimax_h3_image/t2i | [minimax_h3_image.json](../configs/minimax_h3_image/minimax_h3_image.json) |
 | [H3 Image 图片编辑](examples/h3_image_i2i_workflow.json) | minimax_h3_image/i2i | [minimax_h3_image.json](../configs/minimax_h3_image/minimax_h3_image.json) |
 | [Wan](examples/wan_t2v_workflow.json)              | wan2.1/t2v                       | [wan_t2v.json](../configs/wan/wan_t2v.json)                            |
-| [Qwen 文生图](examples/qwen_t2i_workflow.json)        | qwen_image/t2i                   | [2512 distill](../configs/qwen_image/qwen_image_t2i_2512_distill.json) |
-| [Qwen 单图编辑](examples/qwen_i2i_workflow.json)       | qwen_image/i2i                   | [2511 distill](../configs/qwen_image/qwen_image_i2i_2511_distill.json) |
+| [Qwen 文生图](examples/qwen_t2i_workflow.json)        | qwen_image/t2i                   | [2512 distill](../configs/qwen_image/4090/qwen_image_t2i_2512_4090d.json) |
+| [Qwen 单图编辑](examples/qwen_i2i_workflow.json)       | qwen_image/i2i                   | [2511 distill](../configs/qwen_image/4090/qwen_image_i2i_2511_4090d.json) |
 | [纯视频超分](examples/relay_video_workflow.json)        | relayvsr_x4/sr                   | relay.json                                                             |
 
 ## Config 编辑和路径

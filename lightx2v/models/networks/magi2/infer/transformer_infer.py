@@ -91,12 +91,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         self.share_moe_input_quant = config.get("share_moe_input_quant", False)
         # Other architectures may use different GEMMs for fused and standalone FP8.
         self.share_triton_fp8 = (
-            self.share_moe_input_quant
-            and config.get("dit_quant_scheme") == "fp8-triton"
-            and self.fp8_qmax is None
-            and not config.get("do_mm_calib", False)
-            and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (9, 0)
+            self.share_moe_input_quant and config.get("dit_quant_scheme") == "fp8-triton" and self.fp8_qmax is None and torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
         )
         self.mm_indices = frozenset(arch.mm_layers)
         self.head_dim = arch.head_dim

@@ -53,10 +53,8 @@ class AudioVideoState(ShapeState):
 class ImageState(ShapeState):
     image_shapes: list = field(default_factory=list)
     txt_seq_lens: list = field(default_factory=list)
-    processed_image_size: list = field(default_factory=list)
     original_size: list = field(default_factory=list)
     latent_image_ids: Any = field(default=None, repr=False)
-    txt_ids: Any = field(default=None, repr=False)
     revised_prompts: Any = field(default=None, repr=False)
     image_encoder_output: Any = field(default=None, repr=False)
     input_image: Any = field(default=None, repr=False)

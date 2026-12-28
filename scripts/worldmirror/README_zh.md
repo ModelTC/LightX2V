@@ -53,7 +53,7 @@ bash run_worldmirror_recon_fp8.sh
 import json
 
 from lightx2v.models.runners.runner_factory import build_runner
-from lightx2v.utils.set_config import build_startup_config
+from lightx2v.models.runners.config import build_startup_config
 
 with open("configs/worldmirror/worldmirror_recon.json") as f:
     config = json.load(f)

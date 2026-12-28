@@ -12,22 +12,22 @@
 # lora_mode, and LORA_DTYPE.
 
 # set path firstly
-lightx2v_path=/data/nvme1/yongyang/dok/dok2/LightX2V
-model_path=/data/nvme0/models/MiniMax-H3
+lightx2v_path=/path/to/LightX2V
+model_path=/path/to/MiniMax-H3
 
-# export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES=0
 
 # set environment variables
 source "${lightx2v_path}/scripts/base/base.sh"
 export DTYPE=BF16
 export SENSITIVE_LAYER_DTYPE=BF16
 
-torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
+python -m lightx2v.infer \
   --model_cls minimax_h3 \
   --model-variant fl2av \
   --task t2av \
   --model_path "${model_path}" \
-  --config_json "${lightx2v_path}/configs/minimax_h3/distill/8steps/minimax_h3_fp8_8step.json" \
+  --config_json "${lightx2v_path}/configs/minimax_h3/minimax_h3.json" \
   --prompt 'integrated_multimodal_description: A cinematic fox walks through a snowy pine forest at dawn. overall_soundscape: Soft wind, crunching snow, and distant birds. non_diegetic_music: Quiet warm strings.' \
-  --save_result_path "${lightx2v_path}/save_results/output_lightx2v_minimax_h3_t2av_p8.mp4" \
+  --save_result_path "${lightx2v_path}/save_results/output_lightx2v_minimax_h3_t2av.mp4" \
   --seed 42

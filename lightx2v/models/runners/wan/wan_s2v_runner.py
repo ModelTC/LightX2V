@@ -1,7 +1,6 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 import gc
 import os
-import subprocess
 
 import numpy as np
 import torch
@@ -16,11 +15,11 @@ from lightx2v.models.runners.wan.input_info import WanAudioState
 from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.s2v.s2v_scheduler import WanS2VScheduler
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.parallel import is_main_process
-from lightx2v.utils.profiler import *
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import atomic_video_output, save_to_video, write_muxed_mp4
+from lightx2v.utils.video_io import save_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 try:
@@ -351,12 +350,7 @@ class WanS2VRunner(WanRunner):
             return {"video": self.gen_video_final}
         if self.input_info.save_result_path is not None and is_main_process():
             out_path = self.input_info.save_result_path
-            save_to_video(self.gen_video_final, out_path, fps=self.config["fps"], method="ffmpeg")
-            try:
-                with atomic_video_output(out_path) as temporary:
-                    write_muxed_mp4(out_path, self.input_info.audio_path, temporary, audio_map=None)
-            except subprocess.CalledProcessError as exc:
-                logger.warning("Failed to add driving audio, keeping silent video: {}", exc.stderr.decode(errors="replace"))
+            save_video(self.gen_video_final, out_path, self.config["fps"], method="ffmpeg", audio_path=self.input_info.audio_path, audio_map=None)
             logger.info(f"Video saved to {out_path}")
         return {"video": None}
 

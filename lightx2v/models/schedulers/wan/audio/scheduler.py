@@ -2,7 +2,7 @@ import numpy as np
 import torch
 
 from lightx2v.models.schedulers.wan.scheduler import WanScheduler
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -160,7 +160,7 @@ class WanAudioARScheduler(EulerScheduler):
         return x_t_next.to(xt.dtype)
 
     def _set_audio_t_emb(self):
-        cache_key = (int(self.step_index), tuple(self.timestep_input.shape), self.timestep_input.device.type, str(self.timestep_input.device))
+        cache_key = (self.step_index, self.timestep_input.shape, self.timestep_input.device)
         cached = self._audio_t_emb_cache.get(cache_key)
         if cached is not None:
             self.audio_adapter_t_emb = cached

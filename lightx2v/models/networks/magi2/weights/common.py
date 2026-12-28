@@ -23,12 +23,7 @@ def make_mm_weight(
     create_cuda_buffer: bool = False,
 ):
     """Create a registered LightX2V MMWeight (quantization/LoRA/offload-ready)."""
-    if force_fp32:
-        mm_type = "Default-ForceFp32"
-    else:
-        mm_type = config.get("dit_quant_scheme", "Default")
-        if config.get("do_mm_calib", False):
-            mm_type = "Calib"
+    mm_type = "Default-ForceFp32" if force_fp32 else config.get("dit_quant_scheme", "Default")
     mm = MM_WEIGHT_REGISTER[mm_type](
         weight_name,
         bias_name,

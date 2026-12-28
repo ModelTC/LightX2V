@@ -81,7 +81,7 @@ CUDA_VISIBLE_DEVICES="1" LIGHTX2V_CACHE_DIR="$PWD/save_results/toonflow/video" \
     --host 127.0.0.1 --port 18541 --metric_port 18543
 ```
 
-For multi-GPU inference, the repository provides `torchrun` launch scripts for both models. Both scripts default to four GPUs with SP4. For video on two GPUs, use `minimax_h3_tp.json` with TP2. Set the repository path, model path, and GPU IDs in each script, and set `--nproc_per_node` to the number of GPUs assigned to that service. In the video launcher, use `--model-variant ref2av`. Keep the listening address, API port, and metrics port shown above for each service. [H3 Image multi-GPU launcher](../../../../scripts/minimax_h3_image/server/start_server_sp4.sh) · [H3 Video multi-GPU launcher](../../../../scripts/minimax_h3/server/start_server_parallel.sh)
+For multi-GPU inference, the repository provides `torchrun` launch scripts for both models. Both scripts default to four GPUs with SP4. Set the repository path, model path, and GPU IDs in each script, and set `--nproc_per_node` to the number of GPUs assigned to that service. In the video launcher, use `--model-variant ref2av`. Keep the listening address, API port, and metrics port shown above for each service. [H3 Image multi-GPU launcher](../../../../scripts/minimax_h3_image/server/start_server_sp4.sh) · [H3 Video multi-GPU launcher](../../../../scripts/minimax_h3/server/start_server_parallel.sh)
 
 ### Forward the service ports (optional)
 

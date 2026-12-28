@@ -1,6 +1,6 @@
 # LoRA 模型部署与相关工具
 
-`lora_mode` 只有三个取值：`merge`（默认）、`separate`、`consumer`。`separate` 独立计算基座和适配器分支，支持的模型可在运行时切换适配器。`consumer` 将两路相加融合到 MiniMax-H3 的激活和残差算子；其他模型使用该模式会报错。H3 consumer 支持 CUDA eager 和 `use_compile: true`，可以使用序列并行，不支持张量并行和 GEMM 校准。不会自动切换为其他模式。
+`lora_mode` 可设置为 `merge`（默认）、`separate` 或 `consumer`。`separate` 独立计算基座和适配器分支，支持的模型可在运行时切换适配器。`consumer` 将两路相加融合到 MiniMax-H3 的激活和残差算子。其他模型使用该模式会报错。H3 consumer 支持 CUDA eager 和 `use_compile: true`，可以使用序列并行，不支持张量并行。不会自动切换为其他模式。
 
 LoRA (Low-Rank Adaptation) 是一种高效的模型微调技术，通过低秩矩阵分解显著减少可训练参数数量。LightX2V 全面支持 LoRA 技术，包括 LoRA 推理、LoRA 提取和 LoRA 合并等功能。
 
@@ -159,130 +159,29 @@ python -m lightx2v.server \
   --port 8000
 ```
 
-## 🔧 LoRA 提取工具
+## 🔧 提取 LoRA
 
-使用 `tools/extract/lora_extractor.py`，按 JSON/YAML 配置对选定 Linear 的权重差做 FP32 SVD。运行以下命令前，先修改配置中的模型与输出路径。相对路径以运行命令的工作目录为准，支持 `~` 和环境变量。
-
-需要基于校准数据优化 Qwen-Image 2.1 LoRA 时，使用独立入口 `tools/extract/lora_reconstructor.py`。支持 Q-Diffusion 风格的逐块重建，以及 TFMQ 风格的时间通路联合重建后再逐块重建；支持单卡和 `torchrun` DDP。示例配置使用 rank=64、alpha=8，并单独保存 SVD 初始化 LoRA。校准数据采集、算法细节和运行命令见[重建说明](https://github.com/ModelTC/LightX2V/blob/main/tools/extract/RECONSTRUCTION_zh.md)。
-
-### 基本用法
+在仓库根目录运行命令，指定键名和形状对应的两个浮点 Transformer 组件。下面的示例用 FP32 SVD 提取 Wan 每个 block 中的两个投影层。
 
 ```bash
-python tools/extract/lora_extractor.py \
-  --config tools/extract/configs/wan.json
-
-python tools/extract/lora_extractor.py \
-  --config tools/extract/configs/qwen_image_21.json
+python tools/extract/extract_lora/extract_lora.py \
+  --source models/wan/transformer --target out/student \
+  --layers 'blocks.*.self_attn.q' 'blocks.*.self_attn.v' \
+  --rank 32 --output out/wan_qv.safetensors
 ```
 
-### 参数说明
+- [选择层和对齐权重布局](https://github.com/ModelTC/LightX2V/blob/main/tools/extract/extract_lora/SKILL.md)提供 Wan 和 Qwen-Image 2.1 示例。每个有变化的选中层都会保存两个因子和一个 FP32 alpha。
+- [导出学生权重](https://github.com/ModelTC/LightX2V/blob/main/tools/extract/export_student_weights/SKILL.md)可从训练或 RL 检查点生成独立的 Transformer 目录。请指定实际组件路径，例如 `dist_state/student` 或 `actor`。
+- [重建 Qwen-Image 2.1 LoRA](https://github.com/ModelTC/LightX2V/blob/main/tools/extract/reconstruct_lora/SKILL.md)使用校准轨迹优化 LoRA。指南包含原生轨迹采集、单卡及分布式拟合，以及如何与单独保存的 SVD 基线比较。
 
-| 配置字段 | 默认值 | 说明 |
-|----------|--------|------|
-| `source_model` | 必填 | 基础模型本地路径 |
-| `target_model` | 必填 | 微调模型、导出学生权重或原始学生 checkpoint 路径 |
-| `output` | 必填 | 输出 `.safetensors` 路径 |
-| `layers` | 必填 | 不含 `.weight` 的模块名，支持 `*` 等 glob 通配符 |
-| `rank` | `32` | LoRA rank，超过矩阵维度时逐层截断 |
-| `alpha` | 与 rank 相同 | LoRA alpha；因子补偿 `alpha / 实际rank`，不会改变重建增量 |
-| `dtype` | `bf16` | 因子 dtype：`bf16` / `fp16` / `fp32` 或完整名称；alpha 标量固定 FP32 |
-| `device` | `auto` | 优先 CUDA，否则 CPU；也可指定 `cuda:0` 等 |
-| `key_prefix` | `auto` | `transformer` / `diffusion_model`；自动根据模型键名选择 |
+## 🔀 离线合并 LoRA
 
-路径自动识别完整模型目录中的 `transformer/`、独立 Transformer 目录、safetensors 文件/分片、PyTorch state dict，以及下文的 train/RL checkpoint。无需 `--source-type` 或 `--target-type`。输入为本地文件，不自动下载模型。
-
-Wan 配置覆盖 T2V 的 Attention、FFN、文本/时间嵌入及输出 Linear，兼容 native Wan 和 Diffusers Wan 命名；I2V 特有层可自行加入 `layers`。Qwen 配置覆盖 32 个 block 的 224 个 Linear 和 8 个全局 Linear，不输出归一化参数差分。Qwen 合并的 `gate_up` 会按 `gate_layer` / `proj` 分开提取，使用 `transformer.` 前缀兼容 ComfyUI。
-
-所有选中的矩阵均做低秩分解，包括小矩阵；不再提供 `--diff-only`，也不自动输出 bias、norm 或 modulation 参数的直接差分。完全相同的矩阵会跳过。层名无匹配、目标缺层或形状不一致时直接报错，不保存不完整 LoRA。
-
-### 高级用法示例
-
-**提取高秩 LoRA：**
+在量化前，用[合并工具](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/merge_lora/SKILL.md)把 LoRA 写入匹配的 safetensors 基座。
 
 ```bash
-python tools/extract/lora_extractor.py \
-  --config tools/extract/configs/qwen_image_21.json \
-  --target-model /path/to/exported/student \
-  --output /path/to/high_rank_lora.safetensors \
-  --rank 64 \
-  --alpha 64 \
-  --output-dtype fp16
+python tools/convert/merge_lora/merge_lora.py \
+  --source models/wan/transformer --lora_path out/wan_qv.safetensors \
+  --lora_strength 1.0 --output out/merged.safetensors
 ```
 
-命令行参数覆盖文件中的同名字段；只覆盖 rank 时，文件中显式设置的 alpha 保持不变。
-
-### 导出 train / RL 学生模型
-
-`export_student.py` 在 CPU 上导出全参数学生模型，输出独立 Transformer 目录及分片索引，不复制文本编码器、VAE 或采样配置。导出结果可直接作为提取器的 `target_model`。
-
-```bash
-python tools/extract/export_student.py \
-  --checkpoint /path/to/train/checkpoint-000001000 \
-  --base-model /path/to/base/model \
-  --output /path/to/exported/student
-
-python tools/extract/export_student.py \
-  --checkpoint /path/to/rl/global_step_100 \
-  --base-model /path/to/base/model \
-  --output /path/to/exported/rl_student \
-  --dtype bf16
-```
-
-支持 train 的 `model_state.pt`、`student_consolidated/`、`dist_state/student` 中的 `model`，以及 `dist_state` 中的 `student_model` 或 `model`；仅读取学生参数，不加载 optimizer/fake。RL 支持 `actor/` 下的一维 FSDP2 DTensor 分片和完整副本；运行时使用与训练 checkpoint 兼容的现代 PyTorch。LoRA 训练 checkpoint 需要先合并成全参数权重。
-
-默认保留保存精度，`--max-shard-size-gb` 默认 2；单个张量不拆分，可能超过此上限。`--base-model` 用于校验参数名称/形状并提供 `config.json`，源目录已有配置时可以省略。DCP 若有刻意不保存的冻结参数，可显式加 `--fill-missing-from-base` 补齐；默认缺层报错。导出目录必须不存在，失败不会留下半成品。safetensors/DCP 逐层读取，现代 PyTorch 下的 RL 分片通过 CPU mmap 读取，无需启动分布式训练进程。
-
-## 🔀 LoRA 合并工具
-
-使用 `tools/extract/lora_merger.py` 将 LoRA 权重合并到基础模型中，以进行后续量化等操作。
-
-合并工具支持 `diffusion_model.` 和 `transformer.` 前缀，并应用文件内每层的 `alpha / rank`。命令行 `--alpha` 仍表示整体合并强度，默认 1；旧 LoRA 未保存 alpha 时保持单位缩放。
-
-### 基本用法
-
-```bash
-python tools/extract/lora_merger.py \
-  --source-model /path/to/base/model \
-  --lora-model /path/to/lora.safetensors \
-  --output /path/to/merged/model.safetensors \
-  --alpha 1.0
-```
-
-### 参数说明
-
-| 参数 | 类型 | 必需 | 默认值 | 说明 |
-|------|------|------|--------|------|
-| `--source-model` | str | ✅ | 无 | 基础模型路径 |
-| `--lora-model` | str | ✅ | 无 | LoRA 权重路径 |
-| `--output` | str | ✅ | 无 | 输出合并模型路径 |
-| `--source-type` | str | ❌ | `safetensors` | 基础模型格式 |
-| `--lora-type` | str | ❌ | `safetensors` | LoRA 权重格式 |
-| `--output-format` | str | ❌ | `safetensors` | 输出格式 |
-| `--alpha` | float | ❌ | `1.0` | LoRA 合并强度 |
-| `--output-dtype` | str | ❌ | `bf16` | 输出数据类型 |
-
-### 高级用法示例
-
-**部分强度合并：**
-
-```bash
-python tools/extract/lora_merger.py \
-  --source-model /path/to/base/model \
-  --lora-model /path/to/lora.safetensors \
-  --output /path/to/merged_model.safetensors \
-  --alpha 0.7 \
-  --output-dtype fp32
-```
-
-**多格式支持：**
-
-```bash
-python tools/extract/lora_merger.py \
-  --source-model /path/to/base/model.pt \
-  --source-type pytorch \
-  --lora-model /path/to/lora.safetensors \
-  --lora-type safetensors \
-  --output /path/to/merged_model.safetensors \
-  --output-format safetensors \
-  --alpha 1.0
-```
+部分匹配也可能生成文件，请核对所有预期投影层是否都已更新。旧版 Qwen 适配器还需检查 `transformer.` 前缀，遇到融合的 MLP 权重请先拆分。使用合并后的模型时，请从推理配置中移除已经合入的适配器。

@@ -1,0 +1,3 @@
+interface:
+  display_name: "LightX2V Video Preprocessing"
+  short_description: "Prepare Wan Animate and LTX-2.3 control videos"

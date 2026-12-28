@@ -54,11 +54,10 @@ python -m pip install "av>=17" decord imageio-ffmpeg huggingface_hub
 
 | GPU | 配置 |
 | --- | --- |
-| H100 | `h100/swiftvr.json` |
-| A800 | `a800/swiftvr.json` |
-| RTX 5090 | `5090/swiftvr.json` |
+| H100 | [`h100/swiftvr.json`](../../configs/swiftvr/h100/swiftvr.json) |
+| RTX 4090D | [`4090/swiftvr_4090d.json`](../../configs/swiftvr/4090/swiftvr_4090d.json) |
 
-启用编译时，在配置文件中添加 `"use_compile": true`，或者使用对应的 `swiftvr_compile.json`。
+在默认配置中添加 `"use_compile": true` 开启编译。RTX 4090D 配置默认开启编译。
 
 ```bash
 # 图像超分
@@ -81,7 +80,7 @@ bash scripts/swiftvr/inference/run_swiftvr_video_sr_4gpu.sh
 修改对应服务启动脚本中的仓库路径、模型路径、配置路径和 GPU 编号，然后选择单卡或四卡方式启动：
 
 ```bash
-# 单卡，默认使用 H100 编译配置
+# 单卡，默认使用 H100 配置
 bash scripts/swiftvr/server/start_server.sh
 
 # 四卡，按上文对齐并行配置

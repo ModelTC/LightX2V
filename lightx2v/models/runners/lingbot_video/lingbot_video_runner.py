@@ -18,7 +18,7 @@ from lightx2v.models.video_encoders.hf.lingbot_video.vae import LingBotVideoWanV
 from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import save_to_video
+from lightx2v.utils.video_io import save_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -332,7 +332,7 @@ class LingBotVideoRunner(DefaultRunner):
             self.save_image_tensor(outputs[0], save_result_path)
             logger.info(f"Image saved: {save_result_path}")
         else:
-            save_to_video(outputs, save_result_path, fps=float(self.config.get("fps", 24)), method="ffmpeg")
+            save_video(outputs, save_result_path, fps=self.config["fps"], method="ffmpeg")
             logger.info(f"Video saved: {save_result_path}")
 
     def _finalize_pipeline_outputs(self, outputs, latents=None, generator=None):

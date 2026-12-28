@@ -12,6 +12,8 @@ The H800 examples use BF16, FlashAttention 3, and FFmpeg. Run `pip install -e '.
 
 The [four-GPU H800 configuration](../../configs/longcat_video_avatar/h800/s2v_bf16_sp4.json) enables `parallel.seq_p_nvlink` for direct Ulysses transfers. It uses Triton and PyTorch CUDA symmetric memory on peer-accessible GPUs in the same node.
 
+The [RTX 4090D config](../../configs/longcat_video_avatar/4090/s2v_bf16_4090d.json) uses eight GPUs and FlashAttention 2. Fill in the VAE, T5 and tokenizer paths. In the four-GPU script, set `CUDA_VISIBLE_DEVICES` and `--nproc_per_node` for eight GPUs and point `--config_json` at this preset.
+
 Enabling `audio_vocal_separation` requires the CUDA provider from `onnxruntime-gpu`. Choose a build compatible with the CUDA and cuDNN versions used by PyTorch. When upgrading an environment with the CPU-only `onnxruntime` package, uninstall it before installing the extra.
 
 ## HTTP server

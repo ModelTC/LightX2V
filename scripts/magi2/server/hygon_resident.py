@@ -11,10 +11,9 @@ import torch
 import torch.distributed as dist
 from loguru import logger
 
-from lightx2v.models.runners.config import validate_config_paths
+from lightx2v.models.runners.config import build_startup_config, validate_config_paths
 from lightx2v.models.runners.runner_factory import build_runner
 from lightx2v.utils.parallel import init_parallel
-from lightx2v.utils.set_config import build_startup_config
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 SAMPLES = (

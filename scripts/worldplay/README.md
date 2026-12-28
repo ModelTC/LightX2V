@@ -24,7 +24,7 @@ For integration with Python, use the same config and request fields:
 import json
 
 from lightx2v.models.runners.runner_factory import build_runner
-from lightx2v.utils.set_config import build_startup_config
+from lightx2v.models.runners.config import build_startup_config
 
 with open("configs/worldplay/worldplay_ar_i2v_480p.json") as f:
     config = json.load(f)

@@ -9,7 +9,7 @@ import os
 from loguru import logger
 
 from lightx2v.models.networks.magi2.output_spec import MAGI2_AUDIO_LATENT_FPS, MAGI2_FPS
-from lightx2v.utils.set_config import merge_config
+from lightx2v.models.runners.config import merge_config
 
 
 def _require_path(path: str, label: str) -> str:

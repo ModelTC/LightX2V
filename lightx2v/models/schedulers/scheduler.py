@@ -1,4 +1,4 @@
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 
 
 class NullScheduler:

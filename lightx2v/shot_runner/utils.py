@@ -1,4 +1,6 @@
 import subprocess
+import tempfile
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -6,7 +8,7 @@ import torch.nn.functional as F
 import torchaudio as ta
 
 from lightx2v.utils.parallel import is_main_process
-from lightx2v.utils.video_io import atomic_video_output, write_rgb_video
+from lightx2v.utils.video_io import direct_video_output, write_rgb_video
 
 
 class SlidingWindowReader:
@@ -92,11 +94,11 @@ def merge_and_save_clips(video_clips, audio_clips, fps, sample_rate, output_path
     frames = video[0].permute(1, 2, 3, 0).cpu().numpy()
     frames = (frames * 127.5 + 127.5).astype(np.uint8)
 
-    with atomic_video_output(output_path) as temporary:
-        video_path = temporary.parent / "video.mp4"
-        audio_path = temporary.parent / "audio.wav"
+    with direct_video_output(output_path) as output, tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        video_path = Path(directory) / "video.mp4"
+        audio_path = Path(directory) / "audio.wav"
         write_rgb_video(frames, video_path, fps, ffmpeg_exe="ffmpeg")
         ta.save(str(audio_path), audio.unsqueeze(0), sample_rate=sample_rate)
-        video_options = ["-c:v", "copy"] if temporary.suffix.lower() == ".mp4" else []
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", video_path, "-i", audio_path, *video_options, temporary], check=True)
+        video_options = ["-c:v", "copy"] if output.suffix.lower() == ".mp4" else []
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", video_path, "-i", audio_path, *video_options, output], check=True)
     return video, audio

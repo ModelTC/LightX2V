@@ -12,7 +12,7 @@ from lightx2v.disagg.utils import (
 )
 from lightx2v.models.schedulers.wan.scheduler_factory import create_wan_scheduler
 from lightx2v.utils.envs import GET_DTYPE, seed_all
-from lightx2v.utils.video_io import normalize_vae_frames_, save_to_video
+from lightx2v.utils.video_io import normalize_vae_frames_, save_video
 
 # Setup basic logging
 logging.basicConfig(level=logging.INFO)
@@ -146,7 +146,7 @@ def main():
     gen_video_final = normalize_vae_frames_(gen_video)
 
     logger.info(f"Saving video to {save_result_path}...")
-    save_to_video(gen_video_final, save_result_path, fps=config.get("fps", 16), method="ffmpeg")
+    save_video(gen_video_final, save_result_path, fps=config.get("fps", 16), method="ffmpeg")
     logger.info("Done!")
 
 

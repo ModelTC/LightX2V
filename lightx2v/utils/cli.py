@@ -3,13 +3,14 @@
 import argparse
 import sys
 
+from lightx2v.models.runners.config import build_startup_config
 from lightx2v.models.runners.registry import RUNNER_MODULES, get_model_spec
 from lightx2v.models.runners.request_args import create_request_model
-from lightx2v.utils.set_config import build_startup_config
 
 
-def _startup_parser(*, add_help=True, required=True):
-    parser = argparse.ArgumentParser(add_help=add_help, allow_abbrev=False)
+def _startup_parser(*, preliminary=False):
+    required = not preliminary
+    parser = argparse.ArgumentParser(add_help=not preliminary, allow_abbrev=False)
     parser.add_argument("--model_cls", required=required, choices=RUNNER_MODULES, help="Model implementation.")
     parser.add_argument("--task", help="Inference task.")
     parser.add_argument("--model_path", required=required, help="Model checkpoint directory.")
@@ -18,27 +19,14 @@ def _startup_parser(*, add_help=True, required=True):
     return parser
 
 
-def build_parser(config=None, task=None):
-    parser = _startup_parser()
-    if config is None:
-        parser.description = "Add --model_cls, --task, --model_path and --config_json to see the accepted inputs."
-        return parser
-
-    spec = get_model_spec(config["model_cls"])
-    parser.description = f"Inputs for {config['model_cls']} / {task}. Omitted inputs use the model defaults."
-    group = parser.add_argument_group("request inputs")
-    for name, argument in spec.get_cli_arguments(config, task).items():
-        argument.add_to(group, name)
-    return parser
-
-
 def parse_cli_inputs(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    startup, _ = _startup_parser(add_help=False, required=False).parse_known_args(argv)
-    parser = build_parser()
+    startup, _ = _startup_parser(preliminary=True).parse_known_args(argv)
+    parser = _startup_parser()
     has_config = all((startup.model_cls, startup.model_path, startup.config_json))
     wants_help = "-h" in argv or "--help" in argv
     if not has_config or (wants_help and startup.task is None):
+        parser.description = "Add --model_cls, --task, --model_path and --config_json to see the accepted inputs."
         if startup.model_cls:
             tasks = ", ".join(get_model_spec(startup.model_cls).tasks)
             parser.description += f" Supported tasks for {startup.model_cls}: {tasks}."
@@ -47,8 +35,6 @@ def parse_cli_inputs(argv=None):
     try:
         config = build_startup_config({key: value for key, value in vars(startup).items() if value is not None}, configure_runtime=False)
         spec = get_model_spec(config["model_cls"])
-        if startup.task is not None and startup.task not in spec.tasks:
-            parser.error(f"{config['model_cls']} does not support task {startup.task!r}; choose from: {', '.join(spec.tasks)}")
         tasks = spec.get_tasks(config)
         task = startup.task
         if task is None:
@@ -60,27 +46,22 @@ def parse_cli_inputs(argv=None):
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
-    args = build_parser(config, task).parse_args(argv)
+    arguments = spec.get_cli_arguments(config, task)
+    parser.description = f"Inputs for {config['model_cls']} / {task}. Omitted inputs use the model defaults."
+    group = parser.add_argument_group("request inputs")
+    for name, argument in arguments.items():
+        argument.add_to(group, name)
+    args = parser.parse_args(argv)
+
     from pydantic import ValidationError
 
-    arguments = spec.get_cli_arguments(config, task)
-    values = {name: getattr(args, name) for name in arguments if getattr(args, name) is not None}
+    values = {name: value for name, value in vars(args).items() if name in arguments and value is not None}
     try:
         values = create_request_model("CLIRequest", arguments).model_validate(values).model_dump(exclude_unset=True)
     except ValidationError as error:
         parser.error(str(error))
     vars(args).update(values)
     request_fields = spec.get_fields(config, task)
-    request = {key: value for key, value in vars(args).items() if key in request_fields and value is not None}
+    request = {name: value for name, value in values.items() if name in request_fields}
     request["task"] = task
     return args, config, request
-
-
-def build_cli_inputs(args):
-    args_data = {key: value for key, value in vars(args).items() if value is not None}
-    startup_fields = {"config_json", "model_cls", "model_variant", "model_path", "task"}
-    startup_args = {key: value for key, value in args_data.items() if key in startup_fields}
-    request_data = {key: value for key, value in args_data.items() if key not in startup_fields}
-    request_data["task"] = args.task
-    startup_config = build_startup_config(startup_args)
-    return startup_config, request_data

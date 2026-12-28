@@ -208,7 +208,7 @@ class StreamRenderH3Runner(H3AutoregressiveRunnerMixin, BaseRunner):
     def _publish_decoded(self, output, video, _index):
         if video is not None:
             pixels = video.transpose(1, 2)
-            self.record_video_chunk(pixels, layout="BCTHW", value_range=(0, 1))
+            self.record_video_chunk(pixels, value_range=(0, 1))
             output.append(pixels)
 
     def _prepare_inference(self, input_info):

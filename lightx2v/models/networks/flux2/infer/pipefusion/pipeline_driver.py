@@ -9,31 +9,23 @@ Orchestrates the denoising loop across pipeline stages:
 """
 
 import torch
-import torch.distributed as dist
 
 from lightx2v.utils.envs import GET_DTYPE
 
 from .pipeline_comm import PipelineComm
-from .pipeline_state import (
-    get_pipeline_parallel_world_size,
-    get_pipeline_runtime_state,
-    get_pp_group,
-    is_pipeline_first_stage,
-    is_pipeline_last_stage,
-)
+from .pipeline_state import get_pipeline_runtime_state, get_pp_group, is_pipeline_first_stage, is_pipeline_last_stage
 
 
 class Flux2PipelineDriver:
     """Drives the PipeFusion denoising loop for Flux2."""
 
-    def __init__(self, model, config):
+    def __init__(self, model):
         self.model = model
-        self.config = config
+        self.inner_dim = model.transformer_infer.inner_dim
         self.state = get_pipeline_runtime_state()
         self.pp_comm = PipelineComm(get_pp_group())
         self._is_first = is_pipeline_first_stage()
         self._is_last = is_pipeline_last_stage()
-        self._pp_world_size = get_pipeline_parallel_world_size()
         self._dtype = GET_DTYPE()
 
     # ==================================================================
@@ -45,35 +37,13 @@ class Flux2PipelineDriver:
 
         Returns final latents on the last stage, ``None`` on other stages.
         """
+        self.state.set_patch_layout(latents.shape[1])
         warmup_steps = self.state.warmup_steps
 
-        if self._pp_world_size > 1 and len(timesteps) > warmup_steps:
-            latents = self._sync_pipeline(
-                latents,
-                prompt_embeds,
-                text_ids,
-                latent_image_ids,
-                timesteps[:warmup_steps],
-                scheduler,
-            )
-            latents = self._async_pipeline(
-                latents,
-                prompt_embeds,
-                text_ids,
-                latent_image_ids,
-                timesteps[warmup_steps:],
-                scheduler,
-            )
-        else:
-            latents = self._sync_pipeline(
-                latents,
-                prompt_embeds,
-                text_ids,
-                latent_image_ids,
-                timesteps,
-                scheduler,
-            )
-        return latents
+        latents = self._sync_pipeline(latents, prompt_embeds, text_ids, latent_image_ids, timesteps[:warmup_steps], scheduler)
+        if len(timesteps) > warmup_steps:
+            return self._async_pipeline(latents, prompt_embeds, text_ids, latent_image_ids, timesteps[warmup_steps:], scheduler)
+        return latents if self._is_last else None
 
     # ==================================================================
     # Sync pipeline (warmup)
@@ -82,96 +52,36 @@ class Flux2PipelineDriver:
     def _sync_pipeline(self, latents, prompt_embeds, text_ids, latent_image_ids, timesteps, scheduler):
         self.state.set_patched_mode(patch_mode=False)
 
-        for step_idx, t in enumerate(timesteps):
+        for step_idx in range(len(timesteps)):
             scheduler.step_index = step_idx
             scheduler.step_pre(step_idx)
 
-            noise_pred = self._sync_pass(
-                latents,
-                prompt_embeds,
-                text_ids,
-                latent_image_ids,
-                t,
-                scheduler,
-            )
+            noise_pred = self._sync_pass(latents, prompt_embeds, text_ids, latent_image_ids)
             if self._is_last:
                 scheduler.noise_pred = noise_pred
                 scheduler.latents = latents
                 scheduler.step_post()
                 latents = scheduler.latents
-
-            # P2P: last stage sends updated latents to first stage (circular)
-            # Only rank 0 needs updated latents (for x_embedder in next step).
-            # Ranks 1-6 don't participate — no global sync barrier.
-            if self._pp_world_size > 1:
-                if self._is_last:
-                    # Last stage sends to first stage
-                    dist.send(latents.contiguous(), dst=self.pp_comm.ranks[0], group=self.pp_comm.pp_group)
-                elif self._is_first:
-                    # First stage receives from last stage
-                    latents = torch.empty_like(latents)
-                    dist.recv(latents, src=self.pp_comm.ranks[-1], group=self.pp_comm.pp_group)
-                # Ranks 1-6: no op (don't need updated latents)
+                # Only the first stage needs the updated latents for the next step.
+                self.pp_comm.pipeline_send(latents)
+            elif self._is_first:
+                latents = self.pp_comm.pipeline_recv(latents.shape, latents.dtype)
 
         return latents
 
-    def _sync_pass(self, latents, prompt_embeds, text_ids, latent_image_ids, t, scheduler):
-        """Single sync forward pass through all stages.
-
-        Returns ``noise_pred`` on last stage, ``None`` on other stages.
-        P2P always carries separate (image, text) streams.
-        """
-        # NOTE: do NOT clear KV cache here. Sync mode populates per-patch
-        # slots so async mode can use them as "stale" KV for global attention.
-
+    def _sync_pass(self, latents, prompt_embeds, text_ids, latent_image_ids):
         if self._is_first:
-            # First stage: run pre_infer + blocks
-            pre_infer_out = self.model.pre_infer.infer(
-                weights=self.model.pre_weight,
-                hidden_states=latents,
-                encoder_hidden_states=prompt_embeds,
-                txt_ids=text_ids,
-                img_ids=latent_image_ids,
-            )
-            hidden_states, enc_hidden, num_txt = self.model.transformer_infer.infer(self.model.transformer_weights, pre_infer_out)
-
-            if self._is_last:
-                return self._run_post_infer(hidden_states, enc_hidden, num_txt, pre_infer_out.timestep)
-            else:
-                # Always send both latent and encoder_hidden_state
-                self.pp_comm.pipeline_send(hidden_states)
-                self.pp_comm.pipeline_send(enc_hidden)
-                return None
+            hidden_states, enc_hidden = latents, prompt_embeds
         else:
-            # Non-first stage: always receive both streams
-            # Pass pre-computed shapes to avoid .item() CPU-GPU sync
-            inner_dim = self.config.get("num_attention_heads", 24) * self.config.get("attention_head_dim", 64)
-            if latent_image_ids.ndim == 3:
-                img_len = latent_image_ids.shape[1]
-            else:
-                img_len = latent_image_ids.shape[0]
-            if prompt_embeds is not None:
-                txt_len = prompt_embeds.shape[1] if prompt_embeds.ndim == 3 else prompt_embeds.shape[0]
-            else:
-                txt_len = 0
-            hidden_states = self.pp_comm.pipeline_recv(shape=(img_len, inner_dim), dtype=self._dtype)
-            enc_hidden = self.pp_comm.pipeline_recv(shape=(txt_len, inner_dim), dtype=self._dtype)
+            hidden_states = self.pp_comm.pipeline_recv((latent_image_ids.shape[-2], self.inner_dim), self._dtype)
+            enc_hidden = self.pp_comm.pipeline_recv((prompt_embeds.shape[-2], self.inner_dim), self._dtype)
 
-            pre_infer_out = self.model.pre_infer.infer_partial(
-                weights=self.model.pre_weight,
-                hidden_states=hidden_states,
-                encoder_hidden_states=enc_hidden,
-                txt_ids=text_ids,
-                img_ids=latent_image_ids,
-            )
-            hidden_states, enc_hidden, num_txt = self.model.transformer_infer.infer(self.model.transformer_weights, pre_infer_out)
-
-            if self._is_last:
-                return self._run_post_infer(hidden_states, enc_hidden, num_txt, pre_infer_out.timestep)
-            else:
-                self.pp_comm.pipeline_send(hidden_states)
-                self.pp_comm.pipeline_send(enc_hidden)
-                return None
+        result = self._run_backbone(hidden_states, enc_hidden, text_ids, latent_image_ids)
+        if self._is_last:
+            return result
+        hidden_states, enc_hidden = result
+        self.pp_comm.pipeline_send(hidden_states)
+        self.pp_comm.pipeline_send(enc_hidden)
 
     # ==================================================================
     # Async pipeline (main loop)
@@ -181,7 +91,6 @@ class Flux2PipelineDriver:
         self.state.set_patched_mode(patch_mode=True)
         num_patch = self.state.num_pipeline_patch
         patch_token_nums = self.state.pp_patches_token_num
-        inner_dim = self.config.get("num_attention_heads", 24) * self.config.get("attention_head_dim", 64)
         # Raw latent channels (before x_embedder): rank=0 recv from last stage
         # gets raw latents [1, L, C_in]; other stages recv embedded [L, D]
         raw_channels = latents.shape[-1]
@@ -192,19 +101,7 @@ class Flux2PipelineDriver:
         else:
             patch_latents = [None] * num_patch
 
-        # Split image ids by patch
-        patch_latent_image_ids = []
-        for start, end in self.state.pp_patches_token_start_end_idx_global:
-            if latent_image_ids.ndim == 3:
-                patch_latent_image_ids.append(latent_image_ids[:, start:end, :])
-            else:
-                patch_latent_image_ids.append(latent_image_ids[start:end, :])
-
-        # Compute txt_len for buffer allocation
-        if prompt_embeds is not None:
-            txt_len = prompt_embeds.shape[1] if prompt_embeds.ndim == 3 else prompt_embeds.shape[0]
-        else:
-            txt_len = 0
+        patch_latent_image_ids = [latent_image_ids[..., start:end, :] for start, end in self.state.pp_patches_token_start_end_idx_global]
 
         # Pre-allocate recv buffers and pre-post all receives
         # First stage: receives raw latents [1, L, C_in] from last stage (circular)
@@ -215,7 +112,7 @@ class Flux2PipelineDriver:
                 self.pp_comm.add_pipeline_recv_task(
                     0,
                     "encoder_hidden_state",
-                    shape=(txt_len, inner_dim),
+                    shape=(prompt_embeds.shape[-2], self.inner_dim),
                     dtype=self._dtype,
                 )
             for patch_idx in range(num_patch):
@@ -224,7 +121,7 @@ class Flux2PipelineDriver:
                 if self._is_first:
                     latent_shape = (1, patch_token_nums[patch_idx], raw_channels)
                 else:
-                    latent_shape = (patch_token_nums[patch_idx], inner_dim)
+                    latent_shape = (patch_token_nums[patch_idx], self.inner_dim)
                 self.pp_comm.add_pipeline_recv_task(
                     patch_idx,
                     "latent",
@@ -243,14 +140,13 @@ class Flux2PipelineDriver:
             scheduler.step_index = i + self.state.warmup_steps
             scheduler.step_pre(scheduler.step_index)
 
+            receive = not (self._is_first and i == 0)
             for patch_idx in range(num_patch):
                 if self._is_last:
                     last_patch_latents[patch_idx] = patch_latents[patch_idx]
 
                 # ---- 1. Receive current patch's data ----
-                if self._is_first and i == 0:
-                    pass  # first stage, first step: has initial latents
-                else:
+                if receive:
                     if first_async_recv:
                         if not self._is_first and patch_idx == 0:
                             self.pp_comm.recv_next()
@@ -258,8 +154,7 @@ class Flux2PipelineDriver:
                         first_async_recv = False
                     if not self._is_first and patch_idx == 0:
                         last_encoder_hidden_states = self.pp_comm.get_pipeline_recv_data(0, "encoder_hidden_state")
-                    if not (self._is_first and i == 0):
-                        patch_latents[patch_idx] = self.pp_comm.get_pipeline_recv_data(patch_idx, "latent")
+                    patch_latents[patch_idx] = self.pp_comm.get_pipeline_recv_data(patch_idx, "latent")
 
                 # ---- 2. Compute (default stream) ----
                 # NOTE: encoder hidden states are only transferred once per
@@ -268,13 +163,7 @@ class Flux2PipelineDriver:
                 # image patch, so patch k>0 text states are a stale-text
                 # approximation — an intentional quality/memory trade-off.
                 cur_enc = prompt_embeds if self._is_first else last_encoder_hidden_states
-                result = self._async_backbone(
-                    patch_latents[patch_idx],
-                    cur_enc,
-                    text_ids,
-                    patch_latent_image_ids[patch_idx],
-                    scheduler,
-                )
+                result = self._run_backbone(patch_latents[patch_idx], cur_enc, text_ids, patch_latent_image_ids[patch_idx])
 
                 # ---- 3. Send result (default stream, after compute) ----
                 # Store isend request AND the actual contiguous send buffer to
@@ -284,29 +173,22 @@ class Flux2PipelineDriver:
                     scheduler.set_step_index(i + self.state.warmup_steps)
                     patch_latents[patch_idx] = scheduler.step_post_patch(noise_pred, last_patch_latents[patch_idx], t)
                     if i != total_steps - 1:
-                        req, sent = self.pp_comm.pipeline_isend(patch_latents[patch_idx], name="latent", segment_idx=patch_idx)
-                        pending_isends.append((req, sent))
+                        pending_isends.append(self.pp_comm.pipeline_isend(patch_latents[patch_idx]))
                 else:
                     hidden_states, next_enc = result
                     if patch_idx == 0:
-                        req, sent = self.pp_comm.pipeline_isend(next_enc, name="encoder_hidden_state", segment_idx=0)
-                        pending_isends.append((req, sent))
-                    req, sent = self.pp_comm.pipeline_isend(hidden_states, name="latent", segment_idx=patch_idx)
-                    pending_isends.append((req, sent))
+                        pending_isends.append(self.pp_comm.pipeline_isend(next_enc))
+                    pending_isends.append(self.pp_comm.pipeline_isend(hidden_states))
 
                 # ---- 4. Post next irecv (default stream — NCCL internal
                 # stream handles the actual async transfer; no cross-stream
                 # sync needed.) ----
-                if not (self._is_first and i == 0):
-                    is_last_step = i == total_steps - 1
+                if receive:
                     is_last_patch = patch_idx == num_patch - 1
-                    if not (is_last_step and is_last_patch):
-                        if self._is_first:
+                    if not (i == total_steps - 1 and is_last_patch):
+                        if not self._is_first and is_last_patch:
                             self.pp_comm.recv_next()
-                        else:
-                            if is_last_patch:
-                                self.pp_comm.recv_next()
-                            self.pp_comm.recv_next()
+                        self.pp_comm.recv_next()
 
                 # ---- 5. Wait for old isends (limit pending to prevent GC issues) ----
                 while len(pending_isends) > num_patch * 2:
@@ -324,39 +206,17 @@ class Flux2PipelineDriver:
             return torch.cat(patch_latents, dim=1)
         return None
 
-    def _async_backbone(self, patch_latent, encoder_hidden_states, text_ids, patch_img_ids, scheduler):
-        """Backbone forward for a single patch in async mode."""
-        if self._is_first:
-            pre_infer_out = self.model.pre_infer.infer(
-                weights=self.model.pre_weight,
-                hidden_states=patch_latent,
-                encoder_hidden_states=encoder_hidden_states,
-                txt_ids=text_ids,
-                img_ids=patch_img_ids,
-            )
-        else:
-            pre_infer_out = self.model.pre_infer.infer_partial(
-                weights=self.model.pre_weight,
-                hidden_states=patch_latent,
-                encoder_hidden_states=encoder_hidden_states,
-                txt_ids=text_ids,
-                img_ids=patch_img_ids,
-            )
-
-        hidden_states, enc_hidden, num_txt = self.model.transformer_infer.infer(self.model.transformer_weights, pre_infer_out)
-
+    def _run_backbone(self, hidden_states, encoder_hidden_states, text_ids, image_ids):
+        """Run one full sequence or patch, keeping image and text separate between stages."""
+        pre_infer = self.model.pre_infer.infer if self._is_first else self.model.pre_infer.infer_partial
+        inputs = pre_infer(
+            weights=self.model.pre_weight,
+            hidden_states=hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            txt_ids=text_ids,
+            img_ids=image_ids,
+        )
+        hidden_states, enc_hidden = self.model.transformer_infer.infer(self.model.transformer_weights, inputs)
         if self._is_last:
-            return self._run_post_infer(hidden_states, enc_hidden, num_txt, pre_infer_out.timestep)
-        else:
-            return (hidden_states, enc_hidden)
-
-    # ==================================================================
-    # Shared helpers
-    # ==================================================================
-
-    def _run_post_infer(self, hidden_states, enc_hidden, num_txt, timestep):
-        """Run post_infer on the last stage."""
-        if enc_hidden is None and num_txt > 0:
-            hidden_states = hidden_states[num_txt:, ...]
-        noise_pred = self.model.post_infer.infer(self.model.post_weight, hidden_states, timestep)
-        return noise_pred
+            return self.model.post_infer.infer(self.model.post_weight, hidden_states, inputs.timestep)
+        return hidden_states, enc_hidden

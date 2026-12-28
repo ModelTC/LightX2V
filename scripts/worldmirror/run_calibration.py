@@ -1,8 +1,8 @@
-"""Run one fp32 forward pass per scene to collect per-MM-leaf input absmax.
+"""Collect per-layer input ranges across WorldMirror scenes.
 
-Each calibrated MM layer tracks its own input range across scenes. Export
-the resulting input_scale = absmax / 448 for fp8-pertensor auto-quantization
-via the runner's input_scale_file setting.
+The default mode keeps the maximum absolute input. Set `run_calib_mode`
+to `"ema"` in the JSON config to sample every other forward with decay 0.9.
+The exported FP8 scales (absmax / 448) are read via `input_scale_file`.
 
 Usage::
 
@@ -64,11 +64,7 @@ def main():
         cfg = json.load(f)
     cfg["model_path"] = args.model_path
     cfg["run_calib"] = True
-    # Calibration must run the numerically reference path, so force:
-    #   * Default MM apply (Calib inherits from MMWeight, uses fp32 mm)
-    #   * no cpu_offload/lazy_load (not wired for Calib scheme)
-    #   * fp32 (no bf16 — calibration should match the precision our
-    #     downstream quant tries to match to).
+    # Calibrate the original weights before quantization, with all layers resident.
     cfg["cpu_offload"] = False
     cfg["lazy_load"] = False
     cfg["enable_bf16"] = False

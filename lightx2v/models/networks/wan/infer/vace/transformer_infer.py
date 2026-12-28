@@ -3,7 +3,6 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from lightx2v.models.networks.wan.infer.offload.transformer_infer import WanOffloadTransformerInfer
-from lightx2v.utils.envs import *
 
 
 class WanVaceTransformerInfer(WanOffloadTransformerInfer):

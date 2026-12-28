@@ -23,7 +23,7 @@ SPECS = {
             "ltx2_s2v": dict(VIDEO, audio_path=Argument(input_info_default="", help="Driving audio path.")) | IMAGE_CONDITION,
             "v2av": dict(
                 VIDEO | IMAGE_CONDITION,
-                mux_audio_video_path=Argument(input_info_default="", help="(v2av, optional) After saving, mux audio from this file into the output mp4 (ffmpeg). "),
+                mux_audio_video_path=Argument(input_info_default="", help="Optional audio source for the output MP4."),
                 reference_video_frame_cap=Argument(type=int, help="(v2av) Maximum number of frames to read from the reference/control video. Defaults to the full clip."),
                 reference_video_strength=Argument(
                     input_info_default=1.0, type=float, help="(v2av) IC-LoRA reference-video conditioning strength in [0.0, 1.0]. 1.0 = full adherence to the control signal, 0.0 = ignore it."

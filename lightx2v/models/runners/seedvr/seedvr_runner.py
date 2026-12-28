@@ -10,7 +10,9 @@ SeedVR is a video super-resolution model that uses:
 import gc
 import os
 import subprocess
+import tempfile
 from contextlib import ExitStack, contextmanager, nullcontext
+from pathlib import Path
 
 import imageio_ffmpeg as ffmpeg
 import numpy as np
@@ -29,11 +31,11 @@ from lightx2v.models.video_encoders.hf.seedvr.color_fix import wavelet_reconstru
 from lightx2v.models.video_encoders.hf.seedvr.common.distributed.advanced import set_sequence_parallel_group
 from lightx2v.models.video_encoders.hf.seedvr.common.distributed.ops import set_sequence_parallel_a2a_backend
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.parallel import sync_rank_errors
-from lightx2v.utils.profiler import *
+from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.video_io import atomic_video_output, mux_audio_from_video, normalize_vae_frames_, resolve_video_pixel_format, save_to_video
+from lightx2v.utils.video_io import atomic_video_output, direct_video_output, normalize_vae_frames_, resolve_video_pixel_format, video_output_with_audio, write_video_tensor
 from lightx2v.utils.video_recorder import VideoRecorder
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -360,26 +362,27 @@ class SeedVRRunner(DefaultRunner):
     @contextmanager
     def _segment_writer(self, path, video_path):
         fps = float(self.get_output_fps())
-        with atomic_video_output(path) as output:
-            if self.config.get("stream_save_video", True):
-                with SeedVRVideoRecorder(output, fps, self.config) as recorder:
-                    yield lambda frames: recorder.pub_video(frames.cpu())
-            else:
-                segments = []
+        if self.config.get("stream_save_video", True):
+            with atomic_video_output(path) as target, video_output_with_audio(target, video_path) as output, SeedVRVideoRecorder(output, fps, self.config) as recorder:
+                yield lambda frames: recorder.pub_video(frames.cpu())
+            return
 
-                def write_segment(frames):
-                    segment = output.parent / f"segment_{len(segments):05d}.mp4"
-                    save_to_video(frames, segment, fps=fps, method="ffmpeg")
-                    segments.append(f"file '{segment.name}'\n")
+        with direct_video_output(path) as target, tempfile.TemporaryDirectory(dir=target.parent) as directory:
+            manifest = Path(directory) / "segments.txt"
+            segments = []
 
-                yield write_segment
-                manifest = output.with_name("segments.txt")
-                manifest.write_text("".join(segments), encoding="utf-8")
-                command = [ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-f", "concat", "-i", manifest, "-c", "copy", output]
+            def write_segment(frames):
+                segment = manifest.with_name(f"segment_{len(segments):05d}.mp4")
+                write_video_tensor(frames, segment, fps, method="ffmpeg")
+                segments.append(f"file '{segment.name}'\n")
+
+            yield write_segment
+            manifest.write_text("".join(segments), encoding="utf-8")
+            with video_output_with_audio(target, video_path) as output:
+                command = [ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-i", manifest, "-c", "copy", output]
                 process = subprocess.run(command, capture_output=True, text=True)
                 if process.returncode:
                     raise RuntimeError(f"FFmpeg concat failed: {process.stderr.strip()}")
-            mux_audio_from_video(video_path, output)
 
     def _cut_videos(self, videos, sp_size):
         t = videos.size(1)

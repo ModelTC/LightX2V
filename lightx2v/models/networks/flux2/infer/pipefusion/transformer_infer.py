@@ -7,7 +7,7 @@ Subclasses ``Flux2TransformerInfer`` to:
    encoder hidden states it is given. NOTE: on non-first stages the async
    driver feeds patch-0 text hidden states to every patch (a second,
    stale-text approximation) — see ``pipeline_driver._async_pipeline``.
-3. Return ``(hidden_states, encoder_hidden_states, num_txt_tokens)`` so the
+3. Return ``(hidden_states, encoder_hidden_states)`` so the
    pipeline driver can P2P-pass intermediate activations between stages.
 """
 
@@ -22,16 +22,9 @@ class Flux2PipeFusionTransformerInfer(Flux2TransformerInfer):
 
     def __init__(self, config):
         super().__init__(config)
-        from .pipeline_state import (
-            get_pipeline_runtime_state,
-            is_pipeline_first_stage,
-            is_pipeline_last_stage,
-        )
+        from .pipeline_state import get_pipeline_runtime_state
 
         self.pipeline_state = get_pipeline_runtime_state()
-        self._is_first_stage = is_pipeline_first_stage()
-        self._is_last_stage = is_pipeline_last_stage()
-
         self._full_k_bufs: dict = {}
         self._full_v_bufs: dict = {}
 
@@ -102,28 +95,10 @@ class Flux2PipeFusionTransformerInfer(Flux2TransformerInfer):
     # ------------------------------------------------------------------
 
     def infer(self, block_weights, pre_infer_out):
-        """Run this stage's blocks only.
-
-        Returns ``(hidden_states, encoder_hidden_states, num_txt_tokens)``.
-
-        For non-last stages, streams are ALWAYS split back to (image, text)
-        before returning, so P2P always carries separate streams with
-        consistent shapes.
-        """
+        """Process the local blocks and return separate image and text streams."""
         hidden_states = pre_infer_out.hidden_states
         encoder_hidden_states = pre_infer_out.encoder_hidden_states
         timestep = pre_infer_out.timestep
-
-        # Compute num_txt_tokens
-        if encoder_hidden_states is not None:
-            num_txt_tokens = encoder_hidden_states.shape[0]
-        else:
-            # Streams already concatenated by previous stage — split them
-            txt_ids = pre_infer_out.txt_ids
-            num_txt_tokens = txt_ids.shape[0] if txt_ids is not None else 0
-            if num_txt_tokens > 0:
-                encoder_hidden_states = hidden_states[:num_txt_tokens, ...]
-                hidden_states = hidden_states[num_txt_tokens:, ...]
 
         # Modulation embeddings (computed on every stage)
         timestep_act = F.silu(timestep)
@@ -143,8 +118,8 @@ class Flux2PipeFusionTransformerInfer(Flux2TransformerInfer):
             )
 
         # Single-stream blocks: cat [text, image], run, then split back
-        has_single = len(block_weights.single_blocks) > 0
-        if has_single:
+        if block_weights.single_blocks:
+            num_txt_tokens = encoder_hidden_states.shape[0]
             hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=0)
 
             for block in block_weights.single_blocks:
@@ -161,4 +136,4 @@ class Flux2PipeFusionTransformerInfer(Flux2TransformerInfer):
             encoder_hidden_states = hidden_states[:num_txt_tokens, ...]
             hidden_states = hidden_states[num_txt_tokens:, ...]
 
-        return hidden_states, encoder_hidden_states, num_txt_tokens
+        return hidden_states, encoder_hidden_states

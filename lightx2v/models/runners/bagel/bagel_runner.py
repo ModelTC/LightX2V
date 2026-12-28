@@ -11,10 +11,10 @@ from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.bagel.scheduler import BagelScheduler
 from lightx2v.models.video_encoders.hf.bagel.vae import BagelVae
 from lightx2v.server.metrics import monitor_cli
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_RECORDER_MODE
 from lightx2v.utils.image_io import resolve_image_output_path
 from lightx2v.utils.parallel import is_main_process
-from lightx2v.utils.profiler import *
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 
@@ -83,7 +83,6 @@ class BagelRunner(DefaultRunner):
         self.input_info.image_shapes = image_shape
         self.input_info.size = list(image_shape)
         self.input_info.original_size = [input_image.size[1], input_image.size[0]]
-        self.input_info.processed_image_size = list(image_shape)
         if getattr(self.input_info, "aspect_ratio", ""):
             logger.warning("BAGEL I2I MVP ignores aspect_ratio and preserves the input image aspect ratio unless size is set.")
         logger.info(f"BAGEL I2I image shape: {image_shape[0]}x{image_shape[1]} from input {input_image.size[1]}x{input_image.size[0]}")
