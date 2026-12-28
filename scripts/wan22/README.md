@@ -129,7 +129,7 @@ Set eight GPUs and replace `python -m lightx2v.infer` with `torchrun --nproc_per
 
 ### RTX 4090D configs
 
-Set `--config_json` and the local weight paths in the matching script. Use the corresponding high-noise and low-noise checkpoints for distilled MoE. The [4090D script](run_wan22_animate.sh) for the original Animate model uses Wan2.2-Animate-14B and a four-step LoRA. It sets `--retarget_flag` during preprocessing.
+Set `--config_json` and the local weight paths in the matching script. Use the corresponding high-noise and low-noise checkpoints for distilled MoE. The [4090D script](run_wan22_animate.sh) for the original Animate model uses Wan2.2-Animate-14B and a four-step LoRA. It [prepares the conditioning videos](../../tools/preprocess/wan_animate/SKILL.md) with `--mode retarget` and passes the original reference image to inference.
 
 | Task | Config | GPUs | Steps |
 | --- | --- | --- | --- |
