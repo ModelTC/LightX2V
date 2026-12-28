@@ -37,8 +37,11 @@ Set `--config_json` to the preset matching your GPU and weights. Adjust duration
 | RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
 | 240 GB per GPU | [BF16 fully resident](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
 | Moore Threads S5000 | [BF16 offload](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_offload.json) · [FP8](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8.json) · [FP8 offload](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8_offload.json) |
+| Hygon BW1000 | [8 DCUs, BF16](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 DCUs, resident service](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_resident.json) · [16 DCUs, resident service](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_16gpu_resident.json) |
 
 For S5000, set `PLATFORM=musa` and point `model_path` at the model root. The FP8 presets require offline E4M3 weights in both `base/` and `text_encoder/`. Each output channel has one FP32 scale. The loader accepts `fp8-sgl` and `fp8-triton` metadata. Linear layers and MoE quantize activations per token at inference. Attention runs in BF16.
+
+For BW1000, set `MODEL_PATH` to the model root and run [8-DCU inference](run_magi2_t2av_hygon_8gpu.sh) or the [resident service](server/start_hygon_resident.sh). For 16 DCUs, set `NNODES=2`, `MASTER_ADDR` and `NODE_RANK` (0 or 1) on each node.
 
 Dense Sage2 requires `sageattention` with `return_lse=True`. Sparse Sage2 defaults to `sage2_sparsity=0.8` and may affect output quality.
 

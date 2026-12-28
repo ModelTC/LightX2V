@@ -37,8 +37,11 @@ bash scripts/magi2/server/start_server_8gpu.sh # HTTP 服务
 | RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
 | 单卡 240 GB | [BF16 全常驻](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
 | Moore Threads S5000 | [BF16 卸载](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_offload.json) · [FP8](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8.json) · [FP8 卸载](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8_offload.json) |
+| 海光 BW1000 | [8 卡 BF16](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 卡常驻服务](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_resident.json) · [16 卡常驻服务](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_16gpu_resident.json) |
 
 S5000 使用 `PLATFORM=musa`，将 `model_path` 指向模型根目录。FP8 预设要求 `base/` 和 `text_encoder/` 都已离线量化为 E4M3，每个输出通道对应一个 FP32 缩放因子。索引支持 `fp8-sgl` 和 `fp8-triton`。推理时，线性层和 MoE 逐 token 动态量化激活值，注意力使用 BF16。
+
+BW1000 将 `MODEL_PATH` 设为模型根目录后，可运行 [8 卡推理](run_magi2_t2av_hygon_8gpu.sh)或[常驻服务](server/start_hygon_resident.sh)。使用 16 卡时，两台机器都需设置 `NNODES=2` 和主节点地址 `MASTER_ADDR`，并分别将 `NODE_RANK` 设为 0 和 1。
 
 稠密 Sage2 需要支持 `return_lse=True` 的 `sageattention`。稀疏 Sage2 默认 `sage2_sparsity=0.8`，可能影响生成质量。
 

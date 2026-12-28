@@ -213,8 +213,11 @@ def magi2_mh_moe_ranked_op(
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     """Route in FP32 and bound the temporary activations for long clips."""
+    if reference_precision:
+        raise ValueError("MAGI-2 on MUSA does not support magi2_reference_precision")
     if activation_qmax is not None:
         raise ValueError("MAGI-2 on MUSA requires full-range per-token FP8 activations")
     if tokens.shape[0] == 0:

@@ -191,7 +191,9 @@ def load_config(deployment_config: dict) -> dict:
         raise ValueError("MAGI-2 sage_attn2_sparse requires parallel.seq_p_size=8")
 
     configure_expert_parallelism(config, seq_p_size, arch.moe_num_heads)
-    if arch.num_attention_heads % seq_p_size != 0 or arch.num_query_groups % seq_p_size != 0:
+    parallel_kv_heads = get_extension("runner", "parallel_kv_heads")
+    kv_heads = arch.num_query_groups if parallel_kv_heads is None else parallel_kv_heads(config, seq_p_size, arch.num_query_groups)
+    if arch.num_attention_heads % seq_p_size != 0 or kv_heads % seq_p_size != 0:
         raise ValueError(f"MAGI-2 seq_p_size ({seq_p_size}) must divide num_attention_heads ({arch.num_attention_heads}) and num_query_groups ({arch.num_query_groups})")
 
     chunk = parallel.get("sp_head_chunk", 0)

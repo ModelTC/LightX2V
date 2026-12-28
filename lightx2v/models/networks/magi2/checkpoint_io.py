@@ -620,9 +620,11 @@ def stream_magi2_units(
                 out[target_name] = _read_rows(handle, source_name, row_range=row_range)
         return out
 
+    prepare = getattr(checkpoint_adapter, "prepare", None)
+    pack_host_block = getattr(checkpoint_adapter, "pack_host_block", None)
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=max_workers) as pool:
         # A platform may replace checkpoint leaves and optionally prefetch each unit.
-        prefetched = checkpoint_adapter.prepare(units, unit_names, ep_suffixes, stack) if checkpoint_adapter is not None else None
+        prefetched = prepare(units, unit_names, ep_suffixes, stack) if prepare is not None else None
         for unit_idx, uname in enumerate(unit_names, start=1):
             unit_by_shard = units[uname]
             block_idx: int | None = int(uname.split(".", 1)[1]) if uname.startswith("blocks.") else None
@@ -689,6 +691,8 @@ def stream_magi2_units(
             if unit_device.type == "cpu" and (not pin_cpu or pin_host_unit is not None):
                 if pin_cpu:
                     pin_host_unit(unit_dict, pool)
+                elif pack_host_block is not None and block_idx is not None:
+                    pack_host_block(unit_dict)
                 yield uname, _UnpinnedCPUWeightMap(unit_dict)
             else:
                 yield uname, unit_dict

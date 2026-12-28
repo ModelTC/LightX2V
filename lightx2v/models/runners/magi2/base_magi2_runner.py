@@ -134,8 +134,12 @@ class Magi2BaseRunner(BaseRunner):
     def init_modules(self) -> None:
         self._init_parallel_groups()
         self.init_scheduler()
-        with self._sync_stage("load_model"):
+        with self._model_load_stage():
             self.load_model()
+
+    @select_runner_method
+    def _model_load_stage(self):
+        return self._sync_stage("load_model")
 
     @contextmanager
     def _sync_stage(self, label: str):

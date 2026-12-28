@@ -29,6 +29,8 @@ def configure(config: dict) -> None:
     """Validate platform-specific options before opening any checkpoint."""
     if (config.get("hybrid_host_offload") or config.get("dense_weight_sharding")) and get_extension("offload", "StagedEventSlotManager") is None:
         raise ValueError(f"Platform {PLATFORM!r} does not support these MAGI-2 memory options")
+    if config.get("magi2_reference_precision") and not get_extension("runner", "supports_reference_precision", False):
+        raise ValueError(f"Platform {PLATFORM!r} does not support magi2_reference_precision")
     if not get_extension("runner", "supports_quant_overrides", False):
         if config.get("magi2_moe_backend", "native") != "native" or config.get("magi2_moe_quant_ckpt") is not None:
             raise ValueError(f"Platform {PLATFORM!r} does not support this MAGI-2 MoE configuration")

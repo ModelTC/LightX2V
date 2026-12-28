@@ -69,7 +69,7 @@ _clone_mhc_views = get_extension("kernels", "clone_mhc_views", False)
 # ---------------------------------------------------------------------------
 
 _PG_REGISTRY: dict[int, dist.ProcessGroup] = {}
-_PG_TO_KEY: dict[int, int] = {}
+_PG_TO_KEY: dict[tuple[int, str], int] = {}
 _STAGING_BUFFER_CACHE: dict[tuple, torch.Tensor] = {}
 _NUM_SMS_CACHE: dict[int, int] = {}
 _TRITON_ALLOC_SET = False
@@ -81,11 +81,11 @@ _V2_MHC_W_PAD_CACHE = WeakTensorKeyDictionary()
 _QKV_G_FUSED_CACHE = WeakTensorKeyDictionary()
 
 
-def register_process_group(group: dist.ProcessGroup | None) -> int:
+def register_process_group(group: dist.ProcessGroup | None, *, transport: str = "flat") -> int:
     """Register a ProcessGroup and return a stable integer key for custom_op args."""
     if group is None:
         return 0
-    obj_id = id(group)
+    obj_id = (id(group), transport)
     if obj_id in _PG_TO_KEY:
         return _PG_TO_KEY[obj_id]
     key = len(_PG_REGISTRY) + 1
@@ -1064,14 +1064,14 @@ def _ranked_projections(a, a_scale, w13, w13_scale, w2, w2_scale, blk_e, npp, y,
     )
 
 
-def _route_tokens_torch(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts):
+def _route_tokens_torch(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts, reference_precision=False):
     """Route unquantized tokens in FP32, using the bias only for expert selection."""
     per_head = tokens.float().transpose(0, 1)
     gate_t = gate.view(num_heads, num_experts, tokens.shape[2]).transpose(1, 2).float()
     logits = torch.bmm(per_head, gate_t)
     scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
     biased = scores + expert_bias.view(num_heads, 1, num_experts)
-    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]
+    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=reference_precision)[1]
     topk_weights = scores.gather(-1, topk_ids)
     del per_head, gate_t, logits, scores, biased
     if route_norm and top_k > 1:
@@ -1142,6 +1142,7 @@ def magi2_mh_moe_ranked_op(
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     head_dim = tokens.shape[2]
     inter = w13.shape[1] // 2
@@ -1207,6 +1208,7 @@ def _magi2_mh_moe_ranked_fake(
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(tokens)
 
@@ -1227,6 +1229,26 @@ def magi2_fp8_split_op(h: torch.Tensor, weight: torch.Tensor, scale: torch.Tenso
 def _magi2_fp8_split_fake(h, weight, scale, bias, qmax):
     scale_shape = (h.shape[0], 1) if qmax is None else (h.shape[0],)
     return h.new_empty((h.shape[0], weight.shape[1])), h.new_empty(h.shape, dtype=torch.float8_e4m3fn), h.new_empty(scale_shape, dtype=torch.float32)
+
+
+@lru_cache(maxsize=None)
+def get_ep_exchange(group_key: int):
+    """Resolve the transport once per group, outside the chunk loop."""
+    resolve = get_extension("kernels", "get_ep_exchange")
+    if resolve is not None:
+        exchange = resolve(group_key)
+        if exchange is not None:
+            return exchange
+    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
+
+    return start_exchange
+
+
+def combine_moe_outputs(routed: torch.Tensor, shared: torch.Tensor, specific: torch.Tensor, *, shared_first: bool) -> torch.Tensor:
+    # Addition is not associative in BF16. SandAI sums both shared branches first.
+    if shared_first:
+        return routed + (shared + specific)
+    return routed + shared + specific
 
 
 @torch.library.custom_op("lightx2v::magi2_ep_moe_overlapped", mutates_args=())
@@ -1264,6 +1286,7 @@ def magi2_ep_moe_overlapped_op(
     xq: torch.Tensor | None = None,
     xs: torch.Tensor | None = None,
     ep_chunk_size: int | None = None,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     ep_group = _get_process_group(ep_group_key)
     ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
@@ -1273,7 +1296,9 @@ def magi2_ep_moe_overlapped_op(
     gate3 = get_gate_bf16x3(gate_fp32)
 
     def _routed(owned: torch.Tensor) -> torch.Tensor:
-        return magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax)
+        return magi2_mh_moe_ranked_op(
+            owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax, reference_precision
+        )
 
     def _merge(x: torch.Tensor) -> torch.Tensor:
         if merge_scale is not None:
@@ -1315,15 +1340,18 @@ def magi2_ep_moe_overlapped_op(
 
     if ep_size == 1:
         owned = moe_in.view(num_tokens, local_num_heads, head_dim)
+        # Keep the first sum before the next projection on the default path.
+        if reference_precision:
+            return _merge(_routed(owned).reshape(num_tokens, moe_hidden)) + (_shared() + _run_per_modality_shared())
         return _merge(_routed(owned).reshape(num_tokens, moe_hidden)) + _shared() + _run_per_modality_shared()
-
-    from lightx2v.common.ops.attn.ulysses_a2a_quant import start_exchange
 
     # Decode return traffic directly into token-major slices, ready for merge.
     heads = moe_in.view(num_tokens, ep_size, local_num_heads, head_dim)
     full = torch.empty_like(heads)
     chunk = (ep_chunk_size or num_tokens) if overlap_ep else num_tokens
     chunks = heads.split(chunk)
+
+    start_exchange = get_ep_exchange(ep_group_key)
 
     def dispatch(part):
         return start_exchange(part.transpose(0, 1), ep_group, ep_quant_scheme)
@@ -1352,6 +1380,8 @@ def magi2_ep_moe_overlapped_op(
     finish()
     if not overlap_ep:
         per_mod = _run_per_modality_shared()
+    if reference_precision:
+        return _merge(full.view(num_tokens, moe_hidden)) + (agnostic + per_mod)
     return _merge(full.view(num_tokens, moe_hidden)) + agnostic + per_mod
 
 
@@ -1390,6 +1420,7 @@ def _magi2_ep_moe_overlapped_fake(
     xq: torch.Tensor | None = None,
     xs: torch.Tensor | None = None,
     ep_chunk_size: int | None = None,
+    reference_precision: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(h_norm)
 
@@ -2152,7 +2183,9 @@ def _magi2_qkvg_linear_fake(
     return x.new_empty((*x.shape[:-1], qkv_weight.shape[0] + g_weight.shape[0]), dtype=qkv_weight.dtype)
 
 
-def _sp_exchange(send, group, quant_scheme):
+def _sp_exchange(send, group, quant_scheme, exchange=None):
+    if exchange is not None:
+        return exchange.start(send)()
     if quant_scheme:
         from lightx2v.common.ops.attn.ulysses_a2a_quant import quantized_all_to_all
 
@@ -2168,34 +2201,38 @@ def _ulysses_packed_qkv_a2a(
     v: torch.Tensor,
     sp_group: dist.ProcessGroup,
     quant_scheme: str | None = None,
+    exchange=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """All-to-all packed Q/K/V `[S_local, H, D] -> [S_full, H_local, D]` using one collective."""
     sp_size = dist.get_world_size(sp_group)
     seq_local, num_q, head_dim = q.shape
     _, num_kv, _ = k.shape
     local_q = num_q // sp_size
-    local_kv = num_kv // sp_size
+    local_kv = max(1, num_kv // sp_size)
     total_local_heads = local_q + 2 * local_kv
 
     send_buf = q.new_empty((sp_size, seq_local, total_local_heads, head_dim))
     send_buf[:, :, :local_q, :].copy_(q.view(seq_local, sp_size, local_q, head_dim).permute(1, 0, 2, 3))
-    send_buf[:, :, local_q : local_q + local_kv, :].copy_(k.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
-    send_buf[:, :, local_q + local_kv :, :].copy_(v.view(seq_local, sp_size, local_kv, head_dim).permute(1, 0, 2, 3))
+    # Broadcast GQA K/V over adjacent ranks sharing one head, directly into the send buffer.
+    kv_groups = min(sp_size, num_kv)
+    grouped = send_buf.view(kv_groups, sp_size // kv_groups, seq_local, total_local_heads, head_dim)
+    grouped[:, :, :, local_q : local_q + local_kv].copy_(k.view(seq_local, kv_groups, local_kv, head_dim).transpose(0, 1).unsqueeze(1))
+    grouped[:, :, :, local_q + local_kv :].copy_(v.view(seq_local, kv_groups, local_kv, head_dim).transpose(0, 1).unsqueeze(1))
 
-    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     del send_buf
 
     flat = recv_buf.view(sp_size * seq_local, total_local_heads, head_dim)
     return flat[:, :local_q, :].contiguous(), flat[:, local_q : local_q + local_kv, :].contiguous(), flat[:, local_q + local_kv :, :].contiguous()
 
 
-def _ulysses_out_a2a(out: torch.Tensor, sp_group: dist.ProcessGroup, quant_scheme: str | None = None) -> torch.Tensor:
+def _ulysses_out_a2a(out: torch.Tensor, sp_group: dist.ProcessGroup, quant_scheme: str | None = None, exchange=None) -> torch.Tensor:
     """All-to-all attention output `[S_full, H_local, D] -> [S_local, H, D]`."""
     sp_size = dist.get_world_size(sp_group)
     seq_full, local_h, head_dim = out.shape
     seq_local = seq_full // sp_size
     send_buf = out.view(sp_size, seq_local, local_h, head_dim).contiguous()
-    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+    recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     return recv_buf.permute(1, 0, 2, 3).contiguous().view(seq_local, sp_size * local_h, head_dim)
 
 
@@ -2227,22 +2264,29 @@ def _qknorm_rope_pack_kernel(
     local_heads: tl.constexpr = local_q + 2 * local_kv
     HALF_ROT: tl.constexpr = ROT_D // 2
 
+    # One program per transmitted head. Consecutive KV lanes read
+    # the same source head on SP16, without expanding the projection.
+    sent_kv: tl.constexpr = sp_size * local_kv
+    src_h = h
+    if sp_size > num_kv:
+        src_h = tl.where(h < num_q, h, num_q + (h - num_q) // (sp_size // num_kv))
+
     if h < num_q:
         sp_r = h // local_q
         dest_h = h % local_q
-    elif h < num_q + num_kv:
+    elif h < num_q + sent_kv:
         hk = h - num_q
         sp_r = hk // local_kv
         dest_h = local_q + (hk % local_kv)
     else:
-        hv = h - num_q - num_kv
+        hv = h - num_q - sent_kv
         sp_r = hv // local_kv
         dest_h = local_q + local_kv + (hv % local_kv)
 
-    src_base = t * qkv_stride_t + h * D
+    src_base = t * qkv_stride_t + src_h * D
     dst_base = ((sp_r * T + t) * local_heads + dest_h) * D
 
-    if h >= num_q + num_kv:
+    if src_h >= num_q + num_kv:
         d_full = tl.arange(0, D)
         val = tl.load(qkv_ptr + src_base[:, None] + d_full[None, :], mask=tmask[:, None])
         tl.store(out_ptr + dst_base[:, None] + d_full[None, :], val, mask=tmask[:, None])
@@ -2386,10 +2430,10 @@ def _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, nu
     seq_local = qkv.size(0)
     rot_d = rope.size(-1)
     local_q = num_q // sp_size
-    local_kv = num_kv // sp_size
+    local_kv = max(1, num_kv // sp_size)
     total_local_heads = local_q + 2 * local_kv
     send_buf = qkv.new_empty((sp_size, seq_local, total_local_heads, head_dim))
-    _qknorm_rope_pack_kernel[(num_q + 2 * num_kv, triton.cdiv(seq_local, 16))](
+    _qknorm_rope_pack_kernel[(sp_size * total_local_heads, triton.cdiv(seq_local, 16))](
         qkv,
         q_norm_w.contiguous(),
         k_norm_w.contiguous(),
@@ -2426,6 +2470,7 @@ def _fused_qknorm_rope_sp_prep(
     eps: float,
     sp_group: dist.ProcessGroup | None,
     quant_scheme: str | None = None,
+    exchange=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = qkv.shape[0]
@@ -2433,17 +2478,17 @@ def _fused_qknorm_rope_sp_prep(
     if not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
         q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size > 1 and sp_group is not None:
-            return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme)
+            return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme, exchange)
         return q, k, v
 
     if qkv.stride(1) != 1:
         qkv = qkv.contiguous()
     local_q = num_q // sp_size
-    local_kv = num_kv // sp_size
+    local_kv = max(1, num_kv // sp_size)
     total_local_heads = local_q + 2 * local_kv
     send_buf = _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_size)
     if sp_size > 1 and sp_group is not None:
-        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     else:
         recv_buf = send_buf
     del send_buf
@@ -2474,20 +2519,21 @@ def _fused_sp_out_gate(
     gate: torch.Tensor,
     sp_group: dist.ProcessGroup | None,
     quant_scheme: str | None = None,
+    exchange=None,
 ) -> torch.Tensor:
     seq_full, local_h, head_dim = out.shape
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = seq_full // sp_size
     if not out.is_cuda or head_dim != 128:
         if sp_size > 1 and sp_group is not None:
-            out = _ulysses_out_a2a(out, sp_group, quant_scheme)
+            out = _ulysses_out_a2a(out, sp_group, quant_scheme, exchange)
         return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)
 
     if gate.stride(1) != 1:
         gate = gate.contiguous()
     if sp_size > 1 and sp_group is not None:
         send_buf = out.view(sp_size, seq_local, local_h, head_dim).contiguous()
-        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme)
+        recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     else:
         recv_buf = out.view(1, seq_local, local_h, head_dim).contiguous()
     return _gate_received(recv_buf, gate)
@@ -2553,13 +2599,18 @@ def _run_fa_with_sinks(
         return out_raw
 
     _warn_fa3_fallback()
+    return _reference_attention_with_sinks(q, k, v, sinks_local, used, used, softmax_scale)
+
+
+def _reference_attention_with_sinks(q, k, v, sinks_local, used, used_kv, softmax_scale):
+    total_tokens, num_heads, head_dim = q.shape
     out = q.new_zeros(total_tokens, num_heads, head_dim)
     repeat = num_heads // k.shape[1]
-    k_seg = k[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used]
-    v_seg = v[:used].repeat_interleave(repeat, dim=1) if repeat > 1 else v[:used]
+    k_seg = k[:used_kv].repeat_interleave(repeat, dim=1) if repeat > 1 else k[:used_kv]
+    v_seg = v[:used_kv].repeat_interleave(repeat, dim=1) if repeat > 1 else v[:used_kv]
     # Bound the reference path's score buffer for long sequences.
     k_seg, v_seg = k_seg.float(), v_seg.float()
-    query_rows = max(1, (16 * 1024 * 1024) // (num_heads * used))
+    query_rows = max(1, (16 * 1024 * 1024) // (num_heads * used_kv))
     for start in range(0, used, query_rows):
         stop = min(start + query_rows, used)
         logits = torch.einsum("qhd,khd->hqk", q[start:stop].float(), k_seg) * softmax_scale

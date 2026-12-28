@@ -419,9 +419,12 @@ def strip_turbo_vae_state_dict_prefix(state_dict: dict[str, torch.Tensor]) -> di
     return {f"decoder.{key}": value for key, value in stripped.items()}
 
 
-def _to_thwc_uint8_gpu(pixels: torch.Tensor) -> torch.Tensor:
+def _to_thwc_uint8_gpu(pixels: torch.Tensor, *, truncate: bool = False) -> torch.Tensor:
     clip = pixels[0].float().clamp(-1.0, 1.0)
-    return ((clip + 1.0) * 127.5).round().to(torch.uint8).permute(1, 2, 3, 0).contiguous()
+    scaled = (clip + 1.0) * 127.5
+    if not truncate:
+        scaled.round_()
+    return scaled.to(torch.uint8).permute(1, 2, 3, 0).contiguous()
 
 
 class Magi2TurboVAE(nn.Module):
@@ -434,17 +437,19 @@ class Magi2TurboVAE(nn.Module):
         device: torch.device,
         param_dtype: torch.dtype = torch.bfloat16,
         cpu_offload: bool = False,
+        pin_output: bool = True,
     ) -> None:
         super().__init__()
         self.device = device
         self.param_dtype = param_dtype
         self.cpu_offload = cpu_offload
+        self.pin_output = pin_output
         self.temporal_compression_ratio = 4
         self.first_chunk_size = int(arch_config.get("first_chunk_size", 7))
         self.step_size = int(arch_config.get("step_size", 7))
         self.decoder = Magi2TurboDecoder3d(arch_config=arch_config)
         self._compiled_decoders = None
-        self._pinned_host_buf: torch.Tensor | None = None
+        self._host_buf: torch.Tensor | None = None
         self.register_buffer("latents_mean", torch.tensor(LATENTS_MEAN, dtype=torch.float32).view(1, -1, 1, 1, 1), persistent=False)
         self.register_buffer("latents_std", torch.tensor(LATENTS_STD, dtype=torch.float32).view(1, -1, 1, 1, 1), persistent=False)
 
@@ -477,7 +482,7 @@ class Magi2TurboVAE(nn.Module):
 
     def close(self) -> None:
         self._compiled_decoders = None
-        self._pinned_host_buf = None
+        self._host_buf = None
 
     def _pad_to_window_grid(self, z: torch.Tensor) -> tuple[torch.Tensor, int]:
         num_frames = z.shape[2]
@@ -538,18 +543,17 @@ class Magi2TurboVAE(nn.Module):
             if repeat_last_frame:
                 parts.append(last[-1:])
             frames = torch.cat(parts, dim=0)
-            # The pinned allocator can recycle storage once the caller releases
-            # its result. Never retain or overwrite a live response.
-            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=True)
+            # A live response must own its storage even when host pinning is disabled.
+            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=self.pin_output)
         else:
             frames = torch.cat(chunks, dim=0)
             if num_padding:
                 frames = frames[: -num_padding * self.temporal_compression_ratio]
             frames = frames[:num_sample_frames]
             needed = frames.numel()
-            if self._pinned_host_buf is None or self._pinned_host_buf.numel() < needed:
-                self._pinned_host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=True)
-            host_frames = self._pinned_host_buf[:needed].view(frames.shape)
+            if self._host_buf is None or self._host_buf.numel() < needed:
+                self._host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=self.pin_output)
+            host_frames = self._host_buf[:needed].view(frames.shape)
         return host_frames.copy_(frames, non_blocking=False)
 
     @torch.no_grad()
@@ -560,6 +564,7 @@ class Magi2TurboVAE(nn.Module):
         parallel: bool = True,
         owned_output: bool = False,
         repeat_last_frame: bool = False,
+        reference_precision: bool = False,
     ) -> torch.Tensor | None:
         """Decode to CPU uint8 THWC on rank 0. Use owned_output to retain frames across requests."""
         if repeat_last_frame and not owned_output:
@@ -575,7 +580,12 @@ class Magi2TurboVAE(nn.Module):
             restore_cpu = True
 
         try:
-            z = self._unnormalize(grid_5d.float()).to(device=param.device, dtype=param.dtype)
+            if reference_precision:
+                # SandAI casts the normalized latent before applying FP32 VAE statistics.
+                z = grid_5d.to(device=param.device, dtype=param.dtype)
+                z = (z.float() / self.latents_std.reciprocal() + self.latents_mean).to(param.dtype)
+            else:
+                z = self._unnormalize(grid_5d.float()).to(device=param.device, dtype=param.dtype)
             z, num_padding = self._pad_to_window_grid(z)
             specs = self._window_specs(z.shape[2])
 
@@ -587,14 +597,14 @@ class Magi2TurboVAE(nn.Module):
                 chunks = []
                 for start, stop, is_first, tl, tr in specs:
                     out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
-                    chunks.append(_to_thwc_uint8_gpu(out[:, :, tl:tr]))
+                    chunks.append(_to_thwc_uint8_gpu(out[:, :, tl:tr], truncate=reference_precision))
             else:
                 local_chunks: dict[int, torch.Tensor] = {}
                 for win_idx, (start, stop, is_first, tl, tr) in enumerate(specs):
                     if win_idx % world_size != rank:
                         continue
                     out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
-                    local_chunks[win_idx] = _to_thwc_uint8_gpu(out[:, :, tl:tr]).contiguous()
+                    local_chunks[win_idx] = _to_thwc_uint8_gpu(out[:, :, tl:tr], truncate=reference_precision).contiguous()
 
                 if _collect_windows is not None:
                     return _collect_windows(local_chunks, len(specs), num_sample_frames, repeat_last_frame=repeat_last_frame, rank=rank, world_size=world_size)
@@ -651,6 +661,7 @@ def load_magi2_turbo_vae(
     device: torch.device,
     param_dtype: torch.dtype = torch.bfloat16,
     cpu_offload: bool = False,
+    pin_output: bool = True,
     use_compile: bool = False,
     compile_backend: str = "default",
     compile_options: dict | None = None,
@@ -670,6 +681,7 @@ def load_magi2_turbo_vae(
             device=device,
             param_dtype=param_dtype,
             cpu_offload=cpu_offload,
+            pin_output=pin_output,
         )
 
     safetensors_path = os.path.join(component_path, "model.safetensors")

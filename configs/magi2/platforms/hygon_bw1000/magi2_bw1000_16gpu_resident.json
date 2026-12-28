@@ -1,0 +1,46 @@
+{
+  "attn_type": "flash_attn_hygon_dcu",
+  "magi2_reference_precision": true,
+  "audio_latent_fps": 43.066,
+  "video_codec_options": {
+    "preset": "medium",
+    "crf": "17",
+    "bf": "0"
+  },
+  "use_turbo_vae": true,
+  "vae_decode_parallel": true,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": true,
+  "cpu_offload": true,
+  "offload_granularity": "block",
+  "offload_resident_blocks": 14,
+  "pin_cpu_weights": false,
+  "use_compile": false,
+  "warmup": true,
+  "magi2_warmup_request_shape": true,
+  "parallel": {
+    "cfg_p_size": 1,
+    "seq_p_size": 16,
+    "seq_p_attn_type": "ulysses",
+    "ep_size": 16,
+    "overlap_ep": true,
+    "ep_chunk_size": 3700,
+    "hygon_all_to_all": "kv"
+  },
+  "request_defaults": {
+    "seconds": 5.0,
+    "resolution": "720p",
+    "fps": 25.0,
+    "aspect_ratio": "16:9",
+    "infer_steps": 16,
+    "video_shift": 7.0,
+    "audio_shift": 3.0,
+    "generate_audio": true,
+    "video_decoder": "turbo",
+    "seed": 42
+  },
+  "magi2_hygon_pin_experts": true,
+  "magi2_hygon_pin_dense": true,
+  "magi2_text_cache_size": 8,
+  "magi2_measure_dit": true
+}
