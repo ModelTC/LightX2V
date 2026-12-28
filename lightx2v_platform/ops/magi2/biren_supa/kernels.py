@@ -9,6 +9,10 @@ from itertools import accumulate
 import torch
 import torch.nn.functional as F
 
+from lightx2v_platform.ops.a2a.biren_supa import ScclUlyssesA2A
+
+# transfer_to_supa can report is_cuda=True for SUPA tensors.
+triton_enabled = False
 clone_mhc_views = True
 
 
@@ -16,9 +20,10 @@ def is_current_stream_capturing():
     return False
 
 
-def _use_triton(x: torch.Tensor) -> bool:
-    # transfer_to_supa can report is_cuda=True for SUPA tensors.
-    return False
+def _sp_exchange(send, group, quant_scheme):
+    if quant_scheme:
+        raise ValueError("MAGI-2 on BR166M does not support quantized SP communication")
+    return ScclUlyssesA2A.exchange(send, group)[0]
 
 
 def _mix_input_streams(gate, streams):
