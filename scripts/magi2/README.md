@@ -64,7 +64,7 @@ Flags in the launcher override `request_defaults` in the JSON preset. Both T2AV 
 
 See [output presets](../../lightx2v/models/networks/magi2/output_spec.py) for other aspect ratios. Use `--save_result_path` to change the output file.
 
-## Presets
+## Inference configurations by platform
 
 Set `--config_json` to the preset for your hardware and weights.
 
@@ -79,15 +79,3 @@ Set `--config_json` to the preset for your hardware and weights.
 | MetaX C500 64 GiB × 16 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 | Cambricon MLU590 × 8 | [BF16 offload](../../configs/magi2/platforms/mlu590/magi2_8gpu.json) |
 | Biren BR166M | [540p / 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p / 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
-
-### NVIDIA weights and attention
-
-- The **H100** FP8 presets use `fp8-triton` weights in both `base/` and `text_encoder/`. The original Sage2 backend also serves as the fallback for dense Triton Sage2. It requires `sageattention` with `return_lse=True`. Sparse Sage2 defaults to `sage2_sparsity=0.8`, which may affect output quality.
-- On **RTX 5090**, the FP8 and NVFP4 presets both use `fp8-f16-accum` weights. The FP8 preset uses Sage2, while the NVFP4 preset uses FlashInfer NVFP4 attention. See the [quantization guide](../../tools/convert/quantize/SKILL.md#other-models-and-backends) for checkpoint formats.
-
-### Platform setup
-
-- On **Moore Threads S5000**, set `PLATFORM=musa`. The FP8 presets require offline E4M3 weights in `base/` and `text_encoder/`, with one FP32 scale per output channel. The loader accepts `fp8-sgl` and `fp8-triton` metadata. Linear layers and MoE quantize activations per token. Attention runs in BF16.
-- On **Hygon BW1000**, set `MODEL_PATH` to the model root and start the [resident service](server/start_hygon_resident.sh). For 16 DCUs, set `NNODES=2` and the same `MASTER_ADDR` on both nodes. Set `NODE_RANK` to 0 on one node and 1 on the other.
-- On **Cambricon MLU590**, install Cambricon PyTorch and `torch_mlu_ops`, set `MAGI2_MODEL_PATH` to the model root and run the [single-node 8-MLU launcher](../platforms/mlu/run_magi2_8card.sh) with SP8 and EP8. The `flash_attn3` setting selects FlashAttention from `torch_mlu_ops`.
-- On **Biren BR166M**, install `torch_br` and `lightx2v-patch-biren` and set `PLATFORM=biren_supa`. The loader quantizes only routed experts to W8A16 from the original BF16 checkpoint. Omit `--seconds`, `--resolution` and `--fps` to use the preset’s five-second duration, resolution and frame rate.
