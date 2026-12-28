@@ -192,7 +192,7 @@ def _routed_chunk(tokens, gate, expert_bias, w13, w2, top_k, route_scale, route_
     return out_hn.view(num_heads, num_tokens, head_dim).transpose(0, 1).contiguous()
 
 
-def prepare_router_gate(gate_fp32: torch.Tensor) -> torch.Tensor:
+def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
     # MUSA routes directly in FP32 and needs no BF16x3 gate decomposition.
     return gate_fp32
 

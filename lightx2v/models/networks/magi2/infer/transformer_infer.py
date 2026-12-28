@@ -22,6 +22,7 @@ from lightx2v.models.networks.magi2.infer.module_io import (
     Magi2RefinerPreInferOut,
 )
 from lightx2v.models.networks.magi2.kernels import (
+    get_gate_bf16x3,
     get_magi2_sage_attn2,
     get_magi2_sage_attn2_sparse,
     magi2_ep_moe_overlapped_op,
@@ -34,7 +35,6 @@ from lightx2v.models.networks.magi2.kernels import (
     magi2_v2_mhc_pre_norm_fused_op,
     magi2_v2_mhc_sinkhorn_mix_output_op,
     mix_residual_streams,
-    prepare_router_gate,
     register_process_group,
     split_modality_ids,
     swiglu7_interleaved,
@@ -229,7 +229,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         moe_hidden = moe_in.shape[1]
         head_dim = moe_hidden // arch.moe_num_heads
         gate_fp32 = moe.router_gate.tensor
-        gate3 = prepare_router_gate(gate_fp32)
+        gate3 = get_gate_bf16x3(gate_fp32)
 
         if self.ep_size == 1:
             owned = moe_in.view(num_tokens, local_num_heads, head_dim)

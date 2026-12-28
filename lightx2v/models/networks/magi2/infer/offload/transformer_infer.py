@@ -5,14 +5,13 @@ from __future__ import annotations
 
 import torch
 
-from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
 from lightx2v.models.networks.magi2.infer.transformer_infer import (
     Magi2PreviewTransformerInfer,
     Magi2RefinerTransformerInfer,
     Magi2TransformerInfer,
 )
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.magi2 import backend
+from lightx2v_platform.ops.magi2.offload import EventSlotWeightAsyncStreamManager
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -70,10 +69,8 @@ class _Magi2TwoFamilyOffloadMixin:
 
         use_contiguous = bool(self.config.get("cpu_offload_block_contiguous", False))
 
-        manager = EventSlotWeightAsyncStreamManager if backend is None or use_contiguous else backend.offload.StagedEventSlotManager
-
         if block_weights.offload_mm_block_cuda_buffers is not None and block_weights.mm_offload_indices:
-            mgr_mm = manager("block", load_stream=self.load_stream, compute_stream=self.compute_stream)
+            mgr_mm = EventSlotWeightAsyncStreamManager("block", load_stream=self.load_stream, compute_stream=self.compute_stream)
             if use_contiguous:
                 mgr_mm.init_contiguous_group(block_weights.offload_mm_group)
             else:
@@ -84,7 +81,7 @@ class _Magi2TwoFamilyOffloadMixin:
                 self._block_to_family[idx] = entry
 
         if block_weights.offload_main_block_cuda_buffers is not None and block_weights.main_offload_indices:
-            mgr_main = manager("block", load_stream=self.load_stream, compute_stream=self.compute_stream)
+            mgr_main = EventSlotWeightAsyncStreamManager("block", load_stream=self.load_stream, compute_stream=self.compute_stream)
             if use_contiguous:
                 mgr_main.init_contiguous_group(block_weights.offload_main_group)
             else:
@@ -109,8 +106,6 @@ class _Magi2TwoFamilyOffloadMixin:
                 mgr.contiguous_transfer.close()
             elif hasattr(mgr, "close"):
                 mgr.close()
-        self._family_managers.clear()
-        self._block_to_family.clear()
         self._slot_graphs = None
         super().close()
 

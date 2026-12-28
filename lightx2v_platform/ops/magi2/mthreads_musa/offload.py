@@ -14,8 +14,8 @@ from .weights import _parallel_copy_
 class StagedEventSlotManager(EventSlotWeightAsyncStreamManager):
     """Stage file-backed tensors once per slot, without changing global weight operators."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def init_cuda_buffer(self, *args, **kwargs):
+        super().init_cuda_buffer(*args, **kwargs)
         self.workers = max(1, int(os.getenv("LIGHTX2V_BOUNCE_COPY_THREADS", "4")))
         self.pool = ThreadPoolExecutor(max_workers=self.workers)
         self.staging = [{} for _ in range(self.slot_count)]
@@ -41,6 +41,8 @@ class StagedEventSlotManager(EventSlotWeightAsyncStreamManager):
 
     @torch.inference_mode()
     def copy_block_to_buffer(self, target_buffer, block_idx, blocks, adapter_block_idx=None):
+        if self.contiguous_transfer is not None:
+            return super().copy_block_to_buffer(target_buffer, block_idx, blocks, adapter_block_idx)
         # prefetch_to_slot records readiness after this copy. Wait on the
         # host before overwriting a staging buffer still being read by DMA.
         slot = self.cuda_buffers.index(target_buffer)

@@ -320,6 +320,7 @@ def magi2_split_bf16x3(w: torch.Tensor) -> torch.Tensor:
     return torch.stack([hi, mid, lo]).contiguous()
 
 
+@select_kernel
 def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
     """Return cached BF16x3 decomposition of an FP32 router gate parameter."""
     try:
@@ -336,9 +337,6 @@ def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
     if not capturing:
         _GATE_BF16X3_CACHE[gate_fp32] = (key, gate3)
     return gate3
-
-
-prepare_router_gate = select_kernel(get_gate_bf16x3, "prepare_router_gate")
 
 
 @triton.jit
@@ -1268,7 +1266,7 @@ def magi2_ep_moe_overlapped_op(
     num_tokens = h_norm.shape[0]
     moe_hidden = moe_in.shape[1]
     head_dim = moe_hidden // num_heads
-    gate3 = prepare_router_gate(gate_fp32)
+    gate3 = get_gate_bf16x3(gate_fp32)
 
     def _routed(owned: torch.Tensor) -> torch.Tensor:
         return magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax)
