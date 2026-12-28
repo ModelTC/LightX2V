@@ -13,6 +13,7 @@ Download only the models and additional weights needed for the selected task:
 
 ```bash
 # Download from HuggingFace
+hf download Wan-AI/Wan2.1-T2V-1.3B --local-dir Wan-AI/Wan2.1-T2V-1.3B
 hf download Wan-AI/Wan2.1-T2V-14B --local-dir Wan-AI/Wan2.1-T2V-14B
 hf download Wan-AI/Wan2.1-I2V-14B-480P --local-dir Wan-AI/Wan2.1-I2V-14B-480P
 hf download Wan-AI/Wan2.1-I2V-14B-720P --local-dir Wan-AI/Wan2.1-I2V-14B-720P
@@ -50,7 +51,6 @@ Scripts and clients are in `server/`, using the weights listed above. The defaul
 | I2V | `start_server_i2v.sh` | `post_i2v.py` |
 | FLF2V | `start_server_flf2v.sh` | `post_flf2v.py` |
 | VACE | `start_server_vace.sh` | `post_vace.py` |
-| T2V Reuse | `start_server_t2v_reuse.sh` | `post_t2v_reuse.py` |
 
 T2V example:
 
@@ -68,7 +68,7 @@ Edit `url` and `message` in the client. Images accept Base64 or absolute paths; 
 
 ### Reuse input encodings
 
-T2V uses the Reuse entry above. For I2V, add `"enable_reuse": true` and `"reuse_cache_path": "save_results/reuse_cache/wan_i2v"` to the base JSON, start the regular I2V server, and add `reuse` to the client's `message`. Use a separate cache directory for each model or server.
+For T2V or I2V, add `"enable_reuse": true` and `"reuse_cache_path": "save_results/reuse_cache/wan_i2v"` to the base JSON. Use a separate directory for each task. Restart the corresponding server and add `reuse` to the client request.
 
 Use `reuse=False` for the first request and `reuse=True` to reuse input encodings. Keep the prompt, negative prompt, frame count, size, and I2V image paths and contents unchanged. The seed may change; use `False` when changing inputs.
 
@@ -88,7 +88,6 @@ These entries are in `inference/`. Set additional checkpoint paths for distillat
 
 | Feature | Entry |
 | --- | --- |
-| Compile | `run_wan_t2v_compile.sh` |
 | Lazy loading | `run_wan_i2v_lazy_load.sh` |
 | Sol-Attn | `run_wan_i2v_sol_attn.sh` |
 | Shared CPU offload | [Usage](inference/shared_offload/README.md) |
@@ -98,16 +97,13 @@ For T2V/I2V, add `"use_compile": true` to enable compilation and `"warmup": true
 
 ### Distillation
 
-`inference/distill/` provides single-GPU 4-step examples. Choose the matching weight type below; model, LoRA, and FP8 examples follow the GPU setup in the previous section.
+`inference/distill/` provides single-GPU 4-step examples. Choose the script for your weights and use the GPU setup from the previous section.
 
 | Weight type | T2V | I2V |
 | --- | --- | --- |
 | Full distilled DiT | `run_wan_t2v_distill_model.sh` | `run_wan_i2v_distill_model.sh` |
 | Base model + distilled LoRA | `run_wan_t2v_distill_lora.sh` | `run_wan_i2v_distill_lora.sh` |
-| FP8 distilled DiT | `run_wan_t2v_distill_fp8.sh` | `run_wan_i2v_distill_fp8.sh` |
-| INT8 distilled DiT | — | `run_wan_i2v_distill_int8.sh` |
 
-- `run_wan_i2v_distill_single_file.sh`: a single distilled DiT file, its config, encoders, and VAE in the same model directory.
 - `run_wan_t2v_distill_dynamic_cfg.sh`: a dynamic CFG model; `cfg_scale` in the JSON controls guidance strength.
 - `run_wan_t2v_distill_model_ulysses.sh`: an eight-GPU Ulysses example for the full distilled T2V model.
 

@@ -10,6 +10,6 @@ torchrun --nproc_per_node=4 -m lightx2v.server \
   --model_cls wan2.2_moe \
   --task t2v \
   --model_path $model_path \
-  --config_json ${lightx2v_path}/configs/wan22/wan_moe_t2v_tp.json \
+  --config_json ${lightx2v_path}/configs/wan22/wan22_t2v_tp.json \
   --host 0.0.0.0 \
   --port 8000

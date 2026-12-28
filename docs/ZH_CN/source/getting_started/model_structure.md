@@ -102,10 +102,10 @@ hf download Wan-AI/Wan2.2-I2V-A14B \
     --local-dir ./models/Wan2.2-I2V-A14B
 ```
 
-先修改 `scripts/wan22/run_wan22_moe_i2v.sh` 内的 `model_path` 和 `lightx2v_path`，再从仓库根目录运行：
+先修改 `scripts/wan22/run_wan22_i2v.sh` 内的 `model_path` 和 `lightx2v_path`，再从仓库根目录运行：
 
 ```bash
-bash scripts/wan22/run_wan22_moe_i2v.sh
+bash scripts/wan22/run_wan22_i2v.sh
 ```
 
 ### 可用模型列表
@@ -190,10 +190,12 @@ wan2.1_i2v_720p/
 
 **步骤 3：配置启动脚本**
 
-先修改 `scripts/wan/inference/distill/run_wan_i2v_distill_single_file.sh` 内的 `model_path` 和 `lightx2v_path`，再从仓库根目录运行：
+复用 [I2V 蒸馏配置](https://github.com/ModelTC/LightX2V/blob/main/configs/distill/wan21/wan_i2v_distill_model_4step_cfg.json) 时，删除本地副本中的 `dit_original_ckpt` 让加载器自动查找唯一的 DiT 文件，或指向刚下载的权重。将脚本的 `--size` 改为 `720 1280`。
+
+先修改 `scripts/wan/inference/distill/run_wan_i2v_distill_model.sh` 内的 `model_path` 和 `lightx2v_path`，再从仓库根目录运行：
 
 ```bash
-bash scripts/wan/inference/distill/run_wan_i2v_distill_single_file.sh
+bash scripts/wan/inference/distill/run_wan_i2v_distill_model.sh
 ```
 
 > 💡 **提示**：当目录下只有一个模型文件时，LightX2V 会自动加载该文件。
@@ -238,7 +240,7 @@ wan2.1_i2v_720p_multi/
 
 **步骤 3：在配置文件中指定模型**
 
-编辑配置文件（如 `configs/distill/wan_i2v_distill_4step_cfg.json`）：
+在 `configs/distill/wan21/wan_i2v_distill_model_4step_cfg.json` 中将默认的 480p 权重换为 720p 权重。使用 FP8 或 INT8 时，先删除 `dit_original_ckpt`，再填入量化参数。
 
 以下三种配置选一，将字段合并到所选模型的完整配置中：
 
@@ -278,10 +280,10 @@ INT8:
 
 **步骤 4：启动推理**
 
-先修改 `scripts/wan/inference/distill/run_wan_i2v_distill_single_file.sh` 内的 `model_path` 和 `lightx2v_path`，再从仓库根目录运行：
+在 `scripts/wan/inference/distill/run_wan_i2v_distill_model.sh` 中设置 `model_path`、`lightx2v_path` 和 `--size 720 1280`，再从仓库根目录运行脚本。
 
 ```bash
-bash scripts/wan/inference/distill/run_wan_i2v_distill_single_file.sh
+bash scripts/wan/inference/distill/run_wan_i2v_distill_model.sh
 ```
 
 ### Wan2.2 单文件模型
@@ -315,15 +317,15 @@ hf download lightx2v/Wan2.2-Distill-Models \
 
 上述下载只包含 DiT。还需按官方模型目录结构准备 T5、VAE、tokenizer 和配置文件，并将 `model_path` 指向完整模型目录。
 
-保留脚本使用的 `configs/distill/wan22/wan_moe_i2v_distill_model.json`，将其中的 `high_noise_original_ckpt`、`low_noise_original_ckpt` 分别设为下载的两个文件路径。
+保留脚本使用的 `configs/distill/wan22/wan22_i2v_distill_model.json`，将其中的 `high_noise_original_ckpt`、`low_noise_original_ckpt` 分别设为下载的两个文件路径。
 
-先修改 `scripts/wan22/inference/distill/run_wan22_moe_i2v_distill.sh` 内的 `model_path` 和 `lightx2v_path`，再从仓库根目录运行：
+先修改 `scripts/wan22/inference/distill/run_wan22_i2v_distill.sh` 内的 `model_path` 和 `lightx2v_path`，再从仓库根目录运行：
 
 ```bash
-bash scripts/wan22/inference/distill/run_wan22_moe_i2v_distill.sh
+bash scripts/wan22/inference/distill/run_wan22_i2v_distill.sh
 ```
 
-> 💡 **提示**：使用量化权重时，改用 `configs/distill/wan22/wan_moe_i2v_distill_quant.json`，设置对应的量化路径、后端和 T5 权重；不要将原始精度文件填入量化路径。
+> 使用量化权重时，复制 `configs/distill/wan22/wan22_i2v_distill_model.json`，将 `dit_quantized` 设为 `true`，填写 `dit_quant_scheme`、`high_noise_quantized_ckpt` 和 `low_noise_quantized_ckpt` 并移除两个原精度权重路径。
 
 #### 场景 B：每个目录下有多个模型文件
 

@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-SCRIPT_NAMES=("run_wan22_i2v_distill.sh" "run_dynamic.sh")
+SCRIPT_NAMES=("run_dynamic.sh")
 
 list_port=(5566 12788 17788 27788)
 
@@ -155,7 +155,6 @@ cleanup_patterns=(
     "lightx2v.disagg.examples.run_user"
     "python -m lightx2v.disagg"
     "conda run -n lightx2v bash scripts/disagg/run_dynamic.sh"
-    "conda run -n lightx2v bash scripts/disagg/run_wan22_i2v_distill.sh"
 )
 
 for pattern in "${cleanup_patterns[@]}"; do

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from lightx2v import LightX2VPipeline
 
-config = json.loads((Path(__file__).resolve().parents[4] / "configs/distill/wan22/wan_moe_i2v_distill_with_lora.json").read_text())
+config = json.loads((Path(__file__).resolve().parents[4] / "configs/distill/wan22/wan22_i2v_distill_with_lora.json").read_text())
 config.update(
     {
         "model_path": "/path/to/wan2.2/Wan2.2-I2V-A14B",
