@@ -13,8 +13,9 @@ Codex can automatically select any skill under `skills/`, including the nested I
 | Code contributions and delivery checks | [contribute-code](skills/contribute-code/SKILL.md) |
 | Remove redundant code and excessive defensive checks | [remove-ai-code-smell](skills/remove-ai-code-smell/SKILL.md) |
 | Map keys, merge LoRA, quantize, shard by block or export dummy metadata | [convert-weights](skills/convert-weights/SKILL.md) |
+| Extract a LoRA, export student weights or reconstruct a Qwen-Image 2.1 LoRA | [extract-weights](skills/extract-weights/SKILL.md) |
 
-`convert-weights` links to the five task guides in [`tools/convert/`](../tools/convert/). Each guide points to the relevant scripts. Only `convert-weights` is registered as a skill.
+`convert-weights` and `extract-weights` link to task guides and scripts in [`tools/convert/`](../tools/convert/) and [`tools/extract/`](../tools/extract/).
 
 ## Performance tools
 

@@ -1,6 +1,5 @@
 {
   "infer_steps": 4,
-  "resolution": 1024,
   "vae_scale_factor": 16,
   "attn_type": "torch_sdpa",
   "rope_type": "torch_real_rope",
@@ -17,5 +16,8 @@
   "offload_granularity": "block",
   "text_encoder_cpu_offload": true,
   "use_tiling_vae": false,
-  "warmup": false
+  "warmup": false,
+  "request_defaults": {
+    "resolution": 1024
+  }
 }

@@ -5,6 +5,8 @@ description: Prepare or diagnose LightX2V checkpoints offline. Map keys, merge L
 
 # Convert LightX2V weights
 
+To derive an adapter from two checkpoints or export a training student, use [extract-weights](../extract-weights/SKILL.md).
+
 Check the source checkpoint against the target model's loader and inference configuration. Follow the guides below for the transformations the target needs. Run the selected script from the repository root with `--help` to check its options.
 
 1. [Map keys](../../../tools/convert/map_keys/SKILL.md) when source and target names or tensor layouts differ.

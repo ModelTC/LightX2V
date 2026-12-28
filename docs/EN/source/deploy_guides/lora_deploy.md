@@ -160,130 +160,29 @@ python -m lightx2v.server \
   --port 8000
 ```
 
-## 🔧 LoRA Extraction Tool
+## 🔧 LoRA extraction
 
-Use `tools/extract/lora_extractor.py` to extract selected Linear weight deltas with FP32 SVD, configured through JSON or YAML. Edit the model/output paths before running. Relative paths use the command's working directory; `~` and environment variables are expanded.
-
-For calibration-based Qwen-Image 2.1 reconstruction, use the separate `tools/extract/lora_reconstructor.py` entry point. It supports Q-Diffusion-style block reconstruction and TFMQ-style temporal reconstruction followed by block reconstruction, with single-GPU or torchrun DDP execution. The supplied configs use rank 64 / alpha 8 and preserve a separate SVD initialization LoRA. See [the reconstruction guide](https://github.com/ModelTC/LightX2V/blob/main/tools/extract/RECONSTRUCTION.md) for calibration collection, algorithm details and commands.
-
-### Basic Usage
+Run from the repository root with two matching floating-point transformer components. This example extracts two Wan projections per block using FP32 SVD.
 
 ```bash
-python tools/extract/lora_extractor.py \
-  --config tools/extract/configs/wan.json
-
-python tools/extract/lora_extractor.py \
-  --config tools/extract/configs/qwen_image_21.json
+python tools/extract/extract_lora/extract_lora.py \
+  --source models/wan/transformer --target out/student \
+  --layers 'blocks.*.self_attn.q' 'blocks.*.self_attn.v' \
+  --rank 32 --output out/wan_qv.safetensors
 ```
 
-### Parameter Description
+- [Choose layers and align layouts](https://github.com/ModelTC/LightX2V/blob/main/tools/extract/extract_lora/SKILL.md) for Wan or Qwen-Image 2.1. Each changed layer gets two factors and an FP32 alpha.
+- [Export a student transformer](https://github.com/ModelTC/LightX2V/blob/main/tools/extract/export_student_weights/SKILL.md) from a training or RL checkpoint. Pass the exact component, such as `dist_state/student` or `actor`.
+- [Reconstruct a Qwen-Image 2.1 LoRA](https://github.com/ModelTC/LightX2V/blob/main/tools/extract/reconstruct_lora/SKILL.md) using calibration traces. The guide covers native collection, single-GPU and distributed fitting, and comparison with the saved SVD baseline.
 
-| Config field | Default | Description |
-|--------------|---------|-------------|
-| `source_model` | Required | Local base model path |
-| `target_model` | Required | Fine-tuned model, exported student, or raw student checkpoint |
-| `output` | Required | Output `.safetensors` file |
-| `layers` | Required | Module names without `.weight`; glob patterns such as `*` are supported |
-| `rank` | `32` | LoRA rank, capped to each matrix's dimensions |
-| `alpha` | rank | Adapter alpha; factors compensate for `alpha / effective_rank` to preserve the reconstructed delta |
-| `dtype` | `bf16` | Factor dtype: `bf16` / `fp16` / `fp32` or full names; alpha scalars stay FP32 |
-| `device` | `auto` | CUDA when available, otherwise CPU; also accepts `cuda:0`, etc. |
-| `key_prefix` | `auto` | `transformer` / `diffusion_model`; auto selects from model keys |
+## 🔀 Merge LoRA offline
 
-Inputs automatically recognize pipeline `transformer/` directories, standalone transformers, single/sharded safetensors, PyTorch state dicts, and the train/RL checkpoints described below. No `--source-type` or `--target-type` is needed. Model paths are local; the tool does not download models.
-
-The Wan T2V config selects Attention, FFN, text/time embedding and output Linear layers, handling both native and Diffusers Wan names. Add I2V-specific layers to `layers` when needed. The Qwen config selects 224 block Linear layers and 8 global Linear layers, without normalization differences. Fused Qwen `gate_up` weights are exposed as separate `gate_layer` / `proj` adapters, using the ComfyUI-compatible `transformer.` prefix.
-
-All selected matrices, including small ones, use low-rank decomposition. `--diff-only` has been removed; bias, normalization and modulation parameter differences are not automatically exported. Identical matrices are skipped. Unmatched patterns, missing target layers and shape mismatches fail without saving a partial LoRA.
-
-### Advanced Usage Examples
-
-**Extract High-Rank LoRA:**
+Use [merge LoRA](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/merge_lora/SKILL.md) with a matching safetensors base before quantization.
 
 ```bash
-python tools/extract/lora_extractor.py \
-  --config tools/extract/configs/qwen_image_21.json \
-  --target-model /path/to/exported/student \
-  --output /path/to/high_rank_lora.safetensors \
-  --rank 64 \
-  --alpha 64 \
-  --output-dtype fp16
+python tools/convert/merge_lora/merge_lora.py \
+  --source models/wan/transformer --lora_path out/wan_qv.safetensors \
+  --lora_strength 1.0 --output out/merged.safetensors
 ```
 
-CLI arguments override config fields. Overriding only rank preserves an explicitly configured alpha.
-
-### Export train / RL students
-
-`export_student.py` exports full student weights on CPU into a standalone transformer directory with a shard index. It does not copy text encoders, VAEs or sampling configurations. The result can be passed directly as `target_model`.
-
-```bash
-python tools/extract/export_student.py \
-  --checkpoint /path/to/train/checkpoint-000001000 \
-  --base-model /path/to/base/model \
-  --output /path/to/exported/student
-
-python tools/extract/export_student.py \
-  --checkpoint /path/to/rl/global_step_100 \
-  --base-model /path/to/base/model \
-  --output /path/to/exported/rl_student \
-  --dtype bf16
-```
-
-Train inputs include `model_state.pt`, `student_consolidated/`, `model` in `dist_state/student`, and `student_model` or `model` in `dist_state`. Optimizer and fake-model states are not loaded. RL supports one-dimensional FSDP2 DTensor shards and full replicas under `actor/`; use a modern PyTorch version compatible with the training checkpoint. Adapter-only training checkpoints must first be merged into full weights.
-
-Export preserves dtype by default. `--max-shard-size-gb` defaults to 2; individual tensors are not split and may exceed this limit. `--base-model` validates keys/shapes and supplies `config.json`; it can be omitted if the input already contains that config. Use `--fill-missing-from-base` explicitly for intentionally frozen parameters omitted from DCP; missing parameters otherwise fail. The output directory must not exist, and failed exports leave no partial result. Safetensors/DCP weights are read per tensor; modern PyTorch memory-maps RL rank files on CPU. No distributed training launch is required for export.
-
-## 🔀 LoRA Merging Tool
-
-Use `tools/extract/lora_merger.py` to merge LoRA weights into the base model for subsequent quantization and other operations.
-
-The merger supports `diffusion_model.` and `transformer.` prefixes and applies each adapter's saved `alpha / rank`. CLI `--alpha` remains the overall merge strength, defaulting to 1. Legacy files without alpha retain unit scaling.
-
-### Basic Usage
-
-```bash
-python tools/extract/lora_merger.py \
-  --source-model /path/to/base/model \
-  --lora-model /path/to/lora.safetensors \
-  --output /path/to/merged/model.safetensors \
-  --alpha 1.0
-```
-
-### Parameter Description
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `--source-model` | str | ✅ | - | Base model path |
-| `--lora-model` | str | ✅ | - | LoRA weights path |
-| `--output` | str | ✅ | - | Output merged model path |
-| `--source-type` | str | ❌ | `safetensors` | Base model format |
-| `--lora-type` | str | ❌ | `safetensors` | LoRA weights format |
-| `--output-format` | str | ❌ | `safetensors` | Output format |
-| `--alpha` | float | ❌ | `1.0` | LoRA merge strength |
-| `--output-dtype` | str | ❌ | `bf16` | Output data type |
-
-### Advanced Usage Examples
-
-**Partial Strength Merging:**
-
-```bash
-python tools/extract/lora_merger.py \
-  --source-model /path/to/base/model \
-  --lora-model /path/to/lora.safetensors \
-  --output /path/to/merged_model.safetensors \
-  --alpha 0.7 \
-  --output-dtype fp32
-```
-
-**Multi-Format Support:**
-
-```bash
-python tools/extract/lora_merger.py \
-  --source-model /path/to/base/model.pt \
-  --source-type pytorch \
-  --lora-model /path/to/lora.safetensors \
-  --lora-type safetensors \
-  --output /path/to/merged_model.safetensors \
-  --output-format safetensors \
-  --alpha 1.0
-```
+Check that all intended projections were updated. A partial match can still produce a file. For older Qwen adapters check the `transformer.` prefix and split any fused MLP weights. Remove merged adapters from the inference configuration.

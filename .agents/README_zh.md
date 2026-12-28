@@ -13,8 +13,9 @@ Codex 可根据任务自动选择 `skills/` 下的所有技能，包括嵌套目
 | 代码贡献与交付检查 | [contribute-code](skills/contribute-code/SKILL.md) |
 | 精简冗余代码与重复校验 | [remove-ai-code-smell](skills/remove-ai-code-smell/SKILL.md) |
 | 权重键名映射、合并 LoRA、量化、按 block 分片、导出 dummy 元数据 | [convert-weights](skills/convert-weights/SKILL.md) |
+| 提取 LoRA、导出学生权重、采集轨迹和重建 Qwen-Image 2.1 LoRA | [extract-weights](skills/extract-weights/SKILL.md) |
 
-`convert-weights` 直接链接到 [`tools/convert/`](../tools/convert/) 下的五份任务指南，每份指南都列出了对应脚本。权重转换只注册 `convert-weights` 一个技能。
+`convert-weights` 和 `extract-weights` 分别指向 [`tools/convert/`](../tools/convert/) 和 [`tools/extract/`](../tools/extract/) 下的任务指南与脚本。
 
 ## 性能工具
 
