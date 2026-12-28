@@ -2,89 +2,92 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-Run all commands from the repository root. The 8-GPU NVIDIA presets require PyTorch 2.11+ and Triton 3.6+ and have been tested with Transformers 5.17.0 and 5.27.1. For 16 MetaX GPUs, see the C500 instructions below.
+MAGI-2 generates video with synchronized audio from a text prompt, a first frame or multimodal references. Run the commands below from the repository root.
 
 ## Download weights
 
-```bash
-src=/path/to/MAGI-2
-hf download sand-ai/MAGI-2 --local-dir "$src"
-hf download Qwen/Qwen3.5-27B --local-dir "$src/text_encoder"
-hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$src/vae"
-hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$src/ear_vae"
-```
-
-## Run inference
-
-For the 8-GPU NVIDIA launchers, set `lightx2v_path` to the repository root and `model_path` to the weights directory. Run the corresponding command below. The default preset is H100 BF16.
+Set `model_path` to the directory that will contain the model and its encoders and decoders.
 
 ```bash
-bash scripts/magi2/run_magi2_t2av_8gpu.sh      # Text to audio and video
-bash scripts/magi2/run_magi2_i2av_8gpu.sh      # First frame to audio and video
-bash scripts/magi2/run_magi2_ref_8gpu.sh       # Multimodal references
-bash scripts/magi2/server/start_server_8gpu.sh # HTTP server
+model_path=/path/to/MAGI-2
+hf download sand-ai/MAGI-2 --local-dir "$model_path"
+hf download Qwen/Qwen3.5-27B --local-dir "$model_path/text_encoder"
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$model_path/vae"
+hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$model_path/ear_vae"
 ```
 
-For the HTTP server, try the [text](server/post_magi2_t2av.py) or [image](server/post_magi2_i2av.py) client in another terminal.
+## Run inference on 8 H100 GPUs
+
+The 8-GPU NVIDIA presets require PyTorch 2.11+ and Triton 3.6+. Tested Transformers versions are 5.17.0 and 5.27.1.
+
+### First run with BF16 weights
+
+In the same shell, use the weights downloaded above to generate a 10-second video with audio at 720p and 25 fps. The BF16 preset uses 16 denoising steps.
+
+```bash
+lightx2v_path="$PWD"
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+source scripts/base/base.sh
+mkdir -p save_results
+
+torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
+  --model_cls magi2 --task t2av \
+  --model_path "$model_path" \
+  --config_json configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json \
+  --prompt "A golden retriever runs along the beach at sunset. Waves break on the shore." \
+  --seconds 10.0 --aspect_ratio 16:9 --resolution 720p --fps 25 \
+  --seed 42 --save_result_path save_results/magi2_t2av.mp4
+```
+
+### Choose a launcher
+
+Set `lightx2v_path` to the repository root and `model_path` to the matching weights directory in the script you choose. **Both T2AV launchers default to FP8.** To use the original BF16 weights, set `--config_json` in the dense launcher to the BF16 preset shown above.
+
+| Task | Script | Default H100 preset |
+| --- | --- | --- |
+| Text to audio and video (T2AV) | [run_magi2_t2av_8gpu.sh](run_magi2_t2av_8gpu.sh) | FP8 + Triton Sage2 |
+| Text to audio and video with sparse attention | [run_magi2_t2av_8gpu_sparse.sh](run_magi2_t2av_8gpu_sparse.sh) | FP8 + Sparse Sage2 (80%) |
+| First frame to audio and video (I2AV, `--image_path`) | [run_magi2_i2av_8gpu.sh](run_magi2_i2av_8gpu.sh) | BF16 + FA3 |
+| Multimodal references (`--reference_groups`) | [run_magi2_ref_8gpu.sh](run_magi2_ref_8gpu.sh) | BF16 + FA3 |
+| HTTP server | [server/start_server_8gpu.sh](server/start_server_8gpu.sh) | BF16 + FA3 |
+
+For example, run `bash scripts/magi2/run_magi2_t2av_8gpu.sh` for text input. If you start the HTTP server, run the [text client](server/post_magi2_t2av.py) or [image client](server/post_magi2_i2av.py) in another terminal.
+
+### Set duration, resolution and frame rate
+
+Flags in the launcher override `request_defaults` in the JSON preset. Both T2AV scripts set `--seconds 10.0 --aspect_ratio 16:9 --resolution 720p --fps 25`. For 540p at 12.5 fps, change both `--resolution` and `--fps`.
+
+| Example | Width × height | Flags |
+| --- | --- | --- |
+| 540p at 12.5 fps | 896 × 512 | `--aspect_ratio 16:9 --resolution 540p --fps 12.5` |
+| 720p at 25 fps | 1280 × 720 | `--aspect_ratio 16:9 --resolution 720p --fps 25` |
+
+See [output presets](../../lightx2v/models/networks/magi2/output_spec.py) for other aspect ratios. Use `--save_result_path` to change the output file.
 
 ## Presets
 
-Set `--config_json` to the preset matching your GPU and weights. Adjust duration with `--seconds`, resolution with `--resolution` (540p or 720p) and frame rate with `--fps` (12.5 or 25).
+Set `--config_json` to the preset for your hardware and weights.
 
-| GPU | Configuration |
+| Hardware | Presets |
 | --- | --- |
-| H100 80 GB | [BF16](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + Sparse Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
-| RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
-| 240 GB per GPU | [BF16 fully resident](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
+| H100 80 GB | [BF16 + FA3](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8 + FA3](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + Triton Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + Sparse Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
+| RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4 attention](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
+| 240 GB per device | [BF16 fully resident](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
+| Ascend NPU × 8 | [MindIE](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie.json) · [MindIE BF16](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_bf16.json) · [MindIE W8A8](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_w8a8.json) · [RainFusion BF16](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_rainfusion_bf16.json) · [RainFusion FP8](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_rainfusion_fp8.json) |
 | Moore Threads S5000 | [BF16 offload](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_offload.json) · [FP8](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8.json) · [FP8 offload](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8_offload.json) |
 | Hygon BW1000 | [8 DCUs, BF16](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 DCUs, resident service](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_resident.json) · [16 DCUs, resident service](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_16gpu_resident.json) |
 | MetaX C500 64 GiB × 16 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 | Cambricon MLU590 × 8 | [BF16 offload](../../configs/magi2/platforms/mlu590/magi2_8gpu.json) |
-| Biren BR166M | [540p · 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p · 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
+| Biren BR166M | [540p / 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p / 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
 
-For BR166M, install `torch_br` and `lightx2v-patch-biren` and set `PLATFORM=biren_supa`. The loader quantizes only routed experts to W8A16 from the original BF16 checkpoint. Omit `--seconds`, `--resolution` and `--fps` from the launcher to use the preset’s five-second duration, resolution and frame rate.
+### NVIDIA weights and attention
 
-For S5000, set `PLATFORM=musa` and point `model_path` at the model root. The FP8 presets require offline E4M3 weights in both `base/` and `text_encoder/`. Each output channel has one FP32 scale. The loader accepts `fp8-sgl` and `fp8-triton` metadata. Linear layers and MoE quantize activations per token at inference. Attention runs in BF16.
+- The **H100** FP8 presets use `fp8-triton` weights in both `base/` and `text_encoder/`. The original Sage2 backend also serves as the fallback for dense Triton Sage2. It requires `sageattention` with `return_lse=True`. Sparse Sage2 defaults to `sage2_sparsity=0.8`, which may affect output quality.
+- On **RTX 5090**, the FP8 and NVFP4 presets both use `fp8-f16-accum` weights. The FP8 preset uses Sage2, while the NVFP4 preset uses FlashInfer NVFP4 attention. See the [quantization guide](../../tools/convert/quantize/SKILL.md#other-models-and-backends) for checkpoint formats.
 
-For BW1000, set `MODEL_PATH` to the model root and start the [resident service](server/start_hygon_resident.sh). For 16 DCUs, set `NNODES=2`, `MASTER_ADDR` and `NODE_RANK` (0 or 1) on each node.
+### Platform setup
 
-For eight MLU590s on one node (SP8 and EP8), install Cambricon PyTorch and `torch_mlu_ops`, set `MAGI2_MODEL_PATH` to the model root and run the [8-MLU inference script](../platforms/mlu/run_magi2_8card.sh). The `flash_attn3` setting uses the same entry point as MUSA and dispatches to FlashAttention from `torch_mlu_ops` on MLU.
-
-Dense Sage2 requires `sageattention` with `return_lse=True`. Sparse Sage2 defaults to `sage2_sparsity=0.8` and may affect output quality.
-
-## Quantized weights
-
-For FP8 or NVFP4 weights, see the [quantization skill](../../tools/convert/quantize/SKILL.md#other-models-and-backends).
-
-## 16 × MetaX C500 (64 GiB)
-
-The [single-node BF16 preset](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) generates a 10-second 720p video with audio using 16 Euler steps and parallel Turbo VAE decoding. Prepare the checkpoints above and run from the repository root.
-
-- Tested with MetaX PyTorch 2.10 and Transformers 5.17.0. Use FlashAttention 2.6.3 with LSE output, `mcoplib` and `mctlassEx` builds compatible with your MACA and PyTorch versions. Media I/O requires PyAV, FFmpeg, OpenCV, Pillow and pillow-heif.
-- Order visible devices by interconnect locality. SP16 splits ranks 0–7 and 8–15 into two Ulysses groups. Matching ranks across groups exchange KV. With `parallel.ep_use_attn_mesh`, EP16 reuses both mesh dimensions and assigns one MoE head per rank.
-- Shard the dense BF16 projections of 22 resident blocks within each group of eight. The other 18 blocks need about 630 GiB of pinned host memory across the node. Allow memory locking and leave extra host memory for loading, encoders and runtime overhead.
-- `MAGI2_MOE_MAX_H_GB` limits the local MoE Gate/Up tensor per chunk on each device. MetaX defaults to 0.5 GiB (8,192 tokens). Set it to `0.25` for 4,096 tokens. The budget covers only this tensor and is independent of EP communication chunking.
-- The preset compiles the DiT, synchronizes after each block and runs Turbo VAE without compilation. Keep weights and communication unquantized. Leave EP chunking, slot graphs and LoRA disabled.
-
-```bash
-export PLATFORM=metax_cuda DTYPE=BF16
-export TORCHINDUCTOR_COMPILE_THREADS=1
-torchrun --standalone --nproc_per_node=16 -m lightx2v.infer \
-  --model_cls magi2 --task t2av --model_path "$src" \
-  --config_json configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json \
-  --prompt "A red sailboat crosses an alpine lake. Soft wind and rippling water." \
-  --seconds 10 --aspect_ratio 16:9 --seed 42 \
-  --save_result_path ./magi2-c500.mp4
-```
-
-For 5–30 second text requests and 10-second multimodal reference requests, we used 18 resident blocks to leave more device memory for long sequences. The following `jq` command creates a copy of the preset and changes only `offload_resident_blocks`. The 22 offloaded blocks then need about 770 GiB of pinned host memory. Start the server and submit requests with the [T2AV client](server/post_magi2_t2av.py). For references, use `task="t2av"` with an ordered `reference_groups` list. Give each group an `image_path` or `video_path` readable by the server.
-
-```bash
-jq '.offload_resident_blocks = 18' configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json > ./c500-service.json
-PLATFORM=metax_cuda DTYPE=BF16 TORCHINDUCTOR_COMPILE_THREADS=1 \
-  torchrun --standalone --nproc_per_node=16 -m lightx2v.server \
-  --model_cls magi2 --model_path "$src" \
-  --config_json ./c500-service.json --host 127.0.0.1 --port 8000
-```
-
-Run `python -m unittest discover -s tests/magi2` with CPU PyTorch to test sharding and exchange order. With `PLATFORM=metax_cuda DTYPE=BF16` and one visible GPU, the same command also checks configuration loading, FA2, MoE and GELU without checkpoints.
+- On **Moore Threads S5000**, set `PLATFORM=musa`. The FP8 presets require offline E4M3 weights in `base/` and `text_encoder/`, with one FP32 scale per output channel. The loader accepts `fp8-sgl` and `fp8-triton` metadata. Linear layers and MoE quantize activations per token. Attention runs in BF16.
+- On **Hygon BW1000**, set `MODEL_PATH` to the model root and start the [resident service](server/start_hygon_resident.sh). For 16 DCUs, set `NNODES=2` and the same `MASTER_ADDR` on both nodes. Set `NODE_RANK` to 0 on one node and 1 on the other.
+- On **Cambricon MLU590**, install Cambricon PyTorch and `torch_mlu_ops`, set `MAGI2_MODEL_PATH` to the model root and run the [single-node 8-MLU launcher](../platforms/mlu/run_magi2_8card.sh) with SP8 and EP8. The `flash_attn3` setting selects FlashAttention from `torch_mlu_ops`.
+- On **Biren BR166M**, install `torch_br` and `lightx2v-patch-biren` and set `PLATFORM=biren_supa`. The loader quantizes only routed experts to W8A16 from the original BF16 checkpoint. Omit `--seconds`, `--resolution` and `--fps` to use the preset’s five-second duration, resolution and frame rate.

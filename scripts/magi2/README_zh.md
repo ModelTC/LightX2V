@@ -2,89 +2,92 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
-以下命令在仓库根目录执行。8 卡 NVIDIA 预设需要 PyTorch 2.11+ 和 Triton 3.6+，已验证 Transformers 5.17.0 和 5.27.1。16 卡 MetaX 环境见下方 C500 说明。
+MAGI-2 支持文生音视频、首帧图生音视频和多模态参考生成。请在仓库根目录执行以下命令。
 
 ## 下载权重
 
-```bash
-src=/path/to/MAGI-2
-hf download sand-ai/MAGI-2 --local-dir "$src"
-hf download Qwen/Qwen3.5-27B --local-dir "$src/text_encoder"
-hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$src/vae"
-hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$src/ear_vae"
-```
-
-## 启动推理
-
-以下脚本适用于 8 卡 NVIDIA 环境。在启动脚本中将 `lightx2v_path` 设为仓库根目录，`model_path` 设为权重目录，然后运行对应命令。默认使用 H100 BF16 配置。
+将 `model_path` 设为模型根目录，下载 MAGI-2、文本编码器和音视频 VAE 权重。
 
 ```bash
-bash scripts/magi2/run_magi2_t2av_8gpu.sh      # 文生音视频
-bash scripts/magi2/run_magi2_i2av_8gpu.sh      # 首帧图生音视频
-bash scripts/magi2/run_magi2_ref_8gpu.sh       # 多模态参考
-bash scripts/magi2/server/start_server_8gpu.sh # HTTP 服务
+model_path=/path/to/MAGI-2
+hf download sand-ai/MAGI-2 --local-dir "$model_path"
+hf download Qwen/Qwen3.5-27B --local-dir "$model_path/text_encoder"
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$model_path/vae"
+hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$model_path/ear_vae"
 ```
 
-启动 HTTP 服务后，可在另一终端运行[文生音视频](server/post_magi2_t2av.py)或[图生音视频](server/post_magi2_i2av.py)示例。
+## 在 8 张 H100 上推理
+
+8 卡 NVIDIA 预设需要 PyTorch 2.11+ 和 Triton 3.6+。已验证的 Transformers 版本为 5.17.0 和 5.27.1。
+
+### 使用原始 BF16 权重生成音视频
+
+下载完成后，在同一终端执行以下命令。该示例使用 16 步去噪，生成一段 10 秒的 720p 视频，帧率为 25 fps，包含同步音频。
+
+```bash
+lightx2v_path="$PWD"
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+source scripts/base/base.sh
+mkdir -p save_results
+
+torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
+  --model_cls magi2 --task t2av \
+  --model_path "$model_path" \
+  --config_json configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json \
+  --prompt "A golden retriever runs along the beach at sunset. Waves break on the shore." \
+  --seconds 10.0 --aspect_ratio 16:9 --resolution 720p --fps 25 \
+  --seed 42 --save_result_path save_results/magi2_t2av.mp4
+```
+
+### 选择启动脚本
+
+在所选脚本中，将 `lightx2v_path` 设为仓库根目录，`model_path` 设为对应的权重目录。**两个文生音视频脚本默认都使用 FP8 权重。** 如果使用刚下载的 BF16 权重，请将稠密版脚本中的 `--config_json` 改为上例的 BF16 配置路径。
+
+| 任务 | 启动脚本 | H100 默认配置 |
+| --- | --- | --- |
+| 文生音视频（T2AV） | [run_magi2_t2av_8gpu.sh](run_magi2_t2av_8gpu.sh) | FP8 + 自研 Sage2 |
+| 文生音视频（稀疏注意力） | [run_magi2_t2av_8gpu_sparse.sh](run_magi2_t2av_8gpu_sparse.sh) | FP8 + 自研 Sage2（80% 稀疏） |
+| 首帧图生音视频（I2AV，`--image_path`） | [run_magi2_i2av_8gpu.sh](run_magi2_i2av_8gpu.sh) | BF16 + FA3 |
+| 多模态参考生成（`--reference_groups`） | [run_magi2_ref_8gpu.sh](run_magi2_ref_8gpu.sh) | BF16 + FA3 |
+| HTTP 服务 | [server/start_server_8gpu.sh](server/start_server_8gpu.sh) | BF16 + FA3 |
+
+例如，运行 `bash scripts/magi2/run_magi2_t2av_8gpu.sh` 即可根据文本生成音视频。若选择 HTTP 服务，启动后可在另一终端运行[文本请求示例](server/post_magi2_t2av.py)或[图片请求示例](server/post_magi2_i2av.py)。
+
+### 设置时长、分辨率和帧率
+
+脚本中显式指定的参数会覆盖配置文件中的 `request_defaults`。两个 T2AV 脚本都指定了 `--seconds 10.0 --aspect_ratio 16:9 --resolution 720p --fps 25`。切换到 540p、12.5 fps 时，请同时修改 `--resolution` 和 `--fps`。
+
+| 示例 | 宽 × 高 | 启动参数 |
+| --- | --- | --- |
+| 540p，12.5 fps | 896 × 512 | `--aspect_ratio 16:9 --resolution 540p --fps 12.5` |
+| 720p，25 fps | 1280 × 720 | `--aspect_ratio 16:9 --resolution 720p --fps 25` |
+
+其他宽高比对应的尺寸见[分辨率预设](../../lightx2v/models/networks/magi2/output_spec.py)。用 `--save_result_path` 指定输出文件。
 
 ## 选择配置
 
-将脚本中的 `--config_json` 改为与显卡和权重匹配的配置。用 `--seconds` 设置时长，`--resolution` 选择 540p 或 720p，`--fps` 选择 12.5 或 25。
+将 `--config_json` 设为与硬件和权重匹配的配置文件路径。
 
-| GPU | 配置 |
+| 硬件 | 配置文件 |
 | --- | --- |
-| H100 80 GB | [BF16](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + 稀疏 Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
-| RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
-| 单卡 240 GB | [BF16 全常驻](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
-| Moore Threads S5000 | [BF16 卸载](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_offload.json) · [FP8](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8.json) · [FP8 卸载](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8_offload.json) |
+| H100 80 GB | [BF16 + FA3](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8 + FA3](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + 自研 Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + 稀疏 Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
+| RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4 注意力](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
+| 每卡 240 GB | [BF16 全常驻](../../configs/magi2/magi2_8gpu_sp8_ep8.json) |
+| 昇腾 NPU × 8 | [MindIE](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie.json) · [MindIE BF16](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_bf16.json) · [MindIE W8A8](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_w8a8.json) · [RainFusion BF16](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_rainfusion_bf16.json) · [RainFusion FP8](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_rainfusion_fp8.json) |
+| 摩尔线程 S5000 | [BF16 卸载](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_offload.json) · [FP8](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8.json) · [FP8 卸载](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8_offload.json) |
 | 海光 BW1000 | [8 卡 BF16](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 卡常驻服务](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_resident.json) · [16 卡常驻服务](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_16gpu_resident.json) |
 | MetaX C500 64 GiB × 16 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 | 寒武纪 MLU590 × 8 | [BF16 卸载](../../configs/magi2/platforms/mlu590/magi2_8gpu.json) |
-| 壁仞 BR166M | [540p · 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p · 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
+| 壁仞 BR166M | [540p / 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p / 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
 
-BR166M 使用 `PLATFORM=biren_supa`，需安装 `torch_br` 和 `lightx2v-patch-biren`。加载原始 BF16 权重时，仅对路由专家做 W8A16 量化。请移除脚本中的 `--seconds`、`--resolution` 和 `--fps`，以使用预设的 5 秒时长、分辨率和帧率。
+### NVIDIA 权重与注意力后端
 
-S5000 使用 `PLATFORM=musa`，将 `model_path` 指向模型根目录。FP8 预设要求 `base/` 和 `text_encoder/` 都已离线量化为 E4M3，每个输出通道对应一个 FP32 缩放因子。索引支持 `fp8-sgl` 和 `fp8-triton`。推理时，线性层和 MoE 逐 token 动态量化激活值，注意力使用 BF16。
+- **H100** 的 FP8 配置要求 `base/` 和 `text_encoder/` 都使用 `fp8-triton` 权重。原版 Sage2 需要支持 `return_lse=True` 的 `sageattention`。稠密版自研 Sage2 不可用时会回退到原版。稀疏版默认设置 `sage2_sparsity=0.8`，可能影响生成质量。
+- **RTX 5090** 的 FP8 和 NVFP4 配置都使用 `fp8-f16-accum` 权重，注意力后端分别为 Sage2 和 FlashInfer NVFP4。权重格式可参考[量化指南](../../tools/convert/quantize/SKILL.md#other-models-and-backends)。
 
-BW1000 将 `MODEL_PATH` 设为模型根目录后，可启动[常驻服务](server/start_hygon_resident.sh)。使用 16 卡时，两台机器都需设置 `NNODES=2` 和主节点地址 `MASTER_ADDR`，并分别将 `NODE_RANK` 设为 0 和 1。
+### 其他平台设置
 
-MLU590 使用单机 8 卡、SP8 和 EP8。安装寒武纪版 PyTorch 和 `torch_mlu_ops` 后，设置 `MAGI2_MODEL_PATH` 为模型根目录，运行 [8 卡推理脚本](../platforms/mlu/run_magi2_8card.sh)。配置中的 `flash_attn3` 与 MUSA 使用相同的入口，在 MLU 上调用 `torch_mlu_ops` 的 FlashAttention。
-
-稠密 Sage2 需要支持 `return_lse=True` 的 `sageattention`。稀疏 Sage2 默认 `sage2_sparsity=0.8`，可能影响生成质量。
-
-## 量化权重
-
-准备 FP8 或 NVFP4 权重时，请参考[量化 Skill](../../tools/convert/quantize/SKILL.md#other-models-and-backends)。
-
-## 16 × MetaX C500（64 GiB）
-
-[单机 BF16 配置](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json)默认生成 10 秒 720p 音视频，使用 16 步 Euler 和并行 Turbo VAE 解码。请在仓库根目录运行，按上文准备完整权重。
-
-- 本配置已在 MetaX 版 PyTorch 2.10 和 Transformers 5.17.0 上验证。还需要 FlashAttention 2.6.3（需返回 LSE）、`mcoplib` 和 `mctlassEx`。选择与 MACA 和 PyTorch 兼容的版本。音视频读写需要 PyAV、FFmpeg、OpenCV、Pillow 和 pillow-heif。
-- 按高速互连域排列可见设备。SP16 将进程 0–7 和 8–15 分为两组，各自做 8 路 Ulysses，同列进程交换 KV。`parallel.ep_use_attn_mesh` 让 EP16 复用这张通信网格，每个进程负责一个 MoE 头。
-- 22 层常驻，每层的 BF16 稠密投影在 8 卡组内分片。其余 18 层使用锁页内存预取，整机仅这部分权重就需要约 630 GiB。请为加载、编码器和运行时预留额外内存，并允许锁页。
-- `MAGI2_MOE_MAX_H_GB` 控制每卡本地 MoE 每块的 Gate/Up 中间张量大小。MetaX 默认使用 0.5 GiB（8,192 个 token），设为 `0.25` 可降到 4,096 个 token。该预算只覆盖这个张量，独立于 EP 通信分块。
-- 本配置开启 DiT 编译和逐层同步，单独关闭 Turbo VAE 编译。请保持权重和通信未量化，关闭 EP 分块、slot graph 与 LoRA。
-
-```bash
-export PLATFORM=metax_cuda DTYPE=BF16
-export TORCHINDUCTOR_COMPILE_THREADS=1
-torchrun --standalone --nproc_per_node=16 -m lightx2v.infer \
-  --model_cls magi2 --task t2av --model_path "$src" \
-  --config_json configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json \
-  --prompt "A red sailboat crosses an alpine lake. Soft wind and rippling water." \
-  --seconds 10 --aspect_ratio 16:9 --seed 42 \
-  --save_result_path ./magi2-c500.mp4
-```
-
-测试 5–30 秒文生音视频和 10 秒多模态参考时，服务使用 18 层常驻，给长序列留出显存。下面用 `jq` 生成配置副本，仅修改 `offload_resident_blocks`。其余 22 层约需 770 GiB 锁页主机内存。启动服务后，通过 [T2AV 客户端](server/post_magi2_t2av.py) 提交请求。参考生成沿用 `task="t2av"`，在请求中按顺序添加 `reference_groups`，每组指定一个 `image_path` 或 `video_path`。请使用服务进程可读的路径。
-
-```bash
-jq '.offload_resident_blocks = 18' configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json > ./c500-service.json
-PLATFORM=metax_cuda DTYPE=BF16 TORCHINDUCTOR_COMPILE_THREADS=1 \
-  torchrun --standalone --nproc_per_node=16 -m lightx2v.server \
-  --model_cls magi2 --model_path "$src" \
-  --config_json ./c500-service.json --host 127.0.0.1 --port 8000
-```
-
-在安装 PyTorch 的 CPU 环境中运行 `python -m unittest discover -s tests/magi2` 检查分片和通信顺序。设置 `PLATFORM=metax_cuda DTYPE=BF16` 后，同一命令还会在单卡上检查配置加载、FA2、MoE 和 GELU，无需下载权重。
+- **摩尔线程 S5000** 使用 `PLATFORM=musa`。FP8 配置要求 `base/` 和 `text_encoder/` 都已离线量化为 E4M3，每个输出通道对应一个 FP32 缩放因子。权重索引支持 `fp8-sgl` 和 `fp8-triton`。推理时，线性层和 MoE 逐 token 量化激活值，注意力使用 BF16。
+- 在 **海光 BW1000** 上，将 `MODEL_PATH` 设为模型根目录后，启动[常驻服务](server/start_hygon_resident.sh)。使用 16 卡时，在两台机器上设置 `NNODES=2` 和相同的 `MASTER_ADDR`，并分别将 `NODE_RANK` 设为 0 和 1。
+- 在 **寒武纪 MLU590** 上，安装寒武纪版 PyTorch 和 `torch_mlu_ops`，将 `MAGI2_MODEL_PATH` 设为模型根目录，运行[单机 8 卡脚本](../platforms/mlu/run_magi2_8card.sh)（SP8、EP8）。配置中的 `flash_attn3` 会调用 `torch_mlu_ops` 的 FlashAttention。
+- 在 **壁仞 BR166M** 上，安装 `torch_br` 和 `lightx2v-patch-biren`，设置 `PLATFORM=biren_supa`。加载原始 BF16 权重时，仅对路由专家做 W8A16 量化。移除脚本中的 `--seconds`、`--resolution` 和 `--fps`，即可使用预设的 5 秒时长、分辨率和帧率。
