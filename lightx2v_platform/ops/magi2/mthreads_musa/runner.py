@@ -13,6 +13,18 @@ import torch.distributed as dist
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
+def configure(config: dict) -> None:
+    if config.get("single_shot_release"):
+        config["unload_modules"] = True
+    if config.get("text_encoder_quant_scheme") == "Default":
+        config.pop("text_encoder_quant_scheme")
+    if config.get("weight_auto_quant"):
+        raise ValueError("MAGI-2 on MUSA requires offline weights. Disable weight_auto_quant.")
+    for component in ("dit", "text_encoder"):
+        if config.get(f"{component}_quant_scheme") not in (None, "Default", "fp8-triton") or config.get(f"{component}_fp8_activation_qmax") is not None:
+            raise ValueError(f"Unsupported MAGI-2 {component} checkpoint on MUSA. Use BF16 or per-channel FP8.")
+
+
 def create_host_group(world_size: int):
     if world_size > 1 and dist.is_gloo_available():
         return dist.new_group(backend="gloo")

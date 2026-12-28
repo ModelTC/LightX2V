@@ -24,6 +24,8 @@ class PlatformBaseModel(Magi2BaseModel):
         self.post_infer_class = PlatformPostInfer
         self.dense_weight_sharding = bool(self.config.get("dense_weight_sharding") and self.sp_group is not None and dist.get_world_size(self.sp_group) > 1)
         if self.dense_weight_sharding:
+            if self.config.get("magi2_slot_graph"):
+                raise ValueError("dense_weight_sharding cannot use magi2_slot_graph")
             from lightx2v_platform.ops.magi2.mthreads_musa.dense_sharding import ShardedMagi2OffloadTransformerInfer, ShardedMagi2TransformerInfer
 
             self.transformer_infer_class = ShardedMagi2OffloadTransformerInfer if self.cpu_offload else ShardedMagi2TransformerInfer

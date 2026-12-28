@@ -20,6 +20,6 @@ def select_kernel(default, name=None):
 def configure(config: dict) -> None:
     """Validate platform-specific options before opening any checkpoint."""
     if backend is not None:
-        backend.config.configure(config)
+        backend.runner.configure(config)
     elif config.get("hybrid_host_offload") or config.get("dense_weight_sharding") or config.get("single_shot_release"):
         raise ValueError(f"Platform {PLATFORM!r} does not support these MAGI-2 memory options")
