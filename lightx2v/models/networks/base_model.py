@@ -107,10 +107,9 @@ class BaseTransformerModel(ABC):
         if self.dit_quantized:
             self._check_dit_quantized()
         self._init_tensor_parallel()
-        from lightx2v.common.offload.block_loader import validate_contiguous_config
         from lightx2v_platform.ops.offload import get_block_offload_backend
 
-        validate_contiguous_config(self.config, lora_path)
+        self._validate_contiguous_config(lora_path)
         from lightx2v.common.offload.numa_weights import validate_numa_config
 
         validate_numa_config(self.config, lora_path)
@@ -123,6 +122,11 @@ class BaseTransformerModel(ABC):
                 backend.prepare()
             if self.config.get("cpu_offload_block_contiguous", False) or (backend is not None and backend.validate_checkpoint):
                 self._checkpoint_metadata = {}
+
+    def _validate_contiguous_config(self, lora_path):
+        from lightx2v.common.offload.block_loader import validate_contiguous_config
+
+        validate_contiguous_config(self.config, lora_path)
 
     def _init_tensor_parallel(self):
         if self.config.get("tensor_parallel", False):

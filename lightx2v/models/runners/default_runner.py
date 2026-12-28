@@ -16,6 +16,7 @@ from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.image_io import save_rgb_image
+from lightx2v.utils.memory import maybe_empty_cache
 from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.video_io import normalize_vae_frames_, publish_video, resolve_video_output_path, save_video
@@ -288,41 +289,7 @@ class DefaultRunner(BaseRunner):
 
     def maybe_empty_cache(self, *, force: bool = False, collect_garbage: bool = False) -> bool:
         """Collect Python garbage when requested and release cached device memory under pressure."""
-        gib = 1024**3
-        min_free_bytes = float(self.config.get("empty_cache_min_free_gib", 4)) * gib
-        min_reclaimable_bytes = float(self.config.get("empty_cache_min_reclaimable_gib", 2)) * gib
-
-        if AI_DEVICE == "mps":
-            free_bytes = max(torch_device_module.recommended_max_memory() - torch_device_module.driver_allocated_memory(), 0)
-        else:
-            free_bytes, _ = torch_device_module.mem_get_info()
-        check_cache = force or free_bytes < min_free_bytes
-        if collect_garbage or check_cache:
-            gc.collect()
-        if not check_cache:
-            return False
-
-        if AI_DEVICE == "mps":
-            allocated_bytes = torch_device_module.current_allocated_memory()
-            reserved_bytes = torch_device_module.driver_allocated_memory()
-            recommended_max_bytes = torch_device_module.recommended_max_memory()
-            free_bytes = max(recommended_max_bytes - reserved_bytes, 0)
-            memory_info = (
-                f"headroom={free_bytes / gib:.2f} GiB, current_allocated={allocated_bytes / gib:.2f} GiB, "
-                f"driver_allocated={reserved_bytes / gib:.2f} GiB, recommended_max={recommended_max_bytes / gib:.2f} GiB"
-            )
-        else:
-            allocated_bytes = torch_device_module.memory_allocated()
-            reserved_bytes = torch_device_module.memory_reserved()
-            memory_info = f"free={free_bytes / gib:.2f} GiB, allocated={allocated_bytes / gib:.2f} GiB, reserved={reserved_bytes / gib:.2f} GiB"
-        reclaimable_bytes = max(reserved_bytes - allocated_bytes, 0)
-
-        if force or reclaimable_bytes >= min_reclaimable_bytes:
-            logger.info(f"[Memory] Emptying {AI_DEVICE} cache: {memory_info}, reclaimable={reclaimable_bytes / gib:.2f} GiB, force={force}")
-            torch_device_module.empty_cache()
-            return True
-
-        return False
+        return maybe_empty_cache(self.config, force=force, collect_garbage=collect_garbage)
 
     def get_transformer_models(self):
         return (self.model,) if self.model is not None else ()

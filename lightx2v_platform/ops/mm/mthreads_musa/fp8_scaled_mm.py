@@ -10,10 +10,19 @@ This module uses the row-wise scale support exposed by ``torch_musa`` through
 
 from __future__ import annotations
 
+import math
+
 import torch
+
+from lightx2v_platform.base import global_var
 
 FP8_DTYPE = torch.float8_e4m3fn
 _OUTPUT_DTYPES = (torch.bfloat16, torch.float16)
+
+
+def _is_musa(device: torch.device) -> bool:
+    # torchada may expose a MUSA device through the CUDA compatibility API.
+    return device.type == "musa" or (device.type == "cuda" and global_var.PLATFORM == "musa")
 
 
 def _check_2d(name: str, tensor: torch.Tensor) -> None:
@@ -37,6 +46,7 @@ def per_token_quant_fp8(
     input_tensor: torch.Tensor,
     *,
     output: torch.Tensor | None = None,
+    qmax: float = 448.0,
     eps: float = 1e-12,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dynamically quantize a 2D activation tensor to FP8 per token.
@@ -44,6 +54,7 @@ def per_token_quant_fp8(
     Args:
         input_tensor: Floating-point activation matrix shaped ``[M, K]``.
         output: Optional preallocated FP8 output shaped ``[M, K]``.
+        qmax: Positive quantization limit, at most the E4M3 maximum of 448.
         eps: Minimum absolute maximum used for zero rows.
 
     Returns:
@@ -53,8 +64,10 @@ def per_token_quant_fp8(
     _check_2d("input_tensor", input_tensor)
     if not input_tensor.is_floating_point():
         raise TypeError(f"input_tensor must be floating point, got {input_tensor.dtype}")
-    if input_tensor.device.type != "musa":
+    if not _is_musa(input_tensor.device):
         raise ValueError(f"input_tensor must be on MUSA, got {input_tensor.device}")
+    if not 0 < qmax <= 448.0 or not math.isfinite(eps) or eps <= 0:
+        raise ValueError("Invalid FP8 quantization range")
 
     if output is not None:
         if output.shape != input_tensor.shape:
@@ -62,9 +75,8 @@ def per_token_quant_fp8(
         if output.dtype != FP8_DTYPE or output.device != input_tensor.device:
             raise ValueError(f"output must use {FP8_DTYPE} on {input_tensor.device}, got {output.dtype} on {output.device}")
 
-    fp8_max = torch.finfo(FP8_DTYPE).max
-    scale = input_tensor.abs().float().amax(dim=-1, keepdim=True).clamp_min(eps) / fp8_max
-    quantized = (input_tensor.float() / scale).clamp(-fp8_max, fp8_max).to(FP8_DTYPE)
+    scale = input_tensor.abs().amax(dim=-1, keepdim=True).float().clamp_min_(eps).div_(qmax)
+    quantized = (input_tensor / scale).clamp_(-qmax, qmax).to(FP8_DTYPE)
     if output is not None:
         output.copy_(quantized)
         quantized = output
@@ -95,7 +107,7 @@ def fp8_scaled_mm(
         raise ValueError(f"incompatible matrix shapes: {tuple(mat_a.shape)} and {tuple(mat_b.shape)}")
     if mat_a.dtype != FP8_DTYPE or mat_b.dtype != FP8_DTYPE:
         raise TypeError(f"mat_a and mat_b must both use {FP8_DTYPE}")
-    if mat_a.device != mat_b.device or mat_a.device.type != "musa":
+    if mat_a.device != mat_b.device or not _is_musa(mat_a.device):
         raise ValueError(f"mat_a and mat_b must be on the same MUSA device, got {mat_a.device} and {mat_b.device}")
     if scale_a.dtype != torch.float32 or scale_b.dtype != torch.float32:
         raise TypeError("scale_a and scale_b must use torch.float32")

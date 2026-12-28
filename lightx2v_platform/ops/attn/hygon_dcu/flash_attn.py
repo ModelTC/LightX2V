@@ -10,8 +10,13 @@ try:
     from flash_attn import sparse_attn_with_sla
 
     SAPRDE_LINEAR_ATTN = True
-except ModuleNotFoundError:
+except ImportError:
     SAPRDE_LINEAR_ATTN = False
+
+try:
+    from flash_attn import flash_attn_func
+except ImportError:
+    flash_attn_func = None
 
 # Try to import Flash Attention (ROCm version 2.6.1)
 try:
@@ -48,6 +53,21 @@ class FlashAttnHygonDcu(AttnWeightTemplate):
             logger.info("Flash Attention 2.6.1 (ROCm) is available and will be used.")
         else:
             logger.warning("Flash Attention not available. Using PyTorch SDPA fallback.")
+
+    @staticmethod
+    def apply_with_lse(q, k, v, softmax_scale=None):
+        """Dense GQA on [tokens, heads, dim]. Return [tokens, heads * dim] and FP32 [tokens, heads] LSE."""
+        if flash_attn_func is None:
+            return None
+        result = flash_attn_func(q[None], k[None], v[None], softmax_scale=softmax_scale, return_attn_probs=True)
+        # Some DTK builds expose FlashAttention without the auxiliary LSE output.
+        if not isinstance(result, (tuple, list)) or len(result) < 2:
+            return None
+        out, lse = result[:2]
+        tokens, heads, dim = q.shape
+        if not isinstance(lse, torch.Tensor) or lse.shape != (1, heads, tokens) or lse.dtype != torch.float32:
+            return None
+        return out.reshape(tokens, heads * dim), lse[0].transpose(0, 1)
 
     def apply(
         self,

@@ -1,0 +1,36 @@
+{
+  "attn_type": "flash_attn3",
+  "use_turbo_vae": true,
+  "magi2_direct_video_output": true,
+  "vae_decode_parallel": true,
+  "lazy_load": true,
+  "text_encoder_cpu_offload": false,
+  "vae_cpu_offload": false,
+  "cpu_offload": true,
+  "offload_granularity": "block",
+  "cpu_offload_block_contiguous": false,
+  "hybrid_host_offload": true,
+  "pre_post_resident": true,
+  "offload_resident_blocks": 9,
+  "pin_cpu_weights": true,
+  "use_compile": false,
+  "warmup": false,
+  "load_workers": 4,
+  "parallel": {
+    "cfg_p_size": 1,
+    "seq_p_size": 8,
+    "seq_p_attn_type": "ulysses",
+    "ep_size": 8,
+    "overlap_ep": true
+  },
+  "request_defaults": {
+    "seconds": 10.0,
+    "aspect_ratio": "16:9",
+    "infer_steps": 16,
+    "video_shift": 7.0,
+    "audio_shift": 3.0,
+    "generate_audio": true,
+    "video_decoder": "turbo",
+    "seed": 42
+  }
+}
