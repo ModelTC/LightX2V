@@ -609,13 +609,12 @@ def stream_magi2_units(
     unit_names = sorted(units, key=unit_sort_key)
     total_units = len(unit_names)
     t_start = time.perf_counter()
+    open_shard = loader.open_shard if loader is not None else safe_open
 
     def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
         path, entries = item
-        if loader is not None and loader.use_mmap:
-            return loader.read_shard(path, entries, shard.row_range, ep_suffixes)
         out: dict[str, torch.Tensor] = {}
-        with safe_open(path, framework="pt") as handle:
+        with open_shard(path, framework="pt") as handle:
             for source_name, target_name in entries:
                 row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
                 out[target_name] = _read_rows(handle, source_name, row_range=row_range)

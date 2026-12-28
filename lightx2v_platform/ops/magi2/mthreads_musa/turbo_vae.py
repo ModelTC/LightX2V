@@ -61,13 +61,3 @@ def gather_windows(local_chunks, window_count, frames, *, repeat_last_frame, dev
     if repeat_last_frame:
         output[-1].copy_(output[-2])
     return output
-
-
-def collect_frames(chunks, frames, *, repeat_last_frame):
-    """Copy a locally decoded clip to a fresh host allocation."""
-    clip = torch.cat(chunks, dim=0)[:frames]
-    output = host_buffer((frames + int(repeat_last_frame), *clip.shape[1:]))
-    output[:frames].copy_(clip, non_blocking=False)
-    if repeat_last_frame:
-        output[-1].copy_(output[-2])
-    return output

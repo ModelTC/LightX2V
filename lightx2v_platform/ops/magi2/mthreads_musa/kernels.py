@@ -6,7 +6,6 @@ from __future__ import annotations
 import os
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -38,20 +37,13 @@ def _swiglu7_interleaved_kernel(x_ptr, out_ptr, n_pairs, alpha, limit, BLOCK_P: 
     tl.store(out_ptr + p_offs, val.to(out_ptr.dtype.element_ty), mask=p_mask)
 
 
-def swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
-    from lightx2v.models.networks.magi2.kernels import SWIGLU7_ALPHA, SWIGLU7_LIMIT
+def magi2_swiglu7_interleaved_op(x: torch.Tensor) -> torch.Tensor:
+    from lightx2v.models.networks.magi2.kernels import SWIGLU7_ALPHA, SWIGLU7_LIMIT, _swiglu7_interleaved_torch
 
     if x.device.type == "cpu" or x.numel() == 0:
-        dtype = x.dtype
-        xf = x.float()
-        gate, up = xf[..., ::2], xf[..., 1::2]
-        gate = gate.clamp(max=SWIGLU7_LIMIT)
-        up = up.clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
-        return (gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1.0)).to(dtype)
-    if not x.is_contiguous():
-        x = x.contiguous()
-    out_shape = (*x.shape[:-1], x.shape[-1] // 2)
-    out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+        return _swiglu7_interleaved_torch(x)
+    x = x.contiguous()
+    out = x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
     n_pairs = out.numel()
     block_p = 1024
     _swiglu7_interleaved_kernel[(triton.cdiv(n_pairs, block_p),)](
@@ -144,33 +136,21 @@ def _swiglu7_fp8(gu):
     return q, scale
 
 
-def _routed_chunk(tokens, gate, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts, w13_scale, w2_scale):
+def _routed_chunk(tokens, gate, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts, w13_scale=None, w2_scale=None):
+    from lightx2v.models.networks.magi2.kernels import _route_tokens_torch
+
     num_tokens, _, head_dim = tokens.shape
     dev = tokens.device
     total_experts = num_heads * num_experts
-
-    from lightx2v.models.networks.magi2.kernels import ROUTE_NORM_EPS
-
-    # Route on the unquantized tokens in FP32.
-    per_head = tokens.float().transpose(0, 1)  # [H, N, D]
-    gate_t = gate.view(num_heads, num_experts, head_dim).transpose(1, 2).float()
-    logits = torch.bmm(per_head, gate_t)  # [H, N, E]
-    scores = F.softmax(logits, dim=-1) if score_func == "softmax" else logits.sigmoid()
-    biased = scores + expert_bias.view(num_heads, 1, num_experts)
-    topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]  # [H, N, K]
-    topk_weights = scores.gather(-1, topk_ids)
-    del per_head, gate_t, logits, scores, biased
-    if route_norm and top_k > 1:
-        topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
-    topk_weights = (topk_weights * route_scale).contiguous()
+    topk_ids, topk_weights = _route_tokens_torch(tokens, gate, expert_bias, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
 
     id_dtype = torch.int16 if total_experts <= 32767 else torch.int32
     head_offsets = (torch.arange(num_heads, device=dev, dtype=id_dtype) * num_experts).view(num_heads, 1, 1)
     global_ids = (topk_ids.to(id_dtype) + head_offsets).reshape(-1)
     del topk_ids
     order = torch.argsort(global_ids)
-    sorted_ids = global_ids.index_select(0, order).to(torch.int32)
-    counts = torch.bincount(sorted_ids, minlength=total_experts).to(torch.int32)
+    counts = torch.bincount(global_ids.to(torch.int32), minlength=total_experts).to(torch.int32)
+    del global_ids
 
     per_head_bf16 = tokens.transpose(0, 1).contiguous().view(num_heads * num_tokens, head_dim).bfloat16()
     tok_idx = torch.div(order, top_k, rounding_mode="floor")
@@ -185,12 +165,12 @@ def _routed_chunk(tokens, gate, expert_bias, w13, w2, top_k, route_scale, route_
         del q, scale
     else:
         a, a_scale = per_head_bf16.index_select(0, tok_idx), None
-    del per_head_bf16, tok_idx, global_ids, sorted_ids
+    del per_head_bf16, tok_idx
 
     total_rows = order.numel()
     gu = _grouped_gemm(a, w13, layout, a_scale, w13_scale)
     del a, a_scale
-    act, act_scale = _swiglu7_fp8(gu) if fp8 else (swiglu7_interleaved(gu), None)
+    act, act_scale = _swiglu7_fp8(gu) if fp8 else (magi2_swiglu7_interleaved_op(gu), None)
     del gu
     y = _grouped_gemm(act, w2, layout, act_scale, w2_scale)
     del act, act_scale
@@ -212,9 +192,15 @@ def _routed_chunk(tokens, gate, expert_bias, w13, w2, top_k, route_scale, route_
     return out_hn.view(num_heads, num_tokens, head_dim).transpose(0, 1).contiguous()
 
 
-def routed_moe(
+def prepare_router_gate(gate_fp32: torch.Tensor) -> torch.Tensor:
+    # MUSA routes directly in FP32 and needs no BF16x3 gate decomposition.
+    return gate_fp32
+
+
+def magi2_mh_moe_ranked_op(
     tokens: torch.Tensor,
-    gate: torch.Tensor,
+    gate3: torch.Tensor,
+    gate_fp32: torch.Tensor,
     expert_bias: torch.Tensor,
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -224,14 +210,17 @@ def routed_moe(
     score_func: str,
     num_heads: int,
     num_experts: int,
-    w13_scale: torch.Tensor | None,
-    w2_scale: torch.Tensor | None,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    activation_qmax: float | None = None,
 ) -> torch.Tensor:
     """Route in FP32 and bound the temporary activations for long clips."""
+    if activation_qmax is not None:
+        raise ValueError("MAGI-2 on MUSA requires full-range per-token FP8 activations")
     if tokens.shape[0] == 0:
         return torch.empty_like(tokens)
     fp8 = w13.dtype == torch.float8_e4m3fn
-    args = (gate, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts)
+    scales = ()
     if fp8 or w13_scale is not None or w2_scale is not None:
         head_dim, inter = tokens.shape[2], w13.shape[1] // 2
         if w13.shape != (num_heads * num_experts, inter * 2, head_dim) or w2.shape != (num_heads * num_experts, head_dim, inter):
@@ -239,39 +228,29 @@ def routed_moe(
         for w, scale in ((w13, w13_scale), (w2, w2_scale)):
             if w.dtype != torch.float8_e4m3fn or not w.is_contiguous() or scale is None or scale.dtype != torch.float32 or scale.shape not in (w.shape[:2], (*w.shape[:2], 1)):
                 raise ValueError("MAGI-2 FP8 experts require contiguous E4M3 weights and one FP32 scale per output channel")
+        scales = (w13_scale.contiguous(), w2_scale.contiguous())
     elif w13.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
         raise ValueError("MAGI-2 on MUSA supports BF16 and per-channel FP8 experts")
-    elif _mate_ragged_moe_gemm_16bit is None or os.environ.get("MAGI2_MOE_MATE", "1") == "0":
+
+    if not fp8 and (_mate_ragged_moe_gemm_16bit is None or os.environ.get("MAGI2_MOE_MATE", "1") == "0"):
         from lightx2v.models.networks.magi2.kernels import _mh_moe_torch_fallback
 
+        run_chunk = _mh_moe_torch_fallback
         chunk = max(1, int(os.environ.get("MAGI2_MOE_FALLBACK_CHUNK_TOKENS", "32768")))
-        if tokens.size(0) <= chunk:
-            return _mh_moe_torch_fallback(tokens, *args)
-        return torch.cat([_mh_moe_torch_fallback(part, *args) for part in tokens.split(chunk)])
+    else:
+        run_chunk = _routed_chunk
+        w13, w2 = w13.contiguous(), w2.contiguous()
+        # Simultaneously live per expert row: BF16 gate/up and FP8 or BF16 activation.
+        max_h_bytes = int(float(os.environ.get("MAGI2_MOE_MAX_H_GB", "1.6")) * (1024**3))
+        bytes_per_token = num_heads * top_k * (w13.shape[1] // 2) * (5 if fp8 else 6)
+        chunk = max(1, max_h_bytes // bytes_per_token)
 
-    # Simultaneously live per expert row: BF16 gate/up and FP8 or BF16 activation.
-    max_h_bytes = int(float(os.environ.get("MAGI2_MOE_MAX_H_GB", "1.6")) * (1024**3))
-    bytes_per_token = num_heads * top_k * (w13.shape[1] // 2) * (5 if fp8 else 6)
-    chunk = max(1, max_h_bytes // bytes_per_token)
-    args = (
-        gate,
-        expert_bias,
-        w13.contiguous(),
-        w2.contiguous(),
-        top_k,
-        route_scale,
-        route_norm,
-        score_func,
-        num_heads,
-        num_experts,
-        w13_scale.contiguous() if fp8 else None,
-        w2_scale.contiguous() if fp8 else None,
-    )
+    args = (gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts, *scales)
     if tokens.size(0) <= chunk:
-        return _routed_chunk(tokens, *args)
+        return run_chunk(tokens, *args)
     out = torch.empty_like(tokens)
     for part, dst in zip(tokens.split(chunk), out.split(chunk)):
-        dst.copy_(_routed_chunk(part, *args))
+        dst.copy_(run_chunk(part, *args))
     return out
 
 
@@ -353,33 +332,3 @@ def flash_with_sinks(
         if used < total_tokens:
             out_buf[used:].zero_()
     return out_buf
-
-
-# Match the shared torch.library schemas at registration.
-magi2_swiglu7_interleaved_op = swiglu7_interleaved
-
-
-def prepare_router_gate(gate_fp32: torch.Tensor) -> torch.Tensor:
-    return gate_fp32
-
-
-def magi2_mh_moe_ranked_op(
-    tokens: torch.Tensor,
-    gate3: torch.Tensor,
-    gate_fp32: torch.Tensor,
-    expert_bias: torch.Tensor,
-    w13: torch.Tensor,
-    w2: torch.Tensor,
-    top_k: int,
-    route_scale: float,
-    route_norm: bool,
-    score_func: str,
-    num_heads: int,
-    num_experts: int,
-    w13_scale: torch.Tensor | None = None,
-    w2_scale: torch.Tensor | None = None,
-    activation_qmax: float | None = None,
-) -> torch.Tensor:
-    if activation_qmax is not None:
-        raise ValueError("MAGI-2 on MUSA requires full-range per-token FP8 activations")
-    return routed_moe(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts, w13_scale, w2_scale)

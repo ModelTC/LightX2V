@@ -70,7 +70,7 @@ class _Magi2TwoFamilyOffloadMixin:
 
         use_contiguous = bool(self.config.get("cpu_offload_block_contiguous", False))
 
-        manager = backend.offload.slot_manager_class(use_contiguous) if backend is not None else EventSlotWeightAsyncStreamManager
+        manager = EventSlotWeightAsyncStreamManager if backend is None or use_contiguous else backend.offload.StagedEventSlotManager
 
         if block_weights.offload_mm_block_cuda_buffers is not None and block_weights.mm_offload_indices:
             mgr_mm = manager("block", load_stream=self.load_stream, compute_stream=self.compute_stream)

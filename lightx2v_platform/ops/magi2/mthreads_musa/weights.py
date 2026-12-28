@@ -7,11 +7,12 @@ import ctypes
 import mmap
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import lru_cache
 
-import safetensors.torch
 import torch
 from loguru import logger
+from safetensors import safe_open
 
 from lightx2v.models.networks.magi2.checkpoint_io import _OFFICIAL_EP_SHARD_SUFFIXES, _UnpinnedCPUWeightMap, is_official_fp32_key
 
@@ -81,6 +82,15 @@ def _parallel_copy_(dst: torch.Tensor, src: torch.Tensor, pool: ThreadPoolExecut
     list(pool.map(copy_rows, range(0, dst.size(0), step)))
 
 
+def pin_encoder_weight(encoder, weight):
+    try:
+        return weight.pin_memory()
+    except RuntimeError:
+        logger.warning("[magi2] Qwen pin_memory failed; keeping remaining encoder layers pageable")
+        encoder.pin_cpu_weights = False
+        return weight
+
+
 def validate_fp8_weights(tensors):
     """Check pairs before either tensor is popped, split by modality or interleaved."""
     for name, weight in tensors.items():
@@ -104,58 +114,52 @@ class MusaWeightLoader:
 
     def __init__(self, *, pin_cpu: bool, hybrid_host_offload: bool, workers: int, fp8: bool) -> None:
         self.fp8 = fp8
-        self._shared = {}
-        self._pinned = set()
+        self._host_views: dict[str, torch.Tensor] = {}
         self.hybrid = pin_cpu and (hybrid_host_offload or os.environ.get("MAGI2_HYBRID_HOST") == "1")
         self.exact_pin = self.hybrid or (pin_cpu and os.environ.get("MAGI2_EXACT_PIN", "1") == "1")
-        self.use_mmap = self.hybrid or not pin_cpu
         self.workers = workers
-        self._files: dict[str, dict[str, torch.Tensor]] = {}
+        self._files: dict[str, safe_open] | None = {} if self.hybrid or not pin_cpu else None
 
     def validate(self, weight_map):
         if self.fp8 != any(name.endswith("_scale") for name in weight_map):
             raise ValueError("MAGI-2 checkpoint scales do not match the configured DiT precision. FP8 requires prequantized weights.")
 
-    def read_shard(self, path, entries, row_range, ep_suffixes):
-        # The streaming loop submits at most one job per path and joins all
-        # shard reads before advancing to the next unit.
+    def open_shard(self, path, *, framework):
+        if self._files is None:
+            return safe_open(path, framework=framework)
+        # One reader per path and stream. Keep the mapping across units without
+        # materializing views for every tensor in the file.
         if path not in self._files:
-            self._files[path] = safetensors.torch.load_file(path, device="cpu")
-        views = self._files[path]
-        out = {}
-        for source_name, target_name in entries:
-            tensor = views[source_name]
-            if row_range is not None and target_name.removesuffix("_scale").endswith(ep_suffixes):
-                start, end = row_range
-                if end > tensor.shape[0]:
-                    raise ValueError(f"{source_name}: expert shard rows [{start}, {end}) exceed {tensor.shape[0]}")
-                tensor = tensor[start:end]
-            out[target_name] = tensor
-        return out
+            self._files[path] = safe_open(path, framework=framework, device="cpu")
+        return nullcontext(self._files[path])
 
     def prepare_unit(self, raw, unit, unit_device, pool):
         """Keep per-channel weights and scales in the same row order through Gate/Up interleaving."""
         if self.fp8:
             validate_fp8_weights(raw)
-        self._shared.clear()
-        self._pinned.clear()
-        for name in list(raw):
-            tensor = raw[name]
-            if unit_device.type != "cpu":
-                # The shared loader applies the same permutation to each weight and its scale.
+        if unit_device.type != "cpu":
+            # Run the shared gate/up permutation on the resident device.
+            for name, tensor in raw.items():
                 raw[name] = tensor.to(unit_device)
-            elif self.exact_pin and name.removesuffix("_scale").endswith(".moe_mlp.experts.w13_weight"):
+            return
+        if not self.exact_pin:
+            return
+        for name in list(raw):
+            weight_key = name.removesuffix("_scale")
+            if weight_key.endswith(".moe_mlp.experts.w13_weight"):
                 unit[name] = self.pin(raw.pop(name), pool, interleave=True)
-                self._pinned.add(name)
-            elif self.hybrid and not name.removesuffix("_scale").endswith(_OFFICIAL_EP_SHARD_SUFFIXES):
-                self._shared[name] = tensor
+                self._host_views[name] = unit[name]
+            elif self.hybrid and not weight_key.endswith(_OFFICIAL_EP_SHARD_SUFFIXES):
+                self._host_views[name] = raw[name]
 
     def prepare_host_unit(self, unit, pool):
         if not self.exact_pin:
             return unit
+        # Interleaving and dtype casts replace views, so compare identity, not keys.
         for name, tensor in unit.items():
-            if name not in self._pinned and self._shared.get(name) is not tensor:
+            if self._host_views.get(name) is not tensor:
                 unit[name] = self.pin(tensor, pool)
+        self._host_views.clear()
         return _UnpinnedCPUWeightMap(unit)
 
     def pin(self, tensor: torch.Tensor, pool: ThreadPoolExecutor, *, interleave: bool = False) -> torch.Tensor:

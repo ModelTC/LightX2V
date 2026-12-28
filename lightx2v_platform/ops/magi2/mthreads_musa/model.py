@@ -8,6 +8,7 @@ import torch.distributed as dist
 from lightx2v.models.networks.magi2.base_model import Magi2BaseModel
 from lightx2v.models.networks.magi2.infer.post_infer import Magi2PostInfer
 
+from .dense_sharding import ShardedMagi2OffloadTransformerInfer, ShardedMagi2TransformerInfer, shard_dense_weights
 from .weights import MusaWeightLoader, validate_fp8_weights
 
 
@@ -26,8 +27,6 @@ class PlatformBaseModel(Magi2BaseModel):
         if self.dense_weight_sharding:
             if self.config.get("magi2_slot_graph"):
                 raise ValueError("dense_weight_sharding cannot use magi2_slot_graph")
-            from lightx2v_platform.ops.magi2.mthreads_musa.dense_sharding import ShardedMagi2OffloadTransformerInfer, ShardedMagi2TransformerInfer
-
             self.transformer_infer_class = ShardedMagi2OffloadTransformerInfer if self.cpu_offload else ShardedMagi2TransformerInfer
 
     def _select_resident_blocks(self, count: int) -> frozenset[int]:
@@ -50,8 +49,6 @@ class PlatformBaseModel(Magi2BaseModel):
         )
 
     def _shard_dense_block(self, block_idx):
-        from lightx2v_platform.ops.magi2.mthreads_musa.dense_sharding import shard_dense_weights
-
         shard_dense_weights(self.transformer_weights.blocks[block_idx], dist.get_rank(self.sp_group), dist.get_world_size(self.sp_group))
 
     def _load_streamed_block(self, block_idx, unit_dict):

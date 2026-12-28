@@ -192,7 +192,7 @@ class Magi2Runner(Magi2BaseRunner):
             first_frame = None
             pil_image = _load_first_frame_image(image_input)
             if self._stages is not None and (pil_image is not None or images or videos):
-                self._stages.load_video_encoder()
+                self._stages.load_video_vae()
             if pil_image is not None:
                 assert self.video_vae is not None
                 first_frame = self.video_vae.encode_first_frame(pil_image, width=width, height=height)

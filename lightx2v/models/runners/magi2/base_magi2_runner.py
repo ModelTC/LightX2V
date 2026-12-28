@@ -173,7 +173,8 @@ class Magi2BaseRunner(BaseRunner):
                     if self.world_size > 1:
                         dist.barrier()
                 else:
-                    frames_thwc, audio_waveform, fps = backend.runner.run_generation(self, input_info)
+                    with self._sync_stage("generation"):
+                        frames_thwc, audio_waveform, fps = self._run_generation(input_info)
 
                 # Silent requests may never initialize the audio codec.
                 sample_rate = self.audio_vae.sample_rate if self.audio_vae is not None else getattr(self, "_audio_sample_rate", MAGI2_AUDIO_SAMPLE_RATE)
@@ -211,7 +212,7 @@ class Magi2BaseRunner(BaseRunner):
                     logger.info(f"✅ Video saved successfully to: {out_path} ✅")
 
                 if backend is not None:
-                    backend.runner.save_output(self, save_output)
+                    self.broadcast_rank0_object(save_output, label="video output")
                 elif self.is_main_process:
                     save_output()
                 if GET_RECORDER_MODE():

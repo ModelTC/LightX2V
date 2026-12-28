@@ -1,6 +1,7 @@
 {
   "attn_type": "flash_attn3",
   "use_turbo_vae": true,
+  "magi2_direct_video_output": true,
   "vae_decode_parallel": true,
   "lazy_load": true,
   "text_encoder_cpu_offload": false,

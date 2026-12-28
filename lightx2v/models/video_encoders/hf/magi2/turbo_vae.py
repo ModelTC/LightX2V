@@ -539,7 +539,7 @@ class Magi2TurboVAE(nn.Module):
             frames = torch.cat(parts, dim=0)
             # The pinned allocator can recycle storage once the caller releases
             # its result. Never retain or overwrite a live response.
-            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=True)
+            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=True) if backend is None else backend.turbo_vae.host_buffer(frames.shape)
         else:
             frames = torch.cat(chunks, dim=0)
             if num_padding:
@@ -636,9 +636,7 @@ class Magi2TurboVAE(nn.Module):
                     return None
                 chunks = ordered
 
-            if backend is not None:
-                return backend.turbo_vae.collect_frames(chunks, num_sample_frames, repeat_last_frame=repeat_last_frame)
-            return self._collect_frames(chunks, num_sample_frames, num_padding, owned_output=owned_output, repeat_last_frame=repeat_last_frame)
+            return self._collect_frames(chunks, num_sample_frames, num_padding, owned_output=owned_output or backend is not None, repeat_last_frame=repeat_last_frame)
         finally:
             if restore_cpu:
                 self.to("cpu")

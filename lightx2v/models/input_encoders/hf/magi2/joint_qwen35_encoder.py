@@ -272,7 +272,7 @@ class Magi2JointQwen35Encoder:
             dtype = torch.float32 if k.endswith(".weight_scale") else self.param_dtype
             t = t.to(device=target_device, dtype=torch.float8_e4m3fn if k in fp8_weights else dtype)
             if self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers."):
-                t = t.pin_memory() if backend is None else backend.encoder.pin_weight(self, t)
+                t = t.pin_memory() if backend is None else backend.weights.pin_encoder_weight(self, t)
             state[k] = t
 
         model.load_state_dict(state, strict=True, assign=True)

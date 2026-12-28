@@ -3,7 +3,7 @@
 
 from importlib import import_module
 
-__all__ = ["dense_sharding", "encoder", "kernels", "model", "offload", "runner", "turbo_vae", "weights"]
+__all__ = ["kernels", "model", "offload", "runner", "turbo_vae", "weights"]
 
 
 def __getattr__(name):

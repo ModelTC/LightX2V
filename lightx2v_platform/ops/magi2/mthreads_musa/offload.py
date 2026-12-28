@@ -7,18 +7,18 @@ from concurrent.futures import ThreadPoolExecutor
 import torch
 
 from lightx2v.common.offload.event_manager import EventSlotWeightAsyncStreamManager
-from lightx2v_platform.ops.magi2.mthreads_musa.weights import _parallel_copy_
+
+from .weights import _parallel_copy_
 
 
-class MusaEventSlotManager(EventSlotWeightAsyncStreamManager):
+class StagedEventSlotManager(EventSlotWeightAsyncStreamManager):
     """Stage file-backed tensors once per slot, without changing global weight operators."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.workers = max(1, int(os.getenv("LIGHTX2V_BOUNCE_COPY_THREADS", "4")))
         self.pool = ThreadPoolExecutor(max_workers=self.workers)
-        self.staging = {}
-        self.pending = {}
+        self.staging = [{} for _ in range(self.slot_count)]
         self.can_pin = True
 
     def _stage(self, buffers, index, source):
@@ -41,12 +41,12 @@ class MusaEventSlotManager(EventSlotWeightAsyncStreamManager):
 
     @torch.inference_mode()
     def copy_block_to_buffer(self, target_buffer, block_idx, blocks, adapter_block_idx=None):
-        # The device-side free event protects the device slot, but cannot
-        # prevent a CPU writer from overwriting an in-flight DMA source.
-        buffers = self.staging.setdefault(target_buffer, {})
-        ready = self.pending.get(target_buffer)
-        if ready is not None:
-            ready.synchronize()
+        # prefetch_to_slot records readiness after this copy. Wait on the
+        # host before overwriting a staging buffer still being read by DMA.
+        slot = self.cuda_buffers.index(target_buffer)
+        buffers = self.staging[slot]
+        if buffers:
+            self._ready_events[slot].synchronize()
         state = blocks[block_idx].state_dict()
         blocking = False
         for index, (key, tensor) in enumerate(state.items()):
@@ -59,20 +59,13 @@ class MusaEventSlotManager(EventSlotWeightAsyncStreamManager):
                 state[key] = staged
         try:
             target_buffer.load_state_dict(state, block_idx, adapter_block_idx)
-        finally:
-            if blocking:
-                self.cuda_load_stream.synchronize()
-            elif buffers:
-                if ready is None:
-                    ready = self.pending[target_buffer] = self.device_module.Event()
-                ready.record(self.cuda_load_stream)
+        except BaseException:
+            # A failed copy can leave work queued before the ready event is recorded.
+            self.cuda_load_stream.synchronize()
+            raise
+        if blocking:
+            self.cuda_load_stream.synchronize()
 
     def close(self):
-        # Called after the parent has drained the load and compute streams.
         self.pool.shutdown(wait=True)
-        self.pending.clear()
         self.staging.clear()
-
-
-def slot_manager_class(use_contiguous: bool):
-    return EventSlotWeightAsyncStreamManager if use_contiguous else MusaEventSlotManager
