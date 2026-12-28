@@ -22,7 +22,8 @@ from lightx2v.models.networks.magi2.vae_quant import restore_vae_weights
 from lightx2v.models.video_encoders.hf.wan.vae_2_2 import Wan2_2_VAE, convert_to_channels_last_3d, get_wan22_vae_scale
 from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
 from lightx2v.utils.registry_factory import COMPILE_BACKEND_REGISTER
-from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
+from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import backend
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -593,10 +594,8 @@ class Magi2TurboVAE(nn.Module):
                     out = self._call_decoder(z[:, :, start:stop], is_first_chunk=is_first)
                     local_chunks[win_idx] = _to_thwc_uint8_gpu(out[:, :, tl:tr]).contiguous()
 
-                if PLATFORM == "musa":
-                    from lightx2v_platform.ops.magi2.mthreads_musa.turbo_vae import gather_windows
-
-                    return gather_windows(local_chunks, len(specs), num_sample_frames, repeat_last_frame=repeat_last_frame, device=param.device, backend=torch_device_module)
+                if backend is not None:
+                    return backend.turbo_vae.gather_windows(local_chunks, len(specs), num_sample_frames, repeat_last_frame=repeat_last_frame, device=param.device, backend=torch_device_module)
 
                 shape_ops: list[dist.P2POp] = []
                 shape_bufs: dict[int, torch.Tensor] = {}
@@ -637,16 +636,8 @@ class Magi2TurboVAE(nn.Module):
                     return None
                 chunks = ordered
 
-            if PLATFORM == "musa":
-                from lightx2v_platform.ops.magi2.mthreads_musa.turbo_vae import host_buffer
-
-                frames = torch.cat(chunks, dim=0)[:num_sample_frames]
-                output = host_buffer((num_sample_frames + int(repeat_last_frame), *frames.shape[1:]))
-                output[:num_sample_frames].copy_(frames, non_blocking=False)
-                if repeat_last_frame:
-                    output[-1].copy_(output[-2])
-                return output
-
+            if backend is not None:
+                return backend.turbo_vae.collect_frames(chunks, num_sample_frames, repeat_last_frame=repeat_last_frame)
             return self._collect_frames(chunks, num_sample_frames, num_padding, owned_output=owned_output, repeat_last_frame=repeat_last_frame)
         finally:
             if restore_cpu:

@@ -15,15 +15,10 @@ from loguru import logger
 from torch.utils.weak import WeakTensorKeyDictionary
 
 from lightx2v.utils.parallel import is_main_process
-from lightx2v_platform.base.global_var import PLATFORM
+from lightx2v_platform.ops.magi2 import backend, select_kernel
 from lightx2v_platform.ops.mm import w8a8
 
 from . import sage2_dispatch
-
-if PLATFORM == "musa":
-    from lightx2v_platform.ops.magi2.mthreads_musa import kernels as _musa
-else:
-    _musa = None
 
 try:
     from triton.experimental import gluon
@@ -181,9 +176,8 @@ def _swiglu7_interleaved_kernel(x_ptr, out_ptr, n_rows, half_cols: tl.constexpr,
 
 
 @torch.library.custom_op("lightx2v::magi2_swiglu7_interleaved", mutates_args=())
+@select_kernel
 def magi2_swiglu7_interleaved_op(x: torch.Tensor) -> torch.Tensor:
-    if _musa is not None:
-        return _musa.swiglu7_interleaved(x)
     if not x.is_cuda or x.numel() == 0:
         dtype = x.dtype
         xf = x.float()
@@ -340,6 +334,9 @@ def get_gate_bf16x3(gate_fp32: torch.Tensor) -> torch.Tensor:
     if not capturing:
         _GATE_BF16X3_CACHE[gate_fp32] = (key, gate3)
     return gate3
+
+
+prepare_router_gate = select_kernel(get_gate_bf16x3, "prepare_router_gate")
 
 
 @triton.jit
@@ -1122,6 +1119,7 @@ def _mh_moe_torch_fallback(
 
 
 @torch.library.custom_op("lightx2v::magi2_mh_moe_ranked", mutates_args=())
+@select_kernel
 def magi2_mh_moe_ranked_op(
     tokens: torch.Tensor,
     gate3: torch.Tensor,
@@ -1139,9 +1137,6 @@ def magi2_mh_moe_ranked_op(
     w2_scale: torch.Tensor | None = None,
     activation_qmax: float | None = None,
 ) -> torch.Tensor:
-    if _musa is not None:
-        return _musa.routed_moe(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts, w13_scale, w2_scale)
-
     head_dim = tokens.shape[2]
     inter = w13.shape[1] // 2
     nvfp4 = w13.dtype == torch.uint8
@@ -1228,6 +1223,26 @@ def _magi2_fp8_split_fake(h, weight, scale, bias, qmax):
     return h.new_empty((h.shape[0], weight.shape[1])), h.new_empty(h.shape, dtype=torch.float8_e4m3fn), h.new_empty(scale_shape, dtype=torch.float32)
 
 
+@select_kernel
+def _shared_fp8_mlp(h_norm, w1, s1, w2, s2, activation_qmax):
+    hidden = swiglu7_interleaved(_fp8_linear(h_norm, w1, s1, activation_qmax))
+    return _fp8_linear(hidden, w2, s2, activation_qmax)
+
+
+@select_kernel
+def _modality_shared_fp8_mlp(h_norm, w1, s1, w2, s2, modality_ids, activation_qmax, fc1, xq):
+    runs = cached_modality_runs(modality_ids)
+    if xq is not None and len(runs) == 1:
+        m = runs[0][2]
+        return _shared_down(fc1(w1[m], s1[m]), w2[m], s2[m], activation_qmax)
+    parts = [fc1(w1[m], s1[m], slice(i, i + n)) for i, n, m in runs]
+    hidden = swiglu7_interleaved(parts[0] if len(parts) == 1 else torch.cat(parts))
+    return magi2_modality_fp8_linear_op(hidden, w2, s2, modality_ids, activation_qmax)
+
+
+_merge_fp8 = select_kernel(_fp8_linear, "merge_fp8")
+
+
 @torch.library.custom_op("lightx2v::magi2_ep_moe_overlapped", mutates_args=())
 def magi2_ep_moe_overlapped_op(
     h_norm: torch.Tensor,
@@ -1269,17 +1284,14 @@ def magi2_ep_moe_overlapped_op(
     num_tokens = h_norm.shape[0]
     moe_hidden = moe_in.shape[1]
     head_dim = moe_hidden // num_heads
-    # MATE routes in FP32 and does not need a separate BF16x3 gate.
-    gate3 = get_gate_bf16x3(gate_fp32) if _musa is None else gate_fp32
+    gate3 = prepare_router_gate(gate_fp32)
 
     def _routed(owned: torch.Tensor) -> torch.Tensor:
         return magi2_mh_moe_ranked_op(owned, gate3, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, local_num_heads, num_experts, w13_scale, w2_scale, activation_qmax)
 
     def _merge(x: torch.Tensor) -> torch.Tensor:
         if merge_scale is not None:
-            if _musa is not None:
-                return _musa.fp8_mate_linear(x, merge_weight, merge_scale)
-            return _fp8_linear(x, merge_weight, merge_scale, activation_qmax)
+            return _merge_fp8(x, merge_weight, merge_scale, activation_qmax)
         return torch.mm(x.to(merge_weight.dtype), merge_weight)
 
     def _fc1(weight, scale, rows=slice(None)):
@@ -1294,25 +1306,14 @@ def magi2_ep_moe_overlapped_op(
 
     def _shared() -> torch.Tensor:
         if shared_fc1_scale is not None:
-            if _musa is not None:
-                return _musa.shared_mlp(h_norm, shared_fc1_weight, shared_fc1_scale, shared_fc2_weight, shared_fc2_scale)
             if xq is not None:
                 return _shared_down(_fc1(shared_fc1_weight, shared_fc1_scale), shared_fc2_weight, shared_fc2_scale, activation_qmax)
-            hidden = swiglu7_interleaved(_fc1(shared_fc1_weight, shared_fc1_scale))
-            return _fp8_linear(hidden, shared_fc2_weight, shared_fc2_scale, activation_qmax)
+            return _shared_fp8_mlp(h_norm, shared_fc1_weight, shared_fc1_scale, shared_fc2_weight, shared_fc2_scale, activation_qmax)
         return torch.mm(swiglu7_interleaved(torch.mm(h_norm.to(shared_fc1_weight.dtype), shared_fc1_weight)), shared_fc2_weight)
 
     def _run_per_modality_shared() -> torch.Tensor:
         if mod_fc1_scales:
-            if _musa is not None:
-                return _musa.modality_shared_mlp(h_norm, mod_fc1_weights, mod_fc1_scales, mod_fc2_weights, mod_fc2_scales, modality_ids)
-            runs = cached_modality_runs(modality_ids)
-            if xq is not None and len(runs) == 1:
-                m = runs[0][2]
-                return _shared_down(_fc1(mod_fc1_weights[m], mod_fc1_scales[m]), mod_fc2_weights[m], mod_fc2_scales[m], activation_qmax)
-            parts = [_fc1(mod_fc1_weights[m], mod_fc1_scales[m], slice(i, i + n)) for i, n, m in runs]
-            hidden = swiglu7_interleaved(parts[0] if len(parts) == 1 else torch.cat(parts))
-            return magi2_modality_fp8_linear_op(hidden, mod_fc2_weights, mod_fc2_scales, modality_ids, activation_qmax)
+            return _modality_shared_fp8_mlp(h_norm, mod_fc1_weights, mod_fc1_scales, mod_fc2_weights, mod_fc2_scales, modality_ids, activation_qmax, _fc1, xq)
         return magi2_modality_linear_op(
             swiglu7_interleaved(magi2_modality_linear_op(h_norm, mod_fc1_weights, modality_ids)),
             mod_fc2_weights,
@@ -2697,6 +2698,10 @@ def _pipelined_sp_attention(send, gate, sinks, used_tokens, scale, group, scheme
     return _gate_received(result, gate.contiguous())
 
 
+_flash_with_sinks = select_kernel(_run_fa_with_sinks, "flash_with_sinks")
+_extra_attention = backend.kernels.extra_attention if backend is not None else {}
+
+
 @torch.library.custom_op("lightx2v::magi2_sink_attn_qkv", mutates_args=())
 def magi2_sink_attn_qkv_op(
     qkv: torch.Tensor,
@@ -2730,10 +2735,8 @@ def magi2_sink_attn_qkv_op(
             send = _pack_sp_heads(qkv.contiguous(), q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, peers)
             return _pipelined_sp_attention(send, gate, sinks_arg, used_tokens, softmax_scale, sp_group, seq_p_quant_scheme, sp_head_chunk, scale_candidates)
     q, k, v = _fused_qknorm_rope_sp_prep(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_group, seq_p_quant_scheme)
-    if _musa is not None and attn_type in ("flash_attn3", "mate_fp8"):
-        out = _musa.attention_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, fp8=attn_type == "mate_fp8")
-    elif attn_type == "flash_attn3":
-        out = _run_fa_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
+    if attn_type == "flash_attn3":
+        out = _flash_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale)
     elif attn_type in ("sage_attn2", "sage_attn2_triton"):
         out = _run_sage_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, sp_group, use_triton=attn_type == "sage_attn2_triton", load_balance=sage2_load_balance)
     elif attn_type == "sage_attn2_sparse":
@@ -2743,6 +2746,8 @@ def magi2_sink_attn_qkv_op(
         from lightx2v.common.ops.attn.flashinfer_nvfp4 import flashinfer_nvfp4_with_sinks
 
         out = flashinfer_nvfp4_with_sinks(q, k, v, sinks_arg, used_tokens, softmax_scale, candidates=scale_candidates)
+    elif attn_type in _extra_attention:
+        out = _extra_attention[attn_type](q, k, v, sinks_arg, used_tokens, softmax_scale)
     else:
         raise ValueError(f"Unsupported MAGI-2 attn_type: {attn_type!r}")
     del q, k, v

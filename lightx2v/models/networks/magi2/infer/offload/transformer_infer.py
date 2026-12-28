@@ -11,7 +11,8 @@ from lightx2v.models.networks.magi2.infer.transformer_infer import (
     Magi2RefinerTransformerInfer,
     Magi2TransformerInfer,
 )
-from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
+from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import backend
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -69,11 +70,7 @@ class _Magi2TwoFamilyOffloadMixin:
 
         use_contiguous = bool(self.config.get("cpu_offload_block_contiguous", False))
 
-        manager = EventSlotWeightAsyncStreamManager
-        if PLATFORM == "musa" and not use_contiguous:
-            from lightx2v_platform.ops.magi2.mthreads_musa.offload import MusaEventSlotManager
-
-            manager = MusaEventSlotManager
+        manager = backend.offload.slot_manager_class(use_contiguous) if backend is not None else EventSlotWeightAsyncStreamManager
 
         if block_weights.offload_mm_block_cuda_buffers is not None and block_weights.mm_offload_indices:
             mgr_mm = manager("block", load_stream=self.load_stream, compute_stream=self.compute_stream)
@@ -110,7 +107,7 @@ class _Magi2TwoFamilyOffloadMixin:
         for _, mgr in self._family_managers:
             if mgr.contiguous_transfer is not None:
                 mgr.contiguous_transfer.close()
-            elif PLATFORM == "musa":
+            elif hasattr(mgr, "close"):
                 mgr.close()
         self._family_managers.clear()
         self._block_to_family.clear()

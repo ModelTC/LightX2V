@@ -40,7 +40,8 @@ from lightx2v.models.networks.magi2.references import (
     video_size,
 )
 from lightx2v.utils.parallel import get_rank_and_world_size
-from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
+from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import backend
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -271,13 +272,7 @@ class Magi2JointQwen35Encoder:
             dtype = torch.float32 if k.endswith(".weight_scale") else self.param_dtype
             t = t.to(device=target_device, dtype=torch.float8_e4m3fn if k in fp8_weights else dtype)
             if self.cpu_offload and self.pin_cpu_weights and k.startswith("language_model.layers."):
-                try:
-                    t = t.pin_memory()
-                except RuntimeError:
-                    if PLATFORM != "musa":
-                        raise
-                    logger.warning("[magi2] Qwen pin_memory failed; keeping remaining encoder layers pageable")
-                    self.pin_cpu_weights = False
+                t = t.pin_memory() if backend is None else backend.encoder.pin_weight(self, t)
             state[k] = t
 
         model.load_state_dict(state, strict=True, assign=True)

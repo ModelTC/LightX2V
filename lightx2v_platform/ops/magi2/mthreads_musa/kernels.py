@@ -5,13 +5,12 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from functools import partial
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-
-from lightx2v.models.networks.magi2 import kernels as core
 
 try:
     from mate import flash_attn_varlen_func as _mate_fa_func
@@ -55,13 +54,15 @@ def _swiglu7_interleaved_kernel(x_ptr, out_ptr, n_pairs, alpha, limit, BLOCK_P: 
 
 
 def swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
+    from lightx2v.models.networks.magi2.kernels import SWIGLU7_ALPHA, SWIGLU7_LIMIT
+
     if x.device.type == "cpu" or x.numel() == 0:
         dtype = x.dtype
         xf = x.float()
         gate, up = xf[..., ::2], xf[..., 1::2]
-        gate = gate.clamp(max=core.SWIGLU7_LIMIT)
-        up = up.clamp(min=-core.SWIGLU7_LIMIT, max=core.SWIGLU7_LIMIT)
-        return (gate * torch.sigmoid(core.SWIGLU7_ALPHA * gate) * (up + 1.0)).to(dtype)
+        gate = gate.clamp(max=SWIGLU7_LIMIT)
+        up = up.clamp(min=-SWIGLU7_LIMIT, max=SWIGLU7_LIMIT)
+        return (gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1.0)).to(dtype)
     if not x.is_contiguous():
         x = x.contiguous()
     out_shape = (*x.shape[:-1], x.shape[-1] // 2)
@@ -72,8 +73,8 @@ def swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
         x,
         out,
         n_pairs,
-        alpha=core.SWIGLU7_ALPHA,
-        limit=core.SWIGLU7_LIMIT,
+        alpha=SWIGLU7_ALPHA,
+        limit=SWIGLU7_LIMIT,
         BLOCK_P=block_p,
         num_warps=4,
     )
@@ -141,6 +142,8 @@ def quant_act_fp8_1x128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 def swiglu7_fp8_1x128(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused interleaved SwiGLU7 + 1x128 E4M3 quantization for 2D [M, 2*INTER] tensors."""
+    from lightx2v.models.networks.magi2.kernels import SWIGLU7_ALPHA, SWIGLU7_LIMIT
+
     if not gu.is_contiguous():
         gu = gu.contiguous()
     m, two_inter = gu.shape
@@ -159,8 +162,8 @@ def swiglu7_fp8_1x128(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             s,
             m,
             INTER=inter,
-            alpha=core.SWIGLU7_ALPHA,
-            limit=core.SWIGLU7_LIMIT,
+            alpha=SWIGLU7_ALPHA,
+            limit=SWIGLU7_LIMIT,
             BLOCK_M=bm,
             num_warps=4,
         )
@@ -242,7 +245,9 @@ def _modality_fp8_blockwise_gemm_prequant(
     modality_ids: torch.Tensor,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    runs = core.cached_modality_runs(modality_ids)
+    from lightx2v.models.networks.magi2.kernels import cached_modality_runs
+
+    runs = cached_modality_runs(modality_ids)
     if len(runs) == 1:
         m = runs[0][2]
         return _fp8_mate_gemm_prequant(xq, xs, weights[m], scales[m], out_dtype)
@@ -276,12 +281,16 @@ def _magi2_modality_fp8_blockwise_linear_fake(
     return x.new_empty((x.shape[0], weights[0].shape[0]))
 
 
-def shared_mlp(x, w1, s1, w2, s2):
+def merge_fp8(x, weight, scale, activation_qmax):
+    return fp8_mate_linear(x, weight, scale)
+
+
+def _shared_fp8_mlp(x, w1, s1, w2, s2, activation_qmax):
     q, scale = swiglu7_fp8_1x128(fp8_mate_linear(x, w1, s1))
     return _fp8_mate_gemm_prequant(q, scale, w2, s2, x.dtype)
 
 
-def modality_shared_mlp(x, w1, s1, w2, s2, modality_ids):
+def _modality_shared_fp8_mlp(x, w1, s1, w2, s2, modality_ids, activation_qmax, fc1, xq):
     q, scale = swiglu7_fp8_1x128(magi2_modality_fp8_blockwise_linear_op(x, w1, s1, modality_ids))
     return _modality_fp8_blockwise_gemm_prequant(q, scale, w2, s2, modality_ids, x.dtype)
 
@@ -331,6 +340,8 @@ def _routed_chunk(tokens, gate, expert_bias, w13, w2, top_k, route_scale, route_
     dev = tokens.device
     total_experts = num_heads * num_experts
 
+    from lightx2v.models.networks.magi2.kernels import ROUTE_NORM_EPS
+
     # Exact FP32 routing matching BF16 reference.
     per_head = tokens.float().transpose(0, 1)  # [H, N, D]
     gate_t = gate.view(num_heads, num_experts, head_dim).transpose(1, 2).float()
@@ -340,7 +351,7 @@ def _routed_chunk(tokens, gate, expert_bias, w13, w2, top_k, route_scale, route_
     topk_ids = torch.topk(biased, k=top_k, dim=-1, sorted=False)[1]  # [H, N, K]
     topk_weights = scores.gather(-1, topk_ids)
     if route_norm and top_k > 1:
-        topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=core.ROUTE_NORM_EPS)
+        topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
     topk_weights = (topk_weights * route_scale).contiguous()
 
     id_dtype = torch.int16 if total_experts <= 32767 else torch.int32
@@ -414,10 +425,12 @@ def routed_moe(
     elif w13.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
         raise ValueError("MAGI-2 on MUSA supports BF16 and blockwise FP8 experts")
     elif _mate_ragged_moe_gemm_16bit is None or os.environ.get("MAGI2_MOE_MATE", "1") == "0":
+        from lightx2v.models.networks.magi2.kernels import _mh_moe_torch_fallback
+
         chunk = max(1, int(os.environ.get("MAGI2_MOE_FALLBACK_CHUNK_TOKENS", "32768")))
         if tokens.size(0) <= chunk:
-            return core._mh_moe_torch_fallback(tokens, *args)
-        return torch.cat([core._mh_moe_torch_fallback(part, *args) for part in tokens.split(chunk)])
+            return _mh_moe_torch_fallback(tokens, *args)
+        return torch.cat([_mh_moe_torch_fallback(part, *args) for part in tokens.split(chunk)])
 
     # Simultaneously live per expert row: BF16 gate/up and FP8 or BF16 activation.
     max_h_bytes = int(float(os.environ.get("MAGI2_MOE_MAX_H_GB", "1.6")) * (1024**3))
@@ -586,7 +599,9 @@ def attention_with_sinks(
         if out_raw.data_ptr() != out_buf.data_ptr():
             out_buf[:used].copy_(out_raw[0])
     else:
-        return core._run_fa_with_sinks(q, k, v, sinks_local, used_tokens, softmax_scale)
+        from lightx2v.models.networks.magi2.kernels import _run_fa_with_sinks
+
+        return _run_fa_with_sinks(q, k, v, sinks_local, used_tokens, softmax_scale)
 
     if sinks_local is not None and (head_dim & (head_dim - 1)) == 0:
         _sink_scale_inplace_kernel[(triton.cdiv(total_tokens, 16), num_heads)](
@@ -608,3 +623,34 @@ def attention_with_sinks(
         if used < total_tokens:
             out_buf[used:].zero_()
     return out_buf
+
+
+# Match the shared torch.library schemas at registration. MATE routes in FP32.
+magi2_swiglu7_interleaved_op = swiglu7_interleaved
+modality_fp8_linear = magi2_modality_fp8_blockwise_linear_op
+flash_with_sinks = partial(attention_with_sinks, fp8=False)
+extra_attention = {"mate_fp8": partial(attention_with_sinks, fp8=True)}
+
+
+def prepare_router_gate(gate_fp32: torch.Tensor) -> torch.Tensor:
+    return gate_fp32
+
+
+def magi2_mh_moe_ranked_op(
+    tokens: torch.Tensor,
+    gate3: torch.Tensor,
+    gate_fp32: torch.Tensor,
+    expert_bias: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    top_k: int,
+    route_scale: float,
+    route_norm: bool,
+    score_func: str,
+    num_heads: int,
+    num_experts: int,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    activation_qmax: float | None = None,
+) -> torch.Tensor:
+    return routed_moe(tokens, gate_fp32, expert_bias, w13, w2, top_k, route_scale, route_norm, score_func, num_heads, num_experts, w13_scale, w2_scale)

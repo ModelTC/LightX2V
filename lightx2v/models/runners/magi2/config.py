@@ -51,7 +51,7 @@ def load_config(deployment_config: dict) -> dict:
     import torch.distributed as dist
 
     from lightx2v.models.networks.magi2.checkpoint_io import resolve_magi2_arch_config
-    from lightx2v_platform.base.global_var import PLATFORM
+    from lightx2v_platform.ops.magi2 import backend, configure
 
     model_path = deployment_config.get("model_path")
     if not model_path:
@@ -92,25 +92,7 @@ def load_config(deployment_config: dict) -> dict:
         },
     }
     config = merge_config(config, deployment_config)
-    if PLATFORM == "musa" and config.get("single_shot_release"):
-        if config["warmup"]:
-            raise ValueError("single_shot_release requires warmup=false")
-        # Use the same exception-safe lifecycle if the runner is reused.
-        config["unload_modules"] = True
-    online_mate = config.get("dit_quant_scheme") == "fp8-mate"
-    if config.get("text_encoder_quant_scheme") == "fp8-mate":
-        raise ValueError("fp8-mate is only supported for online DiT quantization")
-    if online_mate or config["attn_type"] == "mate_fp8" or config.get("hybrid_host_offload"):
-        if PLATFORM != "musa":
-            raise ValueError("MAGI-2 MATE operators and hybrid_host_offload require PLATFORM=musa")
-    if online_mate:
-        if not config.get("dit_quantized", True):
-            raise ValueError("fp8-mate requires dit_quantized=true")
-        config["dit_quantized"] = True
-        if config["use_compile"] and config.get("magi2_fullgraph"):
-            raise ValueError("fp8-mate does not support magi2_fullgraph. Set use_compile=false for MUSA.")
-    if config.get("dense_weight_sharding") and config.get("magi2_slot_graph"):
-        raise ValueError("dense_weight_sharding cannot use magi2_slot_graph")
+    configure(config)
     if config.get("magi2_slot_graph"):
         if not config["use_compile"] or config.get("compile_backend", "default") != "default" or not config.get("magi2_fullgraph"):
             raise ValueError("magi2_slot_graph requires use_compile, magi2_fullgraph and the default backend")
@@ -119,7 +101,9 @@ def load_config(deployment_config: dict) -> dict:
         if config.get("compile_options", {}).get("triton.cudagraphs"):
             raise ValueError("Disable Inductor CUDA graphs when capturing MAGI-2 offload slots")
         config["use_cuda_graph"] = True  # Configure NCCL graph support before group initialization.
-    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4", "mate_fp8")
+    attention_backends = ("flash_attn3", "sage_attn2", "sage_attn2_triton", "sage_attn2_sparse", "flashinfer_nvfp4")
+    if backend is not None:
+        attention_backends += backend.config.EXTRA_ATTENTION_BACKENDS
     if config["attn_type"] not in attention_backends:
         raise ValueError(f"MAGI-2 attn_type must be one of {attention_backends}, got {config['attn_type']!r}")
 
@@ -174,11 +158,7 @@ def load_config(deployment_config: dict) -> dict:
         with open(index, encoding="utf-8") as f:
             metadata = json.load(f).get("metadata", {})
         scheme = _normalize_quant_scheme(metadata.get("quant_scheme"))
-        if scheme == "fp8-mate":
-            raise ValueError(f"Prequantized fp8-mate is unsupported at {index}. Use the original BF16 {component} checkpoint.")
-        if component == "dit" and online_mate:
-            if scheme is not None:
-                raise ValueError(f"fp8-mate requires a BF16 DiT checkpoint, got {scheme!r} at {index}")
+        if backend is not None and backend.config.use_online_quantization(config, component, scheme, index):
             continue
         if scheme == "fp8-f16-accum":
             from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, WEIGHT_QMAX
@@ -197,9 +177,6 @@ def load_config(deployment_config: dict) -> dict:
         if scheme:
             config[scheme_key] = scheme
             config[f"{component}_quantized"] = True
-
-    if PLATFORM == "musa" and config.get("dit_quant_scheme") not in (None, "Default", "fp8-mate"):
-        raise ValueError("MAGI-2 on MUSA requires BF16 or online fp8-mate. Per-channel DiT scales are incompatible with MATE.")
 
     arch = resolve_magi2_arch_config(config["base_ckpt"], config)
 

@@ -132,7 +132,6 @@ class Magi2BaseModel(BaseTransformerModel):
         self.shard = self._build_expert_shard()
         self.pin_cpu_weights = bool(config.get("pin_cpu_weights", True))
         self.cpu_offload_block_contiguous = bool(config.get("cpu_offload_block_contiguous", False))
-        self.dense_weight_sharding = bool(self._loader_mode == "official" and config.get("dense_weight_sharding") and self.sp_group is not None and dist.get_world_size(self.sp_group) > 1)
         self.resident_block_indices: frozenset[int] = frozenset()
         self.adapters_on_device: bool = False
         self._on_gpu: bool = False
@@ -176,6 +175,15 @@ class Magi2BaseModel(BaseTransformerModel):
             num_experts=self.arch_config.moe_num_experts,
         )
 
+    def _select_resident_blocks(self, count: int) -> frozenset[int]:
+        # Keeping the entire multimodal family saves both of its staging slots.
+        arch = self.arch_config
+        if arch.mm_layers and count >= len(arch.mm_layers):
+            main = [i for i in range(arch.num_layers) if i not in arch.mm_layers]
+            selected = uniform_resident_indices(len(main), count - len(arch.mm_layers))
+            return frozenset(arch.mm_layers).union(main[i] for i in selected)
+        return frozenset(uniform_resident_indices(arch.num_layers, count))
+
     def _plan_residency(self, *, initially_on_cpu: bool | None) -> None:
         block_offload = self.cpu_offload and self.offload_granularity == "block"
         if block_offload:
@@ -184,23 +192,8 @@ class Magi2BaseModel(BaseTransformerModel):
             if not isinstance(pre_post, bool) or not isinstance(first_block, bool):
                 raise ValueError("pre_post_resident and first_block_resident must be booleans")
             self.adapters_on_device = pre_post
-            if "resident_blocks" in self.config:
-                spec = self.config["resident_blocks"]
-                if type(spec) is int and 0 <= spec <= self.arch_config.num_layers:
-                    spec = range(spec)
-                if not isinstance(spec, (list, tuple, range)) or any(type(i) is not int or not 0 <= i < self.arch_config.num_layers for i in spec):
-                    raise ValueError(f"resident_blocks must be a valid count or indices in [0, {self.arch_config.num_layers})")
-                self.resident_block_indices = frozenset(spec)
-            else:
-                count = self.config.get("offload_resident_blocks", int(first_block))
-                # Keeping the entire multimodal family saves both of its staging slots.
-                arch = self.arch_config
-                if arch.mm_layers and count >= len(arch.mm_layers):
-                    main = [i for i in range(arch.num_layers) if i not in arch.mm_layers]
-                    selected = uniform_resident_indices(len(main), count - len(arch.mm_layers))
-                    self.resident_block_indices = frozenset(arch.mm_layers).union(main[i] for i in selected)
-                else:
-                    self.resident_block_indices = frozenset(uniform_resident_indices(arch.num_layers, count))
+            count = self.config.get("offload_resident_blocks", int(first_block))
+            self.resident_block_indices = self._select_resident_blocks(count)
             logger.info(f"[magi2] {self._model_label} block offload: pre/post resident={pre_post}, resident blocks={sorted(self.resident_block_indices)}")
         elif not self.cpu_offload:
             self.resident_block_indices = frozenset(range(self.arch_config.num_layers))
@@ -285,15 +278,6 @@ class Magi2BaseModel(BaseTransformerModel):
             for idx in self.resident_block_indices:
                 _move_weight_module_to_device(self.transformer_weights.blocks[idx], self.device)
 
-        if self.dense_weight_sharding:
-            for idx in sorted(self.resident_block_indices):
-                self._shard_dense_block(idx)
-
-    def _shard_dense_block(self, block_idx):
-        from lightx2v.models.networks.magi2.infer.dense_sharding import shard_dense_weights
-
-        shard_dense_weights(self.transformer_weights.blocks[block_idx], dist.get_rank(self.sp_group), dist.get_world_size(self.sp_group))
-
     def _load_contiguous_streamed_block(
         self,
         block_idx: int,
@@ -327,6 +311,12 @@ class Magi2BaseModel(BaseTransformerModel):
 
         plan.load(block, unit_dict)
 
+    def _checkpoint_loader(self):
+        return None
+
+    def _load_streamed_block(self, block_idx, unit_dict):
+        self.transformer_weights.blocks[block_idx].load(unit_dict)
+
     def _load_from_checkpoint_streaming(self) -> None:
         load_device = self.device if (not self._initially_on_cpu or self._use_hybrid) else torch.device("cpu")
         mm_template = self.transformer_weights.mm_offload_indices[0] if self.transformer_weights.mm_offload_indices else None
@@ -352,8 +342,7 @@ class Magi2BaseModel(BaseTransformerModel):
             pin_cpu=self.pin_cpu_weights,
             pin_expert_down_blocks=self.config.get("pin_expert_down_blocks", 0),
             max_workers=int(self.config.get("load_workers", 8)),
-            hybrid_host_offload=bool(self.config.get("hybrid_host_offload", False)),
-            fp8_blockwise=self.config.get("dit_quant_scheme") == "fp8-mate",
+            loader=self._checkpoint_loader(),
         ):
             if uname == "pre_adapter":
                 self.pre_weight.load(unit_dict)
@@ -386,10 +375,7 @@ class Magi2BaseModel(BaseTransformerModel):
                             self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
                         if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
                             self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
-                    self.transformer_weights.blocks[block_idx].load(unit_dict)
-                    if self.dense_weight_sharding and block_idx in self.resident_block_indices:
-                        unit_dict.clear()
-                        self._shard_dense_block(block_idx)
+                    self._load_streamed_block(block_idx, unit_dict)
             del unit_dict
 
         if self.cpu_offload_block_contiguous:

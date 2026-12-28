@@ -14,10 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-try:
-    from triton.language.extra.cuda import libdevice
-except ModuleNotFoundError:  # MUSA Triton
-    from triton.language.extra import libdevice
+from lightx2v_platform.ops.utils.triton_libdevice import libdevice
 
 # Validation and launch-shape helpers
 

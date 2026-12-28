@@ -13,6 +13,8 @@ import safetensors.torch
 import torch
 from loguru import logger
 
+from lightx2v.models.networks.magi2.checkpoint_io import _OFFICIAL_EP_SHARD_SUFFIXES, _UnpinnedCPUWeightMap, is_official_fp32_key
+
 
 @lru_cache(maxsize=1)
 def _musart():
@@ -82,19 +84,72 @@ def _parallel_copy_(dst: torch.Tensor, src: torch.Tensor, pool: ThreadPoolExecut
 class MusaWeightLoader:
     """Each stream owns its mappings, so reopening a replaced shard reads the new file."""
 
-    def __init__(self, *, pin_cpu: bool, hybrid_host_offload: bool, workers: int) -> None:
+    def __init__(self, *, pin_cpu: bool, hybrid_host_offload: bool, workers: int, fp8_blockwise: bool, device: torch.device) -> None:
+        self.device = device
+        self.fp8_blockwise = fp8_blockwise
+        self._shared = {}
+        self._pinned = set()
         self.hybrid = pin_cpu and (hybrid_host_offload or os.environ.get("MAGI2_HYBRID_HOST") == "1")
         self.exact_pin = self.hybrid or (pin_cpu and os.environ.get("MAGI2_EXACT_PIN", "1") == "1")
         self.use_mmap = self.hybrid or not pin_cpu
         self.workers = workers
         self._files: dict[str, dict[str, torch.Tensor]] = {}
 
-    def mapped_shard(self, path: str) -> dict[str, torch.Tensor]:
+    def validate(self, weight_map):
+        if self.fp8_blockwise and any(name.endswith("_scale") for name in weight_map):
+            raise ValueError("fp8-mate requires an unquantized official MAGI-2 BF16 checkpoint")
+
+    def read_shard(self, path, entries, row_range, ep_suffixes):
         # The streaming loop submits at most one job per path and joins all
         # shard reads before advancing to the next unit.
         if path not in self._files:
             self._files[path] = safetensors.torch.load_file(path, device="cpu")
-        return self._files[path]
+        views = self._files[path]
+        out = {}
+        for source_name, target_name in entries:
+            tensor = views[source_name]
+            if row_range is not None and target_name.removesuffix("_scale").endswith(ep_suffixes):
+                start, end = row_range
+                if end > tensor.shape[0]:
+                    raise ValueError(f"{source_name}: expert shard rows [{start}, {end}) exceed {tensor.shape[0]}")
+                tensor = tensor[start:end]
+            out[target_name] = tensor
+        return out
+
+    def prepare_unit(self, raw, unit, block_idx, arch, unit_device, param_dtype, pool):
+        """Consume online FP8 and fused host copies before the common transformations."""
+        self._shared.clear()
+        self._pinned.clear()
+        for name in list(raw):
+            tensor = raw[name]
+            keep_fp32 = is_official_fp32_key(name)
+            dtype = torch.float32 if keep_fp32 else param_dtype
+            if self.fp8_blockwise and tensor.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(f"fp8-mate requires unquantized weights, got {tensor.dtype} for {name}")
+            if self.fp8_blockwise and not keep_fp32:
+                # The block scales must be computed from the final interleaved rows.
+                by_modality = (block_idx in arch.mm_layers and name.endswith(".mlp.up_gate_proj.weight")) or name.endswith(".mlp.modality_specific_shared_expert_fc1.weight")
+                q, scales = quantize_weight(name, raw.pop(name), self.device, num_modality=arch.num_modality if by_modality else 1)
+                unit[name] = q.to(unit_device)
+                unit[f"{name}_scale"] = scales.to(unit_device)
+                del q, scales
+            elif unit_device.type != "cpu":
+                # Run the common gate/up interleaving on the resident device.
+                if tensor.dtype in (torch.bfloat16, torch.float32) and not name.endswith("_scale"):
+                    raw[name] = tensor.to(device=unit_device, dtype=dtype)
+            elif self.exact_pin and name.endswith(".moe_mlp.experts.w13_weight") and tensor.dtype == torch.bfloat16:
+                unit[name] = self.pin(raw.pop(name), pool, interleave=True, dtype=dtype)
+                self._pinned.add(name)
+            elif self.hybrid and not name.removesuffix("_scale").endswith(_OFFICIAL_EP_SHARD_SUFFIXES):
+                self._shared[name] = tensor
+
+    def prepare_host_unit(self, unit, pool):
+        if not self.exact_pin:
+            return unit
+        for name, tensor in unit.items():
+            if name not in self._pinned and self._shared.get(name) is not tensor:
+                unit[name] = self.pin(tensor, pool)
+        return _UnpinnedCPUWeightMap(unit)
 
     def pin(self, tensor: torch.Tensor, pool: ThreadPoolExecutor, *, interleave: bool = False, dtype: torch.dtype | None = None) -> torch.Tensor:
         """Copy to page-locked storage, optionally interleaving expert gate/up in one pass."""

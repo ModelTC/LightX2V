@@ -26,7 +26,6 @@ from lightx2v.models.networks.magi2.arch_config import (
     Magi2RefinerArchConfig,
 )
 from lightx2v.utils.parallel import is_main_process
-from lightx2v_platform.base.global_var import PLATFORM
 
 _INDEX_NAME = "model.safetensors.index.json"
 _SINGLE_NAME = "model.safetensors"
@@ -553,18 +552,6 @@ def _read_rows(handle, name: str, *, row_range: tuple[int, int] | None) -> torch
     return view[start:end]
 
 
-def release_host_memory() -> None:
-    """Release temporary heap allocations between staged model loads."""
-    import ctypes
-    import gc
-
-    gc.collect()
-    try:
-        ctypes.CDLL(None).malloc_trim(0)
-    except (AttributeError, OSError):
-        pass
-
-
 def stream_magi2_units(
     *,
     checkpoint_dir: str,
@@ -578,8 +565,7 @@ def stream_magi2_units(
     pin_cpu: bool = True,
     pin_expert_down_blocks: int = 0,
     max_workers: int = 8,
-    hybrid_host_offload: bool = False,
-    fp8_blockwise: bool = False,
+    loader=None,
 ) -> Iterator[tuple[str, dict[str, torch.Tensor] | _UnpinnedCPUWeightMap]]:
     """Stream checkpoint unit-by-unit (pre_adapter, blocks.0..N-1, post_adapter) for WeightModule.load()."""
     if mode == "official":
@@ -598,17 +584,8 @@ def stream_magi2_units(
         raise ValueError(f"Unsupported MAGI-2 loader mode: {mode!r}")
 
     weight_map = read_weight_map(checkpoint_dir)
-    if fp8_blockwise and PLATFORM != "musa":
-        raise ValueError("fp8-mate requires PLATFORM=musa")
-    if fp8_blockwise and (mode != "official" or any(name.endswith("_scale") for name in weight_map)):
-        raise ValueError("fp8-mate requires an unquantized official MAGI-2 BF16 checkpoint")
-
-    musa = None
-    if mode == "official" and PLATFORM == "musa":
-        from lightx2v_platform.ops.magi2.mthreads_musa.weights import MusaWeightLoader, quantize_weight
-
-        musa = MusaWeightLoader(pin_cpu=pin_cpu, hybrid_host_offload=hybrid_host_offload, workers=max_workers)
-
+    if loader is not None:
+        loader.validate(weight_map)
     units: dict[str, dict[str, list[tuple[str, str]]]] = defaultdict(lambda: defaultdict(list))
     dropped = 0
     for source_name, path in weight_map.items():
@@ -635,19 +612,9 @@ def stream_magi2_units(
 
     def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
         path, entries = item
+        if loader is not None and loader.use_mmap:
+            return loader.read_shard(path, entries, shard.row_range, ep_suffixes)
         out: dict[str, torch.Tensor] = {}
-        if musa is not None and musa.use_mmap:
-            views = musa.mapped_shard(path)
-            for source_name, target_name in entries:
-                tensor = views[source_name]
-                if shard.row_range is not None and target_name.removesuffix("_scale").endswith(ep_suffixes):
-                    start, end = shard.row_range
-                    if end > tensor.shape[0]:
-                        raise ValueError(f"{source_name}: expert shard rows [{start}, {end}) exceed {tensor.shape[0]}")
-                    tensor = tensor[start:end]
-                out[target_name] = tensor
-            return out
-
         with safe_open(path, framework="pt") as handle:
             for source_name, target_name in entries:
                 row_range = shard.row_range if (ep_suffixes and target_name.removesuffix("_scale").endswith(ep_suffixes)) else None
@@ -674,29 +641,17 @@ def stream_magi2_units(
             if mode == "preview":
                 raw = _relayout_preview_experts(raw)
 
-            exact_pin = musa is not None and musa.exact_pin and unit_device.type == "cpu"
             unit_dict: dict[str, torch.Tensor] = {}
+            if loader is not None:
+                # A backend can consume weights that require a different storage
+                # layout. Remaining keys follow the standard transforms below.
+                loader.prepare_unit(raw, unit_dict, block_idx, arch_config, unit_device, param_dtype, pool)
             for name in list(raw.keys()):
                 tensor = raw.pop(name)
-                keep_fp32 = is_fp32_fn(name)
-                dtype = torch.float32 if keep_fp32 else param_dtype
+                dtype = torch.float32 if is_fp32_fn(name) else param_dtype
 
                 if mode == "official":
-                    # MATE block scales apply to the final 128-row groups. Interleave
-                    # the BF16 rows before quantizing, never permute block scales.
-                    if fp8_blockwise and tensor.dtype not in (torch.bfloat16, torch.float32):
-                        raise ValueError(f"fp8-mate requires unquantized weights, got {tensor.dtype} for {name}")
-                    if fp8_blockwise and not keep_fp32:
-                        by_modality = (block_idx in mm_set and name.endswith(".mlp.up_gate_proj.weight")) or name.endswith(".mlp.modality_specific_shared_expert_fc1.weight")
-                        modalities = num_modality if by_modality else 1
-                        q, scales = quantize_weight(name, tensor, device, num_modality=modalities)
-                        for key, value in ((name, q), (f"{name}_scale", scales)):
-                            value = value.to(unit_device)
-                            unit_dict[key] = musa.pin(value, pool) if exact_pin else value
-                        del q, scales, value, tensor
-                        continue
-
-                    # Per-channel scales follow the same EP slice and SwiGLU permutation as their weights.
+                    # Quantization scales follow the same EP slice, modality split and SwiGLU permutation as their weights.
                     weight_key = name.removesuffix("_scale")
                     if weight_key != name:
                         dtype = tensor.dtype if tensor.dtype == torch.float8_e4m3fn else torch.float32
@@ -704,14 +659,6 @@ def stream_magi2_units(
                         if f"{name}_scale" not in raw and f"{name}_scale" not in unit_dict:
                             raise ValueError(f"Missing quantization scales for {name}")
                         dtype = tensor.dtype
-                    if musa is not None and unit_device.type != "cpu":
-                        tensor = tensor.to(device=unit_device, dtype=dtype)
-                    if exact_pin and weight_key.endswith(".moe_mlp.experts.w13_weight"):
-                        unit_dict[name] = musa.pin(tensor, pool, interleave=True, dtype=dtype)
-                        del tensor
-                        continue
-                    if exact_pin:
-                        original = tensor
                     if name.endswith(".attention.attn.sinks") and tensor.ndim == 1:
                         tensor = tensor.unsqueeze(0)
                     elif weight_key.endswith(".mlp.up_gate_proj.weight"):
@@ -730,15 +677,12 @@ def stream_magi2_units(
                         tensor = tensor.to(dtype=dtype) + 1.0
 
                 unit_dict[name] = tensor.to(device=unit_device, dtype=dtype)
-                if exact_pin:
-                    shared = musa.hybrid and unit_dict[name] is original and not weight_key.endswith(ep_suffixes)
-                    if not shared:
-                        unit_dict[name] = musa.pin(unit_dict[name], pool)
-                    del original
             del raw
 
-            if unit_device.type == "cpu" and (not pin_cpu or exact_pin):
+            if unit_device.type == "cpu" and not pin_cpu:
                 yield uname, _UnpinnedCPUWeightMap(unit_dict)
+            elif unit_device.type == "cpu" and loader is not None:
+                yield uname, loader.prepare_host_unit(unit_dict, pool)
             else:
                 yield uname, unit_dict
 

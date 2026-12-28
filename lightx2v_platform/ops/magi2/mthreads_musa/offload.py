@@ -72,3 +72,7 @@ class MusaEventSlotManager(EventSlotWeightAsyncStreamManager):
         self.pool.shutdown(wait=True)
         self.pending.clear()
         self.staging.clear()
+
+
+def slot_manager_class(use_contiguous: bool):
+    return EventSlotWeightAsyncStreamManager if use_contiguous else MusaEventSlotManager

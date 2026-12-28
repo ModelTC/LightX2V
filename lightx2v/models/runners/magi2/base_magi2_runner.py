@@ -20,7 +20,8 @@ from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.parallel import get_rank_and_world_size
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.video_io import DEFAULT_X264_OPTIONS, add_x264_stream, atomic_video_output, write_video_chunks
-from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
+from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.magi2 import backend
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -124,8 +125,8 @@ class Magi2BaseRunner(BaseRunner):
                 if self.global_rank in ep_ranks:
                     self.ep_group = pg_ep
 
-        if PLATFORM == "musa" and self.world_size > 1 and dist.is_gloo_available():
-            self.host_group = dist.new_group(backend="gloo")
+        if backend is not None:
+            self.host_group = backend.runner.create_host_group(self.world_size)
 
         logger.info(f"[{self.config.get('model_cls', 'magi2')} rank={self.global_rank}] topology: world={self.world_size}, cfg={self.cfg_p_size}, sp={sp_size}, ep={ep_size}")
 
@@ -167,13 +168,12 @@ class Magi2BaseRunner(BaseRunner):
                 monitor_cli.lightx2v_worker_request_count.inc()
             self.input_info = input_info
             try:
-                if PLATFORM == "musa":
-                    with self._sync_stage("generation"):
-                        frames_thwc, audio_waveform, fps = self._run_generation(input_info)
-                else:
+                if backend is None:
                     frames_thwc, audio_waveform, fps = self._run_generation(input_info)
                     if self.world_size > 1:
                         dist.barrier()
+                else:
+                    frames_thwc, audio_waveform, fps = backend.runner.run_generation(self, input_info)
 
                 # Silent requests may never initialize the audio codec.
                 sample_rate = self.audio_vae.sample_rate if self.audio_vae is not None else getattr(self, "_audio_sample_rate", MAGI2_AUDIO_SAMPLE_RATE)
@@ -210,8 +210,8 @@ class Magi2BaseRunner(BaseRunner):
                         self.record_output("video", out_path)
                     logger.info(f"✅ Video saved successfully to: {out_path} ✅")
 
-                if PLATFORM == "musa":
-                    self.broadcast_rank0_object(save_output, label="video output")
+                if backend is not None:
+                    backend.runner.save_output(self, save_output)
                 elif self.is_main_process:
                     save_output()
                 if GET_RECORDER_MODE():

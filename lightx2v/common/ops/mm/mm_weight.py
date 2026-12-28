@@ -20,7 +20,7 @@ from lightx2v.common.workload_stats import CoreOpStatistics
 from lightx2v.utils.envs import *
 from lightx2v.utils.global_paras import CALIB
 from lightx2v.utils.registry_factory import MM_WEIGHT_REGISTER
-from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
+from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.mm import w8a8
 from lightx2v_platform.ops.nvidia_cuda import sm120_gemm_op
 from lightx2v_platform.ops.offload.weight_storage import FloatingWeightStorage, StorageDescription, WeightStorage, require_dtype
@@ -1444,28 +1444,6 @@ class MMWeightWint8ConvRot(MMWeightQuantTemplate):
         if self.has_lora_branch:
             output_tensor = self.add_lora(output_tensor, input_tensor)
         return output_tensor
-
-
-if PLATFORM == "musa":
-
-    @MM_WEIGHT_REGISTER("fp8-mate")
-    class MMWeightFp8Mate(MMWeightQuantTemplate):
-        """MATE W8A8 with [out, in] weights and one FP32 scale per 128x128 block."""
-
-        def __init__(self, weight_name, bias_name=None, **kwargs):
-            super().__init__(weight_name, bias_name, **kwargs)
-            self.weight_need_transpose = False
-            self.scale_force_fp32 = True
-            self.load_func = self.load_quantized
-
-        def apply(self, input_tensor):
-            from lightx2v_platform.ops.magi2.mthreads_musa.kernels import fp8_mate_linear
-
-            out = fp8_mate_linear(input_tensor, self._get_actual_weight(), self.weight_scale)
-            bias = self._get_actual_bias()
-            if bias is not None:
-                out.add_(bias)
-            return self.add_lora(out, input_tensor) if self.has_lora_branch else out
 
 
 @MM_WEIGHT_REGISTER("fp8-b128-deepgemm")

@@ -22,7 +22,6 @@ from lightx2v.models.networks.magi2.infer.module_io import (
     Magi2RefinerPreInferOut,
 )
 from lightx2v.models.networks.magi2.kernels import (
-    get_gate_bf16x3,
     get_magi2_sage_attn2,
     get_magi2_sage_attn2_sparse,
     magi2_ep_moe_overlapped_op,
@@ -35,6 +34,7 @@ from lightx2v.models.networks.magi2.kernels import (
     magi2_v2_mhc_pre_norm_fused_op,
     magi2_v2_mhc_sinkhorn_mix_output_op,
     mix_residual_streams,
+    prepare_router_gate,
     register_process_group,
     split_modality_ids,
     swiglu7_interleaved,
@@ -55,7 +55,7 @@ from lightx2v.models.networks.magi2.weights.transformer_weights import (
     Magi2RefinerTransformerWeights,
     Magi2TransformerWeights,
 )
-from lightx2v_platform.base.global_var import PLATFORM
+from lightx2v_platform.ops.magi2 import backend
 
 
 def _is_plain_bf16_mm(mm_w) -> bool:
@@ -230,7 +230,7 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
         moe_hidden = moe_in.shape[1]
         head_dim = moe_hidden // arch.moe_num_heads
         gate_fp32 = moe.router_gate.tensor
-        gate3 = get_gate_bf16x3(gate_fp32)
+        gate3 = prepare_router_gate(gate_fp32)
 
         if self.ep_size == 1:
             owned = moe_in.view(num_tokens, local_num_heads, head_dim)
@@ -312,18 +312,8 @@ class _Magi2BaseTransformerInfer(BaseTransformerInfer):
 class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
     """Official MAGI-2 transformer inference (4-stream v2 mHC + GQA with sinks + Dense/MoE MLP)."""
 
-    if PLATFORM == "musa":
-
-        def _infer_dense_mlp(self, mlp_w, x, modality_ids, *, pre_normed=False):
-            down = mlp_w.down_proj
-            if not down.fp8_mate or down.linears is None or any(mm.has_lora_branch for mm in down.linears):
-                return super()._infer_dense_mlp(mlp_w, x, modality_ids, pre_normed=pre_normed)
-
-            from lightx2v_platform.ops.magi2.mthreads_musa.kernels import _modality_fp8_blockwise_gemm_prequant, swiglu7_fp8_1x128
-
-            h = x if pre_normed else apply_modality_rms_norm(x, mlp_w.pre_norm.weight, num_modality=mlp_w.num_modality, modality_ids=modality_ids, eps=mlp_w.pre_norm.eps)
-            hq, hs = swiglu7_fp8_1x128(mlp_w.up_gate_proj.apply(h, modality_ids))
-            return _modality_fp8_blockwise_gemm_prequant(hq, hs, down.actual_weights, down.fp8_scales, modality_ids, h.dtype)
+    if backend is not None:
+        _infer_dense_mlp = backend.transformer.dense_mlp(_Magi2BaseTransformerInfer._infer_dense_mlp, apply_modality_rms_norm)
 
     def __init__(
         self,
