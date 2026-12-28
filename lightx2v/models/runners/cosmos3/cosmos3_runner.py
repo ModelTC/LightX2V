@@ -369,7 +369,7 @@ class Cosmos3Runner(DefaultRunner):
         if eos_token_id is None or vision_start_id is None:
             raise ValueError("Cosmos3 tokenizer must provide eos_token_id and <|vision_start|>.")
 
-        use_system_prompt = self.config.get("use_system_prompt", not bool(action_mode))
+        use_system_prompt = self.config.get("use_system_prompt", not action_mode)
         cond_input_ids = self._tokenize_chat(cond_text, is_image=is_image, use_system_prompt=use_system_prompt) + [eos_token_id, vision_start_id]
         uncond_input_ids = None
         if enable_cfg:
@@ -675,7 +675,7 @@ class Cosmos3Runner(DefaultRunner):
         else:
             self.input_info.vision_condition_frame_indexes = [0]
 
-        self.input_info.action_domain_id = int(_EMBODIMENT_TO_DOMAIN_ID[domain_name])
+        self.input_info.action_domain_id = _EMBODIMENT_TO_DOMAIN_ID[domain_name]
         self.input_info.raw_action_dim = raw_action_dim
         if action_mode == "forward_dynamics":
             raw_actions = self._load_action_raw_actions(chunk_size, raw_action_dim)
@@ -766,7 +766,7 @@ class Cosmos3Runner(DefaultRunner):
             audio = audio.unsqueeze(0)
         pcm = (audio.transpose(0, 1).numpy() * 32767.0).round().astype(np.int16)
         with wave.open(path, "wb") as f:
-            f.setnchannels(int(audio.shape[0]))
+            f.setnchannels(audio.shape[0])
             f.setsampwidth(2)
             f.setframerate(int(sample_rate))
             f.writeframes(pcm.tobytes())
