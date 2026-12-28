@@ -20,6 +20,12 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$model
 
 The 8-GPU NVIDIA presets require PyTorch 2.11+ and Triton 3.6+. Tested Transformers versions are 5.17.0 and 5.27.1.
 
+For NVIDIA inference, you can pull the LightX2V Docker image on the host.
+
+```bash
+docker pull lightx2v/lightx2v:261230-torch211-cu130
+```
+
 ### First run with BF16 weights
 
 In the same shell, use the weights downloaded above to generate a 10-second video with audio at 720p and 25 fps. The BF16 preset uses 16 denoising steps.

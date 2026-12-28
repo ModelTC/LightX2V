@@ -20,6 +20,12 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$model
 
 8 卡 NVIDIA 预设需要 PyTorch 2.11+ 和 Triton 3.6+。已验证的 Transformers 版本为 5.17.0 和 5.27.1。
 
+使用 Docker 进行 NVIDIA 推理时，可在宿主机上运行以下命令拉取 LightX2V 镜像。
+
+```bash
+docker pull lightx2v/lightx2v:261230-torch211-cu130
+```
+
 ### 使用原始 BF16 权重生成音视频
 
 下载完成后，在同一终端执行以下命令。该示例使用 16 步去噪，生成一段 10 秒的 720p 视频，帧率为 25 fps，包含同步音频。
