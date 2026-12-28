@@ -25,6 +25,7 @@
   },
   "request_defaults": {
     "seconds": 10.0,
+    "resolution": "720p",
     "aspect_ratio": "16:9",
     "infer_steps": 16,
     "video_shift": 7.0,

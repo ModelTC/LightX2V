@@ -16,7 +16,15 @@
     "ep_quant_scheme": "fp8"
   },
   "request_defaults": {
-    "generate_audio": false,
-    "video_decoder": "wan"
+    "seconds": 10.0,
+    "resolution": "720p",
+    "aspect_ratio": "16:9",
+    "fps": 25.0,
+    "infer_steps": 16,
+    "video_shift": 7.0,
+    "audio_shift": 3.0,
+    "generate_audio": true,
+    "video_decoder": "wan",
+    "seed": 42
   }
 }
