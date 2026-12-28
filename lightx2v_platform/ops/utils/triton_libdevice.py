@@ -3,7 +3,10 @@
 
 try:
     from triton.language.extra.cuda import libdevice
-except ModuleNotFoundError:
+except ImportError as exc:
+    # Cambricon Triton can expose the CUDA namespace without its libdevice symbol.
+    if not isinstance(exc, ModuleNotFoundError) and exc.name != "triton.language.extra.cuda":
+        raise
     from triton.language.extra import libdevice
 
 __all__ = ["libdevice"]

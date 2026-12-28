@@ -139,9 +139,10 @@ class Magi2BlockWeights(WeightModule):
                 ),
             )
         else:
+            dense_weights = get_extension("weights", "dense_weights", Magi2DenseMLPWeights)
             self.add_module(
                 "mlp",
-                Magi2DenseMLPWeights(
+                dense_weights(
                     f"{prefix}.mlp",
                     config,
                     intermediate_size=arch.dense_intermediate_size,

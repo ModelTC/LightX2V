@@ -27,6 +27,9 @@ def select_runner_method(default):
 
 def configure(config: dict) -> None:
     """Validate platform-specific options before opening any checkpoint."""
+    layout = config.get("weight_layout")
+    if layout is not None and layout not in get_extension("runner", "weight_layouts", ()):
+        raise ValueError(f"Platform {PLATFORM!r} does not support MAGI-2 weight_layout={layout!r}")
     if config.get("hybrid_host_offload") and get_extension("offload", "StagedEventSlotManager") is None:
         raise ValueError(f"Platform {PLATFORM!r} does not support hybrid_host_offload")
     if config.get("dense_weight_sharding") and not get_extension("runner", "supports_dense_weight_sharding", False):

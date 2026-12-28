@@ -94,7 +94,7 @@ def _validate_weight_module_loaded(name: str, roots: tuple[WeightModule, ...]) -
                     else:
                         gpu_bytes += nbytes
                 if pin_t is not None:
-                    cpu_bytes += pin_t.numel() * pin_t.element_size()
+                    cpu_bytes += pin_t.nbytes
     if missing:
         raise ValueError(f"{name}: {len(missing)} WeightModule leaf tensor(s) not loaded, first: {missing[:8]}")
     return gpu_bytes, cpu_bytes
@@ -107,6 +107,7 @@ class Magi2BaseModel(BaseTransformerModel):
     _model_label: str = "magi2"
     _validate_checkpoint_unit = None
     _pin_host_unit = None
+    _dynamic_slots = False
 
     def __init__(
         self,
@@ -180,24 +181,27 @@ class Magi2BaseModel(BaseTransformerModel):
             num_experts=self.arch_config.moe_num_experts,
         )
 
+    def _plan_block_residency(self) -> None:
+        pre_post = self.config.get("pre_post_resident", True)
+        first_block = self.config.get("first_block_resident", True)
+        if not isinstance(pre_post, bool) or not isinstance(first_block, bool):
+            raise ValueError("pre_post_resident and first_block_resident must be booleans")
+        self.adapters_on_device = pre_post
+        count = self.config.get("offload_resident_blocks", int(first_block))
+        # Keeping the entire multimodal family saves both of its staging slots.
+        arch = self.arch_config
+        if arch.mm_layers and count >= len(arch.mm_layers):
+            main = [i for i in range(arch.num_layers) if i not in arch.mm_layers]
+            selected = uniform_resident_indices(len(main), count - len(arch.mm_layers))
+            self.resident_block_indices = frozenset(arch.mm_layers).union(main[i] for i in selected)
+        else:
+            self.resident_block_indices = frozenset(uniform_resident_indices(arch.num_layers, count))
+
     def _plan_residency(self, *, initially_on_cpu: bool | None) -> None:
         block_offload = self.cpu_offload and self.offload_granularity == "block"
         if block_offload:
-            pre_post = self.config.get("pre_post_resident", True)
-            first_block = self.config.get("first_block_resident", True)
-            if not isinstance(pre_post, bool) or not isinstance(first_block, bool):
-                raise ValueError("pre_post_resident and first_block_resident must be booleans")
-            self.adapters_on_device = pre_post
-            count = self.config.get("offload_resident_blocks", int(first_block))
-            # Keeping the entire multimodal family saves both of its staging slots.
-            arch = self.arch_config
-            if arch.mm_layers and count >= len(arch.mm_layers):
-                main = [i for i in range(arch.num_layers) if i not in arch.mm_layers]
-                selected = uniform_resident_indices(len(main), count - len(arch.mm_layers))
-                self.resident_block_indices = frozenset(arch.mm_layers).union(main[i] for i in selected)
-            else:
-                self.resident_block_indices = frozenset(uniform_resident_indices(arch.num_layers, count))
-            logger.info(f"[magi2] {self._model_label} block offload: pre/post resident={pre_post}, resident blocks={sorted(self.resident_block_indices)}")
+            self._plan_block_residency()
+            logger.info(f"[magi2] {self._model_label} block offload: pre/post resident={self.adapters_on_device}, resident blocks={sorted(self.resident_block_indices)}")
         elif not self.cpu_offload:
             self.resident_block_indices = frozenset(range(self.arch_config.num_layers))
             self.adapters_on_device = True
@@ -264,11 +268,12 @@ class Magi2BaseModel(BaseTransformerModel):
                 prepare_contiguous_group(self.transformer_weights.offload_main_group, weight_dict)
 
         # Load CUDA offload buffer templates BEFORE source blocks (CPU loading pops from weight_dict).
-        with self._device_slot_ctx():
-            if self.transformer_weights.offload_mm_block_cuda_buffers is not None:
-                self.transformer_weights.offload_mm_block_cuda_buffers.load(weight_dict)
-            if self.transformer_weights.offload_main_block_cuda_buffers is not None:
-                self.transformer_weights.offload_main_block_cuda_buffers.load(weight_dict)
+        if not self._dynamic_slots:
+            with self._device_slot_ctx():
+                if self.transformer_weights.offload_mm_block_cuda_buffers is not None:
+                    self.transformer_weights.offload_mm_block_cuda_buffers.load(weight_dict)
+                if self.transformer_weights.offload_main_block_cuda_buffers is not None:
+                    self.transformer_weights.offload_main_block_cuda_buffers.load(weight_dict)
         self.pre_weight.load(weight_dict)
         self.transformer_weights.blocks.load(weight_dict)
         self.post_weight.load(weight_dict)
@@ -375,11 +380,12 @@ class Magi2BaseModel(BaseTransformerModel):
                         family_layouts=family_layouts,
                     )
                 else:
-                    with self._device_slot_ctx():
-                        if block_idx == mm_template and self.transformer_weights.offload_mm_block_cuda_buffers is not None:
-                            self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
-                        if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
-                            self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
+                    if not self._dynamic_slots:
+                        with self._device_slot_ctx():
+                            if block_idx == mm_template and self.transformer_weights.offload_mm_block_cuda_buffers is not None:
+                                self.transformer_weights.offload_mm_block_cuda_buffers.load(unit_dict)
+                            if block_idx == main_template and self.transformer_weights.offload_main_block_cuda_buffers is not None:
+                                self.transformer_weights.offload_main_block_cuda_buffers.load(unit_dict)
                     self._load_streamed_block(block_idx, unit_dict)
             del unit_dict
 

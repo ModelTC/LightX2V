@@ -31,7 +31,6 @@ from lightx2v.common.offload.module_adapter import (
     NativeModuleBlockSource,
     temporary_device_weights,
 )
-from lightx2v.models.input_encoders.hf.q_linear import F16AccumQuantLinearFp8, QuantLinearFp8
 from lightx2v.models.networks.magi2.references import (
     FFMPEG,
     MAX_REFERENCE_SECONDS,
@@ -149,6 +148,8 @@ def _map_qwen_key(raw_key: str) -> str | None:
 
 
 def _install_fp8_linears(model: Qwen3_5Model, weight_map: dict[str, str], scheme: str) -> set[str]:
+    from lightx2v.models.input_encoders.hf.q_linear import F16AccumQuantLinearFp8, QuantLinearFp8
+
     scales = {_map_qwen_key(key) for key in weight_map if key.endswith(".weight_scale")}
     quantized = set()
     for name, module in list(model.named_modules()):
@@ -211,6 +212,8 @@ class Magi2JointQwen35Encoder:
                 self.processor.tokenizer = Qwen2Tokenizer.from_pretrained(checkpoint_dir, local_files_only=True)
             self._load_rank0_model(load_workers=load_workers)
 
+    _open_shard = staticmethod(safe_open)
+
     def _load_rank0_model(self, *, load_workers: int) -> None:
         with open(os.path.join(self.checkpoint_dir, "config.json"), encoding="utf-8") as f:
             raw_cfg = json.load(f)
@@ -252,7 +255,7 @@ class Magi2JointQwen35Encoder:
         def read_shard(item: tuple[str, list[tuple[str, str]]]) -> dict[str, torch.Tensor]:
             path, entries = item
             out: dict[str, torch.Tensor] = {}
-            with safe_open(path, framework="pt") as handle:
+            with self._open_shard(path, framework="pt") as handle:
                 for src, dst in entries:
                     out[dst] = handle.get_tensor(src)
             return out
