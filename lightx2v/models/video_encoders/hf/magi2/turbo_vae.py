@@ -30,6 +30,7 @@ torch_device_module = getattr(torch, AI_DEVICE)
 _collect_windows = get_extension("turbo_vae", "collect_windows")
 _collect_host_windows = get_extension("turbo_vae", "collect_host_windows")
 _upsample_one = get_extension("turbo_vae", "upsample_one")
+_resolve_window_sizes = get_extension("turbo_vae", "resolve_window_sizes")
 
 LATENTS_MEAN: tuple[float, ...] = (
     -0.2289,
@@ -457,8 +458,12 @@ class Magi2TurboVAE(nn.Module):
         self.cpu_offload = cpu_offload
         self.pin_output = pin_output
         self.temporal_compression_ratio = 4
-        self.first_chunk_size = int(arch_config.get("first_chunk_size", 7))
-        self.step_size = int(arch_config.get("step_size", 7))
+        first_chunk_size = int(arch_config.get("first_chunk_size", 7))
+        step_size = int(arch_config.get("step_size", 7))
+        if _resolve_window_sizes is not None:
+            first_chunk_size, step_size = _resolve_window_sizes(first_chunk_size, step_size)
+        self.first_chunk_size = first_chunk_size
+        self.step_size = step_size
         self.decoder = Magi2TurboDecoder3d(arch_config=arch_config)
         self._compiled_decoders = None
         self._host_buf: torch.Tensor | None = None
@@ -553,30 +558,39 @@ class Magi2TurboVAE(nn.Module):
         owned_output: bool,
         repeat_last_frame: bool,
     ) -> torch.Tensor:
-        """Concatenate the device windows once, then transfer the complete clip to the host."""
+        """Copy each decoded window directly into host memory without a full-clip device concat."""
+        del num_padding
+        total_decoded = sum(chunk.size(0) for chunk in chunks)
+        if total_decoded < num_sample_frames:
+            raise RuntimeError(f"MAGI-2 TurboVAE decoded {total_decoded} frames, expected at least {num_sample_frames}")
         if owned_output:
-            # Only the last window contains padding. Trim it before selecting
-            # the last valid frame for the 25 fps preset.
             last_count = num_sample_frames - sum(chunk.size(0) for chunk in chunks[:-1])
             if not 0 < last_count <= chunks[-1].size(0):
                 raise RuntimeError("MAGI-2 TurboVAE decoded an unexpected number of frames")
-            last = chunks[-1][:last_count]
-            parts = [*chunks[:-1], last]
-            if repeat_last_frame:
-                parts.append(last[-1:])
-            frames = torch.cat(parts, dim=0)
+        out_frames = num_sample_frames + int(repeat_last_frame)
+        out_shape = (out_frames, *chunks[0].shape[1:])
+        if owned_output:
             # A live response must own its storage even when host pinning is disabled.
-            host_frames = torch.empty(frames.shape, dtype=torch.uint8, device="cpu", pin_memory=self.pin_output)
+            host_frames = torch.empty(out_shape, dtype=torch.uint8, device="cpu", pin_memory=self.pin_output)
         else:
-            frames = torch.cat(chunks, dim=0)
-            if num_padding:
-                frames = frames[: -num_padding * self.temporal_compression_ratio]
-            frames = frames[:num_sample_frames]
-            needed = frames.numel()
+            needed = int(np.prod(out_shape))
             if self._host_buf is None or self._host_buf.numel() < needed:
                 self._host_buf = torch.empty(needed, dtype=torch.uint8, device="cpu", pin_memory=self.pin_output)
-            host_frames = self._host_buf[:needed].view(frames.shape)
-        return host_frames.copy_(frames, non_blocking=False)
+            host_frames = self._host_buf[:needed].view(out_shape)
+
+        cursor = 0
+        for chunk in chunks:
+            remaining = num_sample_frames - cursor
+            if remaining <= 0:
+                break
+            take = min(remaining, chunk.size(0))
+            host_frames[cursor : cursor + take].copy_(chunk[:take], non_blocking=False)
+            cursor += take
+        if cursor != num_sample_frames:
+            raise RuntimeError(f"MAGI-2 TurboVAE collected {cursor} frames, expected {num_sample_frames}")
+        if repeat_last_frame:
+            host_frames[-1].copy_(host_frames[-2])
+        return host_frames
 
     @torch.no_grad()
     def decode_to_uint8(
