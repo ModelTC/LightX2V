@@ -71,6 +71,7 @@ MINIMAX_H3_PIXEL_STD = (0.229, 0.224, 0.225)
 _SUPPORTED_ENCODER_CONV_MODES = {
     "torch",
     "torch_channels_last",
+    "rocm_wmma",
     *FP8_ENCODER_CONV_MODES,
 }
 
@@ -136,6 +137,8 @@ class _FeedForward(nn.Module):
 
 
 class MiniMaxH3VideoCausalConv3d(nn.Conv3d):
+    _conv_impl = None
+
     def __init__(self, in_channels, out_channels, kernel_size, stride=1, spatial_padding=0, temporal_padding=0, spatial_padding_mode="reflect"):
         super().__init__(in_channels, out_channels, kernel_size=kernel_size, stride=stride, padding=0)
         self.spatial_padding = spatial_padding
@@ -181,6 +184,10 @@ class MiniMaxH3VideoCausalConv3d(nn.Conv3d):
         return output.to(hidden_states.dtype)
 
     def forward(self, hidden_states):
+        if self._conv_impl is not None:
+            output = self._conv_impl(self, hidden_states)
+            if output is not None:
+                return output
         if self.spatial_padding > 0:
             p = self.spatial_padding
             hidden_states = F.pad(hidden_states, (p, p, p, p, 0, 0), mode=self.spatial_padding_mode)
@@ -945,6 +952,12 @@ class MiniMaxH3VideoVAE(nn.Module):
         if shared_cpu_config is None and not cpu_weight_store:
             model._prepare_inference_weights(use_channels_last_encoder=use_channels_last_encoder)
         model._use_channels_last_encoder_input = use_channels_last_encoder
+        if encoder_conv_mode == "rocm_wmma" and not use_compile:
+            from lightx2v_platform.ops.rocm_h3_conv3d import causal_conv3d
+
+            for layer in model.encoder.modules():
+                if isinstance(layer, MiniMaxH3VideoCausalConv3d):
+                    layer._conv_impl = causal_conv3d
         model.eval().requires_grad_(False)
         if offload_granularity == "block" or shared_cpu_config is not None or cpu_weight_store:
             from lightx2v.common.offload.module_adapter import ModuleCPUWeights

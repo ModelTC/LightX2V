@@ -31,6 +31,12 @@ Both H100 defaults use `rmsnorm-triton`, which is included with LightX2V. The si
 
 Both RTX 4090D configs require `fp8-sgl` and `sgl-kernel` support. They default to 362 frames at 768 × 1344. Replace `/path/to/` in a local copy with the text encoder, video VAE, LoRA and cache paths. The two variants use different LoRAs and need separate caches. Use the same `--config_json` for cache generation and inference.
 
+### ROCm video reference encoding
+
+On a Radeon 8060S (gfx1151), set `"vae_encoder_conv_mode": "rocm_wmma"` in the inference JSON to opt into FP16 implicit GEMM for the H3 video encoder. The kernel avoids materializing the full 3D patch matrix for selected 17-frame video tile shapes and their downsampled activations. The default remains `"torch"`.
+
+This path uses PyTorch's HIPRTC kernel compiler and was tested with PyTorch 2.11 and ROCm 7.2.4. Unsupported devices, missing compiler support, other shapes and compiled encoders use the original convolution. Use eager inference with the standard FP16 encoder weights and model offload. Shared CPU weights require the default mode.
+
 ## AdaLN cache
 
 Prepare a matching cache before the first inference or server launch. Skip this step if you already have one.
