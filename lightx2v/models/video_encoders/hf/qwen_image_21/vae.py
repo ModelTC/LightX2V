@@ -14,6 +14,282 @@ from lightx2v.models.video_encoders.hf.wan.vae_2_2 import AvgDown3D, DupUp3D
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    triton = None
+    tl = None
+    _HAS_TRITON = False
+
+_PLAIN_NPU_FORMATS = frozenset({0, 2, 30})
+_MAX_GRID_X_CACHE: dict[tuple[str, int | None], int] = {}
+_NPU_UB_BUDGET_CACHE: dict[tuple[str, int | None], tuple[int, int]] = {}
+
+
+def _is_plain_npu_format(x: torch.Tensor) -> bool:
+    if x.device.type != "npu":
+        return True
+    try:
+        import torch_npu
+
+        return int(torch_npu.get_npu_format(x)) in _PLAIN_NPU_FORMATS
+    except Exception:
+        return False
+
+
+def _max_grid_x(device: torch.device) -> int:
+    key = (device.type, device.index)
+    cached = _MAX_GRID_X_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if device.type == "npu":
+        cap = 65535
+    else:
+        try:
+            cap = int(torch.cuda.get_device_properties(device).max_grid_size[0])
+        except Exception:
+            cap = 65535
+    _MAX_GRID_X_CACHE[key] = cap
+    return cap
+
+
+def _npu_tile_budget(device: torch.device) -> tuple[int, int]:
+    """Return (one_pass_elem_budget, tiled_c_block_p) sized for Ascend A2 vs A5 UB."""
+    key = (device.type, device.index)
+    cached = _NPU_UB_BUDGET_CACHE.get(key)
+    if cached is not None:
+        return cached
+    name = ""
+    try:
+        name = str(torch.npu.get_device_name(device))
+    except Exception:
+        pass
+    # Ascend 950 (A5) provides larger UB where 32K elements (BP=64 at C=144/288)
+    # peaks bandwidth; Ascend 910B (A2) has 192 KB UB so keep tiles <= 8K elements
+    # with BP >= 16 (32-byte aligned inner dim).
+    budget = (32768, 32) if "950" in name else (8192, 16)
+    _NPU_UB_BUDGET_CACHE[key] = budget
+    return budget
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _image_rmsnorm_nchw_kernel(
+        x_ptr,
+        g_ptr,
+        y_ptr,
+        pixels,
+        p_offset,
+        batch_stride,
+        c_stride,
+        C: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        SCALE: tl.constexpr,
+        ACT_SILU: tl.constexpr,
+    ):
+        zero64 = tl.full((), 0, tl.int64)
+        pixels64 = zero64 + pixels
+        p_offset64 = zero64 + p_offset
+        batch_stride64 = zero64 + batch_stride
+        c_stride64 = zero64 + c_stride
+        pid_p = tl.program_id(0).to(tl.int64)
+        pid_b = tl.program_id(1).to(tl.int64)
+        offs_p = p_offset64 + pid_p * BLOCK_P + tl.arange(0, BLOCK_P).to(tl.int64)
+        mask_p = offs_p < pixels64
+        offs_c = tl.arange(0, BLOCK_C).to(tl.int64)
+        mask_c = offs_c < C
+        ptrs = pid_b * batch_stride64 + offs_c[:, None] * c_stride64 + offs_p[None, :]
+        mask = mask_c[:, None] & mask_p[None, :]
+        x = tl.load(x_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+        sum_sq = tl.sum(x * x, axis=0)
+        inv_norm = tl.rsqrt(tl.maximum(sum_sq, 1e-24)) * SCALE
+        g = tl.load(g_ptr + offs_c, mask=mask_c, other=1.0).to(tl.float32)
+        out = x * inv_norm[None, :] * g[:, None]
+        if ACT_SILU:
+            out = out * tl.sigmoid(out)
+        tl.store(y_ptr + ptrs, out.to(y_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _image_rmsnorm_nchw_tiled_c_kernel(
+        x_ptr,
+        g_ptr,
+        y_ptr,
+        pixels,
+        p_offset,
+        batch_stride,
+        c_stride,
+        C: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        SCALE: tl.constexpr,
+        ACT_SILU: tl.constexpr,
+    ):
+        zero64 = tl.full((), 0, tl.int64)
+        pixels64 = zero64 + pixels
+        p_offset64 = zero64 + p_offset
+        batch_stride64 = zero64 + batch_stride
+        c_stride64 = zero64 + c_stride
+        pid_p = tl.program_id(0).to(tl.int64)
+        pid_b = tl.program_id(1).to(tl.int64)
+        offs_p = p_offset64 + pid_p * BLOCK_P + tl.arange(0, BLOCK_P).to(tl.int64)
+        mask_p = offs_p < pixels64
+        base = pid_b * batch_stride64 + offs_p[None, :]
+
+        sum_sq = tl.zeros((BLOCK_P,), dtype=tl.float32)
+        for c0 in range(0, C, BLOCK_C):
+            offs_c = c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+            mask_c = offs_c < C
+            ptrs = base + offs_c[:, None] * c_stride64
+            mask = mask_c[:, None] & mask_p[None, :]
+            x = tl.load(x_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+            sum_sq += tl.sum(x * x, axis=0)
+
+        inv_norm = tl.rsqrt(tl.maximum(sum_sq, 1e-24)) * SCALE
+        for c0 in range(0, C, BLOCK_C):
+            offs_c = c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+            mask_c = offs_c < C
+            ptrs = base + offs_c[:, None] * c_stride64
+            mask = mask_c[:, None] & mask_p[None, :]
+            x = tl.load(x_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(g_ptr + offs_c, mask=mask_c, other=1.0).to(tl.float32)
+            out = x * inv_norm[None, :] * g[:, None]
+            if ACT_SILU:
+                out = out * tl.sigmoid(out)
+            tl.store(y_ptr + ptrs, out.to(y_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _image_rmsnorm_nhwc_kernel(
+        x_ptr,
+        g_ptr,
+        y_ptr,
+        num_rows,
+        row_offset,
+        C: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        SCALE: tl.constexpr,
+        ACT_SILU: tl.constexpr,
+    ):
+        zero64 = tl.full((), 0, tl.int64)
+        num_rows64 = zero64 + num_rows
+        row_offset64 = zero64 + row_offset
+        c64 = zero64 + C
+        pid_r = tl.program_id(0).to(tl.int64)
+        offs_r = row_offset64 + pid_r * BLOCK_P + tl.arange(0, BLOCK_P).to(tl.int64)
+        mask_r = offs_r < num_rows64
+        offs_c = tl.arange(0, BLOCK_C).to(tl.int64)
+        mask_c = offs_c < C
+        ptrs = offs_r[:, None] * c64 + offs_c[None, :]
+        mask = mask_r[:, None] & mask_c[None, :]
+        x = tl.load(x_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+        sum_sq = tl.sum(x * x, axis=1)
+        inv_norm = tl.rsqrt(tl.maximum(sum_sq, 1e-24)) * SCALE
+        g = tl.load(g_ptr + offs_c, mask=mask_c, other=1.0).to(tl.float32)
+        out = x * inv_norm[:, None] * g[None, :]
+        if ACT_SILU:
+            out = out * tl.sigmoid(out)
+        tl.store(y_ptr + ptrs, out.to(y_ptr.dtype.element_ty), mask=mask)
+
+
+def _try_triton_image_rmsnorm(x: torch.Tensor, gamma: torch.Tensor, scale: float, act_silu: bool) -> torch.Tensor | None:
+    if (
+        not _HAS_TRITON
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or x.device.type not in ("cuda", "npu")
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or x.ndim not in (4, 5)
+        or x.numel() == 0
+    ):
+        return None
+    b, c = x.shape[0], x.shape[1]
+    expected_gamma_shape = (c,) + (1,) * (x.ndim - 2)
+    if c <= 0 or c > 2048 or gamma.device != x.device or gamma.dtype != x.dtype or gamma.shape != expected_gamma_shape or not gamma.is_contiguous():
+        return None
+    if not _is_plain_npu_format(x) or not _is_plain_npu_format(gamma):
+        return None
+
+    gamma_flat = gamma.view(-1)
+    max_gx = _max_grid_x(x.device)
+
+    if x.is_contiguous():
+        if b > 65535:
+            return None
+        max_gx_eff = max_gx // b if x.device.type == "npu" else max_gx
+        if max_gx_eff <= 0:
+            return None
+        pixels = x.numel() // (b * c)
+        use_tiled_c = x.device.type == "npu" and c > 512
+        if use_tiled_c:
+            block_c = 256
+            _, block_p = _npu_tile_budget(x.device)
+            kernel = _image_rmsnorm_nchw_tiled_c_kernel
+        else:
+            block_c = triton.next_power_of_2(c)
+            if x.device.type == "npu":
+                budget, _ = _npu_tile_budget(x.device)
+                block_p = min(max(16, budget // block_c), 64)
+            else:
+                block_p = min(max(1, 8192 // block_c), 128)
+            kernel = _image_rmsnorm_nchw_kernel
+        y = torch.empty_like(x)
+        max_pixels = max_gx_eff * block_p
+        for p_start in range(0, pixels, max_pixels):
+            chunk_p = min(max_pixels, pixels - p_start)
+            grid = (triton.cdiv(chunk_p, block_p), b)
+            kernel[grid](
+                x,
+                gamma_flat,
+                y,
+                pixels,
+                p_start,
+                c * pixels,
+                pixels,
+                C=c,
+                BLOCK_C=block_c,
+                BLOCK_P=block_p,
+                SCALE=scale,
+                ACT_SILU=act_silu,
+            )
+        return y
+
+    is_nhwc = (x.ndim == 4 and x.is_contiguous(memory_format=torch.channels_last)) or (x.ndim == 5 and x.shape[2] == 1 and x.is_contiguous(memory_format=torch.channels_last_3d))
+    if is_nhwc:
+        block_c = triton.next_power_of_2(c)
+        num_rows = x.numel() // c
+        block_p = min(max(1, 8192 // block_c), 32)
+        y = torch.empty_like(x)
+        max_rows = max_gx * block_p
+        for row_start in range(0, num_rows, max_rows):
+            chunk_r = min(max_rows, num_rows - row_start)
+            grid = (triton.cdiv(chunk_r, block_p),)
+            _image_rmsnorm_nhwc_kernel[grid](
+                x,
+                gamma_flat,
+                y,
+                num_rows,
+                row_start,
+                C=c,
+                BLOCK_C=block_c,
+                BLOCK_P=block_p,
+                SCALE=scale,
+                ACT_SILU=act_silu,
+            )
+        return y
+
+    return None
+
+
+def _add_residual(h: torch.Tensor, shortcut: torch.Tensor, orig_x: torch.Tensor | None = None) -> torch.Tensor:
+    if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and h.dtype == shortcut.dtype and h.shape == shortcut.shape and (orig_x is None or h is not orig_x):
+        return h.add_(shortcut)
+    return h + shortcut
+
 
 def _tiled_forward(x, forward, tile_size, halo, input_scale=1, output_scale=1):
     """Run local spatial layers on overlapping tiles and copy their valid cores.
@@ -78,13 +354,20 @@ class ImageRMSNorm(nn.Module):
         self.scale = channels**0.5
 
     @torch.no_grad()
-    def forward(self, x):
+    def forward(self, x, act_silu: bool = False):
+        fused = _try_triton_image_rmsnorm(x, self.gamma, self.scale, act_silu)
+        if fused is not None:
+            return fused
         if x.dtype not in (torch.float16, torch.bfloat16) or self.gamma.dtype != x.dtype:
-            return F.normalize(x.float(), dim=1).to(x.dtype) * self.scale * self.gamma
-        # Low-precision inputs give us a private FP32 buffer to reuse.
-        value = x.float()
-        norm = value.norm(2, dim=1, keepdim=True).clamp_min_(1e-12)
-        return value.div_(norm).to(x.dtype).mul_(self.scale).mul_(self.gamma)
+            out = F.normalize(x.float(), dim=1).to(x.dtype) * self.scale * self.gamma
+        else:
+            # Low-precision inputs give us a private FP32 buffer to reuse.
+            value = x.float()
+            norm = value.norm(2, dim=1, keepdim=True).clamp_min_(1e-12)
+            out = value.div_(norm).to(x.dtype).mul_(self.scale).mul_(self.gamma)
+        if act_silu:
+            return F.silu(out, inplace=not torch.is_grad_enabled() and not torch.compiler.is_compiling())
+        return out
 
 
 class ImageAvgDown3D(AvgDown3D):
@@ -128,10 +411,11 @@ class ResidualBlock(nn.Module):
 
     @torch.no_grad()
     def forward(self, x):
-        h = self.conv1(F.silu(self.norm1(x), inplace=True))
-        h = self.norm2(h)
-        h = self.conv2(F.silu(h, inplace=True))
-        return h.add_(self.conv_shortcut(x))
+        h = self.norm1(x, act_silu=True)
+        h = self.conv1(h)
+        h = self.norm2(h, act_silu=True)
+        h = self.conv2(h)
+        return _add_residual(h, self.conv_shortcut(x), orig_x=x)
 
 
 class AttentionBlock(nn.Module):
@@ -148,7 +432,7 @@ class AttentionBlock(nn.Module):
         qkv = self.to_qkv(self.norm(value)).reshape(b, 1, 3 * c, -1).permute(0, 1, 3, 2).contiguous()
         q, k, v = qkv.chunk(3, -1)
         value = F.scaled_dot_product_attention(q, k, v).squeeze(1).transpose(1, 2).reshape(b, c, h, w)
-        return x + self.proj(value).unsqueeze(2)
+        return _add_residual(self.proj(value).unsqueeze(2), x, orig_x=x)
 
 
 class MidBlock(nn.Module):
@@ -165,6 +449,11 @@ class MidBlock(nn.Module):
 class Upsample(nn.Module):
     @torch.no_grad()
     def forward(self, x):
+        if x.device.type == "cuda" and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+            return F.interpolate(x, scale_factor=2, mode="nearest-exact")
+        if x.device.type == "npu" and x.dtype in (torch.float16, torch.bfloat16, torch.float32) and x.ndim == 4:
+            b, c, h, w = x.shape
+            return x.unsqueeze(-1).unsqueeze(-3).expand(b, c, h, 2, w, 2).reshape(b, c, h * 2, w * 2)
         return F.interpolate(x.float(), scale_factor=2, mode="nearest-exact").to(x.dtype)
 
 
@@ -201,7 +490,7 @@ class DownBlock(nn.Module):
             h = block(h)
         if self.downsampler is not None:
             h = self.downsampler(h)
-        return h + self.avg_shortcut(x)
+        return _add_residual(h, self.avg_shortcut(x), orig_x=x)
 
 
 class UpBlock(nn.Module):
@@ -218,7 +507,7 @@ class UpBlock(nn.Module):
             h = block(h)
         if self.upsampler is not None:
             h = self.upsampler(h)
-            h = h + self.avg_shortcut(x, first_chunk=True)
+            h = _add_residual(h, self.avg_shortcut(x, first_chunk=True), orig_x=x)
         return h
 
 
@@ -255,7 +544,9 @@ class Encoder(nn.Module):
         return x
 
     def forward_mid(self, x):
-        return self.conv_out(F.silu(self.norm_out(self.mid_block(x))))
+        x = self.mid_block(x)
+        x = self.norm_out(x, act_silu=True)
+        return self.conv_out(x)
 
     @torch.no_grad()
     def forward(self, x):
@@ -287,8 +578,8 @@ class Decoder(nn.Module):
     def forward_up(self, x):
         for block in self.up_blocks:
             x = block(x)
-        x = self.norm_out(x)
-        return self.conv_out(F.silu(x, inplace=True))
+        x = self.norm_out(x, act_silu=True)
+        return self.conv_out(x)
 
     def forward_mid(self, x):
         return self.mid_block(self.conv_in(x))
