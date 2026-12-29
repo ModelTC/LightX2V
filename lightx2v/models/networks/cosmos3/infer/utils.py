@@ -78,7 +78,7 @@ if triton is not None:
 
 
 def apply_split_half_rotary_triton(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    output = torch.empty_like(x)
+    output = torch.empty_like(x, memory_format=torch.contiguous_format)
     num_tokens, num_heads, head_size = x.shape
     x_reshaped = x.contiguous().view(-1, head_size)
     output_reshaped = output.view(-1, head_size)
