@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+
 import torch
 import torch.distributed as dist
 
@@ -9,6 +11,18 @@ class NpuDevice:
     name = "ascend_npu"
     magi2_backend = "lightx2v_platform.ops.magi2.ascend_npu"
     block_offload_backend = "lightx2v_platform.ops.offload.ascend_npu.NpuBlockOffload"
+
+    @staticmethod
+    @contextmanager
+    def native_precision():
+        """Disable HF32 only for models that require full FP32 arithmetic."""
+        conv, matmul = torch.npu.conv, torch.npu.matmul
+        previous = conv.allow_hf32, matmul.allow_hf32
+        try:
+            conv.allow_hf32 = matmul.allow_hf32 = False
+            yield
+        finally:
+            conv.allow_hf32, matmul.allow_hf32 = previous
 
     @staticmethod
     def init_device_env():
