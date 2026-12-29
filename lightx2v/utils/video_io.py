@@ -259,14 +259,16 @@ def video_output_with_audio(output: Path, audio_path: str | Path | None, *, audi
         yield output
         return
 
-    with tempfile.NamedTemporaryFile(dir=output.parent, suffix=output.suffix) as video:
-        yield Path(video.name)
-        _check_nonempty_file(video.name)
+    # On Windows, FFmpeg cannot reopen a NamedTemporaryFile held by Python.
+    with tempfile.TemporaryDirectory(prefix=".lightx2v-", dir=output.parent) as directory:
+        video = Path(directory) / f"video{output.suffix}"
+        yield video
+        _check_nonempty_file(video)
         try:
-            mux_video_and_audio(video.name, audio_path, output, audio_map=audio_map, prefer_copy=prefer_copy, trim_to_shortest=trim_to_shortest)
+            mux_video_and_audio(video, audio_path, output, audio_map=audio_map, prefer_copy=prefer_copy, trim_to_shortest=trim_to_shortest)
         except subprocess.CalledProcessError as exc:
             logger.warning("Audio mux failed, keeping the encoded video: {}", exc.stderr.decode(errors="replace"))
-            shutil.copyfile(video.name, output)
+            shutil.copyfile(video, output)
 
 
 def write_rgb_video(
