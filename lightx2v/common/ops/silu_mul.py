@@ -4,12 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
-try:
-    import triton
-    import triton.language as tl
-except ImportError:
-    triton = None
-
+from ._triton import TRITON_POINTWISE_DEVICES, tl, triton
 
 if triton is not None:
 
@@ -37,6 +32,6 @@ def fused_silu_mul(gate, value):
 
 
 def silu_mul(gate, value):
-    if gate.is_cuda and gate.dtype == torch.bfloat16 and triton is not None:
+    if gate.dtype == torch.bfloat16 and gate.device.type in TRITON_POINTWISE_DEVICES:
         return fused_silu_mul(gate, value)
     return value * F.silu(gate)
