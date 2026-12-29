@@ -14,7 +14,8 @@ data:
     name: z_image_turbo
   train:
     name: paired_caption_dataset
-    data_root: /path/to/dataset
+    # Example dataset: https://github.com/ModelTC/LightX2V_train_data_examples
+    data_root: /path/to/LightX2V_train_data_examples/dataset_d_opsd
     metadata_path: ${data.train.data_root}/train.jsonl
     batch_size: 1
     num_workers: 0
