@@ -12,8 +12,8 @@ def compress_kernel(
     D: tl.constexpr,
     BLOCK_L: tl.constexpr,
 ):
-    idx_l = tl.program_id(0)
-    idx_bh = tl.program_id(1)
+    idx_l = tl.program_id(0).to(tl.int64)
+    idx_bh = tl.program_id(1).to(tl.int64)
 
     idx_b = idx_bh // H
     idx_h = idx_bh - idx_b * H
@@ -23,7 +23,7 @@ def compress_kernel(
 
     x_offset = idx_b * L * H * D + idx_h * D
     xm_offset = idx_bh * ((L + BLOCK_L - 1) // BLOCK_L) * D
-    x = tl.load(X + x_offset + offs_l[:, None] * (H * D) + offs_d[None, :], mask=offs_l[:, None] < L)
+    x = tl.load(X + x_offset + offs_l[:, None] * (H * D) + offs_d[None, :], mask=offs_l[:, None] < L, other=0.0)
 
     nx = min(BLOCK_L, L - idx_l * BLOCK_L)
     x_mean = tl.sum(x, axis=0, dtype=tl.float32) / nx
