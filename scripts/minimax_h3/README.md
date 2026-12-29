@@ -31,7 +31,11 @@ Both H100 defaults use `rmsnorm-triton`, which is included with LightX2V. The si
 
 Both RTX 4090D configs require `fp8-sgl` and `sgl-kernel` support. They default to 362 frames at 768 × 1344. Replace `/path/to/` in a local copy with the text encoder, video VAE, LoRA and cache paths. The two variants use different LoRAs and need separate caches. Use the same `--config_json` for cache generation and inference.
 
-### ROCm video reference encoding
+### ROCm on Radeon 8060S
+
+See the [gfx1151 guide](rocm/README.md) for prompt + first frame, first/last frame and video reference examples. The two experimental four-step presets enable approximate sparse attention. The video reference preset also resizes the motion guide. Both settings are optional.
+
+#### Standalone video reference encoding
 
 On a Radeon 8060S (gfx1151), set `"vae_encoder_conv_mode": "rocm_wmma"` in the inference JSON to opt into FP16 implicit GEMM for the H3 video encoder. The kernel avoids materializing the full 3D patch matrix for selected 17-frame video tile shapes and their downsampled activations. The default remains `"torch"`.
 

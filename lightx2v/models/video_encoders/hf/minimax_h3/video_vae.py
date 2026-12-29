@@ -35,6 +35,7 @@ import gc
 import json
 import math
 from collections.abc import Iterator
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -118,6 +119,8 @@ class _SwiGLU(nn.Module):
 
 
 class _FeedForward(nn.Module):
+    _packed_projections = None
+
     def __init__(self, dim: int, mult: int = 4, bias: bool = True) -> None:
         super().__init__()
         inner_dim = int(dim * mult)
@@ -131,6 +134,8 @@ class _FeedForward(nn.Module):
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self._packed_projections is not None and self._packed_projections.supports(hidden_states):
+            return self._packed_projections.ffn(hidden_states)
         for module in self.net:
             hidden_states = module(hidden_states)
         return hidden_states
@@ -199,10 +204,17 @@ class MiniMaxH3VideoCausalConv3d(nn.Conv3d):
 
 
 class MiniMaxH3VideoGroupNorm(nn.GroupNorm):
+    _fuse_dtype_permute = False
+
     def forward(self, hidden_states):
         output_dtype = hidden_states.dtype
         norm_dtype = self.weight.dtype
         batch, channels, frames, height, width = hidden_states.shape
+        if self._fuse_dtype_permute and output_dtype != norm_dtype:
+            # Cast directly into the permuted layout, avoiding a second full activation copy.
+            hidden_states = hidden_states.permute(0, 2, 1, 3, 4).to(dtype=norm_dtype, memory_format=torch.contiguous_format)
+            hidden_states = super().forward(hidden_states.view(batch * frames, channels, 1, height, width))
+            return hidden_states.view(batch, frames, channels, height, width).permute(0, 2, 1, 3, 4).to(dtype=output_dtype, memory_format=torch.contiguous_format)
         hidden_states = hidden_states.permute(0, 2, 1, 3, 4).contiguous().view(batch * frames, channels, 1, height, width)
         if output_dtype != norm_dtype:
             hidden_states = hidden_states.to(norm_dtype)
@@ -341,6 +353,8 @@ class MiniMaxH3VideoRotaryPosEmbed(nn.Module):
 
 
 class MiniMaxH3VideoAttention(nn.Module):
+    _packed_projections = None
+
     def __init__(
         self,
         dim: int,
@@ -406,7 +420,10 @@ class MiniMaxH3VideoAttention(nn.Module):
         hidden_states: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        if self.to_qkv is None:
+        packed = self._packed_projections
+        if packed is not None and packed.supports(hidden_states):
+            query, key, value = packed.qkv(hidden_states)
+        elif self.to_qkv is None:
             query = self.to_q(hidden_states)
             key = self.to_k(hidden_states)
             value = self.to_v(hidden_states)
@@ -434,6 +451,8 @@ class MiniMaxH3VideoAttention(nn.Module):
             max_seqlen_q=query.shape[1],
             max_seqlen_kv=key.shape[1],
         ).view(query.shape[0], query.shape[1], self.inner_dim)
+        if packed is not None and packed.supports(hidden_states):
+            return packed.output(hidden_states)
         return self.to_out[0](hidden_states)
 
 
@@ -642,6 +661,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         self.execution_device = torch.device(device or AI_DEVICE)
         self.cpu_offload = cpu_offload
         self.quant_scheme = quant_scheme
+        self.use_rocm_wmma = False
         self.decode_parallel = False
         self.decode_tile_batch_size = 1
         self.decode_group = None
@@ -857,6 +877,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         checkpoint_path: str | Path | None = None,
         quant_scheme: str | None = None,
         encoder_conv_mode: str = "torch",
+        use_rocm_wmma: bool = False,
         sensitive_layer_dtype: torch.dtype = torch.float32,
         use_compile: bool = False,
         attn_type: str = "torch_sdpa",
@@ -958,6 +979,8 @@ class MiniMaxH3VideoVAE(nn.Module):
             for layer in model.encoder.modules():
                 if isinstance(layer, MiniMaxH3VideoCausalConv3d):
                     layer._conv_impl = causal_conv3d
+                elif isinstance(layer, MiniMaxH3VideoGroupNorm):
+                    layer._fuse_dtype_permute = True
         model.eval().requires_grad_(False)
         if offload_granularity == "block" or shared_cpu_config is not None or cpu_weight_store:
             from lightx2v.common.offload.module_adapter import ModuleCPUWeights
@@ -966,6 +989,12 @@ class MiniMaxH3VideoVAE(nn.Module):
             if offload_granularity == "block":
                 model.decoder.block_offload_runner = VideoVAEDecoderOffload(model.decoder.transformer_blocks, model.execution_device, shared=shared_cpu_config is not None or bool(cpu_weight_store))
             model._cpu_weight_sources = ModuleCPUWeights(model)
+        model.use_rocm_wmma = (
+            use_rocm_wmma
+            and torch.version.hip is not None
+            and model.execution_device.type == "cuda"
+            and torch.cuda.get_device_properties(model.execution_device).gcnArchName.split(":")[0] == "gfx1151"
+        )
         model._configure_decoder_fusion()
         if not cpu_offload:
             model.to(model.execution_device)
@@ -1012,7 +1041,7 @@ class MiniMaxH3VideoVAE(nn.Module):
     def _configure_decoder_fusion(self) -> None:
         decoder = self.decoder
         blocks = decoder.transformer_blocks
-        if self.execution_device.type != "cuda" or torch.version.cuda is None or decoder.use_compile or not blocks:
+        if self.execution_device.type != "cuda" or (torch.version.cuda is None and not self.use_rocm_wmma) or decoder.use_compile or not blocks:
             return
         if self.sensitive_layer_dtype != torch.float32 or self.quant_scheme is not None:
             return
@@ -1516,7 +1545,12 @@ class MiniMaxH3VideoVAE(nn.Module):
             if return_cpu is None:
                 return_cpu = self.cpu_offload
             chunks = []
-            with torch.no_grad():
+            projections = nullcontext()
+            if self.use_rocm_wmma:
+                from lightx2v_platform.ops.rocm_h3_vae import packed_decoder
+
+                projections = packed_decoder(self, latents)
+            with torch.no_grad(), projections:
                 for chunk in self._decode_windows(latents):
                     chunk = chunk.to(self.sensitive_layer_dtype) if raw else self.postprocess(chunk)
                     if output_writer is None:
