@@ -32,14 +32,12 @@ class H264AnnexBEncoder:
         self.ctx.time_base = 1 / fps_frac
         self.ctx.gop_size = max(1, int(gop_size))
         self.ctx.max_b_frames = 0
+        self.ctx.thread_count = 1
         self.ctx.options = {
             "preset": "ultrafast",
             "tune": "zerolatency",
             "profile": "baseline",
-            "repeat-headers": "1",
-            "annexb": "1",
-            "bf": "0",
-            "x264-params": "scenecut=0",
+            "x264-params": "scenecut=0:ref=1:slices=1:sliced-threads=0:annexb=1:repeat-headers=1",
         }
         self.ctx.open()
         self.pts = 0
