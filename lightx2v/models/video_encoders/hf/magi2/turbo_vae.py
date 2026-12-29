@@ -181,6 +181,10 @@ if _TRITON_AVAILABLE:
         """
         pid = tl.program_id(0).to(tl.int64)
         nprogs = tl.num_programs(0).to(tl.int64)
+        zero64 = tl.full((), 0, tl.int64)
+        num_slices = zero64 + num_slices
+        t_dim = zero64 + t_dim
+        pixels = zero64 + pixels
         p_blocks = tl.cdiv(pixels, block_p)
         total_tasks = num_slices * p_blocks
         offs_c = tl.arange(0, channels).to(tl.int64)
@@ -470,7 +474,7 @@ class Magi2TurboResnetBlock(nn.Module):
         del x
         if self.conv_shortcut is not None:
             residual = self.conv_shortcut(residual)
-        if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and h.dtype == residual.dtype:
             h.add_(residual)
             return h
         return h + residual
