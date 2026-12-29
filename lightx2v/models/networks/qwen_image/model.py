@@ -1,3 +1,5 @@
+from functools import partial
+
 import torch
 import torch.distributed as dist
 from torch.nn import functional as F
@@ -11,7 +13,9 @@ from lightx2v.models.networks.qwen_image.infer.transformer_infer import QwenImag
 from lightx2v.models.networks.qwen_image.shared_block_weights import QwenBf16SharedBlockAdapter, validate_qwen_shared_block_views
 from lightx2v.models.networks.qwen_image.weights.post_weights import QwenImagePostWeights
 from lightx2v.models.networks.qwen_image.weights.pre_weights import QwenImagePreWeights
+from lightx2v.models.networks.qwen_image.weights.quant_utils import normalize_qwen_checkpoint_weights
 from lightx2v.models.networks.qwen_image.weights.transformer_weights import QwenImageTransformerWeights
+from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 
 
 class QwenImageTransformerModel(BaseTransformerModel):
@@ -29,6 +33,62 @@ class QwenImageTransformerModel(BaseTransformerModel):
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
+
+    def _bind_weight_classes(self, weight_dict):
+        self.pre_weight_class = partial(QwenImagePreWeights, weight_dict=weight_dict)
+        self.transformer_weight_class = partial(QwenImageTransformerWeights, weight_dict=weight_dict)
+        self.post_weight_class = partial(QwenImagePostWeights, weight_dict=weight_dict)
+
+    def _unbind_weight_classes(self):
+        self.__dict__.pop("pre_weight_class", None)
+        self.__dict__.pop("transformer_weight_class", None)
+        self.__dict__.pop("post_weight_class", None)
+
+    def _normalize_weight_dict(self, weight_dict, unified_dtype, sensitive_layer, *, quantized, refresh_metadata=True):
+        infer_dtype = GET_DTYPE()
+        sensitive_dtype = infer_dtype if unified_dtype else GET_SENSITIVE_DTYPE()
+        normalize_qwen_checkpoint_weights(
+            weight_dict,
+            self.config,
+            quantized=quantized,
+            infer_dtype=infer_dtype,
+            sensitive_dtype=sensitive_dtype,
+            sensitive_layer=sensitive_layer,
+        )
+        if self._checkpoint_metadata is not None:
+            self._checkpoint_metadata.clear()
+            if refresh_metadata:
+                self._record_checkpoint_metadata(weight_dict)
+        return weight_dict
+
+    def _load_ckpt(self, unified_dtype, sensitive_layer):
+        weight_dict = super()._load_ckpt(unified_dtype, sensitive_layer)
+        return self._normalize_weight_dict(weight_dict, unified_dtype, sensitive_layer, quantized=False)
+
+    def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
+        weight_dict = super()._load_quant_ckpt(unified_dtype, sensitive_layer)
+        return self._normalize_weight_dict(weight_dict, unified_dtype, sensitive_layer, quantized=True)
+
+    def _load_checkpoint_weights(self, unified_dtype, sensitive_layer, *, load_from_rank0):
+        weight_dict = super()._load_checkpoint_weights(unified_dtype, sensitive_layer, load_from_rank0=load_from_rank0)
+        self._bind_weight_classes(weight_dict)
+        return weight_dict
+
+    def _init_weights_impl(self, weight_dict=None):
+        try:
+            if isinstance(weight_dict, dict):
+                unified_dtype = GET_DTYPE() == GET_SENSITIVE_DTYPE()
+                weight_dict = self._normalize_weight_dict(
+                    weight_dict,
+                    unified_dtype,
+                    self.sensitive_layer,
+                    quantized=self.dit_quantized,
+                    refresh_metadata=False,
+                )
+                self._bind_weight_classes(weight_dict)
+            super()._init_weights_impl(weight_dict)
+        finally:
+            self._unbind_weight_classes()
 
     def _load_shared_cpu_weights(self, unified_dtype, sensitive_layer):
         local_error = None

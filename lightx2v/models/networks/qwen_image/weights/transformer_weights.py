@@ -1,17 +1,17 @@
 import torch
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
+from lightx2v.models.networks.qwen_image.weights.quant_utils import create_qwen_mm_weight
 from lightx2v.utils.registry_factory import (
     ATTN_WEIGHT_REGISTER,
     LN_WEIGHT_REGISTER,
-    MM_WEIGHT_REGISTER,
     RMS_WEIGHT_REGISTER,
     ROPE_REGISTER,
 )
 
 
 class QwenImageTransformerWeights(WeightModule):
-    def __init__(self, config, lazy_load_path=None, lora_path=None):
+    def __init__(self, config, lazy_load_path=None, lora_path=None, weight_dict=None):
         super().__init__()
         if config.get("use_compile") and config.get("rms_norm_type", "one-pass") == "one-pass":
             raise ValueError("Qwen Image torch.compile does not support one-pass RMSNorm.")
@@ -33,15 +33,16 @@ class QwenImageTransformerWeights(WeightModule):
                 "transformer_blocks",
                 lazy_load=self.lazy_load,
                 lazy_load_path=lazy_load_path,
+                weight_dict=weight_dict,
             )
             for i in range(self.blocks_num)
         )
-        self.register_offload_buffers(config, lazy_load_path, lora_path)
+        self.register_offload_buffers(config, lazy_load_path, lora_path, weight_dict=weight_dict)
         self.add_module("blocks", blocks)
         if config.get("cpu_offload", False) and config.get("offload_granularity", "block") == "block":
             self.register_offload_group(self.blocks, self.offload_block_cuda_buffers, (f"transformer_blocks.{i}." for i in range(self.blocks_num)))
 
-    def register_offload_buffers(self, config, lazy_load_path, lora_path):
+    def register_offload_buffers(self, config, lazy_load_path, lora_path, weight_dict=None):
         if config.get("cpu_offload", False):
             if config["offload_granularity"] == "block":
                 self.offload_blocks_num = 2
@@ -57,6 +58,7 @@ class QwenImageTransformerWeights(WeightModule):
                             "transformer_blocks",
                             lazy_load=self.lazy_load,
                             lazy_load_path=lazy_load_path,
+                            weight_dict=weight_dict,
                         )
                         for i in range(self.offload_blocks_num)
                     ]
@@ -78,6 +80,7 @@ class QwenImageTransformerWeights(WeightModule):
                                 lazy_load=self.lazy_load,
                                 lazy_load_path=lazy_load_path,
                                 lora_path=lora_path,
+                                weight_dict=weight_dict,
                             )
                             for i in range(self.offload_blocks_num)
                         ]
@@ -96,6 +99,7 @@ class QwenImageTransformerWeights(WeightModule):
                     "transformer_blocks",
                     lazy_load=self.lazy_load,
                     lazy_load_path=lazy_load_path,
+                    weight_dict=weight_dict,
                 ).compute_phases
                 self.add_module("offload_phase_cuda_buffers", self.offload_phase_cuda_buffers)
                 self.offload_block_cuda_buffers = None
@@ -103,7 +107,17 @@ class QwenImageTransformerWeights(WeightModule):
                     self.offload_phase_cpu_buffers = WeightModuleList(
                         [
                             QwenImageTransformerAttentionBlock(
-                                i, self.task, self.mm_type, self.config, False, True, "transformer_blocks", lazy_load=self.lazy_load, lazy_load_path=lazy_load_path, lora_path=lora_path
+                                i,
+                                self.task,
+                                self.mm_type,
+                                self.config,
+                                False,
+                                True,
+                                "transformer_blocks",
+                                lazy_load=self.lazy_load,
+                                lazy_load_path=lazy_load_path,
+                                lora_path=lora_path,
+                                weight_dict=weight_dict,
                             ).compute_phases
                             for i in range(2)
                         ]
@@ -125,6 +139,7 @@ class QwenImageTransformerAttentionBlock(WeightModule):
         lazy_load=False,
         lazy_load_path=None,
         lora_path=None,
+        weight_dict=None,
     ):
         super().__init__()
         self.block_index = block_index
@@ -150,6 +165,7 @@ class QwenImageTransformerAttentionBlock(WeightModule):
                     lazy_load=self.lazy_load,
                     lazy_load_file=self.lazy_load_file,
                     lora_path=lora_path,
+                    weight_dict=weight_dict,
                 ),
                 QwenImageTxtAttention(
                     block_index=block_index,
@@ -162,6 +178,7 @@ class QwenImageTransformerAttentionBlock(WeightModule):
                     lazy_load=self.lazy_load,
                     lazy_load_file=self.lazy_load_file,
                     lora_path=lora_path,
+                    weight_dict=weight_dict,
                 ),
                 QwenImageCrossAttention(
                     block_index=block_index,
@@ -174,6 +191,7 @@ class QwenImageTransformerAttentionBlock(WeightModule):
                     lazy_load=self.lazy_load,
                     lazy_load_file=self.lazy_load_file,
                     lora_path=lora_path,
+                    weight_dict=weight_dict,
                 ),
                 QwenImageFFN(
                     block_index=block_index,
@@ -186,6 +204,7 @@ class QwenImageTransformerAttentionBlock(WeightModule):
                     lazy_load=self.lazy_load,
                     lazy_load_file=self.lazy_load_file,
                     lora_path=lora_path,
+                    weight_dict=weight_dict,
                 ),
             ]
         )
@@ -206,6 +225,7 @@ class QwenImageImgAttention(WeightModule):
         lazy_load,
         lazy_load_file,
         lora_path,
+        weight_dict=None,
     ):
         super().__init__()
         self.block_index = block_index
@@ -224,9 +244,12 @@ class QwenImageImgAttention(WeightModule):
 
         self.add_module(
             "img_mod",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.img_mod.1.weight",
                 f"{block_prefix}.{self.block_index}.img_mod.1.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -244,9 +267,12 @@ class QwenImageImgAttention(WeightModule):
 
         self.add_module(
             "to_q",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.attn.to_q.weight",
                 f"{block_prefix}.{self.block_index}.attn.to_q.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -258,9 +284,12 @@ class QwenImageImgAttention(WeightModule):
         # to_k
         self.add_module(
             "to_k",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.attn.to_k.weight",
                 f"{block_prefix}.{self.block_index}.attn.to_k.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -272,9 +301,12 @@ class QwenImageImgAttention(WeightModule):
         # to_v
         self.add_module(
             "to_v",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.attn.to_v.weight",
                 f"{block_prefix}.{self.block_index}.attn.to_v.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -331,6 +363,7 @@ class QwenImageTxtAttention(WeightModule):
         lazy_load,
         lazy_load_file,
         lora_path,
+        weight_dict=None,
     ):
         super().__init__()
         self.block_index = block_index
@@ -349,9 +382,12 @@ class QwenImageTxtAttention(WeightModule):
 
         self.add_module(
             "txt_mod",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.txt_mod.1.weight",
                 f"{block_prefix}.{self.block_index}.txt_mod.1.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -369,9 +405,12 @@ class QwenImageTxtAttention(WeightModule):
         # add_q_proj
         self.add_module(
             "add_q_proj",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.attn.add_q_proj.weight",
                 f"{block_prefix}.{self.block_index}.attn.add_q_proj.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -383,9 +422,12 @@ class QwenImageTxtAttention(WeightModule):
         # add_k_proj
         self.add_module(
             "add_k_proj",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.attn.add_k_proj.weight",
                 f"{block_prefix}.{self.block_index}.attn.add_k_proj.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -397,9 +439,12 @@ class QwenImageTxtAttention(WeightModule):
         # add_v_proj
         self.add_module(
             "add_v_proj",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.attn.add_v_proj.weight",
                 f"{block_prefix}.{self.block_index}.attn.add_v_proj.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -456,6 +501,7 @@ class QwenImageCrossAttention(WeightModule):
         lazy_load,
         lazy_load_file,
         lora_path,
+        weight_dict=None,
     ):
         super().__init__()
         self.block_index = block_index
@@ -469,9 +515,12 @@ class QwenImageCrossAttention(WeightModule):
         # to_out
         self.add_module(
             "to_out",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.attn.to_out.0.weight",
                 f"{block_prefix}.{self.block_index}.attn.to_out.0.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -483,9 +532,12 @@ class QwenImageCrossAttention(WeightModule):
         # to_add_out
         self.add_module(
             "to_add_out",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.attn.to_add_out.weight",
                 f"{block_prefix}.{self.block_index}.attn.to_add_out.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -516,7 +568,7 @@ class QwenImageCrossAttention(WeightModule):
 
 
 class QwenImageFFN(WeightModule):
-    def __init__(self, block_index, block_prefix, task, mm_type, config, create_cuda_buffer, create_cpu_buffer, lazy_load, lazy_load_file, lora_path):
+    def __init__(self, block_index, block_prefix, task, mm_type, config, create_cuda_buffer, create_cpu_buffer, lazy_load, lazy_load_file, lora_path, weight_dict=None):
         super().__init__()
         self.block_index = block_index
         self.mm_type = mm_type
@@ -537,9 +589,12 @@ class QwenImageFFN(WeightModule):
 
         self.add_module(
             "img_mlp_0",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.img_mlp.net.0.proj.weight",
                 f"{block_prefix}.{self.block_index}.img_mlp.net.0.proj.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -550,9 +605,12 @@ class QwenImageFFN(WeightModule):
         )
         self.add_module(
             "img_mlp_2",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.img_mlp.net.2.weight",
                 f"{block_prefix}.{self.block_index}.img_mlp.net.2.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -573,9 +631,12 @@ class QwenImageFFN(WeightModule):
 
         self.add_module(
             "txt_mlp_0",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.txt_mlp.net.0.proj.weight",
                 f"{block_prefix}.{self.block_index}.txt_mlp.net.0.proj.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
@@ -586,9 +647,12 @@ class QwenImageFFN(WeightModule):
         )
         self.add_module(
             "txt_mlp_2",
-            MM_WEIGHT_REGISTER[self.mm_type](
+            create_qwen_mm_weight(
                 f"{block_prefix}.{self.block_index}.txt_mlp.net.2.weight",
                 f"{block_prefix}.{self.block_index}.txt_mlp.net.2.bias",
+                self.mm_type,
+                self.config,
+                weight_dict,
                 create_cuda_buffer,
                 create_cpu_buffer,
                 self.lazy_load,
