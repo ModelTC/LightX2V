@@ -254,7 +254,7 @@ class ResidualBlock(nn.Module):
             i += 1
         h = self.shortcut(residual_in)
         del residual_in
-        if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and x.dtype == h.dtype:
             x.add_(h)
             return x
         return x + h

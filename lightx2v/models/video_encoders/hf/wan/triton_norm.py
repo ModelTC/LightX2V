@@ -42,6 +42,9 @@ if _TRITON_AVAILABLE:
         """Channel-first RMSNorm + optional SiLU on contiguous ``(B, C, ...)`` tensors."""
         pid = tl.program_id(0).to(tl.int64)
         nprogs = tl.num_programs(0).to(tl.int64)
+        zero64 = tl.full((), 0, tl.int64)
+        num_slices = zero64 + num_slices
+        pixels = zero64 + pixels
         p_blocks = tl.cdiv(pixels, BLOCK_P)
         total_tasks = num_slices * p_blocks
         offs_c = tl.arange(0, BLOCK_C).to(tl.int64)
@@ -124,7 +127,7 @@ def try_fused_wan_rmsnorm(
         or x.ndim not in (4, 5)
         or not x.is_contiguous()
         or x.numel() == 0
-        or (torch.is_grad_enabled() and x.requires_grad)
+        or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
     ):
         return None
@@ -134,6 +137,16 @@ def try_fused_wan_rmsnorm(
         return None
 
     if x.device.type == "npu" and not _is_plain_npu_layout(x):
+        return None
+
+    if gamma.device != x.device or gamma.dtype != x.dtype or gamma.numel() != c:
+        return None
+
+    has_bias = isinstance(bias, torch.Tensor)
+    if has_bias:
+        if bias.device != x.device or bias.dtype != x.dtype or bias.numel() != c:
+            return None
+    elif bias != 0.0:
         return None
 
     b = x.shape[0]
@@ -147,7 +160,6 @@ def try_fused_wan_rmsnorm(
     else:
         block_p = 64 if block_c <= 128 else (32 if block_c <= 256 else 16)
 
-    has_bias = isinstance(bias, torch.Tensor)
     g_flat = gamma.reshape(-1).contiguous()
     b_flat = bias.reshape(-1).contiguous() if has_bias else g_flat
     out = torch.empty_like(x)
