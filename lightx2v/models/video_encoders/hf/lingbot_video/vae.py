@@ -5,7 +5,6 @@ import os
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from PIL import Image
 from safetensors import safe_open
 
@@ -109,7 +108,7 @@ class LingBotVideoWanEncoder3d(nn.Module):
             x = layer(x, feat_cache=feat_cache, feat_idx=feat_idx) if feat_cache is not None else layer(x)
 
         x = self.mid_block(x, feat_cache=feat_cache, feat_idx=feat_idx)
-        x = F.silu(self.norm_out(x))
+        x = self.norm_out.forward_silu(x)
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -187,7 +186,7 @@ class LingBotVideoWanDecoder3d(nn.Module):
         for up_block in self.up_blocks:
             x = up_block(x, feat_cache=feat_cache, feat_idx=feat_idx, first_chunk=first_chunk)
 
-        x = F.silu(self.norm_out(x))
+        x = self.norm_out.forward_silu(x)
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -229,16 +228,18 @@ class LingBotVideoAutoencoderKLWanDecodeOnly(nn.Module):
         _, _, num_frame, _, _ = z.shape
         self.clear_cache()
         x = self.post_quant_conv(z)
-        out = None
+        chunks = []
         for i in range(num_frame):
             self._conv_idx = [0]
-            decoded = self.decoder(
-                x[:, :, i : i + 1],
-                feat_cache=self._feat_map,
-                feat_idx=self._conv_idx,
-                first_chunk=(i == 0),
+            chunks.append(
+                self.decoder(
+                    x[:, :, i : i + 1],
+                    feat_cache=self._feat_map,
+                    feat_idx=self._conv_idx,
+                    first_chunk=(i == 0),
+                )
             )
-            out = decoded if out is None else torch.cat([out, decoded], dim=2)
+        out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
         if self.patch_size is not None:
             out = unpatchify(out, self.patch_size)
         out = torch.clamp(out, min=-1.0, max=1.0)
@@ -300,7 +301,7 @@ class LingBotVideoAutoencoderKLWan(LingBotVideoAutoencoderKLWanDecodeOnly):
         if self.patch_size is not None:
             x = patchify(x, self.patch_size)
 
-        out = None
+        chunks = []
         iter_count = 1 + (num_frame - 1) // 4
         for i in range(iter_count):
             self._enc_conv_idx = [0]
@@ -312,7 +313,8 @@ class LingBotVideoAutoencoderKLWan(LingBotVideoAutoencoderKLWanDecodeOnly):
                     feat_cache=self._enc_feat_map,
                     feat_idx=self._enc_conv_idx,
                 )
-            out = encoded if out is None else torch.cat([out, encoded], dim=2)
+            chunks.append(encoded)
+        out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
 
         encoded = self.quant_conv(out)
         self.clear_cache()

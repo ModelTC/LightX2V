@@ -13,9 +13,184 @@ from safetensors import safe_open
 from lightx2v.utils.envs import GET_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 
+try:
+    import triton
+    import triton.language as tl
+
+    _TRITON_AVAILABLE = True
+except Exception:
+    triton = None
+    tl = None
+    _TRITON_AVAILABLE = False
+
+try:
+    import torch_npu
+except Exception:
+    torch_npu = None
+
 torch_device_module = getattr(torch, AI_DEVICE)
 
 CACHE_T = 2
+# Plain linear NPU formats: ACL_FORMAT_NCHW (0), ACL_FORMAT_ND (2), and 5D ACL_FORMAT_NCDHW (30).
+_PLAIN_NPU_FORMATS = frozenset({0, 2, 30})
+_GRID_CAP_CACHE: dict[tuple[str, int], int] = {}
+
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _wan_rms_norm_kernel(
+        x_ptr,
+        gamma_ptr,
+        bias_ptr,
+        y_ptr,
+        num_slices,
+        pixels,
+        scale,
+        C: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        ACT_SILU: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        nprogs = tl.num_programs(0).to(tl.int64)
+        zero64 = tl.full((), 0, tl.int64)
+        num_slices = zero64 + num_slices
+        pixels = zero64 + pixels
+        p_blocks = tl.cdiv(pixels, BLOCK_P)
+        total_tasks = num_slices * p_blocks
+        offs_c = tl.arange(0, BLOCK_C).to(tl.int64)
+        c_mask = offs_c < C
+        offs_p = tl.arange(0, BLOCK_P).to(tl.int64)
+        c_pixels = C * pixels
+
+        g = tl.load(gamma_ptr + offs_c, mask=c_mask, other=0.0).to(tl.float32) * scale
+        if HAS_BIAS:
+            b = tl.load(bias_ptr + offs_c, mask=c_mask, other=0.0).to(tl.float32)
+
+        for task in range(pid, total_tasks, nprogs):
+            s = task // p_blocks
+            pb = task % p_blocks
+            p_idx = pb * BLOCK_P + offs_p
+            p_mask = p_idx < pixels
+            mask = c_mask[:, None] & p_mask[None, :]
+            base = s * c_pixels + offs_c[:, None] * pixels + p_idx[None, :]
+            x = tl.load(x_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            inv = tl.rsqrt(tl.maximum(tl.sum(x * x, axis=0), 1e-24))
+            val = x * inv[None, :] * g[:, None]
+            if HAS_BIAS:
+                val = val + b[:, None]
+            val = val.to(y_ptr.dtype.element_ty)
+            if ACT_SILU:
+                vf = val.to(tl.float32)
+                val = (vf / (1.0 + tl.exp(-vf))).to(y_ptr.dtype.element_ty)
+            tl.store(y_ptr + base, val, mask=mask)
+
+
+def _get_grid_cap(device: torch.device) -> int:
+    idx = device.index if device.index is not None else 0
+    key = (device.type, idx)
+    cached = _GRID_CAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cap = 128
+    if device.type == "npu":
+        try:
+            props = triton.runtime.driver.active.utils.get_device_properties(idx)
+            cap = max(1, int(props.get("num_vectorcore", 48)))
+        except Exception:
+            cap = 48
+    elif device.type == "cuda":
+        try:
+            cap = max(1, torch.cuda.get_device_properties(idx).multi_processor_count * 4)
+        except Exception:
+            cap = 128
+    _GRID_CAP_CACHE[key] = cap
+    return cap
+
+
+def _is_plain_npu_layout(x: torch.Tensor) -> bool:
+    if torch_npu is None:
+        return False
+    try:
+        return int(torch_npu.get_npu_format(x)) in _PLAIN_NPU_FORMATS
+    except Exception:
+        return False
+
+
+def _try_fused_wan_rmsnorm(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    bias: torch.Tensor | float,
+    *,
+    scale: float,
+    silu: bool = False,
+) -> torch.Tensor | None:
+    if (
+        not _TRITON_AVAILABLE
+        or x.device.type not in ("cuda", "npu")
+        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or x.ndim not in (4, 5)
+        or not x.is_contiguous()
+        or x.numel() == 0
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+    ):
+        return None
+
+    c = x.shape[1]
+    if c <= 0 or c > 1024:
+        return None
+
+    if x.device.type == "npu" and not _is_plain_npu_layout(x):
+        return None
+
+    b = x.shape[0]
+    pixels = x.numel() // (b * c)
+    block_c = triton.next_power_of_2(c)
+    if block_c > 1024:
+        return None
+
+    if x.device.type == "npu":
+        block_p = max(8, min(64, 8192 // block_c))
+    else:
+        block_p = 64 if block_c <= 128 else (32 if block_c <= 256 else 16)
+
+    gamma_flat = gamma.reshape(-1)
+    if gamma_flat.numel() != c or gamma_flat.device != x.device or gamma_flat.dtype != x.dtype:
+        return None
+    gamma_flat = gamma_flat.contiguous()
+
+    has_bias = isinstance(bias, torch.Tensor)
+    if has_bias:
+        bias_flat = bias.reshape(-1)
+        if bias_flat.numel() != c or bias_flat.device != x.device or bias_flat.dtype != x.dtype:
+            return None
+        bias_flat = bias_flat.contiguous()
+    else:
+        if bias != 0.0:
+            return None
+        bias_flat = gamma_flat
+
+    out = torch.empty_like(x)
+    total_tasks = b * triton.cdiv(pixels, block_p)
+    grid = (min(_get_grid_cap(x.device), total_tasks),)
+    _wan_rms_norm_kernel[grid](
+        x,
+        gamma_flat,
+        bias_flat,
+        out,
+        b,
+        pixels,
+        float(scale),
+        C=c,
+        BLOCK_C=block_c,
+        BLOCK_P=block_p,
+        HAS_BIAS=has_bias,
+        ACT_SILU=silu,
+    )
+    return out
 
 
 @dataclass
@@ -58,15 +233,17 @@ class WanCausalConv3d(nn.Conv3d):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._padding = (self.padding[2], self.padding[2], self.padding[1], self.padding[1], 2 * self.padding[0], 0)
-        self.padding = (0, 0, 0)
+        # Keep spatial zero-padding native in nn.Conv3d; only temporal causal padding needs F.pad.
+        self.padding = (0, self.padding[1], self.padding[2])
 
     def forward(self, x, cache_x=None):
-        padding = list(self._padding)
-        if cache_x is not None and self._padding[4] > 0:
+        pad_t = self._padding[4]
+        if cache_x is not None and pad_t > 0:
             cache_x = cache_x.to(x.device)
             x = torch.cat([cache_x, x], dim=2)
-            padding[4] -= cache_x.shape[2]
-        x = F.pad(x, padding)
+            pad_t -= cache_x.shape[2]
+        if pad_t > 0:
+            x = F.pad(x, (0, 0, 0, 0, pad_t, 0))
         return super().forward(x)
 
 
@@ -81,9 +258,20 @@ class WanRMSNorm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else 0.0
 
     def forward(self, x):
+        if self.channel_first:
+            fused = _try_fused_wan_rmsnorm(x, self.gamma, self.bias, scale=self.scale, silu=False)
+            if fused is not None:
+                return fused
         needs_fp32 = x.dtype in (torch.float16, torch.bfloat16) or any(t in str(x.dtype) for t in ("float4_", "float8_"))
         normalized = F.normalize(x.float() if needs_fp32 else x, dim=(1 if self.channel_first else -1)).to(x.dtype)
         return normalized * self.scale * self.gamma + self.bias
+
+    def forward_silu(self, x):
+        if self.channel_first:
+            fused = _try_fused_wan_rmsnorm(x, self.gamma, self.bias, scale=self.scale, silu=True)
+            if fused is not None:
+                return fused
+        return F.silu(self.forward(x))
 
 
 class WanUpsample(nn.Upsample):
@@ -186,7 +374,7 @@ class WanResidualBlock(nn.Module):
 
     def forward(self, x, feat_cache=None, feat_idx=[0]):
         h = self.conv_shortcut(x)
-        x = F.silu(self.norm1(x))
+        x = self.norm1.forward_silu(x)
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -197,7 +385,7 @@ class WanResidualBlock(nn.Module):
             feat_idx[0] += 1
         else:
             x = self.conv1(x)
-        x = self.dropout(F.silu(self.norm2(x)))
+        x = self.dropout(self.norm2.forward_silu(x))
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -208,6 +396,9 @@ class WanResidualBlock(nn.Module):
             feat_idx[0] += 1
         else:
             x = self.conv2(x)
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and x.dtype == h.dtype:
+            x.add_(h)
+            return x
         return x + h
 
 
@@ -265,12 +456,16 @@ class WanResidualDownBlock(nn.Module):
             self.downsampler = WanResample(out_dim, mode=mode)
 
     def forward(self, x, feat_cache=None, feat_idx=[0]):
-        x_copy = x.clone()
+        x_copy = x
         for resnet in self.resnets:
             x = resnet(x, feat_cache=feat_cache, feat_idx=feat_idx)
         if self.downsampler is not None:
             x = self.downsampler(x, feat_cache=feat_cache, feat_idx=feat_idx)
-        return x + self.avg_shortcut(x_copy)
+        shortcut = self.avg_shortcut(x_copy)
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and x.dtype == shortcut.dtype and x is not x_copy:
+            x.add_(shortcut)
+            return x
+        return x + shortcut
 
 
 class WanEncoder3d(nn.Module):
@@ -320,7 +515,7 @@ class WanEncoder3d(nn.Module):
         for layer in self.down_blocks:
             x = layer(x, feat_cache=feat_cache, feat_idx=feat_idx)
         x = self.mid_block(x, feat_cache=feat_cache, feat_idx=feat_idx)
-        x = F.silu(self.norm_out(x))
+        x = self.norm_out.forward_silu(x)
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -347,13 +542,17 @@ class WanResidualUpBlock(nn.Module):
         self.upsampler = WanResample(out_dim, "upsample3d" if temperal_upsample else "upsample2d", upsample_out_dim=out_dim) if up_flag else None
 
     def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False):
-        x_copy = x.clone()
+        x_copy = x
         for resnet in self.resnets:
             x = resnet(x, feat_cache=feat_cache, feat_idx=feat_idx)
         if self.upsampler is not None:
             x = self.upsampler(x, feat_cache=feat_cache, feat_idx=feat_idx)
         if self.avg_shortcut is not None:
-            x = x + self.avg_shortcut(x_copy, first_chunk=first_chunk)
+            shortcut = self.avg_shortcut(x_copy, first_chunk=first_chunk)
+            if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and x.dtype == shortcut.dtype and x is not x_copy:
+                x.add_(shortcut)
+            else:
+                x = x + shortcut
         return x
 
 
@@ -405,7 +604,7 @@ class WanDecoder3d(nn.Module):
         x = self.mid_block(x, feat_cache=feat_cache, feat_idx=feat_idx)
         for up_block in self.up_blocks:
             x = up_block(x, feat_cache=feat_cache, feat_idx=feat_idx, first_chunk=first_chunk)
-        x = F.silu(self.norm_out(x))
+        x = self.norm_out.forward_silu(x)
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -468,16 +667,18 @@ class AutoencoderKLWanDecodeOnly(nn.Module):
         _, _, num_frame, _, _ = z.shape
         self.clear_cache()
         x = self.post_quant_conv(z)
-        out = None
+        chunks = []
         for i in range(num_frame):
             self._conv_idx = [0]
-            decoded = self.decoder(
-                x[:, :, i : i + 1],
-                feat_cache=self._feat_map,
-                feat_idx=self._conv_idx,
-                first_chunk=(i == 0),
+            chunks.append(
+                self.decoder(
+                    x[:, :, i : i + 1],
+                    feat_cache=self._feat_map,
+                    feat_idx=self._conv_idx,
+                    first_chunk=(i == 0),
+                )
             )
-            out = decoded if out is None else torch.cat([out, decoded], dim=2)
+        out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
         if self.patch_size is not None:
             out = unpatchify(out, self.patch_size)
         out = torch.clamp(out, min=-1.0, max=1.0)
@@ -532,14 +733,15 @@ class AutoencoderKLWan(nn.Module):
             x = patchify(x, patch_size=self.patch_size)
 
         iter_ = 1 + (num_frame - 1) // 4
-        out = None
+        chunks = []
         for i in range(iter_):
             self._enc_conv_idx = [0]
             if i == 0:
                 encoded = self.encoder(x[:, :, :1], feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
             else:
                 encoded = self.encoder(x[:, :, 1 + 4 * (i - 1) : 1 + 4 * i], feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
-            out = encoded if out is None else torch.cat([out, encoded], dim=2)
+            chunks.append(encoded)
+        out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
         encoded = self.quant_conv(out)
         self.clear_cache()
         return encoded
@@ -553,16 +755,18 @@ class AutoencoderKLWan(nn.Module):
         _, _, num_frame, _, _ = z.shape
         self.clear_cache()
         x = self.post_quant_conv(z)
-        out = None
+        chunks = []
         for i in range(num_frame):
             self._conv_idx = [0]
-            decoded = self.decoder(
-                x[:, :, i : i + 1],
-                feat_cache=self._feat_map,
-                feat_idx=self._conv_idx,
-                first_chunk=(i == 0),
+            chunks.append(
+                self.decoder(
+                    x[:, :, i : i + 1],
+                    feat_cache=self._feat_map,
+                    feat_idx=self._conv_idx,
+                    first_chunk=(i == 0),
+                )
             )
-            out = decoded if out is None else torch.cat([out, decoded], dim=2)
+        out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
         if self.patch_size is not None:
             out = unpatchify(out, self.patch_size)
         out = torch.clamp(out, min=-1.0, max=1.0)
