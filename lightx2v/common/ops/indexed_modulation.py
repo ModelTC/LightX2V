@@ -2,16 +2,12 @@
 
 import torch
 
-try:
-    import triton
-    import triton.language as tl
-except ImportError:
-    triton = None
+from ._triton import TRITON_POINTWISE_DEVICES, tl, triton
 
 
 def indexed_affine(x, scale, bias, indices, *, modulate):
-    if x.device.type != "cpu" and triton is not None:
-        return _indexed_affine_cuda(x, scale, bias, indices, modulate)
+    if x.device.type in TRITON_POINTWISE_DEVICES:
+        return _indexed_affine_triton(x, scale, bias, indices, modulate)
     scale = scale.index_select(0, indices)
     if modulate:
         return x * (1.0 + scale) + bias.index_select(0, indices)
@@ -54,8 +50,8 @@ if triton is not None:
         product = (x * factor).to(PRODUCT_DTYPE).to(tl.float32)
         tl.store(Out + row * WIDTH + col, product + bias, mask)
 
-    @torch.library.custom_op("lightx2v::indexed_affine", mutates_args=(), device_types=("cuda", "xpu"))
-    def _indexed_affine_cuda(x: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor, indices: torch.Tensor, modulate: bool) -> torch.Tensor:
+    @torch.library.custom_op("lightx2v::indexed_affine", mutates_args=(), device_types=TRITON_POINTWISE_DEVICES)
+    def _indexed_affine_triton(x: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor, indices: torch.Tensor, modulate: bool) -> torch.Tensor:
         out = _affine_output(x, scale, bias, indices, modulate)
         rows, width = x.shape
         if out.numel():
@@ -67,7 +63,7 @@ if triton is not None:
                 )
         return out
 
-    @_indexed_affine_cuda.register_fake
+    @_indexed_affine_triton.register_fake
     def _affine_output(x, scale, bias, indices, modulate):
         dtype = torch.promote_types(torch.promote_types(x.dtype, scale.dtype), bias.dtype)
         return x.new_empty(x.shape, dtype=dtype)
