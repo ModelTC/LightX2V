@@ -53,6 +53,9 @@ if _TRITON_AVAILABLE:
         """One-pass channel-first RMSNorm (+ optional swish) on contiguous ``(B, C, ...)``."""
         pid = tl.program_id(0).to(tl.int64)
         nprogs = tl.num_programs(0).to(tl.int64)
+        zero64 = tl.full((), 0, tl.int64)
+        num_slices = zero64 + num_slices
+        pixels = zero64 + pixels
         p_blocks = tl.cdiv(pixels, BLOCK_P)
         total_tasks = num_slices * p_blocks
         offs_c = tl.arange(0, BLOCK_C).to(tl.int64)
@@ -120,7 +123,7 @@ def _try_fused_rmsnorm(x: Tensor, gamma: Tensor, bias: Tensor | float, scale: fl
         or x.ndim not in (4, 5)
         or not x.is_contiguous()
         or x.numel() == 0
-        or (torch.is_grad_enabled() and x.requires_grad)
+        or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
     ):
         return None
@@ -128,6 +131,14 @@ def _try_fused_rmsnorm(x: Tensor, gamma: Tensor, bias: Tensor | float, scale: fl
     if c <= 0 or c > 1024:
         return None
     if x.device.type == "npu" and not _is_plain_npu_layout(x):
+        return None
+    if gamma.device != x.device or gamma.dtype != x.dtype or gamma.numel() != c:
+        return None
+    has_bias = isinstance(bias, torch.Tensor)
+    if has_bias:
+        if bias.device != x.device or bias.dtype != x.dtype or bias.numel() != c:
+            return None
+    elif bias != 0.0:
         return None
     b = x.shape[0]
     pixels = x.numel() // (b * c)
@@ -138,7 +149,6 @@ def _try_fused_rmsnorm(x: Tensor, gamma: Tensor, bias: Tensor | float, scale: fl
         block_p = max(8, min(64, 8192 // block_c))
     else:
         block_p = 64 if block_c <= 128 else (32 if block_c <= 256 else 16)
-    has_bias = isinstance(bias, torch.Tensor)
     g_flat = gamma.reshape(-1).contiguous()
     b_flat = bias.reshape(-1).contiguous() if has_bias else g_flat
     out = torch.empty_like(x)
@@ -354,7 +364,9 @@ def prepare_causal_attention_mask(n_frame: int, n_hw: int, dtype, device, batch_
         torch.Tensor: Causal attention mask.
     """
     frame_idx = torch.arange(n_frame, device=device).repeat_interleave(n_hw)
-    mask = torch.where(frame_idx[:, None] >= frame_idx[None, :], 0.0, float("-inf")).to(dtype)
+    zero = torch.tensor(0.0, dtype=dtype, device=device)
+    neg_inf = torch.tensor(float("-inf"), dtype=dtype, device=device)
+    mask = torch.where(frame_idx[:, None] >= frame_idx[None, :], zero, neg_inf)
     if batch_size is not None:
         mask = mask.unsqueeze(0).expand(batch_size, -1, -1)
     return mask
@@ -419,7 +431,7 @@ class ResnetBlock(nn.Module):
 
         if self.in_channels != self.out_channels:
             x = self.nin_shortcut(x)
-        if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and h.dtype == x.dtype:
             h.add_(x)
             return h
         return x + h
@@ -461,7 +473,7 @@ class Downsample(nn.Module):
             B, C, T, H, W = shortcut.shape
             shortcut = shortcut.view(B, h.shape[1], self.group_size, T, H, W).mean(dim=2)
 
-        if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and h.dtype == shortcut.dtype:
             h.add_(shortcut)
             return h
         return h + shortcut
@@ -502,7 +514,7 @@ class Upsample(nn.Module):
             h = rearrange(h, "b (r1 r2 r3 c) f h w -> b c (f r1) (h r2) (w r3)", r1=r1, r2=2, r3=2)
             shortcut = x.repeat_interleave(repeats=self.repeats, dim=1)
             shortcut = rearrange(shortcut, "b (r1 r2 r3 c) f h w -> b c (f r1) (h r2) (w r3)", r1=r1, r2=2, r3=2)
-        if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and h.dtype == shortcut.dtype:
             h.add_(shortcut)
             return h
         return h + shortcut
