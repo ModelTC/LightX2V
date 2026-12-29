@@ -35,7 +35,7 @@ with Capture(output, enabled=True, warmup=3, count=1, workloads=True,
 
 `Capture` 默认 `enabled=False`，直接执行原函数。模型内置 warmup 准备模型，profiler scheduler warmup 准备本进程的采集器，两者用途不同；没有跨进程 cache 预热保证。进入 active 前完成一次当前 CUDA 设备的预热队列。`--synchronize-cuda` 才在每次**整个目标**前后同步当前设备；它不逐 kernel 同步，但可能改变与范围外工作的重叠。多设备队列需要调用方明确边界。
 
-`--observe-only` 只记录 host 调用，不启动 profiler 或统计；异步 CUDA 的 host 返回不等于 GPU 完成。`--stats-only` 只采计算量，无 scheduler warmup；入口可自行先预热。`--record-shapes` 只供明确的 ATen shape 调试，默认关闭，报告不从该字段推算计算量。`--stats-max-calls` 默认每类 backend 4096 条，超过上限有 coverage gap。`--moe-distribution`只额外保存生产专家分布；稀疏实际区域随计算量统计自动取得，导出需显式callback；总量仍复用共用算子数学。
+`--observe-only` 只记录 host 调用，不启动 profiler 或统计；异步 CUDA 的 host 返回不等于 GPU 完成。`--stats-only` 只采计算量，无 scheduler warmup；入口可自行先预热。`--record-shapes` 只供明确的 ATen shape 调试，默认关闭，报告不从该字段推算计算量。`--stats-max-calls` 默认每类 backend 4096 条，超过上限有 coverage gap。`--moe-distribution` 采集专家分布，须配合 `--workloads` 或 `--stats-only` 使用。稀疏实际区域随计算量统计自动取得，导出需显式callback；总量仍复用共用算子数学。
 
 ## 产物与范围
 
@@ -74,7 +74,7 @@ GPU首末跨度：首个到最后一个关联活动的时间，包含中间间�
 
 ## 源码阅读顺序
 
-`capture.py`（真实调用与scheduler）→ `workload_stats.py` 的显式 trace_ranges（核心标记）→ `trace_report.py`（关联/并集/中文界面）。精度规则单看 `operator_facts.py`，库日志单看 `library_precision.py`；原 `TorchTraceProfileContext` 不变，原 `analyze_torch_trace_gap.py` 仍可单独使用。
+`capture.py`（真实调用与scheduler）→ `workload_stats.py` 的显式 trace_ranges（核心标记）→ `trace_report.py`（关联/并集/中文界面）。精度规则单看 `operator_facts.py`，库日志单看 `library_precision.py`。
 
 ## SP 算子的真实流水
 
@@ -105,7 +105,11 @@ python -m tools.profile.parallel_report \
   --peaks /path/to/peaks.json --platform actual_platform
 ```
 
-输入须为同一次同配置的各rank目录，session与trace内嵌元数据一致，不重复rank或混合不同全局身份/TP/SP度数。各rank的run_id须相同；旧采集全部未记录run_id时保留缺口，是否同次由外部运行收据核对，不据此推跨rank关键路径。只传部分rank时只能解释已采部分，不能当跨rank完整覆盖。CLI仅输出并打印`facts.json`路径；中文展示由Agent按[并行诊断模板](PARALLEL_REPORT_TEMPLATE.md)生成，不再自动写Markdown。事实包含每设备活动并集/空隙、核心/通信/辅助计算/拷贝/填充活动及核心通信重叠、实际局部shape/计算量/计时口径/计算效率（未识别主体时标含辅助，LoRA效率留空）、逐次通信和包装自身活动。`collectives`按`host_start_us`排序；`auxiliary_activities`保留排除核心/通信后的逐kernel/拷贝/填充明细。范围耗时与诊断扰动沿用上文定义，不与无profilerbench混用。`auxiliary_compute_ms` 为排除核心和通信后的kernel并集；`copy_ms`/`fill_ms` 分别为gpu_memcpy/gpu_memset并集，kernel执行的数据移动仍计辅助计算。`other_ms` 兼容保留三类合并并集，各类重叠时不能相加。
+各 rank 必须来自同一次采集，全局身份、TP/SP 度数和 `run_id` 一致，rank 不重复。在 TP 或 SP 的同一维度内，若两个组有共同成员，成员列表及顺序必须完全一致。可以只传部分 rank，结论仅覆盖已采部分。旧采集全部缺少 `run_id` 时，需通过外部运行收据核对批次，不能据此推断跨 rank 关键路径。
+
+每个目录的 session 和 trace 须声明相同的元数据。各 rank 的 `workloads` 和 `record_shapes` 开关须一致，普通采集、联合统计和形状调试应分开分析。
+
+CLI仅输出并打印`facts.json`路径；中文展示由Agent按[并行诊断模板](PARALLEL_REPORT_TEMPLATE.md)生成，不再自动写Markdown。事实包含每设备活动并集/空隙、核心/通信/辅助计算/拷贝/填充活动及核心通信重叠、实际局部shape/计算量/计时口径/计算效率（未识别主体时标含辅助，LoRA效率留空）、逐次通信和包装自身活动。`collectives`按`host_start_us`排序；`auxiliary_activities`保留排除核心/通信后的逐kernel/拷贝/填充明细。范围耗时与诊断扰动沿用上文定义，不与无profilerbench混用。`auxiliary_compute_ms` 为排除核心和通信后的kernel并集；`copy_ms`/`fill_ms` 分别为gpu_memcpy/gpu_memset并集，kernel执行的数据移动仍计辅助计算。`other_ms` 兼容保留三类合并并集，各类重叠时不能相加。
 
 通信事实只消费trace中经显式External id/correlation关联的`record_param_comms`，不按时间邻近配对，不新增生产hook。输入/输出字节由本次nelems与dtype计算；一调用多kernel只记一次payload，GPU耗时用其活动并集。缺明确关联、未知dtype或元素数保持缺口。逻辑输入GB/s=本次输入字节/通信GPU活动时间，含等待，**不是物理NVLink/网络链路带宽**；不从整层时延、跨rank时间和推算线速或物理峰值比例。原始分组、split和通信参数保存在facts，复杂算法物理发送量不猜。
 

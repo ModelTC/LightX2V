@@ -344,7 +344,7 @@ def _bound_calls(events, cpu, links, selected_gpu, samples):
     return sorted(rows, key=lambda row: -row["gpu_ms"]), gaps
 
 
-def analyze(trace, *, scope=None, occurrence=1, samples=()):
+def analyze(trace, *, scope=None, occurrence=1, samples=(), associations=None):
     """先选CPU范围，再沿显式关联保留GPU异步尾部；不裁到host结束时刻。"""
     events = trace["traceEvents"]
     cpu = {i for i, e in enumerate(events) if e.get("ph") == "X" and e.get("cat") in CPU_CATEGORIES and e.get("dur", 0) >= 0}
@@ -357,7 +357,7 @@ def analyze(trace, *, scope=None, occurrence=1, samples=()):
             raise ValueError(f"scope {scope!r} occurrence {occurrence} not found")
         selected_scope = matches[occurrence - 1]
         cpu = {i for i in cpu if _inside(events[i], events[selected_scope])}
-    links, ambiguous = associate(events)
+    links, ambiguous = associate(events) if associations is None else associations
     selected = {i for i, related in links.items() if scope is None or related & cpu}
     calls, binding_gaps = _bound_calls(events, cpu, links, selected, samples)
     classification, work_roles = {}, {}

@@ -28,19 +28,7 @@ Base JSON + CLI + effective dtype/operator environment
 
 Activations and conditioning inputs are synthetic. Their shapes, dtypes, text lengths, positional encodings, and image/text state must reflect the target config. Estimation loads the required block and model metadata/tokenizer without requiring the entire DiT, text encoder, or VAE to run full inference.
 
-New model cases should reuse the current return contract:
-
-| Field | Use |
-|---|---|
-| `blocks`, `manager` | Common code transfers CPU sources into a device slot, then synchronizes and cleans up after measurement |
-| `compute` | No-argument callback invoking production single-block computation; returns a tensor sequence for finite-value checks |
-| `reset` | No-argument callback restoring inputs that may be modified in place; runs before the timing start |
-| `block_bytes` | Block weight bytes under the actual loading/layout rules, for reporting |
-| `grid`, `pixel_size`, `text_tokens` | Actual measured input size |
-| `infer`, `pre` | Model objects and inputs retained by current cases, also used by real-block comparison checks |
-| `text_lengths` | Positive/negative prompt lengths for the current Qwen case; record for other models when relevant |
-
-Add the CLI model choice and case dispatch to reuse common measurement. Adjust report branches as needed so a new model does not accidentally inherit Wan frame fields. See [model adapters](model-adapters.md) for model-specific construction.
+Use the [model adapters](model-adapters.md) to check the measured grid, pixel size, and token counts against inference. For Qwen Image, compare both prompt lengths. For Qwen-Image-2.1, check the denoising target and cached prefix separately.
 
 ## Measurement scope for c and d
 
@@ -77,7 +65,9 @@ For example, `N=8, r=2` gives `(0, 4)`. There are exactly `r` unique sorted indi
 
 ## Configs and reports
 
-Retain model, operator, and other offload settings from the base config. Preserve `cpu_offload_block_contiguous` during measurement and in the generated config, writing `false` if it was omitted. Derive the report’s `layout` from that boolean. When constructing the runtime config, the tool sets `cpu_offload=true`, `offload_granularity="block"`, and `offload_resident_blocks=0`. After measurement it writes the result into `offload_resident_blocks`. Any obsolete separate event switch in the input is removed from the output config. Wan also saves normalized `num_frames`.
+Pass the same model class, model path, and task to inference. Verify them in the profile. The generated deployment JSON omits these CLI settings. For MiniMax-H3, estimate `t2av` with the AdaLN cache enabled. The estimator uses `fl2av` automatically.
+
+Retain operator and other offload settings from the base config. Preserve `cpu_offload_block_contiguous` during measurement and in the generated config, writing `false` if it was omitted. Derive the report’s `layout` from that boolean. When constructing the runtime config, the tool sets `cpu_offload=true`, `offload_granularity="block"`, and `offload_resident_blocks=0`. After measurement it writes the result into `offload_resident_blocks`. Any obsolete separate event switch in the input is removed from the output config. Wan and MiniMax-H3 save aligned frame counts. Qwen-Image-2.1 saves the measured output size.
 
 An explicit `--output-config` selects the destination; otherwise the tool writes `<stem>.resident.json` beside the input config. The report uses the output filename with a `.profile.json` suffix. `write_json()` creates a temporary file in the target directory and uses `os.replace()` to replace each JSON file without exposing a partial write.
 

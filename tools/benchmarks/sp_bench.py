@@ -18,9 +18,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from tools.benchmarks.operator_backends import GENERAL_SPARSE_OPERATORS, load_registry, probe_backend_catalog
+from tools.benchmarks.compute_stats import attention_flops
+from tools.benchmarks.operator_backends import GENERAL_SPARSE_OPERATORS, _dtype, _file_sha256, load_qkv_shards, load_registry, probe_backend_catalog
 from tools.benchmarks.operator_bench import _fatal_cuda_error, _hardware_platform, _input_identity, environment, markdown_report, normalize_dtype, require, write_json
-from tools.compute_stats import attention_flops
 
 SUITE_KIND = "sp_attention_benchmark_shape_suite_v1"
 INPUT_DTYPES = {"bf16", "fp16"}
@@ -831,44 +831,6 @@ def _make_inputs(case: dict[str, Any], device: Any, seed: int, rank: int) -> tup
     return q, k, v, aux_q, aux_k, aux_v
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _load_replay_range(manifest_path: Path, spec: dict[str, Any], start: int, end: int, device: Any, torch: Any) -> Any:
-    require(0 <= start <= end <= spec["shape"][1], "SP replay range is outside the tensor sequence")
-    chunks = []
-    cursor = start
-    for index, shard in enumerate(spec["shards"]):
-        shard_start = shard.get("sequence_start")
-        shard_end = shard.get("sequence_end")
-        require(type(shard_start) is int and type(shard_end) is int and shard_end > shard_start, f"invalid SP replay shard range at {index}")
-        if shard_end <= start or shard_start >= end:
-            continue
-        overlap_start = max(start, shard_start)
-        overlap_end = min(end, shard_end)
-        require(overlap_start == cursor, f"SP replay shard coverage drift at {index}")
-        shard_path = Path(str(shard.get("path")))
-        if not shard_path.is_absolute():
-            shard_path = manifest_path.parent / shard_path
-        require(shard_path.is_file() and _file_sha256(shard_path) == shard.get("sha256"), f"SP replay shard file mismatch at {index}: {shard_path}")
-        payload = torch.load(shard_path, map_location="cpu", weights_only=True)
-        tensor = payload.get(shard.get("tensor_key")) if isinstance(payload, dict) else None
-        expected_shape = [spec["shape"][0], shard_end - shard_start, *spec["shape"][2:]]
-        tensor_matches = isinstance(tensor, torch.Tensor) and list(tensor.shape) == expected_shape and normalize_dtype(getattr(tensor, "dtype", None), "") == spec.get("dtype")
-        require(tensor_matches, f"SP replay shard tensor mismatch at {index}")
-        chunks.append(tensor[:, overlap_start - shard_start : overlap_end - shard_start])
-        cursor = overlap_end
-    require(cursor == end, "SP replay shards do not cover the requested sequence range")
-    if not chunks:
-        return None
-    return torch.cat(chunks, dim=1).squeeze(0).to(device=device).contiguous()
-
-
 def _load_sp_replay_inputs(case: dict[str, Any], device: Any, rank: int) -> tuple[Any, Any, Any, Any, Any, Any]:
     import torch
 
@@ -895,12 +857,33 @@ def _load_sp_replay_inputs(case: dict[str, Any], device: Any, rank: int) -> tupl
         require(spec.get("shape") == expected[name] and spec.get("dtype") == dtype, f"SP replay {name} contract does not match the case")
         require(isinstance(spec.get("shards"), list) and spec["shards"], f"SP replay {name} requires shards")
 
+    files = defaultdict(list)
+    tensor_dtype = _dtype(torch, dtype)
+
+    def plan_range(spec, start, end):
+        require(0 <= start <= end <= spec["shape"][1], "SP replay range is outside the tensor sequence")
+        target = torch.empty((1, end - start, *spec["shape"][2:]), dtype=tensor_dtype, device=device)
+        cursor = start
+        for index, shard in enumerate(spec["shards"]):
+            shard_start, shard_end = shard.get("sequence_start"), shard.get("sequence_end")
+            require(type(shard_start) is int and type(shard_end) is int and shard_end > shard_start, f"invalid SP replay shard range at {index}")
+            if shard_end <= start or shard_start >= end:
+                continue
+            overlap_start, overlap_end = max(start, shard_start), min(end, shard_end)
+            require(overlap_start == cursor, f"SP replay shard coverage drift at {index}")
+            dest = target[:, overlap_start - start : overlap_end - start]
+            files[manifest_path.parent / shard["path"]].append((shard, dest, overlap_start - shard_start))
+            cursor = overlap_end
+        require(cursor == end, "SP replay shards do not cover the requested sequence range")
+        return target.squeeze(0)
+
     aux_end = shape["aux_tokens"]
     local_length = shape["sequence"] // shape["sp_size"]
     main_start = aux_end + rank * local_length
     main_end = main_start + local_length
-    main = [_load_replay_range(manifest_path, specs[name], main_start, main_end, device, torch) for name in ("q", "k", "v")]
-    aux = [_load_replay_range(manifest_path, specs[name], 0, aux_end, device, torch) if aux_end else None for name in ("q", "k", "v")]
+    main = [plan_range(specs[name], main_start, main_end) for name in ("q", "k", "v")]
+    aux = [plan_range(specs[name], 0, aux_end) if aux_end else None for name in ("q", "k", "v")]
+    load_qkv_shards(files, torch)
     return (*main, *aux)
 
 
@@ -1779,13 +1762,6 @@ def prepare_diagnostics(
     return _ring_diagnostics(case, candidate, device, seed, rank, warmup, iterations, inputs=inputs)
 
 
-def _git_commit() -> str | None:
-    try:
-        return subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=5).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
 def _command_output(argv: list[str]) -> list[str]:
     try:
         result = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=10)
@@ -1813,7 +1789,6 @@ def _distributed_environment(device: Any, rank: int, local_rank: int) -> list[di
             "rank": rank,
             "local_rank": local_rank,
             "world_size": dist.get_world_size(),
-            "git_commit": _git_commit(),
             "nccl_version": torch.cuda.nccl.version(),
             "nccl_environment": {name: os.environ[name] for name in NCCL_ENV_NAMES if name in os.environ},
         }
