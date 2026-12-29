@@ -11,6 +11,7 @@ from loguru import logger
 
 from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.models.video_encoders.hf.wan.checkpoint import convert_to_channels_last_3d, remap_diffusers_wan_vae_weights, use_channels_last_3d, wan_vae_store_layout
+from lightx2v.models.video_encoders.hf.wan.triton_norm import try_fused_wan_rmsnorm
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -43,23 +44,20 @@ class CausalConv3d(nn.Conv3d):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._padding = (
-            self.padding[2],
-            self.padding[2],
-            self.padding[1],
-            self.padding[1],
-            2 * self.padding[0],
-            0,
-        )
-        self.padding = (0, 0, 0)
+        pad_t, pad_h, pad_w = self.padding
+        self._padding = (pad_w, pad_w, pad_h, pad_h, 2 * pad_t, 0)
+        self._temporal_pad = 2 * pad_t
+        # Keep spatial zero-padding native to nn.Conv3d to avoid allocating a padded 5D copy per conv.
+        self.padding = (0, pad_h, pad_w)
 
     def forward(self, x, cache_x=None):
-        padding = list(self._padding)
-        if cache_x is not None and self._padding[4] > 0:
+        pad_t = self._temporal_pad
+        if cache_x is not None and pad_t > 0:
             cache_x = cache_x.to(x.device)
             x = torch.cat([cache_x, x], dim=2)
-            padding[4] -= cache_x.shape[2]
-        x = F.pad(x, padding)
+            pad_t -= cache_x.shape[2]
+        if pad_t > 0:
+            x = F.pad(x, (0, 0, 0, 0, pad_t, 0))
 
         return super().forward(x)
 
@@ -76,6 +74,10 @@ class RMS_norm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else 0.0
 
     def forward(self, x):
+        if self.channel_first:
+            fused = try_fused_wan_rmsnorm(x, self.gamma, self.bias, scale=self.scale, l2_norm=True, silu=False)
+            if fused is not None:
+                return fused
         return F.normalize(x, dim=(1 if self.channel_first else -1)) * self.scale * self.gamma + self.bias
 
 
@@ -221,8 +223,17 @@ class ResidualBlock(nn.Module):
         self.shortcut = CausalConv3d(in_dim, out_dim, 1) if in_dim != out_dim else nn.Identity()
 
     def forward(self, x, feat_cache=None, feat_idx=[0]):
-        h = self.shortcut(x)
-        for layer in self.residual:
+        residual_in = x
+        layers = self.residual
+        i = 0
+        n_layers = len(layers)
+        while i < n_layers:
+            layer = layers[i]
+            if isinstance(layer, RMS_norm) and layer.channel_first and i + 1 < n_layers and type(layers[i + 1]) is nn.SiLU:
+                fused = try_fused_wan_rmsnorm(x, layer.gamma, layer.bias, scale=layer.scale, l2_norm=True, silu=True)
+                x = fused if fused is not None else layers[i + 1](layer(x))
+                i += 2
+                continue
             if isinstance(layer, CausalConv3d) and feat_cache is not None:
                 idx = feat_idx[0]
                 cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -240,6 +251,12 @@ class ResidualBlock(nn.Module):
                 feat_idx[0] += 1
             else:
                 x = layer(x)
+            i += 1
+        h = self.shortcut(residual_in)
+        del residual_in
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+            x.add_(h)
+            return x
         return x + h
 
 
@@ -723,21 +740,17 @@ class WanVAE_(nn.Module):
             z = z / scale[1] + scale[0]
         iter_ = z.shape[2]
         x = self.conv2(z)
+        chunks = []
         for i in range(iter_):
             self._conv_idx = [0]
-            if i == 0:
-                out = self.decoder(
+            chunks.append(
+                self.decoder(
                     x[:, :, i : i + 1, :, :],
                     feat_cache=self._feat_map,
                     feat_idx=self._conv_idx,
                 )
-            else:
-                out_ = self.decoder(
-                    x[:, :, i : i + 1, :, :],
-                    feat_cache=self._feat_map,
-                    feat_idx=self._conv_idx,
-                )
-                out = torch.cat([out, out_], 2)
+            )
+        out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
 
         self.clear_decode_cache()
         return out
@@ -763,14 +776,11 @@ class WanVAE_(nn.Module):
             z = z / scale[1] + scale[0]
         iter_ = z.shape[2]
         x = self.conv2(z)
+        chunks = []
         for i in range(iter_):
             self._conv_idx = [0]
-            if i == 0:
-                out = self.decoder(x[:, :, i : i + 1, :, :], feat_cache=self._feat_map, feat_idx=self._conv_idx)
-            else:
-                out_ = self.decoder(x[:, :, i : i + 1, :, :], feat_cache=self._feat_map, feat_idx=self._conv_idx)
-                out = torch.cat([out, out_], 2)
-        return out
+            chunks.append(self.decoder(x[:, :, i : i + 1, :, :], feat_cache=self._feat_map, feat_idx=self._conv_idx))
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
 
     def cached_decode_withflag(self, z, scale, is_first_clip, is_last_clip):
         # z: [b,c,t,h,w]
@@ -784,13 +794,11 @@ class WanVAE_(nn.Module):
         if is_first_clip:
             self.clear_decode_cache()
 
+        chunks = []
         for i in range(iter_):
             self._conv_idx = [0]
-            if i == 0:
-                out = self.decoder(x[:, :, i : i + 1, :, :], feat_cache=self._feat_map, feat_idx=self._conv_idx)
-            else:
-                out_ = self.decoder(x[:, :, i : i + 1, :, :], feat_cache=self._feat_map, feat_idx=self._conv_idx)
-                out = torch.cat([out, out_], 2)
+            chunks.append(self.decoder(x[:, :, i : i + 1, :, :], feat_cache=self._feat_map, feat_idx=self._conv_idx))
+        out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
 
         if is_last_clip:
             self.clear_decode_cache()
