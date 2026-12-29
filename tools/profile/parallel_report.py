@@ -14,9 +14,8 @@ from tools.profile.trace_report import _inside, analyze, apply_peaks, associate,
 _DTYPE_BYTES = {"Byte": 1, "Char": 1, "Bool": 1, "Short": 2, "Half": 2, "BFloat16": 2, "Int": 4, "Float": 4, "Long": 8, "Double": 8}
 
 
-def collective_facts(events, selected):
+def collective_facts(events, links, selected):
     """Bind communication through explicit IDs; count payload once per collective call."""
-    links, _ = associate(events)
     calls = defaultdict(list)
     missing = []
     communication = set()
@@ -62,11 +61,10 @@ def collective_facts(events, selected):
     return sorted(rows, key=lambda row: (row["host_start_us"], row["cpu_event_index"])), communication, missing
 
 
-def wrapper_facts(events, selected, samples, communication):
+def wrapper_facts(events, links, selected, samples, communication):
     """Assign nested markers to the deepest owner; do not reallocate parent-inclusive FLOPs."""
     markers = {row["trace_marker"]: row for row in samples if row.get("kind") == "core_op_compute_stats" and row.get("trace_marker")}
     owners = {i: markers[e["name"]] for i, e in enumerate(events) if e.get("ph") == "X" and e.get("cat") == "user_annotation" and e.get("name") in markers}
-    links, _ = associate(events)
     own = defaultdict(list)
     has_children = {i for i in owners if any(i != j and _inside(events[j], events[i]) for j in owners)}
     for index in selected - communication:
@@ -91,8 +89,7 @@ def wrapper_facts(events, selected, samples, communication):
     return rows
 
 
-def analyze_capture(directory, *, peaks=None, platform=None):
-    directory = Path(directory)
+def analyze_capture(directory: Path, *, peaks=None, platform=None):
     session = json.loads((directory / "session.json").read_text())
     if session["status"] != "complete" or session["captured"] != 1 or len(session["trace_files"]) != 1:
         raise ValueError("each rank needs a complete single-active-call capture")
@@ -115,11 +112,13 @@ def analyze_capture(directory, *, peaks=None, platform=None):
     if any(not isinstance(metadata.get(key), list) or rank not in metadata[key] for key in ("tp_ranks", "sp_ranks")):
         raise ValueError("parallel capture requires actual TP/SP group members")
     samples, statistics_sessions = read_statistics(directory)
-    timeline = analyze(trace, scope=active[0]["scope"], samples=samples)
-    apply_peaks(timeline, peaks, platform)
     events = trace["traceEvents"]
+    associations = associate(events)
+    timeline = analyze(trace, scope=active[0]["scope"], samples=samples, associations=associations)
+    apply_peaks(timeline, peaks, platform)
+    links, _ = associations
     selected = {i for row in timeline["gpu_groups"] for i in row["event_indices"]}
-    comm, communication, missing = collective_facts(events, selected)
+    comm, communication, missing = collective_facts(events, links, selected)
     core = {i for row in timeline["gpu_groups"] if row["work_role"] == "core" for i in row["event_indices"]} - communication
     other = selected - core - communication
     auxiliary_activities = []
@@ -146,7 +145,7 @@ def analyze_capture(directory, *, peaks=None, platform=None):
             "core_communication_overlap_ms": max(0.0, duration(core) + duration(communication) - duration(core | communication)),
         }
     return {
-        "metadata": session["metadata"],
+        "metadata": metadata,
         "trace": {"path": str(path.resolve()), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
         "workloads": session["workloads"],
         "record_shapes": session["record_shapes"],
@@ -155,7 +154,7 @@ def analyze_capture(directory, *, peaks=None, platform=None):
         "collectives": comm,
         "auxiliary_activities": sorted(auxiliary_activities, key=lambda row: -row["gpu_ms"]),
         "communication_binding_gaps": missing,
-        "wrapper_own_activities": wrapper_facts(events, selected, samples, communication),
+        "wrapper_own_activities": wrapper_facts(events, links, selected, samples, communication),
         "timeline": timeline,
     }
 
@@ -166,8 +165,18 @@ def validate_captures(rows):
         raise ValueError("rank captures must declare the same global identity")
     if len({row["metadata"]["rank"] for row in rows}) != len(rows):
         raise ValueError("duplicate rank capture; use a separate report for each parallel case")
-    if len({(len(row["metadata"]["tp_ranks"]), len(row["metadata"]["sp_ranks"])) for row in rows}) != 1:
-        raise ValueError("rank captures must describe one uniform TP/SP configuration")
+    for key in ("tp_ranks", "sp_ranks"):
+        degree = len(rows[0]["metadata"][key])
+        groups = {}
+        for row in rows:
+            members = row["metadata"][key]
+            if len(members) != degree:
+                raise ValueError(f"rank captures require a uniform degree in {key}")
+            for rank in members:
+                if groups.setdefault(rank, members) != members:
+                    raise ValueError(f"conflicting {key} for rank {rank}")
+    if len({(row["workloads"], row["record_shapes"]) for row in rows}) != 1:
+        raise ValueError("rank captures differ in workloads or record_shapes")
     run_ids = [row["metadata"].get("run_id") for row in rows]
     if any(run_ids) and (not all(isinstance(value, str) and value for value in run_ids) or len(set(run_ids)) != 1):
         raise ValueError("parallel capture run IDs differ or are missing on some ranks")

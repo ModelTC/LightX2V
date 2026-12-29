@@ -8,13 +8,14 @@ import importlib
 import io
 import json
 import math
+from collections import defaultdict
 from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol
 
-from tools.compute_stats import attention_flops, convolution_flops, gemm_flops, routed_matmul_flops
+from tools.benchmarks.compute_stats import attention_flops, convolution_flops, gemm_flops, routed_matmul_flops
 
 
 @dataclass(frozen=True)
@@ -609,6 +610,26 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def load_qkv_shards(files, torch):
+    """Load each path once for its (shard, BSHD destination view, source token offset) requests."""
+    for path, requests in files.items():
+        if not path.is_file():
+            raise ValueError(f"QKV replay shard file does not exist: {path}")
+        digest = _file_sha256(path)
+        if any(shard.get("sha256") != digest for shard, _, _ in requests):
+            raise ValueError(f"QKV replay shard file mismatch: {path}")
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        for shard, target, offset in requests:
+            key = shard.get("tensor_key")
+            tensor = payload.get(key) if isinstance(payload, dict) else None
+            batch, length, heads, dim = target.shape
+            shape = (batch, shard["sequence_end"] - shard["sequence_start"], heads, dim)
+            if not isinstance(tensor, torch.Tensor) or tensor.shape != shape or tensor.dtype != target.dtype:
+                raise ValueError(f"QKV replay shard tensor mismatch: {path} ({key})")
+            target.copy_(tensor[:, offset : offset + length])
+        del tensor, payload
+
+
 def _load_qkv_replay(case: dict[str, Any], device: str, torch: Any, *, keep_batch: bool = False) -> tuple[Any, Any, Any, dict[str, Any]]:
     replay = case["replay"]
     manifest_path = Path(replay["manifest"]).resolve()
@@ -632,7 +653,9 @@ def _load_qkv_replay(case: dict[str, Any], device: str, torch: Any, *, keep_batc
         "k": [shape["batch"], shape["seq_kv"], shape["kv_heads"], shape["head_dim"]],
         "v": [shape["batch"], shape["seq_kv"], shape["kv_heads"], shape["head_dim"]],
     }
-    expected_dtype = str(case["precision"]["input_dtype"])
+    expected_dtype = case["precision"]["input_dtype"]
+    tensor_dtype = _dtype(torch, expected_dtype)
+    files = defaultdict(list)
     tensors = []
     for name in ("q", "k", "v"):
         spec = specs[name]
@@ -641,30 +664,18 @@ def _load_qkv_replay(case: dict[str, Any], device: str, torch: Any, *, keep_batc
         shards = spec.get("shards")
         if not isinstance(shards, list) or not shards:
             raise ValueError(f"QKV replay {name} requires shards")
-        chunks = []
+        tensor = torch.empty(expected_shapes[name], dtype=tensor_dtype, device=device)
         cursor = 0
         for index, shard in enumerate(shards):
             start, end = shard.get("sequence_start"), shard.get("sequence_end")
             if type(start) is not int or type(end) is not int or start != cursor or end <= start:
                 raise ValueError(f"QKV replay {name} shard coverage drift at {index}")
-            shard_path = Path(str(shard.get("path")))
-            if not shard_path.is_absolute():
-                shard_path = manifest_path.parent / shard_path
-            if not shard_path.is_file() or _file_sha256(shard_path) != shard.get("sha256"):
-                raise ValueError(f"QKV replay {name} shard file mismatch at {index}: {shard_path}")
-            payload = torch.load(shard_path, map_location="cpu", weights_only=True)
-            tensor = payload.get(shard.get("tensor_key")) if isinstance(payload, dict) else None
-            expected_shard_shape = [expected_shapes[name][0], end - start, *expected_shapes[name][2:]]
-            actual_dtype = str(getattr(tensor, "dtype", "")).removeprefix("torch.")
-            dtype_alias = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}.get(actual_dtype)
-            if not isinstance(tensor, torch.Tensor) or list(tensor.shape) != expected_shard_shape or dtype_alias != expected_dtype:
-                raise ValueError(f"QKV replay {name} shard tensor mismatch at {index}")
-            chunks.append(tensor)
+            files[manifest_path.parent / shard["path"]].append((shard, tensor[:, start:end], 0))
             cursor = end
         if cursor != expected_shapes[name][1]:
             raise ValueError(f"QKV replay {name} shards do not cover the sequence")
-        tensor = torch.cat(chunks, dim=1)
-        tensors.append((tensor if keep_batch else tensor.squeeze(0)).to(device=device).contiguous())
+        tensors.append(tensor if keep_batch else tensor.squeeze(0))
+    load_qkv_shards(files, torch)
     metadata = {
         "input_kind": "real_qkv_replay",
         "replay_manifest": str(manifest_path),

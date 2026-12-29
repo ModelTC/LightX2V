@@ -25,6 +25,8 @@ For host-only observation or standalone operation counts, use `--observe-only` o
 
 Use `trace_report` for ordinary single-GPU traces as well. When loading and reset are outside the target, analyze the actual scope of the active calls. Include asynchronous GPU activity that continues after the host call returns. For multi-rank analysis, get TP/SP groups from actual group metadata and use `WORLD_SIZE` only as a rank count. Combine captures only from the same configuration and batch.
 
+For per-step GPU coverage, clip visible activity to each `ProfilerStep` window, merge overlaps per device, and divide the covered time by the full step duration.
+
 Get operation counts from facts recorded by the owning core or backend during the same call. Reserve `record_shapes` for shape debugging. Record coverage gaps for compiled graphs, uninstrumented entry points, or missing final regions. A separate eager statistics run can add context. Claim per-call attribution only for facts collected with the original trace. For large gaps, check same-process warmup and capture overhead first, then trace the actual dependencies behind CPU waits and GPU activity.
 
 Use benchmarks with the profiler disabled for formal performance comparisons. Preserve the provenance of both the clean timeline and the joint capture.
