@@ -21,6 +21,7 @@ except Exception:
 # Plain linear NPU formats: ACL_FORMAT_NCHW (0), ACL_FORMAT_ND (2), and 5D ACL_FORMAT_NCDHW (30).
 _PLAIN_NPU_FORMATS = frozenset({0, 2, 30})
 _SUPPORTED_CHANNELS = frozenset({64, 128, 256, 512, 1024})
+_GRID_CAP_CACHE: dict[tuple[str, int], int] = {}
 
 
 if _TRITON_AVAILABLE:
@@ -41,6 +42,9 @@ if _TRITON_AVAILABLE:
     ):
         pid = tl.program_id(0).to(tl.int64)
         nprogs = tl.num_programs(0).to(tl.int64)
+        zero64 = tl.full((), 0, tl.int64)
+        num_slices = zero64 + num_slices
+        pixels = zero64 + pixels
         p_blocks = tl.cdiv(pixels, BLOCK_P)
         total_tasks = num_slices * p_blocks
         offs_c = tl.arange(0, C).to(tl.int64)
@@ -67,18 +71,25 @@ if _TRITON_AVAILABLE:
 
 
 def _get_grid_cap(device: torch.device) -> int:
+    idx = device.index if device.index is not None else 0
+    key = (device.type, idx)
+    cached = _GRID_CAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cap = 128
     if device.type == "npu":
         try:
-            props = triton.runtime.driver.active.utils.get_device_properties(device.index or 0)
-            return max(1, int(props.get("num_vectorcore", 48)))
+            props = triton.runtime.driver.active.utils.get_device_properties(idx)
+            cap = max(1, int(props.get("num_vectorcore", 48)))
         except Exception:
-            return 48
-    if device.type == "cuda":
+            cap = 48
+    elif device.type == "cuda":
         try:
-            return max(1, torch.cuda.get_device_properties(device).multi_processor_count * 4)
+            cap = max(1, torch.cuda.get_device_properties(idx).multi_processor_count * 4)
         except Exception:
-            return 128
-    return 128
+            cap = 128
+    _GRID_CAP_CACHE[key] = cap
+    return cap
 
 
 def _is_plain_npu_layout(x: torch.Tensor) -> bool:
@@ -107,7 +118,7 @@ def try_fused_pixel_norm(
         or not x.is_contiguous()
         or x.numel() == 0
         or x.shape[1] not in _SUPPORTED_CHANNELS
-        or (torch.is_grad_enabled() and x.requires_grad)
+        or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
     ):
         return None
@@ -122,7 +133,7 @@ def try_fused_pixel_norm(
             return None
         if scale.device != x.device or shift.device != x.device:
             return None
-        if torch.is_grad_enabled() and (scale.requires_grad or shift.requires_grad):
+        if scale.dtype != x.dtype or shift.dtype != x.dtype:
             return None
         expected = (b, c) + (1,) * (x.ndim - 2)
         if scale.shape != expected or shift.shape != expected:

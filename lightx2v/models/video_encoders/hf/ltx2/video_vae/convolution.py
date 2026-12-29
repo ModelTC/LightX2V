@@ -318,10 +318,11 @@ class CausalConv3d(nn.Module):
     def forward(self, x: torch.Tensor, causal: bool = True) -> torch.Tensor:
         if (
             self.time_kernel_size > 1
+            and (causal or self.time_kernel_size % 2 == 1)
             and self.conv.stride[0] == 1
             and self.conv.dilation[0] == 1
             and self.conv.padding[0] == 0
-            and not (torch.is_grad_enabled() and x.requires_grad)
+            and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
         ):
             bytes_per_frame = x.size(0) * x.size(1) * x.size(3) * x.size(4) * x.element_size()

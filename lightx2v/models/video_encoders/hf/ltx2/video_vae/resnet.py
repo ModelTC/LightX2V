@@ -177,7 +177,7 @@ class ResnetBlock3D(nn.Module):
         residual = self.conv_shortcut(self.norm3(input_tensor))
         del input_tensor
 
-        if not (torch.is_grad_enabled() and hidden_states.requires_grad):
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and hidden_states.dtype == residual.dtype:
             hidden_states.add_(residual)
             return hidden_states
 
