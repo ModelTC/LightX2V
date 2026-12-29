@@ -7,7 +7,7 @@ from torch import nn
 
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.convolution import make_conv_nd
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.enums import LogVarianceType, NormLayerType, PaddingModeType
-from lightx2v.models.video_encoders.hf.ltx2.video_vae.normalization import PixelNorm
+from lightx2v.models.video_encoders.hf.ltx2.video_vae.normalization import PixelNorm, try_fused_pixel_norm
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.ops import PerChannelStatistics, patchify, unpatchify
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.resnet import ResnetBlock3D, UNetMidBlock3D
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.sampling import DepthToSpaceUpsample, SpaceToDepthDownsample
@@ -675,8 +675,7 @@ class VideoDecoder(nn.Module):
             else:
                 sample = up_block(sample, causal=self.causal)
 
-        sample = self.conv_norm_out(sample)
-
+        shift = scale = None
         if self.timestep_conditioning:
             embedded_timestep = self.last_time_embedder(
                 timestep=scaled_timestep.flatten(),
@@ -692,9 +691,17 @@ class VideoDecoder(nn.Module):
                 embedded_timestep.shape[-1],
             )
             shift, scale = ada_values.unbind(dim=1)
-            sample = sample * (1 + scale) + shift
 
-        sample = self.conv_act(sample)
+        fused_out = None
+        if isinstance(self.conv_norm_out, PixelNorm) and self.conv_norm_out.dim == 1 and type(self.conv_act) is nn.SiLU:
+            fused_out = try_fused_pixel_norm(sample, self.conv_norm_out.eps, scale=scale, shift=shift, silu=True)
+        if fused_out is not None:
+            sample = fused_out
+        else:
+            sample = self.conv_norm_out(sample)
+            if self.timestep_conditioning:
+                sample = sample * (1 + scale) + shift
+            sample = self.conv_act(sample)
         sample = self.conv_out(sample, causal=self.causal)
 
         # Final spatial expansion: reverse the initial patchify from encoder

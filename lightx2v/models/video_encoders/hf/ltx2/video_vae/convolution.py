@@ -263,6 +263,20 @@ class DualConv3d(nn.Module):
         return self.weight2
 
 
+_CONV3D_MAX_SLICE_BYTES = 384 << 20
+
+
+def _temporal_chunk_sizes(frames: int, bytes_per_frame: int, max_slice_bytes: int) -> list[int] | None:
+    if frames <= 1 or bytes_per_frame <= 0 or max_slice_bytes <= 0 or frames * bytes_per_frame <= max_slice_bytes:
+        return None
+    max_frames = max(1, max_slice_bytes // bytes_per_frame)
+    if max_frames >= frames:
+        return None
+    num_chunks = (frames + max_frames - 1) // max_frames
+    base, rem = divmod(frames, num_chunks)
+    return [base + (1 if i < rem else 0) for i in range(num_chunks)]
+
+
 class CausalConv3d(nn.Module):
     def __init__(
         self,
@@ -302,6 +316,39 @@ class CausalConv3d(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, causal: bool = True) -> torch.Tensor:
+        if (
+            self.time_kernel_size > 1
+            and self.conv.stride[0] == 1
+            and self.conv.dilation[0] == 1
+            and self.conv.padding[0] == 0
+            and not (torch.is_grad_enabled() and x.requires_grad)
+            and not torch.compiler.is_compiling()
+        ):
+            bytes_per_frame = x.size(0) * x.size(1) * x.size(3) * x.size(4) * x.element_size()
+            chunk_sizes = _temporal_chunk_sizes(x.size(2), bytes_per_frame, _CONV3D_MAX_SLICE_BYTES)
+            if chunk_sizes is not None:
+                t_total = x.size(2)
+                pad_l = (self.time_kernel_size - 1) if causal else (self.time_kernel_size - 1) // 2
+                pad_r = 0 if causal else (self.time_kernel_size - 1) // 2
+                out = None
+                t0 = 0
+                for cur in chunk_sizes:
+                    t1 = t0 + cur
+                    parts = []
+                    if t0 < pad_l:
+                        parts.append(x[:, :, :1].repeat(1, 1, pad_l - t0, 1, 1))
+                    parts.append(x[:, :, max(0, t0 - pad_l) : min(t_total, t1 + pad_r)])
+                    if t1 + pad_r > t_total:
+                        parts.append(x[:, :, -1:].repeat(1, 1, t1 + pad_r - t_total, 1, 1))
+                    xs = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+                    ys = self.conv(xs)
+                    if out is None:
+                        out = torch.empty((ys.size(0), ys.size(1), t_total, ys.size(3), ys.size(4)), dtype=ys.dtype, device=ys.device)
+                    out[:, :, t0:t1].copy_(ys)
+                    del xs, ys, parts
+                    t0 = t1
+                return out
+
         if causal:
             first_frame_pad = x[:, :, :1, :, :].repeat((1, 1, self.time_kernel_size - 1, 1, 1))
             x = torch.concatenate((first_frame_pad, x), dim=2)
