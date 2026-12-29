@@ -65,3 +65,14 @@ def collect_windows(local_chunks, window_count, frames, *, repeat_last_frame, ra
     if repeat_last_frame:
         output[-1].copy_(output[-2])
     return output
+
+
+# Cap per-window latent frames on MUSA so Conv3d never crosses int32 indexing at 1080p
+# (default step_size=7 decodes 9 latent = 36 RGB frames in middle windows, causing
+# severe blowup + 12.7 GiB VRAM spike at 1920x1088 and slower 720p 30s decode).
+MAX_MUSA_WINDOW_FRAMES = 4
+
+
+def resolve_window_sizes(first_chunk_size: int, step_size: int) -> tuple[int, int]:
+    """Clamp TurboVAE window sizes to stay within MUSA Conv3d int32 element limits."""
+    return min(first_chunk_size, MAX_MUSA_WINDOW_FRAMES), min(step_size, MAX_MUSA_WINDOW_FRAMES)
