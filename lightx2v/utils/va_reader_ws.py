@@ -10,6 +10,7 @@ import torch.distributed as dist
 from loguru import logger
 
 from lightx2v.models.networks.minimax_h3.packing import AUDIO_LATENTS_PER_SECOND, causal_chunk_audio_range
+from lightx2v.models.runners.minimax_h3_causal.motion import DEFAULT_IDLE_PROMPT
 from lightx2v.utils.va_reader_omni import AudioInfo, ByteBuffer, SekoAROmniVAReader
 
 
@@ -137,7 +138,7 @@ class WsAudioSource:
                 self.status = "blank"
             if getattr(self.model_runner, "config", {}).get("task") == "refa2av":
                 config = getattr(getattr(self.model_runner, "input_info", None), "stream_config", {}) or {}
-                idle = config.get("idle_prompt") or "<Subject 1> waits quietly, with a relaxed expression and closed mouth. No speech."
+                idle = config.get("idle_prompt") or DEFAULT_IDLE_PROMPT
                 self.action_switch = {"prompt": str(idle), "duration": 0, "command_id": command_id}
 
     def on_image_switch(self, image_path: str, command_id: str = "", global_prompt: str = ""):

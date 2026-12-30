@@ -31,12 +31,7 @@ GLOBAL_PROMPT = (
 
 # Start.config_json.idle_prompt：初始 motion，也是临时动作到期后的恢复状态。
 # 这里不放台词，避免等待期间持续说话；可直接修改或使用 --idle_prompt 覆盖。
-IDLE_PROMPT = (
-    "[Shot 1] A static vertical medium close-up frames <Subject 1> indoors in her "
-    "dark blue off-shoulder lace top against the pale paneled wall. "
-    "She faces the camera with a relaxed expression, her arms resting naturally. "
-    "She breathes gently, keeps her lips closed, and remains silent. No dialogue."
-)
+IDLE_PROMPT = "[Shot 1] <Subject 1> gazes calmly ahead with a relaxed, neutral expression and lips gently closed. The camera stays fixed."
 
 # 参考用户提供的 957 帧示例。frame 用于推导每段的持续时间，不作为 WS 精确切换帧号。
 # 每段用 SetPrompt 临时生效；等恢复 idle 后才继续，段间也会额外保留 idle。

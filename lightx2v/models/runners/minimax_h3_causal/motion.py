@@ -2,6 +2,8 @@
 
 from lightx2v.models.networks.minimax_h3.packing import FRAMES_PER_CHUNK
 
+DEFAULT_IDLE_PROMPT = "[Shot 1] <Subject 1> gazes calmly ahead with a relaxed, neutral expression and lips gently closed. The camera stays fixed."
+
 
 def prepare_motions(motions, *, prompt, num_frames):
     """Return chunk-to-prompt mappings, rounding frame cues up to a boundary."""

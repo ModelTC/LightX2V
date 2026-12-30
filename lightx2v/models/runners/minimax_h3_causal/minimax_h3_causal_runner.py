@@ -20,7 +20,7 @@ from lightx2v.models.networks.minimax_h3_causal.clean.model import MiniMaxH3Clea
 from lightx2v.models.networks.minimax_h3_causal.clean.streaming import GLOBAL_KEY, REFERENCE_KEY, prompt_key
 from lightx2v.models.runners.h3.autoregressive_runner import H3AutoregressiveRunnerMixin
 from lightx2v.models.runners.minimax_h3.minimax_h3_runner import MiniMaxH3Runner
-from lightx2v.models.runners.minimax_h3_causal.motion import prepare_motions
+from lightx2v.models.runners.minimax_h3_causal.motion import DEFAULT_IDLE_PROMPT, prepare_motions
 from lightx2v.models.runners.minimax_h3_causal.reference_cache import MiniMaxH3ReferenceCache
 from lightx2v.models.schedulers.minimax_h3_causal.clean_scheduler import MiniMaxH3CleanScheduler
 from lightx2v.models.video_encoders.hf.minimax_h3_causal.streaming import MiniMaxH3LiveVideoDecoder, MiniMaxH3StreamingVideoDecoder
@@ -240,11 +240,10 @@ class MiniMaxH3CausalRunner(H3AutoregressiveRunnerMixin, MiniMaxH3Runner):
         info = self.input_info
         if not info.image_path or not info.audio_path or not info.prompt.strip():
             raise ValueError("Causal H3 requires image_path, audio_path, and a global prompt")
-        motions = info.motions
-        if self.live_stream and motions is None and (self.generate_audio or "idle_prompt" in info.stream_config):
-            idle = info.stream_config.get("idle_prompt", "<Subject 1> waits quietly, keeps their mouth closed, and looks naturally at the camera. No speech.")
-            motions = [{"frame": 0, "text": idle}]
-        self.motion_by_chunk = prepare_motions(motions, prompt=info.prompt, num_frames=self.request_num_frames)
+        motion_prompt = (info.stream_config.get("idle_prompt") or DEFAULT_IDLE_PROMPT) if self.live_stream else info.prompt
+        self.motion_by_chunk = prepare_motions(info.motions, prompt=motion_prompt, num_frames=self.request_num_frames)
+        if self.live_stream and is_main_process():
+            logger.info("H3 live initial motion prompt: {}", self.motion_by_chunk[0])
         image_paths = info.image_path if isinstance(info.image_path, (list, tuple)) else [info.image_path]
         if len(image_paths) > MAX_REFERENCE_IMAGES:
             raise ValueError(f"Causal H3 accepts at most {MAX_REFERENCE_IMAGES} reference images")
