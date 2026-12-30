@@ -6,7 +6,6 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from einops import rearrange
 
-from lightx2v.common.ops.guidance.cross_attn_nag import run_cross_attn_with_nag
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.wan.infer.infinitetalk.audio_windows import pack_later_audio_windows
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER, ROPE_REGISTER
@@ -177,8 +176,9 @@ def get_self_attention(attn_type, num_shards):
 
 
 class AvatarTransformerInfer(BaseTransformerInfer):
-    def __init__(self, config, attention_group, spatial_split):
+    def __init__(self, config, attention_group, spatial_split, nag):
         self.init_compile(config)
+        self.nag = nag
         self.num_heads = config["num_heads"]
         self.class_interval = config["class_interval"]
         self.class_range = config["class_range"]
@@ -253,14 +253,16 @@ class AvatarTransformerInfer(BaseTransformerInfer):
             positions = self._speaker_positions(q[cond_end:], reference_k, condition["speaker_masks"])
         return weights.out.apply(attended, strengths), positions
 
-    def _text_attn(self, tokens, text, weights, strengths, nag_state=None):
+    def _text_attn(self, tokens, condition, weights, strengths):
         q = weights.q_norm.apply(self._heads(weights.q.apply(tokens, strengths)))
 
-        def project_kv(context):
-            k, v = (self._heads(part) for part in weights.kv.apply(context, strengths).chunk(2, dim=-1))
-            return weights.k_norm.apply(k), v
+        def attend(text):
+            k, v = (self._heads(part) for part in weights.kv.apply(text, strengths).chunk(2, dim=-1))
+            return self.attention.apply(q, weights.k_norm.apply(k), v)
 
-        attended = run_cross_attn_with_nag(q, text, nag_state, project_kv, self.attention.apply)
+        attended = attend(condition["text"])
+        if condition.get("nag_active", False):
+            attended = self.nag.apply(attended, attend(condition["nag_text"]))
         return weights.out.apply(attended)
 
     def _audio_attn(self, tokens, condition, positions, weights):
@@ -313,8 +315,7 @@ class AvatarTransformerInfer(BaseTransformerInfer):
 
         noisy = tokens[num_cond_latents:]
         text_input = weights.text_norm.apply(noisy.flatten(0, 1))
-        text = self._text_attn(text_input, condition["text"], weights.text_attn, strengths, condition["nag_state"])
-        noisy.add_(text.view_as(noisy))
+        noisy.add_(self._text_attn(text_input, condition, weights.text_attn, strengths).view_as(noisy))
         audio_input = weights.audio_norm.apply(noisy)
         attended = self._audio_attn(audio_input, condition, positions, weights.audio_attn)
         shift, scale, gate = audio.chunk(3, dim=-1)

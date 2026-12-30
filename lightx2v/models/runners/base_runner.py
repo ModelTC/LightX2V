@@ -44,6 +44,12 @@ class BaseRunner(ABC):
         self._gc_frozen = False  # one-shot guard for _maybe_freeze_gc()
         self._init_modules_depth = 0
         self._warmup_done = False
+        if config.get("enable_nag", False):
+            self.init_nag()
+
+    def init_nag(self):
+        """Initialize runner-side NAG resources before model loading."""
+        raise NotImplementedError(f"NAG is not supported for {type(self).__name__}")
 
     def __init_subclass__(cls, **kwargs):
         """Install common lifecycle hooks around runner entry points."""

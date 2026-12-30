@@ -79,6 +79,7 @@ def merge_config(model_config, deployment_config):
             model_defaults[name] = model_config.pop(name)
     config = LockableDict(model_config | deployment_config | {"request_defaults": model_defaults | defaults})
     validate_save_image_method(config.get("save_image_method", "opencv"))
+    validate_nag_config(config)
     if "infer_steps" not in config and "num_inference_steps" in config:
         config["infer_steps"] = config["num_inference_steps"]
     if os.getenv("PLATFORM", "cuda") == "mps":
@@ -121,6 +122,35 @@ def load_checkpoint_config(deployment_config):
 def align_num_frames(num_frames: int, temporal_stride: int) -> int:
     """Align a frame count so that ``num_frames - 1`` is stride-divisible."""
     return num_frames // temporal_stride * temporal_stride + 1
+
+
+def validate_nag_config(config):
+    """Validate explicit overrides and leave defaults to NAG."""
+    enabled = config.get("enable_nag", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("enable_nag must be a boolean")
+    if not enabled:
+        return
+    if config.get("warmup"):
+        raise ValueError("enable_nag and warmup cannot both be true. Set warmup to false to use NAG.")
+
+    nag = config.get("nag", {})
+    if not isinstance(nag, dict):
+        raise ValueError("nag must be a JSON object")
+    for key in ("scale", "tau", "alpha", "sigma_end"):
+        if key in nag and type(nag[key]) not in (int, float):
+            raise ValueError(f"nag.{key} must be a number")
+    if "scale" in nag and nag["scale"] <= 1:
+        raise ValueError("nag.scale must be greater than 1")
+    if "tau" in nag and nag["tau"] < 0:
+        raise ValueError("nag.tau must be non-negative")
+    if "alpha" in nag and not 0 < nag["alpha"] <= 1:
+        raise ValueError("nag.alpha must be in (0, 1]")
+    if "sigma_end" in nag and not 0 <= nag["sigma_end"] <= 1:
+        raise ValueError("nag.sigma_end must be in [0, 1]")
+    prompt = nag.get("negative_prompt")
+    if prompt is not None and not isinstance(prompt, (str, dict)):
+        raise ValueError("nag.negative_prompt must be a string, a model-specific object or null")
 
 
 def normalize_num_frames(config):

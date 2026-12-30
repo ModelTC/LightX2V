@@ -45,12 +45,6 @@ bash scripts/longcat_video_avatar/run_longcat_video_avatar_s2v_sp4.sh
 
 ## 共用参数
 
-NAG 默认关闭。命令行加 `--enable_nag`，或在 HTTP 请求中传 `"enable_nag": true`，即可抑制生成的字幕。开启后人物手势也可能变化。
-
-单音轨默认使用负向句 `White Chinese subtitles appear at the bottom of the screen.`。双音轨在这句前加上 `Two people talking to each other.`。在启动 JSON 的 `request_defaults` 中设置 `nag_negative_prompt` 可统一覆盖两种默认句。显式传入空字符串会使用空文本。
-
-同一处可配置 `nag_scale`（16.0）、`nag_tau`（3.5）、`nag_alpha`（0.65）和 `nag_sigma_end`（0.9）。在标准 8 步调度（shift 为 7）下，前 4 步使用 NAG，仍完整执行 8 步去噪。
-
 同一个参数在命令行中写作 `--num_segments 2`，在 HTTP 请求中写作 `"num_segments": 2`。
 
 | 需求 | 参数 |
@@ -62,3 +56,45 @@ NAG 默认关闭。命令行加 `--enable_nag`，或在 HTTP 请求中传 `"enab
 | 指定高宽 | `--size 512 768` 或 HTTP 的 `"size": [512, 768]` 表示高 512、宽 768。高须能被 16 × 网格行数整除，宽须能被 16 × 网格列数整除。八卡时，高、宽分别按 32、64 对齐。 |
 
 尺寸优先级为请求中的 `size`、请求中的 `resolution`、部署配置中的 `request_defaults`。[单卡配置](../../configs/longcat_video_avatar/h800/s2v_bf16.json) · [四卡配置](../../configs/longcat_video_avatar/h800/s2v_bf16_sp4.json)
+
+## NAG 字幕抑制
+
+要抑制视频中自动生成的字幕，可在 `--config_json` 指定的文件顶层设置 `"enable_nag": true`。NAG 与 `warmup` 不能同时开启。
+
+使用单张 H800 时，可将 `--config_json` 指向 [NAG 示例配置](../../configs/longcat_video_avatar/h800/s2v_bf16_nag.json)。该文件已包含以下 LongCat-Video-Avatar 1.6 推荐参数。
+
+```json
+{
+  "enable_nag": true,
+  "nag": {
+    "scale": 16,
+    "tau": 3.5,
+    "alpha": 0.65,
+    "sigma_end": 0.9,
+    "negative_prompt": {
+      "single": "White Chinese subtitles appear at the bottom of the screen.",
+      "multi": "Two people talking to each other. White Chinese subtitles appear at the bottom of the screen."
+    }
+  }
+}
+```
+
+开启 NAG 后，`nag` 中未指定的参数使用默认值。
+
+| `nag` 参数 | 默认值 | 取值范围 | 含义 |
+| --- | --- | --- | --- |
+| `scale` | 5 | `> 1` | 引导强度。 |
+| `tau` | 2.5 | `>= 0` | 混合前，引导输出的幅度最多为原始输出的 `tau` 倍。 |
+| `alpha` | 0.25 | `(0, 1]` | 引导输出在混合结果中的权重。 |
+| `sigma_end` | 0 | `[0, 1]` | 噪声水平低于该值时停止引导。设为 0 时，所有去噪步骤都使用 NAG。 |
+
+### 负向提示词
+
+按音轨数分别设置负向提示词时，请在 `nag.negative_prompt` 中同时填写 `single` 和 `multi`。LongCat 根据 `audio_path` 中的路径数选择提示词。
+
+- 一条路径使用 `single`。
+- 两条路径使用 `multi`，即使两条音轨依次播放（`"audio_type": "add"`）。
+
+如果单、双音轨共用同一条负向提示词，可直接将 `nag.negative_prompt` 设为字符串，例如 `"Subtitles."`。
+
+省略 `nag.negative_prompt` 或将其设为 `null` 时，单、双音轨均使用默认提示词 `"Subtitles appear at the bottom of the screen."`。
