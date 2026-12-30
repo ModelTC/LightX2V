@@ -24,6 +24,7 @@ class TBDubScheduler(BaseScheduler):
         self.sample_shift = float(config["sample_shift"])
         self.replace_borders = config.get("replace_border_latents", True)
         self.border_width = int(config.get("border_width", 1))
+        self.reference_scale = 0.4 if config.get("tbdub_adaptive_paste") else None
         self.keep_latents_dtype_in_scheduler = True
         self.set_timesteps(self.infer_steps)
 
@@ -71,6 +72,11 @@ class TBDubScheduler(BaseScheduler):
             raise RuntimeError("TBDubScheduler.step_post requires model noise_pred")
         sigma = self.sigmas[self.step_index]
         sigma_next = self.sigmas[self.step_index + 1] if self.step_index + 1 < self.infer_steps else sigma.new_zeros(())
+        if self.reference_scale:
+            # Constrain small reconstruction errors while allowing large mouth movements.
+            delta = self.latents.float() - sigma * self.noise_pred.float() - self.ref_latents.float()
+            weight = 1 / (1 + (delta.square().mean(0, keepdim=True) / self.reference_scale**2).square())
+            self.noise_pred = (self.noise_pred.float() + weight * delta / sigma).to(self.noise_pred.dtype)
         self.latents = self.latents + self.noise_pred * (sigma_next - sigma)
         self._restore_motion()
         if self.step_index + 1 == self.infer_steps and self.replace_borders:

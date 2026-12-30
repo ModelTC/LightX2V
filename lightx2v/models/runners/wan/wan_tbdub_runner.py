@@ -1,6 +1,7 @@
 """Audio-driven cropped-video editing on the native Wan2.2 dense lifecycle."""
 
 import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -53,6 +54,9 @@ class TBDubRunner(Wan22DenseRunner):
                 raise NotImplementedError(f"TBDub does not support {option}; use native resident/model/block offload")
         if config.get("lora_configs"):
             raise NotImplementedError("TBDub is a standalone student; additional LoRA loading has not been validated")
+        self.adaptive_paste = config.get("tbdub_adaptive_paste", False)
+        if self.adaptive_paste and (config.get("color_correction", True) or config.get("replace_border_latents", True)):
+            raise ValueError("Adaptive paste requires color_correction=false and replace_border_latents=false")
         self.vram_lock = os.getenv("DUB_VRAM_LOCK")
         if self.vram_lock and config.get("parallel", False):
             raise ValueError("DUB_VRAM_LOCK requires a single GPU")
@@ -81,7 +85,7 @@ class TBDubRunner(Wan22DenseRunner):
 
     def load_vae_encoder(self):
         offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))
-        return self.vae_cls(**self._build_wan22_vae_config(offload))
+        return self.vae_cls(continuous=self.adaptive_paste, **self._build_wan22_vae_config(offload))
 
     def load_model(self):
         super().load_model()
@@ -109,8 +113,27 @@ class TBDubRunner(Wan22DenseRunner):
             raise ValueError("TBDub requires save_result_path or return_result_tensor=true")
         return inputs
 
-    def _run_window(self, index, pixels, features, context, motion):
-        ref_latents = self.get_vae_encoder_output(pixels).to(GET_DTYPE())
+    def _encode_reference(self, frames):
+        def chunks():
+            yield video_tensor(frames[:1], AI_DEVICE, GET_DTYPE())
+            for start in range(1, len(frames), 4):
+                self.check_stop()
+                yield video_tensor(frames[start : start + 4], AI_DEVICE, GET_DTYPE())
+
+        return self.vae_encoder.encode_reference(chunks()).to(GET_DTYPE())
+
+    def _save_paste_reference(self, path, reference, generated, frame_count):
+        # Drop the five-frame motion prefix. Each remaining latent covers four output frames.
+        delta = (reference.float() - generated.float())[:, self.motion_latent_frames :]
+        energy = delta.square().mean(0, keepdim=True)
+        energy = torch.nn.functional.max_pool2d(energy, 3, stride=1, padding=1)[0].square()
+        weights = energy / (energy + self.scheduler.reference_scale**4)
+        frames = self._decode_frames(reference, frame_count)
+        np.savez(Path(path).with_suffix(".paste.npz"), reference=frames.cpu().numpy(), weights=weights.cpu().numpy())
+
+    def _run_window(self, index, pixels, features, context, motion, *, ref_latents=None):
+        if ref_latents is None:
+            ref_latents = self.get_vae_encoder_output(pixels).to(GET_DTYPE())
         if motion is None:
             # The causal encoder emits the same two latents for the five-frame prefix.
             motion = ref_latents[:, : self.motion_latent_frames]
@@ -133,7 +156,15 @@ class TBDubRunner(Wan22DenseRunner):
         import fcntl
 
         with open(self.vram_lock, "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            deadline = time.monotonic() + 1800
+            while time.monotonic() < deadline:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
+            else:
+                raise TimeoutError(f"Timed out waiting for VRAM lock {lock.name}")
             try:
                 yield
             finally:
@@ -177,7 +208,7 @@ class TBDubRunner(Wan22DenseRunner):
         return ((decoded.to(GET_DTYPE()).permute(1, 2, 3, 0) + 1) * 127.5).clamp(0, 255).byte()
 
     def _decode_frames(self, latents, frame_count):
-        if not self.vram_lock:
+        if not self.vram_lock and not (self.adaptive_paste and frame_count > 256):
             decoded = self.vae_decoder.decode(latents)[0, :, self.motion_frames : self.motion_frames + frame_count]
             return self._pixels(decoded)
 
@@ -209,6 +240,7 @@ class TBDubRunner(Wan22DenseRunner):
             reference, output_reference = continuation_frames(source, required_frames, self.motion_frames)
             features = self.audio_encoder.audio2feat(waveform, pad_end=True)
             context = self.prompt_embedding.to(device=AI_DEVICE, dtype=GET_DTYPE())
+            encoded = self._encode_reference(reference) if self.adaptive_paste else None
             motion = None
             segments = []
             deliver_video = is_main_process() or input_info.return_result_tensor
@@ -216,8 +248,13 @@ class TBDubRunner(Wan22DenseRunner):
                 self.check_stop()
                 logger.info("TBDub window {}/{}", index + 1, self.video_segment_num)
                 start = index * self.stride_frames
-                pixels = video_tensor(reference[start : start + self.clip_frames], AI_DEVICE, GET_DTYPE())
-                latents = self._run_window(index, pixels, features, context, motion)
+                if encoded is None:
+                    pixels = video_tensor(reference[start : start + self.clip_frames], AI_DEVICE, GET_DTYPE())
+                    latents = self._run_window(index, pixels, features, context, motion)
+                else:
+                    offset = start // 4
+                    window = encoded[:, offset : offset + 1 + (self.clip_frames - 1) // 4].contiguous()
+                    latents = self._run_window(index, None, features, context, motion, ref_latents=window)
                 motion = latents[:, -self.motion_latent_frames :].clone()
                 if deliver_video:
                     segment = latents[:, self.motion_latent_frames if index else 0 :]
@@ -229,6 +266,8 @@ class TBDubRunner(Wan22DenseRunner):
             # The first latent decodes to one frame, and each subsequent latent
             # adds four. A short final window only needs its causal prefix.
             latent_count = 1 + (self.motion_frames + frame_count - 1 + 3) // 4
+            if encoded is not None and is_main_process() and input_info.save_result_path:
+                self._save_paste_reference(input_info.save_result_path, encoded[:, :latent_count], joined[:, :latent_count], frame_count)
             frames = self._decode_frames(joined[:, :latent_count], frame_count)
             if self.config.get("color_correction", True):
                 if self.config.get("tbdub_gpu_color", False):
