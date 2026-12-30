@@ -1131,6 +1131,8 @@ class MiniMaxH3Qwen3VLTextEncoder:
         vision_config = self._read_model_config(text_encoder_path)["vision_config"]
         logger.info("Loading {} from {}", self.vision_tower_cls.__name__, text_encoder_path)
         vision_encoder = self.vision_tower_cls.from_pretrained(text_encoder_path, vision_config, cpu_weight_store=self.config.get("cpu_weight_store"))
+        if self.config.get("h3_rocm_wmma", False) and torch.version.hip:
+            vision_encoder.patch_embed.use_patch_addmv = torch.cuda.get_device_properties(AI_DEVICE).gcnArchName.split(":")[0] == "gfx1151"
         if not self.vision_cpu_offload:
             vision_encoder.to(AI_DEVICE)
         self.vision_encoder = vision_encoder

@@ -1,0 +1,57 @@
+{
+    "lora_mode": "merge",
+    "infer_steps": 4,
+    "fps": 24,
+    "enable_cfg": false,
+    "cpu_offload": false,
+    "offload_granularity": "block",
+    "use_adaln_cache": true,
+    "adaln_cache_dir": "/path/to/cache/ref2v",
+    "text_encoder_cpu_offload": true,
+    "text_encoder_host_pinned": false,
+    "text_encoder_offload_granularity": "block",
+    "vae_cpu_offload": true,
+    "attn_type": "torch_sdpa",
+    "rms_type": "rmsnorm-triton",
+    "rope_type": "minimax_h3_triton_rope",
+    "feature_caching": "NoCaching",
+    "video_flow_shift": 12,
+    "audio_flow_shift": 3,
+    "scheduler_type": "euler",
+    "vae_spatial_scale_factor": 16,
+    "lora_configs": [
+        {
+            "path": "/path/to/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors",
+            "strength": 1,
+            "alpha": 8
+        }
+    ],
+    "request_defaults": {
+        "num_frames": 243,
+        "size": [
+            1344,
+            768
+        ]
+    },
+    "vae_attn_type": "torch_sdpa",
+    "qwen3vl_attn_type": "torch_sdpa",
+    "lora_merge_device": "cuda",
+    "use_fused_qkv_norm_rope": true,
+    "vae_decode_tile_shape": {
+        "768x1344": [
+            304,
+            320
+        ],
+        "1344x768": [
+            320,
+            304
+        ]
+    },
+    "vae_encoder_conv_mode": "rocm_wmma",
+    "h3_rocm_wmma": true,
+    "h3_rocm_prefetch": true,
+    "h3_rocm_sparse": true,
+    "reference_image_resize_mode": "match",
+    "h3_reference_video_long_edge": 384,
+    "h3_reference_cache_dir": "/path/to/private/conditions"
+}

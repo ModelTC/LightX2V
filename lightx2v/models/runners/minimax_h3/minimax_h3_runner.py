@@ -127,7 +127,7 @@ class MiniMaxH3Runner(DefaultRunner):
     def init_modules(self):
         super().init_modules()
         self.run_input_encoder = self._run_input_encoder_local_h3
-        if self.model.prepost_resident:
+        if self.model is not None and self.model.prepost_resident:
             self.model.pre_weight.to_cuda()
             self.model.post_weight.to_cuda()
             logger.info("MiniMax-H3 pre/post weights will remain on the accelerator across requests")
@@ -222,6 +222,18 @@ class MiniMaxH3Runner(DefaultRunner):
 
     @ProfilingContext4DebugL2("Load models")
     def load_model(self):
+        if self.config.get("h3_rocm_wmma", False):
+            from lightx2v.models.networks.minimax_h3.rocm_staging import validate_config
+
+            validate_config(self.config)
+            self.config.setdefault("use_fused_qkv", False)
+            # On a unified-memory device, stage conditioning, DiT and decoding
+            # in separate phases rather than keeping all three checkpoints live.
+            self.model = self.video_vae = self.audio_vae = None
+            self.text_encoders = []
+            return
+        if self.config.get("h3_rocm_sparse", False):
+            raise ValueError("h3_rocm_sparse requires h3_rocm_wmma")
         if self._is_mps_low_memory_streaming():
             self._validate_mps_low_memory_streaming_config()
         self.model = self.load_transformer()
@@ -310,6 +322,7 @@ class MiniMaxH3Runner(DefaultRunner):
             checkpoint_path=video_vae_quantized_ckpt,
             quant_scheme=video_vae_quant_scheme,
             encoder_conv_mode=self.config.get("vae_encoder_conv_mode", "torch"),
+            use_rocm_wmma=self.config.get("h3_rocm_wmma", False),
             sensitive_layer_dtype=vae_sensitive_layer_dtype,
             use_compile=self.config.get("vae_use_compile", False),
             attn_type=self.config.get("vae_attn_type", "torch_sdpa"),
@@ -395,7 +408,7 @@ class MiniMaxH3Runner(DefaultRunner):
         images = [prepare_keyframe_image(image, self.request_height, self.request_width, stretch=index == 0) for index, image in enumerate(images)]
         return images, anchors
 
-    def _prepare_references(self, sources, *, resize_pool=None):
+    def _prepare_references(self, sources, *, resize_pool=None, audio_sampling_rate=None):
         entries = [{kind: path} for kind, paths in sources.items() for path in paths]
         if not entries:
             raise ValueError("MiniMax-H3 ref2av requires --image_path, --video_path, or --audio_path")
@@ -439,24 +452,46 @@ class MiniMaxH3Runner(DefaultRunner):
                 else:
                     frames = np.asarray(video)
                     fps = FPS
-                frames = prepare_reference_frames(resample_reference_frames(frames, float(entry.get("fps", fps))), self.request_num_frames)
+                frames = resample_reference_frames(frames, float(entry.get("fps", fps)))
+                edge = self.config.get("h3_reference_video_long_edge")
+                if edge is None:
+                    frames = prepare_reference_frames(frames, self.request_num_frames)
+                else:
+                    frames = self._resize_motion_reference(frames, edge)
                 reference = MiniMaxH3PreparedReference("video", has_audio=soundtrack is not None, frames=frames)
                 if soundtrack is not None:
                     waveform = soundtrack.waveform.squeeze(0) if soundtrack.waveform.ndim == 3 else soundtrack.waveform
-                    reference.waveform = prepare_reference_waveform(waveform, soundtrack.sampling_rate, self.audio_vae.sampling_rate, max_duration)
+                    reference.waveform = prepare_reference_waveform(waveform, soundtrack.sampling_rate, audio_sampling_rate or self.audio_vae.sampling_rate, max_duration)
                 references.append(reference)
                 continue
-            references.append(self._prepare_reference_audio(entry["audio"]))
+            references.append(self._prepare_reference_audio(entry["audio"], audio_sampling_rate))
         return references
 
-    def _prepare_reference_audio(self, value):
+    def _resize_motion_reference(self, frames, edge):
+        if not isinstance(edge, int) or edge < 32 or edge % 32:
+            raise ValueError("h3_reference_video_long_edge must be a positive multiple of 32")
+        frames = frames[: self.request_num_frames]
+        # Complete the last H3 chunk for a 24 fps clip (e.g. 240 -> 243)
+        # without dropping the final motion samples or stretching short clips.
+        missing = self.request_num_frames - len(frames)
+        if 0 < missing <= 3 and len(frames):
+            frames = np.concatenate((frames, np.repeat(frames[-1:], missing, axis=0)))
+        h, w = frames.shape[1:3]
+        scale = min(1.0, edge / max(h, w))
+        height, width = (max(32, 32 * round(value * scale / 32)) for value in (h, w))
+        if (height, width) != (h, w):
+            frames = resize_rgb_frames(frames, height, width, workers=2)
+        return frames
+
+    def _prepare_reference_audio(self, value, audio_sampling_rate=None):
+        target_rate = audio_sampling_rate or self.audio_vae.sampling_rate
         if isinstance(value, (str, os.PathLike)):
             waveform, sample_rate = decode_reference_audio(value)
         else:
-            waveform, sample_rate = torch.as_tensor(value), self.audio_vae.sampling_rate
+            waveform, sample_rate = torch.as_tensor(value), target_rate
         if waveform.ndim == 3:
             waveform = waveform.squeeze(0)
-        waveform = prepare_reference_waveform(waveform, int(sample_rate), self.audio_vae.sampling_rate, self.request_num_frames / FPS)
+        waveform = prepare_reference_waveform(waveform, int(sample_rate), target_rate, self.request_num_frames / FPS)
         return MiniMaxH3PreparedReference("audio", has_audio=True, waveform=waveform)
 
     def _ensure_vae_loaded(self):
@@ -569,13 +604,39 @@ class MiniMaxH3Runner(DefaultRunner):
         self.source_audio_latents = self.audio_vae.encode(waveform).float()
         logger.info(f"MiniMax-H3 RGB regeneration source {source}: {source_width}x{source_height} -> {self.request_width}x{self.request_height}, audio=source")
 
+    def _stage_rocm_inputs(self, task):
+        from lightx2v.models.networks.minimax_h3.rocm_staging import prefetch_dit
+        from lightx2v.models.runners.minimax_h3.rocm_h3_cache import prepare_conditions, prepare_keyframes
+
+        draft_steps = validate_draft_steps(getattr(self.input_info, "draft_steps", None), self.scheduler.infer_steps)
+        if self._resample_option("resample_source_video") or draft_steps is not None:
+            raise ValueError("H3 ROCm staging does not support resampling or truncated schedules")
+        prompt = self.input_info.prompt
+        with prefetch_dit(self.config, self.loaded_transformer_partition):
+            if task == "ref2av":
+                self._resolve_request_geometry()
+                sources = {"image": self.input_info.image_path, "video": self.input_info.video_path, "audio": self.input_info.audio_path}
+                self.prepared_references, latents, embeddings = prepare_conditions(self, prompt, sources, self.config.get("h3_reference_cache_dir"), self.config.get("config_json"))
+                self.condition_video_latents, self.condition_audio_latents = latents
+            elif task in ("i2av", "fl2av", "l2av"):
+                keyframes, self.keyframe_anchors = self._prepare_keyframes()
+                self.condition_video_latents, embeddings = prepare_keyframes(self, prompt, keyframes)
+            else:
+                raise ValueError("H3 ROCm staging supports i2av, l2av, fl2av and ref2av")
+        self.maybe_empty_cache(force=True, collect_garbage=True)
+        self.model = self.load_transformer()
+        self.model.set_scheduler(self.scheduler)
+        return embeddings
+
     @ProfilingContext4DebugL2("Run Input Encoder")
     def _run_input_encoder_local_h3(self):
         task = self.input_info.task
         if self.loaded_transformer_partition == "transformer_ref" and task != "ref2av":
             raise ValueError(f"MiniMax-H3 transformer_ref only supports ref2av requests; received task {task!r}. Use model_variant='fl2av' for base-transformer tasks.")
         self.clear_conditioning_state()
-        if task == "ref2av":
+        if self.config.get("h3_rocm_wmma", False):
+            text_encoder_output = self._stage_rocm_inputs(task)
+        elif task == "ref2av":
             self._resolve_request_geometry()
             reference_sources = {
                 "image": self.input_info.image_path,
@@ -738,6 +799,10 @@ class MiniMaxH3Runner(DefaultRunner):
         metrics_labels=["MiniMaxH3Runner"],
     )
     def run_vae_decoder(self, video_rows, audio_rows):
+        if self.config.get("h3_rocm_wmma", False):
+            self.model = None
+            self.scheduler.transformer_infer = None
+            self.maybe_empty_cache(force=True, collect_garbage=True)
         self._ensure_vae_loaded()
         video_rows = video_rows[self.scheduler.num_condition_video_rows :]
         audio_rows = audio_rows[self.scheduler.num_condition_audio_rows :]
@@ -828,6 +893,9 @@ class MiniMaxH3Runner(DefaultRunner):
                 self._release_low_memory_vae()
             finally:
                 self.end_run()
+                if self.config.get("h3_rocm_wmma", False):
+                    self.model = self.video_vae = self.audio_vae = None
+                    self.scheduler.transformer_infer = None
                 # Decoded FP32 video is large (roughly 1.5 GiB at the default
                 # shape). Returned tensors keep their own references/copies;
                 # the runner should not retain another request-sized result.

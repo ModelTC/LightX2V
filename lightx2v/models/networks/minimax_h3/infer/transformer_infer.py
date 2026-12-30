@@ -189,6 +189,10 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         # Keep the Python cache lookup outside the compiled block.
         if modulation is None:
             modulation = self._compute_adaln_table(weights, pre_infer_out)
+        if self.config.get("h3_rocm_wmma", False):
+            from lightx2v_platform.ops.rocm_h3_dit import infer_block
+
+            return infer_block(self, weights, hidden_states, pre_infer_out, modulation)
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation.chunk(6, dim=-1)
         indices = pre_infer_out.adaln_indices
 

@@ -74,10 +74,19 @@ class _PatchEmbed(nn.Module):
         self.patch_size = config["patch_size"]
         kernel = (self.temporal_patch_size, self.patch_size, self.patch_size)
         self.proj = nn.Conv3d(self.in_channels, config["hidden_size"], kernel_size=kernel, stride=kernel, bias=True)
+        self.use_patch_addmv = False
 
     def forward(self, pixels):
         pixels = pixels.view(-1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size)
-        return self.proj(pixels.to(self.proj.weight.dtype)).view(-1, self.proj.out_channels)
+        weight = self.proj.weight
+        pixels = pixels.to(weight.dtype)
+        if self.use_patch_addmv and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+            # Each pre-extracted patch produces one spatial/temporal output.
+            # Keep the per-patch BF16 reduction order of the ROCm Conv3d path.
+            if weight.is_cuda and weight.dtype == torch.bfloat16 and weight.shape == (1152, 3, 2, 16, 16) and pixels.shape[0]:
+                matrix = weight.flatten(1)
+                return torch.stack([torch.addmv(self.proj.bias, matrix, patch) for patch in pixels.flatten(1).contiguous().unbind(0)])
+        return self.proj(pixels).view(-1, self.proj.out_channels)
 
 
 class _VisionAttention(nn.Module):

@@ -515,11 +515,17 @@ class MiniMaxH3Model(MiniMaxH3BaseModel):
         # Reading a full tensor directly on the accelerator and then slicing it
         # can retain the full checkpoint storage behind a small TP view. Shard
         # on CPU first so accelerator memory contains only this rank's weights.
-        weight_dict = {
-            key: self._select_tensor_parallel_shard(key, tensor).to(device=load_device)
+        items = (
+            (key, tensor)
             for key, tensor in source.items()
             if not any(remove_key in key for remove_key in self.remove_keys) and (preserve_keys is None or any(preserve_key in key for preserve_key in preserve_keys))
-        }
+        )
+        if self.config.get("h3_rocm_wmma", False):
+            from lightx2v.models.networks.minimax_h3.rocm_staging import stage_weights
+
+            weight_dict = stage_weights(dict(items), load_device)
+        else:
+            weight_dict = {key: self._select_tensor_parallel_shard(key, tensor).to(device=load_device) for key, tensor in items}
         self._validate_checkpoint_devices(weight_dict, load_device)
         return weight_dict
 
