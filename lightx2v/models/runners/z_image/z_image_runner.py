@@ -8,7 +8,7 @@ from loguru import logger
 
 from lightx2v.common.request import ImageState, get_input_value
 from lightx2v.models.input_encoders.hf.z_image.qwen3_model import Qwen3Model_TextEncoder
-from lightx2v.models.networks.lora_adapter import LoraAdapter
+from lightx2v.models.networks.z_image.lora import ZImageLoraAdapter
 from lightx2v.models.networks.z_image.model import ZImageTransformerModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.z_image.scheduler import ZImageScheduler
@@ -23,24 +23,6 @@ from lightx2v_platform.base.global_var import AI_DEVICE
 torch_device_module = getattr(torch, AI_DEVICE)
 
 
-def build_z_image_model_with_lora(z_image_module, config, model_kwargs, lora_configs):
-    use_lora_branch = config.get("lora_mode", "merge") == "separate"
-
-    if use_lora_branch:
-        lora_path = lora_configs[0]["path"]
-        lora_strength = lora_configs[0]["strength"]
-        model_kwargs["lora_path"] = lora_path
-        model_kwargs["lora_strength"] = lora_strength
-        model = z_image_module(**model_kwargs)
-    else:
-        assert not config.get("dit_quantized", False), "Online LoRA only for quantized models; merging LoRA is unsupported."
-        assert not config.get("lazy_load", False), "Lazy load mode does not support LoRA merging."
-        model = z_image_module(**model_kwargs)
-        lora_adapter = LoraAdapter(model)
-        lora_adapter.apply_lora(lora_configs)
-    return model
-
-
 @RUNNER_REGISTER("z_image")
 class ZImageRunner(DefaultRunner):
     input_info_state = ImageState
@@ -50,16 +32,19 @@ class ZImageRunner(DefaultRunner):
     _callback_tensor_inputs = ["latents", "prompt_embeds"]
 
     def load_transformer(self):
-        z_image_model_kwargs = {
-            "model_path": os.path.join(self.config["model_path"], "transformer"),
-            "config": self.config,
-            "device": self.init_device,
-        }
-        lora_configs = self.config.get("lora_configs")
-        if not lora_configs:
-            model = ZImageTransformerModel(**z_image_model_kwargs)
-        else:
-            model = build_z_image_model_with_lora(ZImageTransformerModel, self.config, z_image_model_kwargs, lora_configs)
+        loras = self.config.get("lora_configs", [])
+        separate = self.config.get("lora_mode", "merge") == "separate"
+        lora_kwargs = {}
+        if loras and separate:
+            if len(loras) != 1:
+                raise ValueError("Z-Image separate mode requires exactly one startup LoRA")
+            lora_kwargs = {"lora_path": loras[0]["path"], "lora_strength": loras[0].get("strength", 1.0)}
+        elif loras and (self.config.get("dit_quantized", False) or self.config.get("lazy_load", False)):
+            raise ValueError("Z-Image LoRA merging requires non-quantized weights without lazy loading")
+
+        model = ZImageTransformerModel(os.path.join(self.config["model_path"], "transformer"), self.config, self.init_device, **lora_kwargs)
+        if loras and not separate:
+            ZImageLoraAdapter(model).apply_lora(loras)
         return model
 
     def load_text_encoder(self):

@@ -6,6 +6,12 @@ from loguru import logger
 from lightx2v_train.runtime.distributed import is_main_process
 
 
+def config_without_secrets(config):
+    safe_config = deepcopy(config)
+    safe_config.get("logging", {}).get("swanlab", {}).pop("api_key", None)
+    return safe_config
+
+
 def build_monitor(config):
     swanlab_config = config.get("logging", {}).get("swanlab", {})
     if not swanlab_config.get("enable", False):
@@ -40,18 +46,12 @@ class SwanLabMonitor:
             init_kwargs["project"] = swanlab_config["project"]
         if swanlab_config.get("name") is not None:
             init_kwargs["experiment_name"] = swanlab_config["name"]
-        init_kwargs["config"] = self._config_without_secrets(config)
+        init_kwargs["config"] = config_without_secrets(config)
 
         self._swanlab = swanlab
         self._swanlab.init(**init_kwargs)
         atexit.register(self.finish)
         logger.info("[monitor] SwanLab enabled")
-
-    @staticmethod
-    def _config_without_secrets(config):
-        safe_config = deepcopy(config)
-        safe_config.get("logging", {}).get("swanlab", {}).pop("api_key", None)
-        return safe_config
 
     def log_metrics(self, metrics, step=None):
         if not self._enabled:
