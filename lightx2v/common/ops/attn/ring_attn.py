@@ -3,6 +3,11 @@ import torch.distributed as dist
 
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 
+try:
+    from .kernels.ring import merge_attention_blocks as _merge_attention_blocks_triton
+except ImportError:
+    _merge_attention_blocks_triton = None
+
 from .template import AttnWeightTemplate
 from .utils.ring_comm import RingComm
 from .utils.seq_p import (
@@ -18,7 +23,13 @@ from .utils.seq_p import (
 def _merge_attention_blocks(out, lse, block_out, block_lse):
     """Merge two attention partials represented by output and log-sum-exp."""
     if out is None:
+        if _merge_attention_blocks_triton is not None and block_out.is_cuda:
+            return block_out.float(), block_lse.float()
         return block_out, block_lse
+    if _merge_attention_blocks_triton is not None:
+        triton_result = _merge_attention_blocks_triton(out, lse, block_out, block_lse)
+        if triton_result is not None:
+            return triton_result
     new_lse = torch.logaddexp(lse, block_lse)
     out = torch.exp(lse - new_lse).unsqueeze(-1) * out + torch.exp(block_lse - new_lse).unsqueeze(-1) * block_out
     return out, new_lse
@@ -192,6 +203,8 @@ class RingAttnWeight(AttnWeightTemplate):
         expected_lse_shape = (q.shape[0], q.shape[1])
         if lse.shape != expected_lse_shape:
             raise ValueError(f"RingAttn attention_module.apply_with_lse() must return LSE with shape [local_seq, heads]={expected_lse_shape}, got {tuple(lse.shape)}.")
+        if _merge_attention_blocks_triton is not None and output.is_cuda:
+            return output, lse.float()
         return output.float(), lse.float()
 
     @staticmethod
