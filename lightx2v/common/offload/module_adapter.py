@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import weakref
+from contextlib import ExitStack, contextmanager
 from itertools import chain
 
 import torch
@@ -68,6 +69,22 @@ class ModuleCPUWeights:
     def restore(self):
         for name, source in self.sources.items():
             self._assign(name, source)
+
+
+@contextmanager
+def temporary_device_weights(*modules: nn.Module, device: torch.device | str, enabled: bool):
+    """Run immutable modules on device, then rebind their original CPU tensors."""
+    if not enabled:
+        yield
+        return
+
+    with ExitStack() as stack:
+        for module in modules:
+            sources = getattr(module, "_cpu_weight_sources", None) or ModuleCPUWeights(module)
+            # A transfer can fail after moving only part of the module.
+            stack.callback(sources.restore)
+            module.to(device)
+        yield
 
 
 class NativeModuleBlockSlot:

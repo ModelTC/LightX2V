@@ -16,6 +16,7 @@ class ZImagePostWeights(WeightModule):
             MM_WEIGHT_REGISTER[self.mm_type](
                 "all_final_layer.2-1.adaLN_modulation.1.weight",
                 "all_final_layer.2-1.adaLN_modulation.1.bias",
+                lora_prefix=None,
             ),
         )
         self.add_module("norm_out", LN_WEIGHT_REGISTER[config.get("layer_norm_type", "torch")](eps=1e-6))
@@ -25,6 +26,7 @@ class ZImagePostWeights(WeightModule):
             MM_WEIGHT_REGISTER[self.mm_type](
                 "all_final_layer.2-1.linear.weight",
                 "all_final_layer.2-1.linear.bias",
+                lora_prefix=None,
             ),
         )
 

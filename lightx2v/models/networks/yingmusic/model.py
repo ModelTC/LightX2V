@@ -7,7 +7,7 @@ from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.seedvc.transformer_infer import SeedVCTransformerInfer, adaptive_norm
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 
-from .checkpoint import load_checkpoint
+from .checkpoint import load_checkpoint, merge_adapter
 from .length_regulator import LengthRegulator
 from .weights import RMS, YingMusicBlock, YingMusicOffload, linear
 
@@ -21,7 +21,12 @@ class YingMusicModel(BaseTransformerModel):
             raise ValueError("YingMusic supports DTYPE=FP16 or FP32; use FP16 and SENSITIVE_LAYER_DTYPE=FP32 for upstream parity")
         self.params = config["architecture"]["model_params"]
         self.dit = self.params["DiT"]
-        states = load_checkpoint(config["dit_original_ckpt"])
+        checkpoint = config["dit_original_ckpt"]
+        states = load_checkpoint(checkpoint)
+        self.lora = None
+        if adapters := config.get("lora_configs", []):
+            adapter = adapters[0]
+            self.lora = merge_adapter(states, checkpoint, adapter["path"], adapter["strength"])
         state = {k.removeprefix("estimator."): v for k, v in states["cfm"].items()}
         self.regulator = LengthRegulator(states["length_regulator"], self.params["length_regulator"], device)
 
@@ -80,7 +85,7 @@ class YingMusicModel(BaseTransformerModel):
             return self.proj("final_mlp.2", F.silu(self.proj("final_mlp.0", h))).transpose(1, 2)
 
     def runtime_stats(self):
-        return {
+        stats = {
             "tp_rank": self.tp_rank,
             "tp_size": self.tp_size,
             "local_heads": 12 // self.tp_size,
@@ -92,6 +97,9 @@ class YingMusicModel(BaseTransformerModel):
             "attention": "torch_sdpa",
             "strict_weight_tensors": self.weight_tensors,
         }
+        if self.lora is not None:
+            stats["lora"] = self.lora
+        return stats
 
     def close(self):
         if self.offload is not None:

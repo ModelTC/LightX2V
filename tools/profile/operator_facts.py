@@ -11,7 +11,7 @@ import subprocess
 from functools import lru_cache
 
 ATEN_GEMM = {"aten::mm", "aten::bmm", "aten::addmm", "aten::_scaled_mm", "aten::_grouped_mm"}
-SGL_GEMM = {"sgl_kernel::fp8_scaled_mm"}
+W8A8_GEMM = {"lxv_triton::scaled_mm", "lightx2v::fp8_scaled_mm", "lightx2v::int8_scaled_mm"}
 FP8_F16_GEMM = {
     "lightx2v_kernel::cutlass_scaled_fp8_mm_f16_accum_sm90",
     "lightx2v_kernel::cutlass_scaled_fp8_mm_f16_accum_sm120",
@@ -20,7 +20,7 @@ FP8_F16_GEMM = {
 FP8_F32_GEMM = {"lightx2v_kernel::cutlass_scaled_fp8_mm_f32_accum_sm90"}
 PACKED_FP4_GEMM = {"lightx2v_kernel::cutlass_scaled_nvfp4_mm_sm120", "lightx2v_kernel::cutlass_scaled_mxfp4_mm_sm120"}
 CUSTOM_FP8_GEMM = {"lightx2v_kernel::cutlass_scaled_mxfp8_mm_sm120"}
-GEMM_OPERATORS = ATEN_GEMM | SGL_GEMM | FP8_F16_GEMM | FP8_F32_GEMM | PACKED_FP4_GEMM | CUSTOM_FP8_GEMM
+GEMM_OPERATORS = ATEN_GEMM | W8A8_GEMM | FP8_F16_GEMM | FP8_F32_GEMM | PACKED_FP4_GEMM | CUSTOM_FP8_GEMM
 
 
 def normalize_dtype(value):
@@ -44,35 +44,25 @@ def demangle(name):
 def precision(name, kernel_names=()):
     """实际native名与kernel类型的源码合同；不由外层输入猜量化/累加类型。"""
     if name in FP8_F16_GEMM:
-        return {"input_dtype": "fp8", "accum_dtype": "fp16", "evidence": ["lightx2v_kernel/nvidia/csrc/gemm/fp8_f16_accum_scaled_mm.cu: ElementAccumulator=cutlass::half_t"]}
+        return {"input_dtype": "fp8", "accum_dtype": "fp16", "evidence": ["lightx2v_kernel/nvidia/cuda/csrc/gemm/fp8_f16_accum_scaled_mm.cu: ElementAccumulator=cutlass::half_t"]}
     if name in FP8_F32_GEMM:
         return {
             "input_dtype": "fp8",
             "accum_dtype": "fp32",
             "evidence": [
-                "lightx2v_kernel/nvidia/csrc/gemm/fp8_f16_accum_scaled_mm.cu: run_with_dtype<float>, ElementAccumulator=float",
+                "lightx2v_kernel/nvidia/cuda/csrc/gemm/fp8_f16_accum_scaled_mm.cu: run_with_dtype<float>, ElementAccumulator=float",
                 "FP8FastAccum schedule; fp32 accumulator type does not promise strict fp32 rounding throughout",
             ],
         }
     if name in PACKED_FP4_GEMM:
         return {"input_dtype": "fp4", "accum_dtype": "fp32", "evidence": ["lightx2v_kernel packed FP4 contract: two values per byte; ElementAccumulator=float"]}
     if name in CUSTOM_FP8_GEMM:
-        return {"input_dtype": "fp8", "accum_dtype": "fp32", "evidence": ["lightx2v_kernel/nvidia/csrc/gemm/mxfp8_scaled_mm_kernels_sm120.cu: ElementAccumulator=float"]}
+        return {"input_dtype": "fp8", "accum_dtype": "fp32", "evidence": ["lightx2v_kernel/nvidia/cuda/csrc/gemm/mxfp8_scaled_mm_kernels_sm120.cu: ElementAccumulator=float"]}
     inferred = set()
     outputs = set()
     evidence = []
     for kernel in kernel_names:
         kernel = demangle(kernel)
-        # 首个模板参数是乘法输入，第二个是输出，不能把 half 输出当累加。
-        # 此已核对的 SM90 类型将浮点 ElementAcc 固定为 float。
-        if re.search(r"cutlass_3x_gemm_sm90_fp8<cutlass::float_e4m3_t\s*,", kernel):
-            inferred.add(("fp8", "fp32"))
-            evidence.append("SGL kernel 0.4.4 fp8_gemm_sm90_dispatch.cuh: ElementAB=float_e4m3_t, ElementAcc=float; output type is separate")
-            if "FP8FastAccum" in kernel:
-                evidence.append("FP8FastAccum schedule; fp32 accumulator type does not promise strict fp32 rounding throughout")
-            output = re.search(r"cutlass_3x_gemm_sm90_fp8<cutlass::float_e4m3_t\s*,\s*(cutlass::half_t|cutlass::bfloat16_t)\s*,", kernel)
-            if output:
-                outputs.add({"cutlass::half_t": "fp16", "cutlass::bfloat16_t": "bf16"}[output[1]])
         match = re.search(r"SM120_16x8x32_TN<([^>]+)>", kernel)
         if match:
             params = [part.strip() for part in match[1].split(",")]

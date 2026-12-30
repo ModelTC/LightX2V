@@ -49,14 +49,7 @@ python lightx2v_kernel/apple/python/lightx2v_kernel_apple/int8_gemm/compile_meta
 
 ### MiniMax-H3 checkpoint
 
-Convert an already merged Turbo BF16 transformer into standalone INT8 shards:
-
-```bash
-python tools/convert/convert_h3_int8_metal.py \
-    --source /path/to/MiniMax-H3-Turbo-Merged/transformer \
-    --output /path/to/MiniMax-H3-Turbo-INT8/transformer \
-    --device mps
-```
+Ask the [quantization Skill](../../tools/convert/quantize/SKILL.md) to generate and verify a standalone Metal quantizer for the merged Turbo BF16 transformer. Supply the source index and the INT8 preset. Process one shard at a time on CPU or MPS, check that both projection dimensions are divisible by 128 and preserve the model config. Write `lightx2v_quant_scheme=int8-metal` and `lightx2v_quant_scope=dit_proj` in the shard metadata and rebuilt index.
 
 The output directory must be new. The converter uses FP32 per-output-channel
 scales and quantizes 300 Linear weights across the 50 main blocks. AdaLN,

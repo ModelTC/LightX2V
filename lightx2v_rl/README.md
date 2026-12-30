@@ -24,7 +24,7 @@ Qwen 使用官方 Diffusers pipeline，Wan rollout 复用 vLLM-Omni。原版 Qwe
 - Linux、可用的 NVIDIA GPU 和与所安装 PyTorch / vLLM CUDA runtime 兼容的驱动。
 - 推荐 Python 3.12；完整 verl-omni 训练运行时要求 Python ≥ 3.11。
 - Git、curl、C/C++ 编译工具及与解释器匹配的 Python 开发头文件。
-- UnifiedReward 的固定 GPU wheel 要求 glibc ≥ 2.35。
+- 本地 UnifiedReward 每个实例需要一张支持原生 BF16 的 CUDA GPU。
 
 GPU 数量、显存需求由模型、分辨率、batch 和评分服务决定。后文的单机与五节点配置是部署示例，不是安装环境的前提。驱动、CUDA 与容器的版本要求参见所固定版本的 [verl-omni 安装说明](../third_party/verl-omni/docs/start/install.md)；不同虚拟环境的 CUDA runtime 可能不同，需分别检查。
 
@@ -81,13 +81,13 @@ mkdir -p "$UV_CACHE_DIR" "$PIP_CACHE_DIR" "$HF_HOME"
 
 ### Python 环境划分
 
-训练和评分模型依赖不同版本的 Transformers / vLLM，采用独立环境，通过 HTTP 通信。只安装任务需要的 reward 环境。
+训练和评分模型采用独立的 Python 环境，默认通过 HTTP 通信。只安装任务需要的 reward 环境。
 
 | 环境 | 用途 | 依赖定义 |
 | --- | --- | --- |
 | `.venv-rl` | Ray、Actor、reference、rollout、评分客户端 | 固定 verl-omni + [模型依赖覆盖](requirements/qwen_image21.txt) |
 | `.venv-reward` | HPSv3 / VideoAlign 服务 | [reward.txt](requirements/reward.txt)：Torch 2.8.0、Transformers 4.51.3、PEFT 0.17.0 |
-| `.venv-unifiedreward` | UnifiedReward-Edit vLLM 服务 | [unifiedreward.txt](requirements/unifiedreward.txt)：vLLM 0.20.2、Transformers 5.5.4 |
+| `.venv-unifiedreward` | UnifiedReward-Edit 本地评分 | [unifiedreward.txt](requirements/unifiedreward.txt)：PyTorch 2.11.0、Transformers 5.5.4 |
 
 脚本显式选择目标解释器，无需激活环境。多机共享环境时，在一台兼容的 GPU 节点安装一次，其余节点复用；节点须使用兼容镜像、相同的共享挂载路径及可用的基础 Python。不要向正在被训练使用的环境安装包，也不要让多个节点同时修改同一环境。
 
@@ -329,7 +329,7 @@ CUDA_VISIBLE_DEVICES=2 LIGHTX2V_UNIFIEDREWARD_HOST=0.0.0.0 \
   bash lightx2v_rl/scripts/rewards/start_unifiedreward_server.sh
 ```
 
-默认端口 8792、TP=1、服务模型名 `UnifiedReward`，通过 `LIGHTX2V_UNIFIEDREWARD_PORT`、`LIGHTX2V_UNIFIEDREWARD_TP` 等变量调整。可用 `curl --fail http://127.0.0.1:8792/health` 检查服务。
+默认端口 8792，服务模型名 `UnifiedReward`。可通过 `LIGHTX2V_UNIFIEDREWARD_PORT` 指定端口，每个实例使用一张 GPU。可用 `curl --fail http://127.0.0.1:8792/health` 检查服务。
 
 这个 HPSv3 / VideoAlign 部署示例将训练与评分放在不同 GPU。脚本不会自动为 Ray 预留评分卡。远端客户端使用服务节点的实际地址，`0.0.0.0` 仅用于监听。一个 HPSv3 / VideoAlign 实例串行处理评分，可增加独立实例扩容。
 
@@ -576,7 +576,9 @@ python -m lightx2v_rl.train --config qwen_image21_turbo_geo \
 # --reward-config hpsv3_videoalign reward.placement=colocate
 ```
 
-每个选中的 worker 都加载一份评分模型，空闲阶段的权重放在主机内存。可用 `reward.reward_python` 指定 HPSv2.1 / HPSv3 / VideoAlign 环境，用 `reward.hpsv3_plus_plus_python` 指定 HPSv3++ 环境，用 `reward.unifiedreward_python` 指定 UnifiedReward 的 Transformers 5 环境。也可使用 `LIGHTX2V_REWARD_PYTHON` 和 `LIGHTX2V_UNIFIEDREWARD_PYTHON`。混用多个评分模型时，应按每个 worker 的合计 CPU 和 GPU 内存选卡。独立服务模式下，UnifiedReward 继续使用现有 vLLM 启动脚本。
+每个选中的 worker 都加载一份评分模型，空闲阶段的权重放在主机内存。可用 `reward.reward_python` 指定 HPSv2.1 / HPSv3 / VideoAlign 环境，用 `reward.hpsv3_plus_plus_python` 指定 HPSv3++ 环境，用 `reward.unifiedreward_python` 指定 UnifiedReward 的 Transformers 5 环境。也可使用 `LIGHTX2V_REWARD_PYTHON` 和 `LIGHTX2V_UNIFIEDREWARD_PYTHON`。混用多个评分模型时，应按每个 worker 的合计 CPU 和 GPU 内存选卡。独立和共置的 UnifiedReward 均使用 Transformers 加载本地 safetensors 权重。
+
+独立服务继续使用 `scripts/rewards/start_unifiedreward_server.sh`。启动时会检查本地下载清单，默认监听 `127.0.0.1:8792`。支持 `GET /health` 和评分客户端使用的 `POST /v1/chat/completions` 子集。仅接收单条指令、内联 JPEG（文生图一张，图像编辑按原图和结果图顺序传两张），采用非流式贪心解码并关闭思考。每个实例串行推理，`LIGHTX2V_UNIFIEDREWARD_TP` 只支持 `1`，多卡可按评分池脚本启动多个实例。`LIGHTX2V_UNIFIEDREWARD_GPU_MEMORY` 设置单进程 PyTorch 显存分配上限比例，默认 `0.85`。`LIGHTX2V_UNIFIEDREWARD_MAX_MODEL_LEN` 限制输入和最大生成 token 数之和，默认 `65536`。
 
 **Z-Image-Turbo 和 Qwen-Image-2512（独立 torchrun）** 复用现有 HTTP 服务，可将服务部署到部分训练卡上，让全部 rank 共用。设 `reward.placement=colocate` 后，所有 rank 完成 rollout 才开始打分，所有 rank 评分结束才开始更新。HTTP 服务权重常驻 GPU，单卡示例中的 `cuda:0` 指服务进程可见的第一张物理卡。
 

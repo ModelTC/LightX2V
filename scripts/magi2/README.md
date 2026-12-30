@@ -1,44 +1,104 @@
-# MAGI-2-preview
+# MAGI-2
 
 [English](README.md) | [简体中文](README_zh.md)
 
-Set `lightx2v_path`, `model_path`, and `CUDA_VISIBLE_DEVICES` in the selected script. Commands below use repository-relative paths; absolute script paths also work.
+LightX2V supports MAGI-2 inference across **seven accelerator platforms**, including NVIDIA H100 and RTX 5090, Ascend 950 NPU, Moore Threads S5000, Hygon BW1000, MetaX C500, Cambricon MLU590, and Biren BR166M.
 
-## Environment and weights
+Our [MAGI-2 inference optimization blog post](https://light-ai.top/LightX2V-BLOG/posts/MAGI-2-Inference-Optimization/) covers sparse attention, GPU weight residency, and deployment across all seven platforms.
 
-Complete the [environment setup](../../docs/EN/source/getting_started/quickstart.md) and download the model weights:
+Generate video with synchronized audio from a text prompt, a first frame, or multimodal references. [Choose a configuration for your hardware](#inference-configurations-by-platform). Run the commands below from the repository root.
+
+## Download weights
+
+Set `model_path` to the model directory. Run the commands below to download the [MAGI-2 weights](https://huggingface.co/sand-ai/MAGI-2) from Hugging Face along with the text encoder and the audio and video VAEs.
 
 ```bash
-hf download sand-ai/MAGI-2-preview --local-dir /path/to/MAGI-2-preview
+model_path=/path/to/MAGI-2
+hf download sand-ai/MAGI-2 --local-dir "$model_path"
+hf download Qwen/Qwen3.5-27B --local-dir "$model_path/text_encoder"
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$model_path/vae"
+hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$model_path/ear_vae"
 ```
 
-Keep `model_path` pointed at the downloaded `MAGI-2-preview` directory.
+## Run inference on 8 H100 GPUs
 
-## Basic tasks
+The 8-GPU NVIDIA presets require PyTorch 2.11+ and Triton 3.6+. Tested Transformers versions are 5.17.0 and 5.27.1.
 
-| Task | Script | Config |
+For NVIDIA inference, you can pull the LightX2V Docker image on the host.
+
+```bash
+docker pull lightx2v/lightx2v:261230-torch211-cu130
+```
+
+### First run with BF16 weights
+
+In the same shell, use the weights downloaded above to generate a 10-second video with audio at 720p and 25 fps. The BF16 preset uses 16 denoising steps.
+
+```bash
+lightx2v_path="$PWD"
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+source scripts/base/base.sh
+mkdir -p save_results
+
+torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
+  --model_cls magi2 --task t2av \
+  --model_path "$model_path" \
+  --config_json configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json \
+  --prompt "A golden retriever runs along the beach at sunset. Waves break on the shore." \
+  --seconds 10.0 --aspect_ratio 16:9 --resolution 720p --fps 25 \
+  --seed 42 --save_result_path save_results/magi2_t2av.mp4
+```
+
+### Choose a launcher
+
+Set `lightx2v_path` to the repository root and `model_path` to the matching weights directory in the script you choose. **All T2AV launchers default to FP8.** To use the original BF16 weights, set `--config_json` in the dense launcher to the BF16 preset shown above.
+
+| Task | Script | Default H100 preset |
 | --- | --- | --- |
-| Text to audio-video (`t2av`) | [run_magi2_preview_t2av_8gpu.sh](run_magi2_preview_t2av_8gpu.sh) | [magi2_preview_8gpu_cfg2_sp4_ep4.json](../../configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json) |
-| Image-text to audio-video (`i2av`) | [run_magi2_preview_i2av_8gpu.sh](run_magi2_preview_i2av_8gpu.sh) | [magi2_preview_8gpu_cfg2_sp4_ep4.json](../../configs/magi2/magi2_preview_8gpu_cfg2_sp4_ep4.json) |
+| Text to audio and video (T2AV) | [run_magi2_t2av_8gpu.sh](run_magi2_t2av_8gpu.sh) | FP8 + Triton Sage2 |
+| T2AV with progressive resolution | [run_magi2_t2av_8gpu_progressive.sh](run_magi2_t2av_8gpu_progressive.sh) | FP8 + Triton Sage2 |
+| Text to audio and video with sparse attention | [run_magi2_t2av_8gpu_sparse.sh](run_magi2_t2av_8gpu_sparse.sh) | FP8 + Sparse Sage2 (80%) |
+| First frame to audio and video (I2AV, `--image_path`) | [run_magi2_i2av_8gpu.sh](run_magi2_i2av_8gpu.sh) | BF16 + FA3 |
+| Multimodal references (`--reference_groups`) | [run_magi2_ref_8gpu.sh](run_magi2_ref_8gpu.sh) | BF16 + FA3 |
+| HTTP server | [server/start_server_8gpu.sh](server/start_server_8gpu.sh) | BF16 + FA3 |
 
-```bash
-bash scripts/magi2/run_magi2_preview_t2av_8gpu.sh
-bash scripts/magi2/run_magi2_preview_i2av_8gpu.sh
-```
+For example, run `bash scripts/magi2/run_magi2_t2av_8gpu.sh` for text input. If you start the HTTP server, run the [text client](server/post_magi2_t2av.py) or [image client](server/post_magi2_i2av.py) in another terminal.
 
-Edit prompts, input image paths, seed, and output paths in the script; edit inference settings in the JSON selected by `--config_json`. Always keep `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (already set in `scripts/base/base.sh`) for 80 GB GPUs.
+### Progressive resolution for T2AV
 
-## Server and requests
+The standard launcher runs all 16 steps at 720p and 25 fps. Progressive resolution starts at 540p and keeps both stages at 25 fps.
 
-Edit `lightx2v_path` and `model_path` in [start_server_preview_8gpu.sh](server/start_server_preview_8gpu.sh), then start the 8-GPU HTTP server:
+Run `MODEL_PATH="$model_path" bash scripts/magi2/run_magi2_t2av_8gpu_progressive.sh` or add `--progressive_resolution --infer_steps 16` to the standard command. To enable this mode by default, set `"progressive_resolution": true` under `request_defaults`. Progressive resolution runs every step even if the preset specifies Taylor step skipping.
 
-```bash
-bash scripts/magi2/server/start_server_preview_8gpu.sh
-```
+For the default 10-second, 16:9 clip, the two stages work as follows.
 
-Submit `t2av` or `i2av` requests:
+1. Run 16 denoising steps at 540p (896 × 512). Decode 249 frames without repeating the last frame. Resize each frame to 720p (1280 × 720) using bilinear interpolation in pixel space. Re-encode all 249 frames in memory with the Wan2.2 VAE and keep the full audio latent sequence.
+2. Add noise to the video and audio latents using their respective noise levels at the start of step 13. Denoise them together at 720p for steps 13–16 of the original schedule. After the final decode, repeat the last frame once to produce 250 frames at 25 fps.
 
-```bash
-python scripts/magi2/server/post_t2av.py --output ./magi2_t2av.mp4
-python scripts/magi2/server/post_i2av.py --image assets/inputs/imgs/img_0.jpg --output ./magi2_i2av.mp4
-```
+No intermediate MP4 or MAGI-2 Preview weights are required.
+
+### Set duration, resolution and frame rate
+
+Flags in the launcher override `request_defaults` in the JSON preset. All T2AV scripts set `--seconds 10.0 --aspect_ratio 16:9 --resolution 720p --fps 25`. For single-stage 540p output at 12.5 fps, use the standard launcher and change both `--resolution` and `--fps`.
+
+| Example | Width × height | Flags |
+| --- | --- | --- |
+| 540p at 12.5 fps | 896 × 512 | `--aspect_ratio 16:9 --resolution 540p --fps 12.5` |
+| 720p at 25 fps | 1280 × 720 | `--aspect_ratio 16:9 --resolution 720p --fps 25` |
+
+See [output presets](../../lightx2v/models/networks/magi2/output_spec.py) for other aspect ratios. Use `--save_result_path` to change the output file.
+
+## Inference configurations by platform
+
+Set `--config_json` to the preset for your hardware and weights.
+
+| Hardware | Presets |
+| --- | --- |
+| H100 80 GB | [BF16 + FA3](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_offload.json) · [FP8 + FA3](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_offload.json) · [FP8 + Triton Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_triton.json) · [FP8 + Sparse Sage2](../../configs/magi2/h100/magi2_h100_8gpu_sp8_ep8_fp8_sage_attn2_sparse.json) |
+| RTX 5090 32 GB | [BF16](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_bf16.json) · [FP8](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_fp8.json) · [NVFP4 attention](../../configs/magi2/5090/magi2_5090_8gpu_sp8_ep8_nvfp4.json) |
+| Ascend 950 NPU | [MindIE](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie.json) · [MindIE BF16](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_bf16.json) · [MindIE W8A8](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_w8a8.json) · [RainFusion BF16](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_rainfusion_bf16.json) · [RainFusion FP8](../../configs/magi2/platforms/ascend_npu/magi2_npu_sp8_ep8_mindie_rainfusion_fp8.json) |
+| Moore Threads S5000 | [BF16 offload](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_offload.json) · [FP8](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8.json) · [FP8 offload](../../configs/magi2/platforms/musa_s5000/magi2_8gpu_sp8_ep8_musa_fp8_offload.json) |
+| Hygon BW1000 | [8 DCUs, BF16](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_sp8_ep8_bf16.json) · [8 DCUs, resident service](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_8gpu_resident.json) · [16 DCUs, resident service](../../configs/magi2/platforms/hygon_bw1000/magi2_bw1000_16gpu_resident.json) |
+| MetaX C500 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
+| Cambricon MLU590 | [BF16 offload](../../configs/magi2/platforms/mlu590/magi2_8gpu.json) |
+| Biren BR166M | [540p / 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p / 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |

@@ -1,33 +1,32 @@
-import os
-import tempfile
+import subprocess
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing, nullcontext
 from fractions import Fraction
 from itertools import islice, repeat
 from pathlib import Path
 from typing import ClassVar
 
 import av
-import cv2
 import numpy as np
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from PIL import Image
 from loguru import logger
 
 from lightx2v.common.kvcache.manager import KVCacheManager
+from lightx2v.common.kvcache.relayvsr import FrameRingHostBuffer
+from lightx2v.common.request import SRState
 from lightx2v.models.networks.relayvsr.attention import LOCAL_ATTENTION_BACKENDS
 from lightx2v.models.networks.relayvsr.geometry import RelayVSRGeometry
 from lightx2v.models.networks.relayvsr.model import RelayVSRModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.relayvsr.scheduler import RelayVSRScheduler
 from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import SRState
+from lightx2v.utils.image_io import save_rgb_image
+from lightx2v.utils.parallel import get_rank_and_world_size, sync_rank_errors
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import mux_audio_from_video
+from lightx2v.utils.video_io import atomic_video_output, mux_video_and_audio
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 from .video_io import AsyncVideoWriter, prefetch_frames
@@ -67,9 +66,11 @@ class RelayVSRRunner(DefaultRunner):
         if AI_DEVICE != "cuda" or not torch.get_device_module(torch.device(AI_DEVICE)).is_available() or GET_DTYPE() not in (torch.bfloat16, torch.float16):
             raise ValueError("RelayVSR local attention requires a CUDA-compatible accelerator with BF16 or FP16")
         self.device = torch.device("cuda", torch.cuda.current_device())
-        self.main_rank = not dist.is_initialized() or dist.get_rank() == 0
+        self.wan_cache = None
+        self.wan_kv_host = FrameRingHostBuffer() if config.get("cpu_offload", False) else None
+        rank, world_size = get_rank_and_world_size()
+        self.main_rank = rank == 0
         self.seq_p_group = config["device_mesh"].get_group(mesh_dim="seq_p") if config.get("seq_parallel", False) else None
-        world_size = dist.get_world_size() if dist.is_initialized() else 1
         if world_size != (config.get("parallel") or {}).get("seq_p_size", 1):
             raise ValueError("RelayVSR world size must equal parallel.seq_p_size")
 
@@ -138,11 +139,14 @@ class RelayVSRRunner(DefaultRunner):
         return prediction[0].add(1).mul_(127.5).clamp_(0, 255).to(torch.uint8).permute(1, 2, 0).contiguous()
 
     def init_run(self, height, width, seed):
+        resolution = (height, width)
+        height, width = self.geometry.padded_size(height, width)
         self.scheduler.prepare(seed, self.device)
         wan = self.model.wan_config
+        offload = self.model.wan_weights.offload
         self.wan_cache_manager = KVCacheManager(
             {
-                "num_layers": wan["num_layers"],
+                "num_layers": 2 if offload else wan["num_layers"],
                 "num_heads": wan["num_attention_heads"],
                 "dim": wan["num_attention_heads"] * wan["attention_head_dim"],
             },
@@ -154,6 +158,8 @@ class RelayVSRRunner(DefaultRunner):
             kv_cache_scheme="frame_ring",
             num_heads=wan["num_attention_heads"] // self.model.parallel.size,
         )
+        if offload:
+            self.wan_cache.offload(wan["num_layers"], wan["temporal_context_frames"], host_buffer=self.wan_kv_host, resolution=resolution)
         self.flash_model_cache_manager = KVCacheManager({"num_layers": 10, "num_heads": 2, "dim": 128}, device=self.device)
         flash_model_heads = 2 if self.model.flash_model_transformer.query_parallel else 2 // self.model.parallel.size
         self.flash_model_history = self.flash_model_cache_manager.create_self_attn_kv_cache(
@@ -162,10 +168,19 @@ class RelayVSRRunner(DefaultRunner):
         self.reference_count = 0
 
     def end_run(self):
+        if self.wan_cache is not None:
+            self.wan_cache.close()
         self.scheduler.clear()
         self.model.clear()
         self.wan_cache = self.flash_model_history = None
         self.wan_cache_manager = self.flash_model_cache_manager = None
+
+    def close(self):
+        if self.wan_cache is not None:
+            self.end_run()
+        if self.wan_kv_host is not None:
+            self.wan_kv_host.close()
+        super().close()
 
     def reference(self, frame):
         lr = self.preprocess(frame)
@@ -186,8 +201,7 @@ class RelayVSRRunner(DefaultRunner):
         shape = first.shape
         height, width = shape[-2:]
         try:
-            padded_height, padded_width = self.geometry.padded_size(height, width)
-            self.init_run(padded_height, padded_width, seed)
+            self.init_run(height, width, seed)
             start_condition = self.reference(first)
             first_window = True
             start = first
@@ -234,29 +248,21 @@ class RelayVSRRunner(DefaultRunner):
         target = self.output_size(input_info, *frame.shape[-2:])
         with closing(self.restore_frames([frame], input_info.seed)) as predictions:
             prediction = next(predictions)
-        if self.main_rank and input_info.save_result_path:
-            path = Path(input_info.save_result_path)
+        if input_info.return_result_tensor:
+            pixels = self.postprocess(prediction, target).cpu()
+            return {"images": pixels[None].float().div_(255)}
+        if self.main_rank:
+            path = input_info.save_result_path
             method = self.config.get("save_image_method", "opencv")
             with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {path}", time_unit="ms"):
                 pixels = self.postprocess(prediction, target).cpu()
-                image = Image.fromarray(pixels.numpy()) if method == "pil" else cv2.cvtColor(pixels.numpy(), cv2.COLOR_RGB2BGR)
-                save_image(image, path, method)
-        else:
-            pixels = self.postprocess(prediction, target).cpu()
-        return {"images": pixels[None].float().div_(255) if input_info.return_result_tensor else None}
+                save_rgb_image(pixels.numpy(), path, method)
+        return {"images": None}
 
     def run_video(self, input_info):
         source, destination = Path(input_info.video_path), Path(input_info.save_result_path)
-        if source.resolve() == destination.resolve():
-            raise ValueError("RelayVSR output must differ from its source video")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        writer = None
         output_frames = 0
-        try:
-            if self.main_rank:
-                fd, temporary = tempfile.mkstemp(prefix=".relayvsr-", suffix=destination.suffix or ".mp4", dir=destination.parent)
-                os.close(fd)
+        with ExitStack() as files:
             with av.open(str(source)) as container:
                 if not container.streams.video:
                     raise ValueError("RelayVSR input contains no video stream")
@@ -270,9 +276,17 @@ class RelayVSRRunner(DefaultRunner):
                 # Fractional ratios may produce odd dimensions; YUV420 needs even sizes.
                 target = tuple(max(2, size // 2 * 2) for size in target)
                 input_info.output_fps = float(fps)
-                if self.main_rank:
-                    writer = AsyncVideoWriter(temporary, fps, self.config)
-                with closing(prefetch_frames(container, self.config.get("clip_len", 16))) as frames, closing(self.restore_frames(frames, input_info.seed)) as predictions:
+                encoder = nullcontext()
+                with sync_rank_errors("RelayVSR output setup"):
+                    if self.main_rank:
+                        output = files.enter_context(atomic_video_output(input_info.save_result_path))
+                        video = output.with_name(f"video{destination.suffix or '.mp4'}")
+                        encoder = closing(AsyncVideoWriter(video, fps, self.config))
+                with (
+                    encoder as writer,
+                    closing(prefetch_frames(container, self.config.get("clip_len", 16))) as frames,
+                    closing(self.restore_frames(frames, input_info.seed)) as predictions,
+                ):
                     for prediction in predictions:
                         if self.main_rank:
                             pixels = self.postprocess(prediction, target)
@@ -280,23 +294,16 @@ class RelayVSRRunner(DefaultRunner):
                         output_frames += 1
                         if self.main_rank and output_frames % 30 == 0:
                             logger.info("RelayVSR: {} frames written to encoder queue", output_frames)
-            if writer is not None:
-                writer.close()
             if self.main_rank:
-                if mux_audio_from_video(str(source), temporary, prefer_copy=True, trim_to_shortest=False) is None:
-                    raise RuntimeError("RelayVSR could not mux the source audio")
-                os.replace(temporary, destination)
-                temporary = None
-                logger.info("RelayVSR video saved to: {}", destination.resolve())
-            return {"video": None}
-        finally:
-            if writer is not None and temporary is not None:
+                # New recordings are private unless replacing an existing output.
+                output.touch(mode=0o600)
                 try:
-                    writer.close()
-                except (RuntimeError, ValueError, OSError):
-                    logger.exception("RelayVSR encoder cleanup failed")
-            if temporary is not None:
-                Path(temporary).unlink(missing_ok=True)
+                    mux_video_and_audio(video, source, output, audio_map="1:a?", trim_to_shortest=False)
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(f"RelayVSR could not mux the source audio: {exc.stderr.decode(errors='replace')}") from exc
+        if self.main_rank:
+            logger.info("RelayVSR video saved to: {}", destination.resolve())
+        return {"video": None}
 
 
 @RUNNER_REGISTER("relayvsr_x4")

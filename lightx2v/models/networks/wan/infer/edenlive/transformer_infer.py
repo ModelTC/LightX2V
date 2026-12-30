@@ -49,14 +49,9 @@ class EdenLiveTransformerInfer(WanOffloadTransformerInfer):
             self.query_freqs = self.freqs_cache[query_key]
         return super().infer(weights, pre_infer_out)
 
-    def reset_infer_states(self, x, context):
-        super().reset_infer_states(x, context)
-        if self.has_image_context:
-            segments = self.current_pre.adapter_args.get("text_segments")
-            text_tokens = self.text_len * (len(segments) if segments is not None else 1)
-            self.image_context_len = context.shape[0] - text_tokens
-            self.cross_attn_cu_seqlens_kv_img = torch.tensor([0, self.image_context_len], dtype=torch.int32)
-            self.cross_attn_cu_seqlens_kv = torch.tensor([0, text_tokens], dtype=torch.int32)
+    def _text_context_len(self):
+        segments = self.current_pre.adapter_args.get("text_segments")
+        return self.text_len * (len(segments) if segments is not None else 1)
 
     def get_attention_frames(self, frames):
         return frames
@@ -140,7 +135,7 @@ class EdenLiveTransformerInfer(WanOffloadTransformerInfer):
                 q=q,
                 k=k_img,
                 v=v_img,
-                cu_seqlens_q=self.cross_attn_cu_seqlens_q,
+                cu_seqlens_q=self.cross_attn_cu_seqlens_q_img,
                 cu_seqlens_kv=self.cross_attn_cu_seqlens_kv_img,
                 max_seqlen_q=q.shape[0],
                 max_seqlen_kv=k_img.shape[0],

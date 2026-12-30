@@ -1,13 +1,10 @@
 # LightX2V Kernels
 
-Kernel projects are organized by hardware backend. Build and install each project
-from its own directory:
+LightX2V includes the NVIDIA Triton kernels. Native extensions have separate build instructions.
 
-| Backend | Source directory | Python package | Build instructions |
+| Backend | Source directory | Python package | Guide |
 | --- | --- | --- | --- |
-| NVIDIA CUDA | `nvidia/` | `lightx2v_kernel_nvidia` | [NVIDIA README](nvidia/README.md) |
+| NVIDIA Triton | `nvidia/triton/` | `lightx2v_kernel.nvidia.triton` | [Usage and tuning](nvidia/triton/README.md) |
+| NVIDIA CUDA | `nvidia/cuda/` | `lightx2v_kernel_nvidia_cuda` | [CUDA README](nvidia/cuda/README.md) |
 | Intel XPU | `intel_xpu/` | `sycl_kernels` | [Intel XPU README](intel_xpu/README.md) |
 | Apple Metal | `apple/` | `lightx2v_kernel_apple` | [Apple README](apple/README.md) |
-
-LightX2V prefers `lightx2v_kernel_nvidia` and falls back to the previously built
-`lightx2v_kernel` package when the new package is not installed.

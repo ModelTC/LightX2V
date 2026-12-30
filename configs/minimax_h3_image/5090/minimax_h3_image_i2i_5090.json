@@ -1,0 +1,33 @@
+{
+  "infer_steps": 6,
+  "enable_cfg": false,
+  "sample_guide_scale": 1.0,
+  "min_generation_area": 1048576,
+  "cpu_offload": true,
+  "use_adaln_cache": true,
+  "adaln_cache_dir": "/path/to/minimax_h3_image_adaln",
+  "text_encoder_cpu_offload": false,
+  "text_encoder_tensor_parallel": true,
+  "qwen3vl_attn_type": "torch_sdpa",
+  "vae_cpu_offload": false,
+  "vae_encode_parallel": true,
+  "vae_decode_parallel": true,
+  "vae_decode_cuda_graph": true,
+  "use_compile": true,
+  "vae_use_compile": true,
+  "warmup": false,
+  "vae_attn_type": "torch_sdpa",
+  "vae_spatial_scale_factor": 16,
+  "attn_type": "sage_attn2",
+  "rms_type": "torch_native",
+  "rope_type": "torch_real_rope",
+  "rope_compute_dtype": "bf16",
+  "feature_caching": "NoCaching",
+  "parallel": {
+    "tensor_p_size": 4,
+    "seq_p_size": 1,
+    "seq_p_attn_type": "ulysses"
+  },
+  "offload_granularity": "block",
+  "text_encoder_path": "/path/to/text_encoder"
+}

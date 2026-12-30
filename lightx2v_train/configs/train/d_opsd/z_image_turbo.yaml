@@ -1,0 +1,73 @@
+seed: 30
+
+model:
+  name: z_image_turbo
+  pretrained_model_name_or_path: /path/to/Z-Image-Turbo
+  vlm_path: /path/to/Qwen3-VL-4B-Instruct
+  running_dtype: bf16
+  transformer_param_dtype: bf16
+  latent_dtype: bf16
+  vae_dtype: bf16
+
+data:
+  processor:
+    name: z_image_turbo
+  train:
+    name: paired_caption_dataset
+    # Example dataset: https://github.com/ModelTC/LightX2V_train_data_examples
+    data_root: /path/to/LightX2V_train_data_examples/dataset_d_opsd
+    metadata_path: ${data.train.data_root}/train.jsonl
+    batch_size: 1
+    num_workers: 0
+    caption_seed: ${seed}
+  val:
+    name: image_dataset
+    data_path:
+      - ${data.train.data_root}/val.jsonl
+    preserve_records: true
+    num_workers: 0
+    shuffle: false
+
+training:
+  method: d_opsd
+  train_type: lora
+  output_dir: ./outputs/d_opsd/z_image_turbo
+  max_train_iters: 1000
+  gradient_accumulation_iters: 4
+  gradient_checkpointing: true
+  max_grad_norm: 1.0
+  lr_scheduler: constant
+  lr_warmup_iters: 0
+  save_every_iters: 100
+  save_total_limit: 0
+  d_opsd:
+    rollout_steps: 4
+    ema_decay: 0.9999
+    export_student: true
+  lora:
+    rank: 64
+    alpha: 128
+  optimizer:
+    learning_rate: 0.00004
+    weight_decay: 0.0
+    adam_beta1: 0.9
+    adam_beta2: 0.999
+    adam_epsilon: 1.0e-8
+
+scheduler: {}
+
+inference:
+  method: d_opsd_image_infer
+  output_dir: ${training.output_dir}/validation
+  seed: ${seed}
+  num_inference_steps: ${training.d_opsd.rollout_steps}
+  enable_cfg: false
+  vae_cpu_offload: true
+  infer_every_iters: 0  # Set to 100 to validate at step 0 and every 100 updates.
+
+logging:
+  train_log_every_iters: 1
+
+resume:
+  path: null
+  auto_resume: false

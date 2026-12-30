@@ -6,7 +6,7 @@ from typing import Any, Dict, Optional
 from PIL import Image
 from loguru import logger
 
-from lightx2v.utils.request_spec import is_list_type
+from lightx2v.models.runners.request_args import is_list_type
 
 from ..media.audio import resolve_audio_path
 from ..media.image import resolve_image_path
@@ -110,6 +110,15 @@ class GenerationService:
                 task_data["ref_image_paths"] = await self._resolve_image_path(reference_images)
                 logger.info(f"Task {message.task_id} reference image paths: {task_data['ref_image_paths']}")
 
+            if task_data.get("reference_groups"):
+                from lightx2v.models.networks.magi2.references import parse_group_paths
+
+                groups = parse_group_paths(task_data["reference_groups"])
+                for group in groups:
+                    if "image_path" in group:
+                        group["image_path"] = await self._resolve_image_path(group["image_path"])
+                task_data["reference_groups"] = groups
+
             if hasattr(message, "image_mask_path") and message.image_mask_path:
                 task_data["image_mask_path"] = await self._resolve_image_path(message.image_mask_path)
                 logger.info(f"Task {message.task_id} image mask path: {task_data.get('image_mask_path')}")
@@ -150,7 +159,9 @@ class GenerationService:
                 produced = ", ".join(sorted({output.type for output in outputs}))
                 raise RuntimeError(f"This interface requires {required}; the task produced {produced}. Use /v1/tasks/ for other output types.")
             for output in outputs:
-                if output.path is None and output.content is None:
+                if output.content is not None:
+                    continue
+                if output.path is None or not Path(output.path).is_file():
                     raise RuntimeError(f"The runner did not provide downloadable content for {output.name}.")
             result["save_result_path"] = matching[0].path
             return result

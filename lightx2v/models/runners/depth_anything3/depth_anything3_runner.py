@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gc
+import os
+import subprocess
 from contextlib import ExitStack
 from pathlib import Path
 from threading import Lock
@@ -26,7 +28,7 @@ from lightx2v.models.runners.depth_anything3.output import (
 )
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v.utils.streaming_video import StreamingVideoWriter
-from lightx2v.utils.utils import mux_audio_from_video
+from lightx2v.utils.video_io import mux_video_and_audio, publish_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -89,13 +91,14 @@ class DepthAnything3Runner(BaseRunner):
         if not input_info.return_result_tensor:
             if not input_info.save_result_path:
                 raise ValueError("Depth Anything 3 requires save_result_path")
+            extension = self.get_output_extension(input_info)
+            if os.path.splitext(input_info.save_result_path)[1].lower() != extension:
+                raise ValueError(f"Depth Anything 3 save_result_path must end in {extension}")
             destination = Path(input_info.save_result_path).expanduser()
         depth_path, sky_mask_path = self._optional_output_paths(input_info, destination)
         if input_info.video_path:
             result = self._run_video(input_info.video_path, destination, depth_path=depth_path, sky_mask_path=sky_mask_path)
         else:
-            if destination is not None and destination.suffix.lower() != ".png":
-                raise ValueError("Depth Anything 3 save_result_path must end in .png")
             with Image.open(input_info.image_path) as source:
                 rgb = np.asarray(source.convert("RGB"))
             image, original_size = preprocess_rgb(
@@ -127,18 +130,15 @@ class DepthAnything3Runner(BaseRunner):
         if input_info.video_path:
             depth_path = depth_path.resolve() if depth_path is not None else None
             sky_mask_path = sky_mask_path.resolve() if sky_mask_path is not None else None
-        outputs = [path for path in (destination, depth_path, sky_mask_path) if path is not None]
-        resolved = [path.expanduser().resolve() for path in outputs]
-        source = Path(input_info.video_path or input_info.image_path).expanduser().resolve()
-        if source in resolved or (destination is not None and resolved[0] in resolved[1:]) or (not input_info.video_path and len(set(resolved)) != len(resolved)):
-            raise ValueError("Depth Anything 3 input and output paths must be distinct")
-        if input_info.video_path:
-            if destination.suffix.lower() != ".mp4":
-                raise ValueError("Depth Anything 3 video save_result_path must end in .mp4")
+            if destination.resolve() in (depth_path, sky_mask_path):
+                raise ValueError("Depth Anything 3 preview and sidecar paths must be distinct")
             for path in (depth_path, sky_mask_path):
                 if path is not None and (path.suffix.lower() != ".npz" or path.is_dir()):
                     raise ValueError(f"Video sidecar output must be an .npz file: {path}")
         else:
+            outputs = [path.resolve() for path in (destination, depth_path, sky_mask_path) if path is not None]
+            if len(set(outputs)) != len(outputs):
+                raise ValueError("Depth Anything 3 output paths must be distinct")
             if depth_path is not None and depth_path.suffix.lower() != ".npy":
                 raise ValueError("Image save_depth_path must end in .npy")
             if sky_mask_path is not None and sky_mask_path.suffix.lower() != ".png":
@@ -182,14 +182,9 @@ class DepthAnything3Runner(BaseRunner):
             return postprocess_mono_sky(depth, sky), sky
 
     def _run_video(self, video_path, destination, *, depth_path=None, sky_mask_path=None):
-        if destination.suffix.lower() != ".mp4":
-            raise ValueError("Depth Anything 3 video save_result_path must end in .mp4")
-        source = Path(video_path).expanduser().resolve()
-        if source == destination.expanduser().resolve():
-            raise ValueError("Depth Anything 3 video input and output paths must differ")
-
         import av
 
+        source = Path(video_path).expanduser().resolve()
         with av.open(str(source)) as container:
             if not container.streams.video:
                 raise ValueError(f"Input video has no video stream: {source}")
@@ -226,12 +221,20 @@ class DepthAnything3Runner(BaseRunner):
                             sky_archive.write_frame(f"sky_mask_{frame_index:06d}", (sky >= 0.5).astype(np.uint8) * 255)
                     if not writer.frames:
                         raise ValueError(f"Input video has no decodable frames: {source}")
-                    writer.close()
+                    with writer.finish() as video:
+                        if has_audio:
+                            muxed = video.with_name("muxed.mp4")
+                            try:
+                                mux_video_and_audio(video, source, muxed, audio_map="1:a?", trim_to_shortest=False)
+                            except subprocess.CalledProcessError as exc:
+                                publish_video(video, writer.path)
+                                archives.close()
+                                raise RuntimeError(f"Depth video was written but its source audio could not be muxed: {destination}") from exc
+                            video = muxed
+                        publish_video(video, writer.path)
                 except BaseException:
                     writer.abort()
                     raise
-        if has_audio and mux_audio_from_video(str(source), str(destination), trim_to_shortest=False) is None:
-            raise RuntimeError(f"Depth video was written but its source audio could not be muxed: {destination}")
         return destination
 
     def close(self):

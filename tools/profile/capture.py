@@ -79,7 +79,7 @@ class Capture:
             raise RuntimeError("use a new Capture for each session")
         json.dumps(self.metadata)
         if self.workloads:
-            from lightx2v.utils.workload_stats import WorkloadStats
+            from lightx2v.common.workload_stats import WorkloadStats
 
             self._stats_class = WorkloadStats
         self.output.mkdir(parents=True, exist_ok=False)
@@ -265,7 +265,7 @@ def main(argv=None):
     mode.add_argument("--stats-only", action="store_true", help="只采核心计算量；不启动profiler")
     parser.add_argument("--workloads", action="store_true", help="联合统计，诊断开销会影响时间线")
     parser.add_argument("--stats-max-calls", type=int, default=4096, help="每种core backend的样本上限")
-    parser.add_argument("--moe-distribution", action="store_true", help="额外采集生产专家分布；稀疏计算量无需此开关")
+    parser.add_argument("--moe-distribution", action="store_true", help="配合 --workloads 或 --stats-only 采集生产专家分布")
     parser.add_argument("--record-shapes", action="store_true", help="仅ATen形状调试；默认关闭，不用于计算量")
     parser.add_argument("--synchronize-cuda", action="store_true", help="在整个目标调用前后同步当前设备")
     parser.add_argument("--library-log-dir", type=Path, help="新进程启用库日志；诊断用途")
@@ -276,6 +276,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.observe_only and (args.workloads or args.moe_distribution):
         parser.error("observe-only does not collect statistics")
+    args.workloads = args.workloads or args.stats_only
+    if args.moe_distribution and not args.workloads:
+        parser.error("--moe-distribution requires --workloads or --stats-only")
     from tools.profile.library_precision import library_logs
 
     with library_logs(args.library_log_dir):
@@ -334,7 +337,7 @@ def _run_entry(args, parser):
             activities=args.activities.split(","),
             record_shapes=args.record_shapes,
             synchronize=synchronize,
-            workloads=args.workloads or args.stats_only,
+            workloads=args.workloads,
             stats_max_calls=args.stats_max_calls,
             moe_distribution=args.moe_distribution,
             metadata=metadata,

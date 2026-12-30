@@ -16,23 +16,31 @@ DTYPE_MAP = {
 }
 
 
-@lru_cache(maxsize=None)
-def CHECK_PROFILING_DEBUG_LEVEL(target_level):
-    current_level = int(os.getenv("PROFILING_DEBUG_LEVEL", "0"))
-    return current_level >= target_level
+def seed_all(seed: int) -> None:
+    """Initialize inference RNGs and deterministic backend settings."""
+    import random
 
+    import numpy as np
 
-@lru_cache(maxsize=None)
-def GET_RUNNING_FLAG():
-    RUNNING_FLAG = os.getenv("RUNNING_FLAG", "infer")
-    return RUNNING_FLAG
+    from lightx2v_platform.base.global_var import AI_DEVICE
+
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch_device_module = getattr(torch, AI_DEVICE)
+    torch_device_module.manual_seed(seed)
+    if hasattr(torch_device_module, "manual_seed_all"):
+        torch_device_module.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
 
 
 @lru_cache(maxsize=None)
 def GET_DTYPE():
-    RUNNING_FLAG = os.getenv("DTYPE", "BF16")
-    assert RUNNING_FLAG in ["BF16", "FP16", "FP32"]
-    return DTYPE_MAP[RUNNING_FLAG]
+    dtype = os.getenv("DTYPE", "BF16")
+    assert dtype in ["BF16", "FP16", "FP32"]
+    return DTYPE_MAP[dtype]
 
 
 @lru_cache(maxsize=None)
@@ -43,28 +51,12 @@ def GET_LORA_DTYPE():
 
 @lru_cache(maxsize=None)
 def GET_SENSITIVE_DTYPE():
-    RUNNING_FLAG = os.getenv("SENSITIVE_LAYER_DTYPE", "None")
-    if RUNNING_FLAG == "None":
+    dtype = os.getenv("SENSITIVE_LAYER_DTYPE", "None")
+    if dtype == "None":
         return GET_DTYPE()
-    return DTYPE_MAP[RUNNING_FLAG]
+    return DTYPE_MAP[dtype]
 
 
 @lru_cache(maxsize=None)
 def GET_RECORDER_MODE():
-    RECORDER_MODE = int(os.getenv("RECORDER_MODE", "0"))
-    return RECORDER_MODE
-
-
-@lru_cache(maxsize=None)
-def GET_USE_CHANNELS_LAST_3D():
-    """
-    Check if channels_last_3d memory format optimization is enabled.
-
-    When enabled (USE_CHANNELS_LAST_3D=1), Conv3d weights are converted to
-    channels_last_3d format, eliminating NCHW<->NHWC format conversion overhead
-    in cuDNN (~9% faster).
-
-    Returns:
-        bool: True if optimization is enabled, False otherwise (default).
-    """
-    return os.getenv("USE_CHANNELS_LAST_3D", "0") == "1"
+    return int(os.getenv("RECORDER_MODE", "0"))

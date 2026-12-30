@@ -15,36 +15,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v4
+      - name: Set up Python
+        id: python
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
-      - name: Cache Python dependencies
-        uses: actions/cache@v3
+      - name: Cache pre-commit environments
+        uses: actions/cache@v5
         with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
+          path: ~/.cache/pre-commit
+          key: ${{ runner.os }}-pre-commit-${{ steps.python.outputs.python-version }}-${{ hashFiles('.pre-commit-config.yaml') }}
 
-      - name: Install pre-commit hook
-        run: |
-          pip install pre-commit ruff
-
-      - name: Check pre-commit config file
-        run: |
-          if [ ! -f ".pre-commit-config.yaml" ]; then
-            echo "Error: .pre-commit-config.yaml not found."
-            exit 1
-          fi
-
-      - name: Linting
-        run: |
-          echo "Running pre-commit on all files..."
-          pre-commit run --all-files || {
-            echo "Linting failed. Please check the above output for details."
-            exit 1
-          }
+      - run: python -m pip install pre-commit
+      - run: pre-commit run --all-files

@@ -18,6 +18,7 @@
 
 - **操作系统**: Linux (Ubuntu 18.04+) 或 Windows 10/11
 - **Python**: 3.10 或更高版本
+- **PyTorch** 需要 2.11 及以上版本。NVIDIA 算子需要 Triton 3.6 及以上版本。
 - **GPU**: 支持 CUDA 的 NVIDIA GPU；显存需求取决于模型与配置
 - **内存**: 需容纳所选模型及 CPU offload 缓冲区
 - **存储**: 至少 50GB 可用空间
@@ -134,30 +135,18 @@ git clone https://github.com/thu-ml/SageAttention.git
 
 #### 步骤 5: 安装量化算子（可选）
 
-量化算子用于支持模型量化功能，可以显著降低显存占用并加速推理。根据您的需求选择合适的量化算子：
+**普通 FP8 和 INT8**
 
-**选项 A: VLLM Kernels（推荐）**
-适用于多种量化方案，支持 FP8 等量化格式。
-
-```bash
-pip install vllm
-```
-
-或者从源码安装以获得最新功能：
+LightX2V 已包含用于 FP8、INT8 和 RMSNorm 的 NVIDIA Triton 算子。普通量化无需手动编译 CUDA 扩展，首次执行时 Triton 会即时编译。
 
 ```bash
-git clone https://github.com/vllm-project/vllm.git
-(cd vllm && pip install -e .)
+python -c "from lightx2v_kernel.nvidia.triton import fp8_linear, int8_linear"
 ```
 
-**选项 B: SGL Kernels**
-适用于 SGL 量化方案。请选择与当前 PyTorch、CUDA 匹配的版本；不同 sgl-kernel 版本的依赖要求不同，详见 [SGL Kernel 安装说明](https://github.com/sgl-project/sglang/tree/main/sgl-kernel)。
+请按权重格式将量化模式设为 `fp8-triton` 或 `int8-triton`。A100 仅支持这两种模式中的 `int8-triton`，请求 FP8 会报错。指定专用累加模式时，另需安装匹配架构的 `lightx2v-kernel-nvidia-cuda`，详见[量化指南](../method_tutorials/quantization.md)。
 
-```bash
-pip install sgl-kernel --upgrade
-```
+**可选的 Q8 Kernels**
 
-**选项 C: Q8 Kernels**
 适用于 Ada 架构显卡（如 RTX 4090、L40S 等）。
 
 ```bash
@@ -166,7 +155,6 @@ git clone https://github.com/KONAKONA666/q8_kernels.git
 ```
 
 > 💡 **提示**:
-> - 如果不需要使用量化功能，可以跳过此步骤
 > - 量化模型可以从 [LightX2V HuggingFace](https://huggingface.co/lightx2v) 下载
 > - 更多量化相关信息请参考 [量化文档](../method_tutorials/quantization.md)
 
@@ -215,21 +203,21 @@ conda activate lightx2v
    - **CUDA 版本**: 与您的 GPU 驱动匹配
    - **平台**: 选择 Windows 版本
 
-**示例（Python 3.12 + PyTorch 2.6 + CUDA 12.4）：**
+**示例（Python 3.12 + PyTorch 2.11 + CUDA 13.0）：**
 
 ```bat
 REM 下载并安装 PyTorch
-pip install torch-2.6.0+cu124-cp312-cp312-win_amd64.whl
+pip install torch-2.11.0+cu130-cp312-cp312-win_amd64.whl
 
 REM 安装配套包
-pip install torchvision==0.21.0 torchaudio==2.6.0
+pip install torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 ```
 
 **方法二：使用 pip 直接安装**
 
 ```bat
-REM CUDA 12.4 版本示例
-pip install torch==2.6.0+cu124 torchvision==0.21.0+cu124 torchaudio==2.6.0+cu124 --index-url https://download.pytorch.org/whl/cu124
+REM CUDA 13.0 版本示例
+pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 ```
 
 #### 步骤 4: 克隆项目并安装依赖
@@ -239,8 +227,6 @@ REM 克隆项目代码
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
 
-REM 安装 Windows 专用依赖
-pip install -r requirements_win.txt
 pip install -v -e .
 ```
 
@@ -259,33 +245,24 @@ pip install flash-attn==2.7.2.post1
 - [Windows 专用版本 2](https://github.com/sdbds/SageAttention-for-windows/releases)
 
 ```bat
-REM 安装 SageAttention（请根据实际文件名调整）
-pip install sageattention-2.1.1+cu126torch2.6.0-cp312-cp312-win_amd64.whl
+REM 请在存放与当前 Python 和 PyTorch 版本匹配的 SageAttention wheel 的目录中执行。
+pip install --no-index --find-links . sageattention
 ```
 
 > ⚠️ **注意**: SageAttention 的 CUDA 版本可以不严格对齐，但 Python 和 PyTorch 版本必须匹配。
 
 #### 步骤 6 (可选): 安装量化算子
 
-默认使用 Triton kernel 进行量化推理，实现高效且无需安装额外依赖，只需确保已安装 `triton-windows` 即可。
+**普通 FP8 和 INT8**
 
-如需使用其他量化算子，可安装以下选项：
-
-**1. 安装 Windows 版 vLLM**
-
-从 [vllm-windows releases](https://github.com/SystemPanic/vllm-windows/releases) 下载对应的 wheel 包。
-
-**版本匹配要求：**
-- Python 版本匹配
-- PyTorch 版本匹配
-- CUDA 版本匹配
+如需试用 Windows 路径，先确认当前环境已安装兼容的 PyTorch 2.11+ 和 `triton-windows` 3.6+。在仓库根目录检查以下导入。此路径尚未在 Windows 实机验证。
 
 ```bat
-REM 安装 vLLM（请根据实际文件名调整）
-pip install vllm-0.9.1+cu124-cp312-cp312-win_amd64.whl
+python -c "import torch, triton; print(torch.__version__, triton.__version__)"
+python -c "from lightx2v_kernel.nvidia.triton import fp8_linear, int8_linear"
 ```
 
-**2. 安装 q8-kernels**
+**可选的 Q8 Kernels**
 
 对于 RTX 40 系显卡，推荐安装 `q8_kernel==0.1.0`：
 

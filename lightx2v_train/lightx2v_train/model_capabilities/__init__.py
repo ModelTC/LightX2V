@@ -5,6 +5,7 @@ from .base import (
     CapabilityRegistry,
     ModelCapability,
 )
+from .opsd import OPSDCapability
 from .training import (
     AutoregressiveDistributionMatchingCapability,
     AutoregressiveRolloutContext,
@@ -36,6 +37,7 @@ __all__ = [
     "FlowMatchingSFTCapability",
     "LossResult",
     "ModelCapability",
+    "OPSDCapability",
     "ParallelCapability",
     "SFTStepContext",
     "TeacherForcingCapability",

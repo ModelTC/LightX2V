@@ -10,6 +10,7 @@
   "text_encoder_tensor_parallel": true,
   "vae_encoder_cpu_offload": true,
   "vae_stitch_preallocate": true,
+  "vae_encode_parallel": true,
   "vae_decode_parallel": true,
   "vae_decode_overlap": true,
   "vae_rgb_pinned_memory": true,

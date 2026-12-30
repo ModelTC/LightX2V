@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import torch
 
+from lightx2v.common.request import get_input_value
 from lightx2v.disagg.conn import (
     DataArgs,
     DataManager,
@@ -37,14 +38,12 @@ from lightx2v.disagg.conn import (
     DisaggregationPhase,
 )
 from lightx2v.disagg.rdma_buffer import RDMABuffer, RDMABufferDescriptor
-from lightx2v.utils.request_defaults import get_input_value
 
 try:
     from lightx2v.disagg.rdma_client import RDMAClient
 except ImportError:
     RDMAClient = None
-from lightx2v.utils.envs import GET_DTYPE
-from lightx2v.utils.utils import seed_all
+from lightx2v.utils.envs import GET_DTYPE, seed_all
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 logger = logging.getLogger(__name__)

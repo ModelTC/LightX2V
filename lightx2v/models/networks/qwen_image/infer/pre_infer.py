@@ -1,7 +1,6 @@
 import torch
 import torch.nn.functional as F
 
-from lightx2v.utils.envs import *
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 from .module_io import QwenPreInferModuleOutput

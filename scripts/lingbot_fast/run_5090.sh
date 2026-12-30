@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Use tools/convert/quantize/SKILL.md with the LingBot Fast v2 preset to prepare the DiT checkpoint.
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 model_path="${MODEL_PATH:-${repo_root}/../models/lingbot-world-v2-14b-causal-fast}"
 example_root="${EXAMPLE_ROOT:-${repo_root}/../lingbot-world-v2-source-20261025/examples/03}"

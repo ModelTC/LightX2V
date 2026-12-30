@@ -7,8 +7,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
-from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
-from lightx2v.utils.utils import load_weights
+from lightx2v.common.checkpoint.weights import load_weights
+from lightx2v.models.video_encoders.hf.wan.checkpoint import convert_to_channels_last_3d, use_channels_last_3d
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -146,10 +146,9 @@ def infer_lightvae_pruning_rate_from_ckpt(vae_pth, full_decoder_conv1_out=1024):
     if weight is None or not hasattr(weight, "shape") or len(weight.shape) < 1:
         return None
 
-    student_out = int(weight.shape[0])
     if full_decoder_conv1_out <= 0:
         return None
-    pruning_rate = 1.0 - (float(student_out) / float(full_decoder_conv1_out))
+    pruning_rate = 1.0 - weight.shape[0] / full_decoder_conv1_out
     pruning_rate = max(0.0, min(0.99, pruning_rate))
     return round(pruning_rate, 6)
 
@@ -180,18 +179,6 @@ class CausalConv3d(nn.Conv3d):
         x = F.pad(x, padding)
 
         return super().forward(x)
-
-
-def convert_to_channels_last_3d(module):
-    """
-    Recursively convert all Conv3d weights in module to channels_last_3d format.
-    This eliminates NCHW<->NHWC format conversion overhead in cuDNN.
-    """
-    for child in module.children():
-        if isinstance(child, nn.Conv3d):
-            child.weight.data = child.weight.data.to(memory_format=torch.channels_last_3d)
-        else:
-            convert_to_channels_last_3d(child)
 
 
 class RMS_norm(nn.Module):
@@ -779,7 +766,33 @@ class Decoder3d(nn.Module):
             CausalConv3d(out_dim, 12, 3, padding=1),
         )
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False, offload_cache=False):
+    def width_slices(self, width, rank, world):
+        """Compute valid-width tiles backwards from the output through each upsampling stage."""
+        edges = [width * i // world for i in range(world + 1)]
+        left, right = edges[rank : rank + 2]
+        scales = [block.avg_shortcut.factor_s if block.avg_shortcut is not None else 1 for block in self.upsamples]
+        halo = self.head[-1]._padding[0]
+        halos = []
+        for block, scale in reversed(list(zip(self.upsamples, scales))):
+            # Nearest upsampling is followed by a spatial convolution. The residual
+            # stack before it has causal 3D convolutions with symmetric spatial padding.
+            halo += sum(layer.padding[-1] for layer in block.modules() if isinstance(layer, nn.Conv2d))
+            halo = (halo + scale - 1) // scale
+            halo += sum(layer._padding[0] for layer in block.modules() if isinstance(layer, CausalConv3d))
+            halos.append(halo)
+
+        offset = 0
+        slices = []
+        for halo, scale in zip(reversed(halos), scales):
+            start = max(0, left - halo)
+            slices.append(slice(start - offset, right + halo - offset))
+            left, right, offset = left * scale, right * scale, start * scale
+            edges = [x * scale for x in edges]
+        slices.append(slice(left - offset, right - offset))
+        # Unpatchify expands each output column by two.
+        return slices, [2 * (end - start) for start, end in zip(edges, edges[1:])]
+
+    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False, offload_cache=False, width_slices=None):
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -809,7 +822,9 @@ class Decoder3d(nn.Module):
                 x = layer(x)
 
         ## upsamples
-        for layer in self.upsamples:
+        for i, layer in enumerate(self.upsamples):
+            if width_slices:
+                x = x[..., width_slices[i]].contiguous()
             if feat_cache is not None:
                 idx = feat_idx[0]
                 x = layer(x, feat_cache, feat_idx, first_chunk)
@@ -838,7 +853,7 @@ class Decoder3d(nn.Module):
                 feat_idx[0] += 1
             else:
                 x = layer(x)
-        return x
+        return x[..., width_slices[-1]] if width_slices else x
 
 
 def count_conv3d(model):
@@ -871,8 +886,8 @@ class WanVAE_(nn.Module):
         self.temperal_downsample = temperal_downsample
         self.temperal_upsample = temperal_downsample[::-1]
 
-        dim = max(1, int(round(dim * (1.0 - pruning_rate))))
-        dec_dim = max(1, int(round(dec_dim * (1.0 - pruning_rate))))
+        dim = max(1, round(dim * (1.0 - pruning_rate)))
+        dec_dim = max(1, round(dec_dim * (1.0 - pruning_rate)))
 
         # modules
         self.encoder = Encoder3d(
@@ -951,7 +966,7 @@ class WanVAE_(nn.Module):
         self.clear_cache()
         return out
 
-    def cached_decode_withflag(self, z, scale, is_first, is_last, offload_cache=False):
+    def cached_decode_withflag(self, z, scale, is_first, is_last, offload_cache=False, width_slices=None):
         if is_first:
             self.clear_cache()
         z = z / scale[1].view(1, self.z_dim, 1, 1, 1) + scale[0].view(1, self.z_dim, 1, 1, 1)
@@ -959,7 +974,11 @@ class WanVAE_(nn.Module):
         frames = []
         for index in range(x.shape[2]):
             self._conv_idx = [0]
-            frames.append(self.decoder(x[:, :, index : index + 1], feat_cache=self._feat_map, feat_idx=self._conv_idx, first_chunk=is_first and index == 0, offload_cache=offload_cache))
+            frames.append(
+                self.decoder(
+                    x[:, :, index : index + 1], feat_cache=self._feat_map, feat_idx=self._conv_idx, first_chunk=is_first and index == 0, offload_cache=offload_cache, width_slices=width_slices
+                )
+            )
         images = unpatchify(torch.cat(frames, dim=2), patch_size=2)
         if is_last:
             self.clear_cache()
@@ -1051,8 +1070,7 @@ def _video_vae(
             missing, unexpected = model.load_state_dict(weights_dict, strict=False, assign=True)
             logging.info(f"VAE checkpoint loaded with strict=False (missing={len(missing)}, unexpected={len(unexpected)})")
 
-    # Convert Conv3d weights to channels_last_3d for cuDNN optimization
-    if GET_USE_CHANNELS_LAST_3D():
+    if use_channels_last_3d():
         convert_to_channels_last_3d(model)
         logging.info("VAE: Converted Conv3d weights to channels_last_3d format")
 

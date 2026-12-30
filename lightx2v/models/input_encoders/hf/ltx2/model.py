@@ -1,4 +1,5 @@
 import gc
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -6,6 +7,7 @@ from loguru import logger
 from safetensors import safe_open
 from transformers import AutoImageProcessor, Gemma3Processor
 
+from lightx2v.common.checkpoint.lora import LoRALoader
 from lightx2v.models.input_encoders.hf.ltx2.gemma.embeddings_connector import (
     AudioEmbeddings1DConnectorConfigurator,
     Embeddings1DConnectorConfigurator,
@@ -17,6 +19,7 @@ from lightx2v.models.input_encoders.hf.ltx2.gemma.encoders.base_encoder import (
     GemmaTextEncoder,
 )
 from lightx2v.models.input_encoders.hf.ltx2.gemma.encoders.encoder_configurator import (
+    EMBEDDINGS_PROCESSOR_KEY_OPS,
     GEMMA_MODEL_OPS,
     GemmaTextEncoderConfigurator,
     _create_feature_extractor,
@@ -25,34 +28,10 @@ from lightx2v.models.input_encoders.hf.ltx2.gemma.model import (
     Gemma3ForConditionalGeneration,
 )
 from lightx2v.models.input_encoders.hf.ltx2.gemma.tokenizer import LTXVGemmaTokenizer
+from lightx2v.models.input_encoders.hf.ltx2.utils import find_matching_file
+from lightx2v.models.networks.ltx2.checkpoint import load_ltx2_weights, read_ltx2_config
 from lightx2v.utils.envs import GET_LORA_DTYPE
-from lightx2v.utils.lora_loader import LoRALoader
-from lightx2v.utils.ltx2_utils import *
 from lightx2v_platform.base.global_var import AI_DEVICE
-
-torch_device_module = getattr(torch, AI_DEVICE)
-
-EMBEDDINGS_PROCESSOR_KEY_OPS = (
-    SDOps("EMBEDDINGS_PROCESSOR_KEY_OPS")
-    .with_matching(prefix="text_embedding_projection.aggregate_embed.")
-    .with_replacement("text_embedding_projection.aggregate_embed.", "feature_extractor.aggregate_embed.")
-    .with_matching(prefix="text_embedding_projection.video_aggregate_embed.")
-    .with_replacement("text_embedding_projection.video_aggregate_embed.", "feature_extractor.video_aggregate_embed.")
-    .with_matching(prefix="text_embedding_projection.audio_aggregate_embed.")
-    .with_replacement("text_embedding_projection.audio_aggregate_embed.", "feature_extractor.audio_aggregate_embed.")
-    .with_matching(prefix="model.diffusion_model.video_embeddings_connector.")
-    .with_replacement("model.diffusion_model.video_embeddings_connector.", "embeddings_processor.video_connector.")
-    .with_matching(prefix="model.diffusion_model.audio_embeddings_connector.")
-    .with_replacement("model.diffusion_model.audio_embeddings_connector.", "embeddings_processor.audio_connector.")
-)
-
-
-def _find_matching_dir(root_path: str, pattern: str) -> str:
-    """Recursively search for files matching a glob pattern and return the parent directory of the first match."""
-    matches = list(Path(root_path).rglob(pattern))
-    if not matches:
-        raise FileNotFoundError(f"No files matching pattern '{pattern}' found under {root_path}")
-    return str(matches[0].parent)
 
 
 class LTX2TextEncoder:
@@ -112,12 +91,11 @@ class LTX2TextEncoder:
         if offload_granularity == "block" and (not cpu_offload or torch.device(device).type != "cpu"):
             raise ValueError("Gemma block offload requires cpu_offload=True and CPU model initialization")
         self.offload_granularity = offload_granularity
-        self.loader = SafetensorsModelStateDictLoader()
         self.text_encoder = self.load()
 
     def _load_gemma_model(self) -> Gemma3ForConditionalGeneration:
         """Load Gemma model from gemma_root."""
-        gemma_path = _find_matching_dir(self.gemma_root, "model*.safetensors")
+        gemma_path = find_matching_file(self.gemma_root, "model*.safetensors").parent
         kwargs = {
             "local_files_only": True,
             "torch_dtype": torch.bfloat16,
@@ -130,12 +108,12 @@ class LTX2TextEncoder:
 
     def _load_tokenizer(self) -> LTXVGemmaTokenizer:
         """Load tokenizer from gemma_root."""
-        tokenizer_path = _find_matching_dir(self.gemma_root, "tokenizer.model")
+        tokenizer_path = find_matching_file(self.gemma_root, "tokenizer.model").parent
         return LTXVGemmaTokenizer(tokenizer_path, 1024)
 
     def _load_processor(self, tokenizer: LTXVGemmaTokenizer) -> Gemma3Processor:
         """Load processor from gemma_root."""
-        processor_path = _find_matching_dir(self.gemma_root, "preprocessor_config.json")
+        processor_path = find_matching_file(self.gemma_root, "preprocessor_config.json").parent
         image_processor = AutoImageProcessor.from_pretrained(processor_path, local_files_only=True)
         return Gemma3Processor(image_processor=image_processor, tokenizer=tokenizer.tokenizer)
 
@@ -146,12 +124,9 @@ class LTX2TextEncoder:
         Returns:
             GemmaTextEncoder: The fully initialized text encoder model
         """
-        config = self.loader.metadata(self.checkpoint_path)
-        if self.offload_granularity == "block":
-            # load_state_dict(assign=True) materializes these weights directly from the checkpoint.
-            with torch.device("meta"):
-                model = GemmaTextEncoderConfigurator.from_config(config)
-        else:
+        config = read_ltx2_config(self.checkpoint_path)
+        # Missing projection or connector weights must stay on meta until checked.
+        with torch.device("meta"):
             model = GemmaTextEncoderConfigurator.from_config(config)
 
         # Latest LTX-2 loads the Gemma backbone from gemma_root
@@ -161,46 +136,32 @@ class LTX2TextEncoder:
         model = GEMMA_MODEL_OPS.mutator(model)
 
         # The LTX checkpoint only provides the embeddings processor / feature extractor.
-        state_dict_obj = self.loader.load(
-            self.checkpoint_path,
-            sd_ops=EMBEDDINGS_PROCESSOR_KEY_OPS,
-            device=self.device,
-        )
-        state_dict = state_dict_obj.sd
-        if self.dtype is not None:
-            state_dict = {key: value.to(dtype=self.dtype) for key, value in state_dict.items()}
+        state_dict = load_ltx2_weights(self.checkpoint_path, EMBEDDINGS_PROCESSOR_KEY_OPS, device=self.device, dtype=self.dtype)
         model.load_state_dict(state_dict, strict=False, assign=True)
-        if self.offload_granularity == "block":
-            unmaterialized = [name for name, value in (*model.named_parameters(), *model.named_buffers()) if value.is_meta]
-            if unmaterialized:
-                raise ValueError(f"Gemma block offload checkpoint left unmaterialized tensors: {', '.join(unmaterialized[:8])}")
-        model = model.to(self.device).eval()
-        return model
+        unmaterialized = [name for name, value in (*model.named_parameters(), *model.named_buffers()) if value.is_meta]
+        if unmaterialized:
+            raise ValueError(f"Gemma checkpoint left unmaterialized tensors: {', '.join(unmaterialized[:8])}")
+        return model.to(self.device).eval()
+
+    @contextmanager
+    def _text_encoder_on_device(self):
+        # Module.to() can fail after moving only part of the encoder.
+        try:
+            if self.cpu_offload:
+                self.text_encoder.to(AI_DEVICE)
+            yield self.text_encoder
+        finally:
+            if self.cpu_offload:
+                self.text_encoder.to("cpu")
 
     def encode_text(self, prompts: list[str]) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """
-        Encode a list of prompts using the provided Gemma text encoder.
-
-        Args:
-            text_encoder: The Gemma text encoder instance.
-            prompts: List of prompt strings to encode.
-
-        Returns:
-            List of tuples, each containing (v_context, a_context) tensors for each prompt.
-        """
+        """Return the video and audio contexts for each prompt."""
         if self.offload_granularity == "block":
             from lightx2v.models.input_encoders.hf.ltx2.gemma.block_offload import encode_with_block_offload
 
             return [encode_with_block_offload(self.text_encoder, prompt, AI_DEVICE)[:2] for prompt in prompts]
-        if self.cpu_offload:
-            self.text_encoder = self.text_encoder.to(AI_DEVICE)
-        result = []
-        for prompt in prompts:
-            v_context, a_context, _ = self.text_encoder(prompt)
-            result.append((v_context, a_context))
-        if self.cpu_offload:
-            self.text_encoder = self.text_encoder.to("cpu")
-        return result
+        with self._text_encoder_on_device() as encoder:
+            return [encoder(prompt)[:2] for prompt in prompts]
 
     def infer(
         self,
@@ -224,7 +185,7 @@ class LTX2TextEncoder:
                 - strength: LoRA strength (default: 1.0)
 
         Returns:
-            bool: True if LoRA was successfully applied, False otherwise
+            bool: True if at least one LoRA weight was applied across all files.
         """
         if not hasattr(self, "text_encoder"):
             logger.warning("Text encoder does not have expected structure. Skipping LoRA application.")
@@ -253,6 +214,7 @@ class LTX2TextEncoder:
         ]
         lora_loader = LoRALoader(key_mapping_rules=key_mapping_rules)
         lora_dtype = GET_LORA_DTYPE()
+        applied = False
 
         for lora_config in lora_configs:
             lora_path = lora_config["path"]
@@ -278,6 +240,7 @@ class LTX2TextEncoder:
                 if applied_count > 0:
                     for name in target_modules:
                         getattr(feature_extractor, name).weight.data = weight_dict[f"feature_extractor.{name}.weight"]
+                    applied = True
                     logger.info(f"Successfully applied {applied_count} LoRA weights to text encoder from {lora_path} (strength: {lora_strength})")
                 else:
                     logger.warning(f"No LoRA weights were applied to text encoder from {lora_path}")
@@ -287,7 +250,7 @@ class LTX2TextEncoder:
             del text_encoder_lora_weights
             gc.collect()
 
-        return True
+        return applied
 
 
 class LTX25TextEncoder(LTX2TextEncoder):
@@ -315,7 +278,7 @@ class LTX25TextEncoder(LTX2TextEncoder):
         if not Path(self.gemma_root).is_file():
             raise FileNotFoundError(f"LTX-2.5 text-encoder checkpoint not found: {self.gemma_root}")
 
-        transformer_config = self.loader.metadata(self.checkpoint_path)
+        transformer_config = read_ltx2_config(self.checkpoint_path)
         transformer_metadata = read_safetensors_metadata(self.checkpoint_path)
         assets = LTX25GemmaAssets.load(self.gemma_root)
         gemma_config = assets.build_config()
@@ -342,24 +305,26 @@ class LTX25TextEncoder(LTX2TextEncoder):
                 dtype=self.dtype,
             )
 
-        gemma_state = self.loader.load(
+        gemma_state = load_ltx2_weights(
             self.gemma_root,
             sd_ops=LTX25_GEMMA_KEY_OPS,
             device=self.device,
-        ).sd
+        )
         gemma_state = self._cast_floating_state(gemma_state)
         incompatible = model.load_state_dict(gemma_state, strict=False, assign=True)
         if incompatible.unexpected_keys:
             raise ValueError(f"Unexpected LTX-2.5 Gemma weights: {incompatible.unexpected_keys[:10]}")
         del gemma_state
+        # Tie the Parameter after assign=True so device transfers preserve sharing.
+        gemma_model.lm_head.weight = gemma_model.get_input_embeddings().weight
 
         # Connector weights are stored with the Transformer, while the dual
         # readout projections live in the text-encoder file.
-        embeddings_state = self.loader.load(
+        embeddings_state = load_ltx2_weights(
             [self.checkpoint_path, self.gemma_root],
             sd_ops=LTX25_EMBEDDINGS_KEY_OPS,
             device=self.device,
-        ).sd
+        )
         embeddings_state = self._cast_floating_state(embeddings_state)
         incompatible = model.load_state_dict(embeddings_state, strict=False, assign=True)
         if incompatible.unexpected_keys:
@@ -380,35 +345,15 @@ class LTX25TextEncoder(LTX2TextEncoder):
             return state_dict
         return {key: value.to(dtype=self.dtype) if value.is_floating_point() else value for key, value in state_dict.items()}
 
-    def _move_text_encoder(self, device: torch.device | str) -> None:
-        """Move the complete Gemma/readout/connector stack as one lifecycle unit."""
-        self.text_encoder = self.text_encoder.to(device)
-
     @torch.inference_mode()
     def encode_text(self, prompts: list[str]) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """Encode a fused prompt batch exactly like the LTX-2.5 source pipeline.
-
-        Gemma sees the full prompt batch in one forward.  Each batch slice is
-        then processed independently by the readout and connector modules.  In
-        addition to matching source arithmetic for CFG, this makes CPU offload
-        exception-safe: a failed tokenize/forward/connector call still returns
-        the complete text stack to CPU.
-        """
+        """Run Gemma once per batch, then apply the readout and connectors per prompt."""
         if not prompts:
             return []
 
-        if self.cpu_offload:
-            try:
-                self._move_text_encoder(AI_DEVICE)
-            except BaseException:
-                # ``nn.Module.to`` mutates in place and can leave a partially
-                # moved module if allocation fails.
-                self._move_text_encoder("cpu")
-                raise
-
-        try:
-            tokenized = [self.text_encoder.tokenizer.tokenize_with_weights(text)["gemma"] for text in prompts]
-            model_device = self.text_encoder.model.device
+        with self._text_encoder_on_device() as encoder:
+            tokenized = [encoder.tokenizer.tokenize_with_weights(text)["gemma"] for text in prompts]
+            model_device = encoder.model.device
             input_ids = torch.tensor(
                 [[token for token, _ in pairs] for pairs in tokenized],
                 device=model_device,
@@ -418,7 +363,7 @@ class LTX25TextEncoder(LTX2TextEncoder):
                 device=model_device,
             )
 
-            outputs = self.text_encoder.model.model(
+            outputs = encoder.model.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 output_hidden_states=True,
@@ -430,25 +375,22 @@ class LTX25TextEncoder(LTX2TextEncoder):
             for index in range(len(prompts)):
                 per_prompt_hidden = tuple(hidden[index : index + 1] for hidden in hidden_states)
                 per_prompt_mask = attention_mask[index : index + 1]
-                video_features, audio_features = self.text_encoder.feature_extractor(
+                video_features, audio_features = encoder.feature_extractor(
                     per_prompt_hidden,
                     per_prompt_mask,
                     "left",
                 )
-                additive_mask = self.text_encoder._convert_to_additive_mask(
+                additive_mask = encoder._convert_to_additive_mask(
                     per_prompt_mask,
                     video_features.dtype,
                 )
-                video_context, audio_context, _ = self.text_encoder.embeddings_processor.create_embeddings(
+                video_context, audio_context, _ = encoder.embeddings_processor.create_embeddings(
                     video_features,
                     audio_features,
                     additive_mask,
                 )
                 result.append((video_context, audio_context))
             return result
-        finally:
-            if self.cpu_offload:
-                self._move_text_encoder("cpu")
 
     @staticmethod
     def _validate_gemma_version(transformer_metadata: dict, gemma_config) -> None:
@@ -459,31 +401,3 @@ class LTX25TextEncoder(LTX2TextEncoder):
         actual = getattr(gemma_config, "gemma_version", None)
         if expected != actual:
             raise ValueError(f"LTX-2.5 Gemma version mismatch: Transformer expects {expected!r}, text encoder declares {actual!r}")
-
-
-if __name__ == "__main__":
-    DEFAULT_NEGATIVE_PROMPT = (
-        "blurry, out of focus, overexposed, underexposed, low contrast, washed out colors, excessive noise, "
-        "grainy texture, poor lighting, flickering, motion blur, distorted proportions, unnatural skin tones, "
-        "deformed facial features, asymmetrical face, missing facial features, extra limbs, disfigured hands, "
-        "wrong hand count, artifacts around text, inconsistent perspective, camera shake, incorrect depth of "
-        "field, background too sharp, background clutter, distracting reflections, harsh shadows, inconsistent "
-        "lighting direction, color banding, cartoonish rendering, 3D CGI look, unrealistic materials, uncanny "
-        "valley effect, incorrect ethnicity, wrong gender, exaggerated expressions, wrong gaze direction, "
-        "mismatched lip sync, silent or muted audio, distorted voice, robotic voice, echo, background noise, "
-        "off-sync audio, incorrect dialogue, added dialogue, repetitive speech, jittery movement, awkward "
-        "pauses, incorrect timing, unnatural transitions, inconsistent framing, tilted camera, flat lighting, "
-        "inconsistent tone, cinematic oversaturation, stylized filters, or AI artifacts."
-    )
-
-    model = LTX2TextEncoder(
-        checkpoint_path="/data/nvme4/models/ltx-2.3/ltx-2.3-22b-dev.safetensors",
-        gemma_root="/data/nvme0/gushiqiao/models/official_models/LTX-2",
-        device="cuda",
-        dtype=torch.bfloat16,
-    )
-
-    v_context_p, a_context_p, v_context_n, a_context_n = model.infer(
-        prompt="A beautiful sunset over the ocean",
-        negative_prompt=DEFAULT_NEGATIVE_PROMPT,
-    )

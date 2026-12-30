@@ -100,7 +100,7 @@ cd /path/to/LightX2V
 bash scripts/wan/inference/shared_offload/run_wan_block_shared_offload.sh
 ```
 
-The default configuration requires model configuration files, FP8-vLLM DiT `block_*.safetensors`, FP8 T5/CLIP weights, and `Wan2.1_VAE.pth`. It defaults to BF16 inference through `scripts/base/base.sh` and uses FlashAttention 3. Relative checkpoint paths in the JSON are resolved from the working directory, so launch from the project root as shown above, or use absolute paths.
+The default configuration requires model configuration files, FP8 DiT `block_*.safetensors`, FP8 T5/CLIP weights, and `Wan2.1_VAE.pth`. It defaults to BF16 inference through `scripts/base/base.sh` and uses FlashAttention 3. Relative checkpoint paths in the JSON are resolved from the working directory, so launch from the project root as shown above, or use absolute paths.
 
 ## Change the GPU count
 
@@ -155,7 +155,7 @@ To use T2V:
 3. Prepare a matching T2V shared offload JSON and update `--config_json`. You can copy the default JSON, replace the DiT, T5, and VAE paths, and remove the I2V-specific CLIP settings.
 4. Update the prompts and output filename.
 
-The shared adapter requires FP8-vLLM block weights. Changing only the task name while keeping the I2V checkpoint is insufficient. The GPU-count list above applies to the 14B model; full T2V generation must be checked with the actual T2V weights.
+The shared adapter requires FP8 block weights. Changing only the task name while keeping the I2V checkpoint is insufficient. The GPU-count list above applies to the 14B model; full T2V generation must be checked with the actual T2V weights.
 
 ## Other options
 

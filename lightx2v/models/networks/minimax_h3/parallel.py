@@ -47,33 +47,44 @@ def split_tensor_parallel_weight(key, tensor, tp_size, tp_rank, *, text_refiner_
     return torch.chunk(tensor, tp_size, dim=0)[tp_rank].contiguous()
 
 
+def packed_row_slice(total_length, group):
+    world_size, rank = dist.get_world_size(group), dist.get_rank(group)
+    length = (total_length + world_size - 1) // world_size
+    return slice(rank * length, (rank + 1) * length)
+
+
 def shard_packed_sequence(pre, group):
     """Split consecutive packed rows evenly, padding only the transport tail."""
-    world_size, rank = dist.get_world_size(group), dist.get_rank(group)
-    total_length = pre.hidden_states.shape[0]
+    # AV projects only the local rows. Other H3 models still supply the full hidden tensor.
+    total_length = pre.timestep_indices.shape[0]
     if total_length == 0:
         raise ValueError("MiniMax-H3 cannot shard an empty packed sequence")
-    shard_length = (total_length + world_size - 1) // world_size
-    row_slice = slice(rank * shard_length, (rank + 1) * shard_length)
-    hidden = pre.hidden_states[row_slice]
-    padding = shard_length - hidden.shape[0]
+    row_slice = packed_row_slice(total_length, group)
+    shard_length = row_slice.stop - row_slice.start
+    local_timesteps = pre.timestep_indices[row_slice]
+    valid_length = local_timesteps.shape[0]
+    padding = shard_length - valid_length
 
-    def shard_metadata(tensor):
-        rows = tensor[row_slice]
-        return F.pad(rows, (0, 0) * (tensor.ndim - 1) + (0, padding)) if padding else rows
+    if pre.hidden_states.shape[0] == total_length:
+        # A view would keep all packed rows alive through every block.
+        hidden = pre.hidden_states[row_slice]
+        pre.hidden_states = F.pad(hidden, (0, 0, 0, padding)) if padding else hidden.clone()
+    elif pre.hidden_states.shape[0] != shard_length:
+        raise ValueError("Expected either the full packed sequence or the local input shard")
+
+    def pad_rows(rows):
+        return F.pad(rows, (0, 0) * (rows.ndim - 1) + (0, padding)) if padding else rows
 
     pre.sequence_parallel_state = MiniMaxH3SequenceParallelState(
         valid_seq_len=total_length,
-        local_valid_len=hidden.shape[0],
+        local_valid_len=valid_length,
         timestep_indices=pre.timestep_indices,
         adaln_indices=pre.adaln_indices,
         rotary_emb=pre.rotary_emb,
     )
-    # A view would keep the full packed hidden tensor alive through every block.
-    pre.hidden_states = F.pad(hidden, (0, 0, 0, padding)) if padding else hidden.clone()
-    pre.timestep_indices = shard_metadata(pre.timestep_indices)
-    pre.adaln_indices = shard_metadata(pre.adaln_indices)
-    pre.rotary_emb = tuple(shard_metadata(tensor) for tensor in pre.rotary_emb)
+    pre.timestep_indices = pad_rows(local_timesteps)
+    pre.adaln_indices = pad_rows(pre.adaln_indices[row_slice])
+    pre.rotary_emb = tuple(pad_rows(tensor[row_slice]) for tensor in pre.rotary_emb)
     return pre
 
 

@@ -19,7 +19,6 @@ from lightx2v.common.magi_custom_op_mode import configure_dynamo_for_magi_compil
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
 from lightx2v.models.networks.neopp.infer.gen_loop import generation_layers, hy4_readout, ihc_read, ihc_write
 from lightx2v.models.networks.neopp.infer.kv_cache_manager import KVCacheManager
-from lightx2v.utils.profiler import *
 
 # Register neopp::kv_update as a PyTorch custom op via torch.library.
 # We use torch.library (define + impl) instead of magi_register_custom_op

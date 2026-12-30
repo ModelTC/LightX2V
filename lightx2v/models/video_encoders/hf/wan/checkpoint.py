@@ -1,6 +1,7 @@
-import torch
+import os
+from functools import cache
 
-from lightx2v.utils.envs import GET_USE_CHANNELS_LAST_3D
+import torch
 
 _VAE_MODULE_NAMES = {
     "conv_in": "conv1",
@@ -45,8 +46,20 @@ def remap_diffusers_wan_vae_weights(state):
     return {_native_key(key): value for key, value in state.items()}
 
 
+@cache
+def use_channels_last_3d():
+    return os.getenv("USE_CHANNELS_LAST_3D", "0") == "1"
+
+
+def convert_to_channels_last_3d(module):
+    # Tensor.to reuses storage when LongCat requests the same decoder layout again.
+    for layer in module.modules():
+        if isinstance(layer, torch.nn.Conv3d):
+            layer.weight.data = layer.weight.data.to(memory_format=torch.channels_last_3d)
+
+
 def wan_vae_store_layout():
-    if not GET_USE_CHANNELS_LAST_3D():
+    if not use_channels_last_3d():
         return None
     from lightx2v.common.offload.cpu_weight_store import WeightLayout
     from lightx2v.common.offload.shared_pinned_arena import SharedWeightManifest

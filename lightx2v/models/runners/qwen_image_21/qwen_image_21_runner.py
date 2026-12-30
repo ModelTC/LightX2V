@@ -1,15 +1,16 @@
+import os
 from contextlib import suppress
-from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import cv2
 import numpy as np
 import torch
-import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, QWEN_IMAGE_21_QUANTIZATION_PROFILE, validate_fp8_checkpoint
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason, validate_fp8_f16_accum_qmax
+from lightx2v.common.request import ImageState
 from lightx2v.models.input_encoders.hf.qwen_image_21.qwen3vl import QwenImage21TextEncoder
 from lightx2v.models.networks.qwen_image_21.infer.offload.transformer_infer import QwenImage21OffloadTransformerInfer
 from lightx2v.models.networks.qwen_image_21.infer.pre_infer import build_token_layout
@@ -19,9 +20,8 @@ from lightx2v.models.networks.qwen_image_21.model import QwenImage21TransformerM
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.qwen_image_21.scheduler import QwenImage21Scheduler
 from lightx2v.models.video_encoders.hf.qwen_image_21.vae import QwenImage21VAE
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, QWEN_IMAGE_21_QUANTIZATION_PROFILE, validate_checkpoint
-from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import ImageState
+from lightx2v.utils.image_io import save_rgb_image
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
@@ -58,12 +58,12 @@ class QwenImage21Runner(DefaultRunner):
             raise NotImplementedError("qwen_image_21 supports model and block CPU offload")
         if config.get("seq_parallel", False):
             parallel = config["parallel"]
-            seq_p_size = int(parallel.get("seq_p_size", 1))
+            seq_p_size = parallel.get("seq_p_size", 1)
             seq_p_attn_type = parallel.get("seq_p_attn_type", "ulysses")
             if seq_p_attn_type != "ulysses":
                 raise ValueError("qwen_image_21 sequence parallel currently supports only seq_p_attn_type='ulysses'")
-            tensor_p_size = int(parallel.get("tensor_p_size", 1))
-            global_heads = int(config["num_attention_heads"])
+            tensor_p_size = parallel.get("tensor_p_size", 1)
+            global_heads = config["num_attention_heads"]
             if global_heads % tensor_p_size:
                 raise ValueError(f"qwen_image_21 TP requires num_attention_heads ({global_heads}) to be divisible by tensor_p_size ({tensor_p_size})")
             local_heads = global_heads // tensor_p_size
@@ -83,18 +83,19 @@ class QwenImage21Runner(DefaultRunner):
                 raise ValueError("qwen_image_21 seq_p_head_parallel_group_size requires seq_p_head_parallel=true")
             if parallel.get("seq_p_quant_scheme") not in (None, "fp8", "fp4"):
                 raise ValueError("qwen_image_21 seq_p_quant_scheme supports only fp8 and fp4")
+        scheme = config.get("dit_quant_scheme", "Default")
         if config.get("dit_quantized"):
-            if config.get("dit_quant_scheme") not in ("fp8-sgl", "fp8-f16-accum", "fp8-rocm", "int8-triton", "int8-rocm", "int8-metal", "mxfp8-npu"):
-                raise ValueError("qwen_image_21 DiT quantization supports fp8-sgl, fp8-f16-accum, fp8-rocm, int8-triton, int8-rocm, int8-metal and mxfp8-npu")
+            if scheme not in ("fp8-triton", "fp8-f16-accum", "fp8-rocm", "int8-triton", "int8-rocm", "int8-metal", "mxfp8-npu"):
+                raise ValueError("qwen_image_21 DiT quantization supports fp8-triton, fp8-f16-accum, fp8-rocm, int8-triton, int8-rocm, int8-metal and mxfp8-npu")
             # fp8-rocm / int8-rocm / mxfp8-npu can quantize BF16 weights on load.
             # int8-metal loads prequantized weights from model_path/transformer by default.
-            if config["dit_quant_scheme"] not in ("fp8-rocm", "int8-rocm", "int8-metal", "mxfp8-npu") and not config.get("dit_quantized_ckpt"):
+            if not config.get("dummy_model") and scheme not in ("fp8-rocm", "int8-rocm", "int8-metal", "mxfp8-npu") and not config.get("dit_quantized_ckpt"):
                 raise ValueError("qwen_image_21 quantization requires dit_quantized_ckpt")
-            if config["dit_quant_scheme"] == "fp8-f16-accum":
+            if scheme == "fp8-f16-accum":
                 validate_fp8_f16_accum_qmax(config.get("dit_fp8_activation_qmax", ACTIVATION_QMAX))
-            elif config["dit_quant_scheme"] == "mxfp8-npu":
+            elif scheme == "mxfp8-npu":
                 self._validate_mxfp8_npu_config(config)
-        elif config.get("dit_quant_scheme", "Default") != "Default":
+        elif scheme != "Default":
             raise ValueError("dit_quant_scheme requires dit_quantized=true")
         if config.get("feature_caching", "NoCaching") != "NoCaching":
             raise ValueError("qwen_image_21 supports exact condition KV caching, not feature caching")
@@ -147,7 +148,7 @@ class QwenImage21Runner(DefaultRunner):
     def _run_warmup(self):
         # A temporary reference image reuses the complete I2I preprocessing path.
         with TemporaryDirectory(prefix="qwen_image_21_warmup_") as directory:
-            image_path = Path(directory) / "reference.png"
+            image_path = os.path.join(directory, "reference.png")
             for task in ("t2i", "i2i"):
                 for warmup_index, (height, width) in enumerate(self._WARMUP_SHAPES):
                     logger.info(f"Warmup: {task}, {height}x{width}")
@@ -179,7 +180,7 @@ class QwenImage21Runner(DefaultRunner):
         request = {"task": task, "prompt": self._WARMUP_PROMPTS[warmup_index], "seed": 0, "size": [height, width]}
         if task == "i2i":
             Image.new("RGBA", (width, height), color=(0, 0, 0, 255)).save(image_path)
-            request["image_path"] = [str(image_path)]
+            request["image_path"] = [image_path]
         # Internal warmup covers both paths even for a single-task runner.
         self.input_info = self.create_input_info(request)
 
@@ -191,12 +192,13 @@ class QwenImage21Runner(DefaultRunner):
             reason = fp8_f16_accum_mm_unavailable_reason()
             if reason is not None:
                 raise RuntimeError(f"qwen_image_21 fp8-f16-accum is unavailable: {reason}")
-            validate_checkpoint(self.config["dit_quantized_ckpt"], profile=QWEN_IMAGE_21_QUANTIZATION_PROFILE)
+            if not self.config.get("dummy_model", False):
+                validate_fp8_checkpoint(self.config["dit_quantized_ckpt"], profile=QWEN_IMAGE_21_QUANTIZATION_PROFILE)
         lora_kwargs = {}
         if self.config.get("lora_mode", "merge") == "separate":
             lora = self.config["lora_configs"][0]
             lora_kwargs = {"lora_path": lora["path"], "lora_strength": lora.get("strength", 1.0)}
-        model = QwenImage21TransformerModel(str(Path(self.config["model_path"]) / "transformer"), self.config, self.init_device, **lora_kwargs)
+        model = QwenImage21TransformerModel(os.path.join(self.config["model_path"], "transformer"), self.config, self.init_device, **lora_kwargs)
         if self.config.get("lora_configs") and self.config.get("lora_mode", "merge") != "separate":
             QwenImage21LoraAdapter(model).apply_lora(self.config["lora_configs"])
         return model
@@ -216,13 +218,6 @@ class QwenImage21Runner(DefaultRunner):
         self.model = self.load_transformer()
         self.text_encoders = self.load_text_encoder()
         self.vae = self.load_vae()
-
-    def create_input_info(self, request_data):
-        info = super().create_input_info(request_data)
-        # Older startup configs expose the nested default only on the runner config.
-        if info.resolution is None:
-            info.resolution = self.config.get("request_defaults", {}).get("resolution")
-        return info
 
     @ProfilingContext4DebugL2("Run Encoders")
     def run_input_encoder(self):
@@ -332,7 +327,7 @@ class QwenImage21Runner(DefaultRunner):
 
     def process_images_after_vae_decoder(self, value):
         input_info = self.input_info
-        if input_info.save_result_path and not input_info.return_result_tensor and dist.is_initialized() and dist.get_rank() != 0:
+        if input_info.save_result_path and not input_info.return_result_tensor and not is_main_process():
             return {"images": None}
         if not input_info.return_result_tensor:
             if input_info.save_result_path:
@@ -340,8 +335,7 @@ class QwenImage21Runner(DefaultRunner):
                 with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {input_info.save_result_path}", time_unit="ms"):
                     pixels = (value[0] / 2 + 0.5).clamp(0, 1).float().permute(1, 2, 0).cpu().numpy()
                     pixels = (pixels * 255).round().astype(np.uint8)
-                    image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGBA2BGRA)
-                    save_image(image, input_info.save_result_path, method)
+                    save_rgb_image(pixels, input_info.save_result_path, method)
                 logger.info(f"✅ Image saved successfully to: {input_info.save_result_path} ✅")
             return {"images": None}
         pixels = (value / 2 + 0.5).clamp(0, 1)

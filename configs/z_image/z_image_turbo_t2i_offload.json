@@ -9,7 +9,7 @@
     "qwen3_quant_scheme": "int4",
     "qwen3_quantized_ckpt": "JunHowie/Qwen3-4B-GPTQ-Int4",
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "dit_quantized_ckpt": "/path/to/Z-Image-Turbo-Quantized/z_image_turbo_scaled_fp8_e4m3fn.safetensors",
     "request_defaults": {
         "aspect_ratio": "16:9"

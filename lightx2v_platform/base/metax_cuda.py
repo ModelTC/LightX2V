@@ -8,6 +8,7 @@ from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 @PLATFORM_DEVICE_REGISTER("metax_cuda")
 class MetaxDevice(CudaDevice):
     name = "cuda"
+    magi2_backend = "lightx2v_platform.ops.magi2.metax_cuda"
 
     @staticmethod
     def init_device_env():

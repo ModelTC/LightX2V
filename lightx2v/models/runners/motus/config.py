@@ -1,5 +1,4 @@
-from lightx2v.models.runners.config import load_checkpoint_config, normalize_num_frames
-from lightx2v.utils.set_config import merge_config
+from lightx2v.models.runners.config import load_checkpoint_config, merge_config, normalize_num_frames
 
 
 def load_config(deployment_config):

@@ -18,6 +18,7 @@ Welcome to LightX2V! This guide will help you quickly set up the environment and
 
 - **Operating System**: Linux (Ubuntu 18.04+) or Windows 10/11
 - **Python**: 3.10 or higher
+- **PyTorch** 2.11 or later. The NVIDIA kernels require Triton 3.6 or later.
 - **GPU**: NVIDIA GPU with CUDA support; required VRAM depends on the model and configuration
 - **Memory**: Enough host RAM for the selected model, including CPU offload buffers
 - **Storage**: At least 50GB available space
@@ -134,30 +135,18 @@ git clone https://github.com/thu-ml/SageAttention.git
 
 #### Step 5: Install Quantization Operators (Optional)
 
-Quantization operators are used to support model quantization, which can significantly reduce memory usage and accelerate inference. Choose the appropriate quantization operator based on your needs:
+**Standard FP8 and INT8**
 
-**Option A: VLLM Kernels (Recommended)**
-Suitable for various quantization schemes, supports FP8 and other quantization formats.
-
-```bash
-pip install vllm
-```
-
-Or install from source for the latest features:
+LightX2V includes NVIDIA Triton kernels for FP8, INT8 and RMSNorm. Standard quantization requires no manual CUDA extension build. Triton compiles kernels on first use.
 
 ```bash
-git clone https://github.com/vllm-project/vllm.git
-(cd vllm && pip install -e .)
+python -c "from lightx2v_kernel.nvidia.triton import fp8_linear, int8_linear"
 ```
 
-**Option B: SGL Kernels**
-For SGL quantization, choose a release compatible with your PyTorch and CUDA versions; requirements vary by sgl-kernel release. See the [SGL Kernel installation guide](https://github.com/sgl-project/sglang/tree/main/sgl-kernel).
+Select `fp8-triton` or `int8-triton` to match the weights. On A100, choose `int8-triton`. Requesting FP8 raises an error. Dedicated accumulation modes additionally require a matching `lightx2v-kernel-nvidia-cuda` build. See the [quantization guide](../method_tutorials/quantization.md).
 
-```bash
-pip install sgl-kernel --upgrade
-```
+**Optional Q8 kernels**
 
-**Option C: Q8 Kernels**
 Suitable for Ada architecture GPUs (such as RTX 4090, L40S, etc.).
 
 ```bash
@@ -166,7 +155,6 @@ git clone https://github.com/KONAKONA666/q8_kernels.git
 ```
 
 > 💡 **Note**:
-> - You can skip this step if you don't need quantization functionality
 > - Quantized models can be downloaded from [LightX2V HuggingFace](https://huggingface.co/lightx2v)
 > - For more quantization information, please refer to the [Quantization Documentation](../method_tutorials/quantization.md)
 
@@ -216,21 +204,21 @@ conda activate lightx2v
    - **CUDA Version**: Matches your GPU driver
    - **Platform**: Select Windows version
 
-**Example (Python 3.12 + PyTorch 2.6 + CUDA 12.4):**
+**Example (Python 3.12 + PyTorch 2.11 + CUDA 13.0):**
 
 ```bat
 REM Download and install PyTorch
-pip install torch-2.6.0+cu124-cp312-cp312-win_amd64.whl
+pip install torch-2.11.0+cu130-cp312-cp312-win_amd64.whl
 
 REM Install supporting packages
-pip install torchvision==0.21.0 torchaudio==2.6.0
+pip install torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 ```
 
 **Method 2: Direct Installation via pip**
 
 ```bat
-REM CUDA 12.4 version example
-pip install torch==2.6.0+cu124 torchvision==0.21.0+cu124 torchaudio==2.6.0+cu124 --index-url https://download.pytorch.org/whl/cu124
+REM CUDA 13.0 version example
+pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 ```
 
 #### Step 4: Clone Repository and Install Dependencies
@@ -240,8 +228,6 @@ REM Clone project code
 git clone https://github.com/ModelTC/LightX2V.git
 cd LightX2V
 
-REM Install Windows-specific dependencies
-pip install -r requirements_win.txt
 pip install -v -e .
 ```
 
@@ -260,33 +246,24 @@ pip install flash-attn==2.7.2.post1
 - [Windows Special Version 2](https://github.com/sdbds/SageAttention-for-windows/releases)
 
 ```bat
-REM Install SageAttention (please adjust according to actual filename)
-pip install sageattention-2.1.1+cu126torch2.6.0-cp312-cp312-win_amd64.whl
+REM Run this in the folder containing the SageAttention wheel for your Python and PyTorch versions.
+pip install --no-index --find-links . sageattention
 ```
 
 > ⚠️ **Note**: SageAttention's CUDA version doesn't need to be strictly aligned, but Python and PyTorch versions must match.
 
 #### Step 6: Install Quantization Operators (Optional)
 
-By default, LightX2V uses Triton kernel for quantization inference, which is efficient and requires no additional dependencies. Just ensure that `triton-windows` is installed.
+**Standard FP8 and INT8**
 
-If you need to use other quantization operators, you can install the following options:
-
-**1. Install Windows Version of vLLM**
-
-Download the corresponding wheel package from [vllm-windows releases](https://github.com/SystemPanic/vllm-windows/releases).
-
-**Version Matching Requirements:**
-- Python version match
-- PyTorch version match
-- CUDA version match
+To try the Windows path, first install compatible builds of PyTorch 2.11+ and `triton-windows` 3.6+. Check the imports below from the repository root. This path has not been verified on Windows.
 
 ```bat
-REM Install vLLM (please adjust according to actual filename)
-pip install vllm-0.9.1+cu124-cp312-cp312-win_amd64.whl
+python -c "import torch, triton; print(torch.__version__, triton.__version__)"
+python -c "from lightx2v_kernel.nvidia.triton import fp8_linear, int8_linear"
 ```
 
-**2. Install q8-kernels**
+**Optional Q8 kernels**
 
 For RTX 40 series GPUs, it is recommended to install `q8_kernel==0.1.0`:
 

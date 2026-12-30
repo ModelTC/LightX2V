@@ -1,32 +1,35 @@
 """Bounded, incremental local video output for autoregressive requests."""
 
 import math
+import os
 import queue
 import subprocess
 import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from uuid import uuid4
 
 import torch
+
+from lightx2v.utils.video_io import publish_video, resolve_video_output_path
 
 
 class StreamingVideoWriter:
     """Encode CPU RGB chunks while inference produces the next chunk."""
 
-    def __init__(self, path, fps, *, queue_size=2):
-        self.path = Path(path).expanduser().resolve()
+    def __init__(self, path, fps):
+        self.path = resolve_video_output_path(os.path.expanduser(path))
         if self.path.suffix.lower() != ".mp4":
             raise ValueError("Autoregressive streaming video output requires an .mp4 path")
-        if fps <= 0 or queue_size < 1:
-            raise ValueError("Streaming output requires positive FPS and queue size")
+        if fps <= 0:
+            raise ValueError("Streaming output requires positive FPS")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.temporary_path = self.path.with_name(f".{self.path.stem}.{uuid4().hex}.streaming.mp4")
+        self._directory = tempfile.TemporaryDirectory(prefix=".lightx2v-", dir=self.path.parent)
+        self.temporary_path = Path(self._directory.name) / "video.mp4"
         self.fps = fps
         self.frames = 0
         self._frame_size = None
-        self._queue = queue.Queue(maxsize=queue_size)
+        self._queue = queue.Queue(maxsize=2)
         self._thread = None
         self._process = None
         self._error = None
@@ -64,8 +67,6 @@ class StreamingVideoWriter:
 
     def submit(self, frames):
         """Queue an owned copy of a uint8 [frames,height,width,RGB] CPU chunk."""
-        if self._closed:
-            raise RuntimeError("Streaming video writer is closed")
         if frames.device.type != "cpu" or frames.dtype != torch.uint8 or frames.ndim != 4 or frames.shape[-1] != 3:
             raise ValueError("Streaming video frames must be CPU uint8 [F,H,W,3]")
         if not frames.shape[0]:
@@ -110,8 +111,9 @@ class StreamingVideoWriter:
         ]
         process = None
         try:
-            with self._mux_options(self._expected_frames) as (audio_input, output), tempfile.TemporaryFile() as errors:
-                command = ["ffmpeg", "-nostdin", "-v", "error", "-y", *video_input, *audio_input, *video_codec, *output, str(self.temporary_path)]
+            audio_input, output = self._mux_options(self._expected_frames)
+            with tempfile.TemporaryFile() as errors:
+                command = ["ffmpeg", "-nostdin", "-v", "error", "-y", *video_input, *audio_input, *video_codec, *output, self.temporary_path]
                 process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors)
                 self._process = process
                 try:
@@ -156,47 +158,50 @@ class StreamingVideoWriter:
         self._audio = samples, sample_rate
         self._expected_frames = num_frames
 
-    @contextmanager
     def _mux_options(self, num_frames):
         if num_frames is None:
-            yield [], ["-an", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", "-flush_packets", "1"]
-            return
+            return [], ["-an", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", "-flush_packets", "1"]
 
         samples, sample_rate = self._audio
-        with tempfile.TemporaryDirectory(prefix="lightx2v-audio-", dir=self.path.parent) as temporary:
-            audio_path = Path(temporary) / "audio.f32"
-            samples.numpy().tofile(audio_path)
-            audio_input = ["-f", "f32le", "-ar", str(sample_rate), "-ac", str(samples.shape[1]), "-i", str(audio_path)]
-            # Trim only audio so the final video packets are always retained.
-            audio_filter = f"apad,atrim=duration={num_frames / self.fps},asetpts=PTS-STARTPTS"
-            yield audio_input, ["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-af", audio_filter, "-movflags", "+faststart"]
+        audio_path = self.temporary_path.with_name("audio.f32")
+        samples.numpy().tofile(audio_path)
+        audio_input = ["-f", "f32le", "-ar", str(sample_rate), "-ac", str(samples.shape[1]), "-i", audio_path]
+        # Trim only audio so the final video packets are always retained.
+        audio_filter = f"apad,atrim=duration={num_frames / self.fps},asetpts=PTS-STARTPTS"
+        return audio_input, ["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-af", audio_filter, "-movflags", "+faststart"]
 
     def close(self):
+        with self.finish() as video:
+            if video is not None:
+                publish_video(video, self.path)
+
+    @contextmanager
+    def finish(self):
+        """Drain the encoder and keep the completed video available for final processing."""
         if self._closed:
             self._raise_error()
+            yield None
             return
         self._closed = True
-        if self._thread is not None:
-            self._put(None)
-            self._thread.join()
-            self._raise_error()
-        if self._expected_frames is not None and self.frames != self._expected_frames:
-            self.temporary_path.unlink(missing_ok=True)
-            self._error = ValueError(f"Expected {self._expected_frames} video frames, received {self.frames}")
-            raise self._error
-        if self._thread is None:
-            return
-        if self._audio is not None and self._expected_frames is None:
-            # Some runners produce the soundtrack only after video encoding.
-            muxed_path = self.temporary_path.with_suffix(".mux.mp4")
-            try:
-                with self._mux_options(self.frames) as (audio_input, output):
-                    command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(self.temporary_path), *audio_input, "-c:v", "copy", *output, str(muxed_path)]
-                    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                muxed_path.replace(self.temporary_path)
-            finally:
-                muxed_path.unlink(missing_ok=True)
-        self.temporary_path.replace(self.path)
+        with self._directory:
+            if self._thread is not None:
+                self._put(None)
+                self._thread.join()
+                self._raise_error()
+            if self._expected_frames is not None and self.frames != self._expected_frames:
+                self._error = ValueError(f"Expected {self._expected_frames} video frames, received {self.frames}")
+                raise self._error
+            if self._thread is None:
+                yield None
+                return
+            video_path = self.temporary_path
+            if self._audio is not None and self._expected_frames is None:
+                # Some runners produce the soundtrack only after video encoding.
+                audio_input, output = self._mux_options(self.frames)
+                video_path = self.temporary_path.with_name("muxed.mp4")
+                command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", self.temporary_path, *audio_input, "-c:v", "copy", *output, video_path]
+                subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            yield video_path
 
     def abort(self):
         self._closed = True
@@ -216,27 +221,17 @@ class StreamingVideoWriter:
             if self._thread.is_alive() and self._process is not None:
                 self._process.kill()
                 self._thread.join(timeout=5)
-        self.temporary_path.unlink(missing_ok=True)
+        self._directory.cleanup()
 
 
-def video_chunk_to_uint8(pixels, *, layout="BCTHW", value_range=(-1, 1), device="cpu"):
-    """Normalize a decoded chunk on the given device and return contiguous CPU RGB frames."""
-    pixels = pixels.detach().to(device)
-    if layout == "BCTHW":
-        if pixels.ndim != 5 or pixels.shape[0] != 1 or pixels.shape[1] != 3:
-            raise ValueError("BCTHW video output requires shape [1,3,F,H,W]")
-        pixels = pixels[0].permute(1, 2, 3, 0)
-    elif layout == "FCHW":
-        if pixels.ndim != 4 or pixels.shape[1] != 3:
-            raise ValueError("FCHW video output requires shape [F,3,H,W]")
-        pixels = pixels.permute(0, 2, 3, 1)
-    elif layout != "FHWC":
-        raise ValueError(f"Unsupported decoded video layout: {layout}")
-    if pixels.ndim != 4 or pixels.shape[-1] != 3:
-        raise ValueError("Video output requires RGB channels")
+def video_chunk_to_uint8(pixels, *, value_range=(-1, 1)):
+    """Convert a decoded [1,3,F,H,W] chunk to contiguous [F,H,W,3] RGB on its device."""
+    if pixels.ndim != 5 or pixels.shape[:2] != (1, 3):
+        raise ValueError("BCTHW video output requires shape [1,3,F,H,W]")
+    pixels = pixels.detach()[0].permute(1, 2, 3, 0)
     if pixels.dtype != torch.uint8:
         low, high = value_range
         if high <= low:
             raise ValueError("Video value range must be increasing")
         pixels = ((pixels.float() - low) * (255 / (high - low))).clamp_(0, 255).round_().to(torch.uint8)
-    return pixels.contiguous().cpu()
+    return pixels.contiguous()

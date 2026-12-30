@@ -54,11 +54,7 @@ def _mm_weight(
     lora_path="",
     mm_type_override=None,
 ):
-    mm_type = mm_type_override
-    if mm_type is None:
-        mm_type = config.get("dit_quant_scheme", "Default")
-        if config.get("do_mm_calib", False):
-            mm_type = "Calib"
+    mm_type = mm_type_override if mm_type_override is not None else config.get("dit_quant_scheme", "Default")
     if config.get("tensor_parallel", False) and split_dim is not None:
         tp_group = config["device_mesh"].get_group(mesh_dim="tensor_p")
         default_tp_mm = "TensorParallelReplicatedRow" if config.get("model_cls") == "matrix_game4" and mm_type == "Default" else "TensorParallel"
@@ -107,7 +103,7 @@ def _rms_weight(config, weight_name, create_cuda_buffer=False, create_cpu_buffer
             lora_prefix=lora_prefix,
             lora_path=lora_path,
         )
-    return RMS_WEIGHT_REGISTER[config.get("rms_norm_type", "sgl-kernel")](
+    return RMS_WEIGHT_REGISTER[config.get("rms_norm_type", "rmsnorm-triton")](
         weight_name,
         create_cuda_buffer,
         create_cpu_buffer,
@@ -127,9 +123,6 @@ class WanTransformerWeights(WeightModule):
         self.mm_type = config.get("dit_quant_scheme", "Default")
         if self.mm_type != "Default":
             assert config.get("dit_quantized") is True
-        if config.get("do_mm_calib", False):
-            self.mm_type = "Calib"
-            assert not config.get("cpu_offload", False)
         self.lazy_load = self.config.get("lazy_load", False)
         self.blocks = WeightModuleList(
             [
@@ -201,6 +194,7 @@ class WanTransformerWeights(WeightModule):
                                 block_prefix="blocks",
                                 lazy_load=self.lazy_load,
                                 lazy_load_path=lazy_load_path,
+                                lora_path=lora_path,
                             )
                             for i in range(self.offload_blocks_num)
                         ]
@@ -366,7 +360,7 @@ class WanSelfAttention(WeightModule):
 
         self.lazy_load = lazy_load
         self.lazy_load_file = lazy_load_file
-        self.attn_rms_norm_type = self.config.get("rms_norm_type", "sgl-kernel")
+        self.attn_rms_norm_type = self.config.get("rms_norm_type", "rmsnorm-triton")
         rope = ROPE_REGISTER[config.get("rope_type", "flashinfer_rope")](layout="interleaved", compute_dtype=torch.float32)
         if config.get("rope_chunk", False):
             rope = ROPE_REGISTER["chunked_rope"](inner=rope, chunk_size=config.get("rope_chunk_size", 100))
@@ -624,7 +618,7 @@ class WanCrossAttention(WeightModule):
         self.config = config
         self.lazy_load = lazy_load
         self.lazy_load_file = lazy_load_file
-        self.attn_rms_norm_type = self.config.get("rms_norm_type", "sgl-kernel")
+        self.attn_rms_norm_type = self.config.get("rms_norm_type", "rmsnorm-triton")
 
         self.add_module(
             "norm3",

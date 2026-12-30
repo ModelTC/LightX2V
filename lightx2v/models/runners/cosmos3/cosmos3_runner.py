@@ -1,21 +1,18 @@
 import gc
 import json
 import os
-import subprocess
 import tempfile
 import wave
 from collections import deque
 
-import cv2
 import imageio
-import imageio_ffmpeg as ffmpeg
 import numpy as np
 import torch
-import torch.distributed as dist
 from PIL import Image
 from loguru import logger
 from transformers import AutoTokenizer
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.audio_encoders.hf.cosmos3.sound_tokenizer import Cosmos3SoundTokenizer
 from lightx2v.models.networks.cosmos3.model import Cosmos3TransformerModel
 from lightx2v.models.runners.cosmos3.input_info import Cosmos3State
@@ -28,12 +25,13 @@ from lightx2v.models.runners.cosmos3.policy_runtime import (
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.cosmos3.scheduler import Cosmos3Scheduler
 from lightx2v.models.video_encoders.hf.cosmos3.vae import Cosmos3WanVAE
-from lightx2v.utils.envs import *
-from lightx2v.utils.image_io import save_image
-from lightx2v.utils.profiler import *
+from lightx2v.server.metrics import monitor_cli
+from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
+from lightx2v.utils.image_io import resolve_image_output_path
+from lightx2v.utils.parallel import is_main_process
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import save_to_video
+from lightx2v.utils.video_io import save_video
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -319,7 +317,7 @@ class Cosmos3Runner(DefaultRunner):
         negative_prompt = self._resolve_prompt_text(negative_prompt) if enable_cfg else None
         height, width = self.input_info.size
         num_frames = self.get_num_frames()
-        fps = float(self.config.get("fps", 24.0))
+        fps = self.config["fps"]
         is_image = num_frames == 1
 
         action_mode = self._get_action_mode()
@@ -340,7 +338,7 @@ class Cosmos3Runner(DefaultRunner):
                     cond_text = build_official_policy_prompt(prompt, framing, num_frames, fps, height, width)
                 else:
                     cond_text = build_json_policy_prompt(prompt, framing, num_frames, fps, height, width)
-                if not dist.is_initialized() or dist.get_rank() == 0:
+                if is_main_process():
                     logger.info(f"Cosmos3 policy effective prompt ({prompt_format}): {cond_text}")
             else:
                 cond_text = self._build_action_json_prompt(
@@ -371,7 +369,7 @@ class Cosmos3Runner(DefaultRunner):
         if eos_token_id is None or vision_start_id is None:
             raise ValueError("Cosmos3 tokenizer must provide eos_token_id and <|vision_start|>.")
 
-        use_system_prompt = self.config.get("use_system_prompt", not bool(action_mode))
+        use_system_prompt = self.config.get("use_system_prompt", not action_mode)
         cond_input_ids = self._tokenize_chat(cond_text, is_image=is_image, use_system_prompt=use_system_prompt) + [eos_token_id, vision_start_id]
         uncond_input_ids = None
         if enable_cfg:
@@ -677,7 +675,7 @@ class Cosmos3Runner(DefaultRunner):
         else:
             self.input_info.vision_condition_frame_indexes = [0]
 
-        self.input_info.action_domain_id = int(_EMBODIMENT_TO_DOMAIN_ID[domain_name])
+        self.input_info.action_domain_id = _EMBODIMENT_TO_DOMAIN_ID[domain_name]
         self.input_info.raw_action_dim = raw_action_dim
         if action_mode == "forward_dynamics":
             raw_actions = self._load_action_raw_actions(chunk_size, raw_action_dim)
@@ -735,6 +733,7 @@ class Cosmos3Runner(DefaultRunner):
     @ProfilingContext4DebugL1(
         "Run VAE Decoder",
         recorder_mode=GET_RECORDER_MODE(),
+        metrics_func=monitor_cli.lightx2v_run_vae_decode_duration,
         metrics_labels=["Cosmos3Runner"],
     )
     def run_vae_decoder(self, latents):
@@ -767,50 +766,10 @@ class Cosmos3Runner(DefaultRunner):
             audio = audio.unsqueeze(0)
         pcm = (audio.transpose(0, 1).numpy() * 32767.0).round().astype(np.int16)
         with wave.open(path, "wb") as f:
-            f.setnchannels(int(audio.shape[0]))
+            f.setnchannels(audio.shape[0])
             f.setsampwidth(2)
             f.setframerate(int(sample_rate))
             f.writeframes(pcm.tobytes())
-
-    def _mux_generated_audio(self, video_path, audio):
-        if audio is None:
-            return
-        sample_rate = int(self.config.get("sound_sampling_rate", 48000))
-        ffmpeg_exe = ffmpeg.get_ffmpeg_exe()
-        target_dir = os.path.dirname(video_path) or "."
-        os.makedirs(target_dir, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".cosmos3_mux_", dir=target_dir) as tmp_dir:
-            wav_path = os.path.join(tmp_dir, "cosmos3_sound.wav")
-            tmp_video_path = os.path.join(tmp_dir, "cosmos3_muxed.mp4")
-            self._write_wav(wav_path, audio, sample_rate)
-            cmd = [
-                ffmpeg_exe,
-                "-y",
-                "-i",
-                video_path,
-                "-i",
-                wav_path,
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-shortest",
-                "-f",
-                "mp4",
-                tmp_video_path,
-            ]
-            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if result.returncode != 0:
-                stderr = result.stderr.decode(errors="ignore") if result.stderr else "Unknown error"
-                logger.warning(f"Cosmos3 generated audio mux failed, keep silent video. Error: {stderr}")
-                return
-            os.replace(tmp_video_path, video_path)
 
     def _collect_action_output(self, action_latents):
         if action_latents is None:
@@ -832,7 +791,7 @@ class Cosmos3Runner(DefaultRunner):
         return action
 
     def _save_action_output(self, action):
-        if dist.is_initialized() and dist.get_rank() != 0:
+        if not is_main_process():
             return
         if action is None:
             return
@@ -889,47 +848,29 @@ class Cosmos3Runner(DefaultRunner):
             raise ValueError("Cosmos3 video output is empty.")
         return torch.stack(frames, dim=0).float().clamp(0, 1)
 
-    def _save_frame_tensor(self, frame, path):
-        method = self.config.get("save_image_method", "opencv")
-        with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {path}", time_unit="ms"):
-            pixels = (frame.detach().float().cpu().clamp(0, 1).numpy() * 255).round().astype(np.uint8)
-            image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-            save_image(image, path, method)
+    def _save_images(self, images, input_info, sound=None):
+        if input_info.return_result_tensor or not input_info.save_result_path or not is_main_process():
+            return
 
-    def _save_images(self, images, input_info, log_prefix="Image saved", sound=None):
-        if dist.is_initialized() and dist.get_rank() != 0:
-            return
-        if input_info.return_result_tensor or not input_info.save_result_path:
-            return
-        save_path = input_info.save_result_path
-        save_dir = os.path.dirname(save_path)
-        if save_dir:
-            os.makedirs(save_dir, exist_ok=True)
         if self._is_video_output(input_info):
+            save_path = input_info.save_result_path
             video = self._images_to_video_tensor(images)
-            save_to_video(
-                video.clamp(0, 1),
-                save_path,
-                fps=float(self.config.get("fps", 24.0)),
-                method=self.config.get("save_video_method", "ffmpeg"),
-            )
-            self._mux_generated_audio(save_path, sound)
+            fps = self.config["fps"]
+            if sound is None:
+                save_video(video, save_path, fps)
+            else:
+                with tempfile.NamedTemporaryFile(suffix=".wav") as audio:
+                    self._write_wav(audio, sound, self.config.get("sound_sampling_rate", 48000))
+                    save_video(video, save_path, fps, audio_path=audio.name, audio_map="1:a:0", prefer_copy=False)
             self.record_output("video", save_path)
             logger.info(f"Video saved: {save_path}")
             return
-        image_prefix, image_suffix = os.path.splitext(save_path)
-        image_suffix = image_suffix.lstrip(".") or "png"
-        images = images if isinstance(images, list) else [images]
-        method = self.config.get("save_image_method", "opencv")
+
         for idx, image in enumerate(images):
-            path = f"{image_prefix}_{idx:05d}.{image_suffix}" if len(images) > 1 else f"{image_prefix}.{image_suffix}"
-            with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {path}", time_unit="ms"):
-                pixels = image.detach().cpu().float().permute(1, 2, 0).numpy()
-                pixels = (pixels * 255).round().astype(np.uint8)
-                image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-                save_image(image, path, method)
+            path = resolve_image_output_path(input_info.save_result_path, idx if len(images) > 1 else None)
+            self.save_image_tensor(image, path)
             self.record_output("image", path)
-            logger.info(f"{log_prefix}: {path}")
+            logger.info(f"Image saved: {path}")
 
     def _finalize_pipeline_outputs(self, input_info, images, latents=None, generator=None, sound=None, action=None):
         if latents is not None:
@@ -999,7 +940,7 @@ class Cosmos3Runner(DefaultRunner):
                     stitched_videos.append(chunk_video.cpu())
                     if chunk_index + 1 < num_chunks:
                         next_frame_path = os.path.join(tmp_dir, f"chunk_{chunk_index + 1:05d}_last.png")
-                        self._save_frame_tensor(video[-1], next_frame_path)
+                        self.save_image_tensor(video[-1], next_frame_path, channels_first=False)
                         current_image_path = next_frame_path
 
                     if hasattr(self, "model") and self.model is not None:
@@ -1014,7 +955,7 @@ class Cosmos3Runner(DefaultRunner):
             self._clear_action_condition_state()
 
         video = torch.cat(stitched_videos, dim=0)
-        self._save_images(video, input_info, log_prefix="Video saved", sound=None)
+        self._save_images(video, input_info)
         self.end_run()
         return self._finalize_pipeline_outputs(input_info, video, generator=generator)
 
@@ -1042,7 +983,7 @@ class Cosmos3Runner(DefaultRunner):
                 return {"action": action}
             return {"action": None}
         images = self.run_vae_decoder(latents)
-        self._save_images(images, input_info, log_prefix="Image saved", sound=sound)
+        self._save_images(images, input_info, sound=sound)
         self._save_action_output(action)
         self.end_run()
         return self._finalize_pipeline_outputs(input_info, images, latents=latents, generator=generator, sound=sound, action=action)
@@ -1095,7 +1036,7 @@ class Cosmos3Policy:
             "policy_state": state,
         }
 
-        if not dist.is_initialized() or dist.get_rank() == 0:
+        if is_main_process():
             logger.info(f"Cosmos3 policy plan: seed={request_data['seed']}, prompt_format={self.prompt_format}")
 
         input_info = self.runner.prepare_request(request_data)

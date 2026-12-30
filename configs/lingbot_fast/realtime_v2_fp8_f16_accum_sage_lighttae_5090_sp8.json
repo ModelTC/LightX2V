@@ -7,7 +7,7 @@
   "use_image_encoder": false,
   "self_attn_1_type": "sage_attn2",
   "cross_attn_1_type": "sage_attn2",
-  "rms_norm_type": "sgl-kernel",
+  "rms_norm_type": "rmsnorm-triton",
   "layer_norm_type": "Triton",
   "rope_type": "flashinfer_rope",
   "causal_rope_type": "wan_causal_rope",

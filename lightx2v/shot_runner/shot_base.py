@@ -1,17 +1,16 @@
 import json
+import os
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import torch
 from loguru import logger
 
+from lightx2v.common.request import InputInfo
+from lightx2v.models.runners.config import build_startup_config
 from lightx2v.models.runners.runner_factory import build_runner
 from lightx2v.utils.config_logging import print_config
-from lightx2v.utils.input_info import InputInfo
 from lightx2v.utils.parallel import init_parallel
-from lightx2v.utils.profiler import *
-from lightx2v.utils.set_config import build_startup_config
 from lightx2v_platform.registry_factory import PLATFORM_DEVICE_REGISTER
 
 
@@ -49,7 +48,7 @@ def load_clip_configs(main_json_path):
 
     clip_configs = []
     for item in clip_configs_raw:
-        config_json = item["config"] if "config" in item else str(Path(lightx2v_path) / item["path"])
+        config_json = item["config"] if "config" in item else os.path.join(lightx2v_path, item["path"])
         config = build_startup_config(get_config_json(config_json))
 
         if "parallel" in cfg:  # Add parallel config to clip json

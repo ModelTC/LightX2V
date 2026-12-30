@@ -11,7 +11,7 @@ from lightx2v import LightX2VPipeline
 
 os.environ.setdefault("LORA_DTYPE", "FP32")
 
-config = json.loads((Path(__file__).resolve().parents[3] / "configs/qwen_image/qwen_image_i2i_2511_distill.json").read_text())
+config = json.loads((Path(__file__).resolve().parents[3] / "configs/qwen_image/4090/qwen_image_i2i_2511_4090d.json").read_text())
 config.update(
     {
         "model_path": "/path/to/Qwen-Image-Edit-2511",

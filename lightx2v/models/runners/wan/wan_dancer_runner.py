@@ -3,7 +3,6 @@ import math
 import cv2
 import numpy as np
 import torch
-import torch.distributed as dist
 import torchvision.transforms.functional as TF
 from PIL import Image
 from loguru import logger
@@ -16,14 +15,10 @@ from lightx2v.models.runners.wan.wan_runner import WanRunner
 from lightx2v.models.schedulers.wan.dancer import WanDancerScheduler, WanDancerStepDistillScheduler
 from lightx2v.models.video_encoders.hf.wan.dancer_vae import WanDancerVAE
 from lightx2v.utils.envs import GET_DTYPE
+from lightx2v.utils.parallel import is_main_process, sync_rank_errors
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.utils import find_torch_model_path, is_main_process, mux_audio_from_video, save_to_video
+from lightx2v.utils.video_io import normalize_vae_frames_, save_video
 from lightx2v_platform.base.global_var import AI_DEVICE
-
-
-def _barrier():
-    if dist.is_initialized():
-        dist.barrier()
 
 
 @RUNNER_REGISTER("wan_dancer")
@@ -31,8 +26,9 @@ class WanDancerRunner(WanRunner):
     input_info_state = WanAudioState
 
     def __init__(self, config):
-        config.setdefault("fps", 30 if config.get("dancer_stage") == "local" else 8)
-        if config.get("dancer_stage") == "local" and config["fps"] != 30:
+        local = config["dancer_stage"] == "local"
+        config.setdefault("fps", 30 if local else 8)
+        if local and config["fps"] != 30:
             raise ValueError("Wan-Dancer local stage requires fps=30.")
         super().__init__(config)
         self.vae_cls = WanDancerVAE
@@ -56,20 +52,10 @@ class WanDancerRunner(WanRunner):
             model.apply_merged_lora(lora_configs)
         return model
 
-    def load_image_encoder(self):
-        # Reuse Wan's exact CLIP loader; Dancer's public task is s2v but its DiT is I2V.
-        with self.config.temporarily_unlocked():
-            task = self.config["task"]
-            self.config["task"] = "i2v"
-            try:
-                return super().load_image_encoder()
-            finally:
-                self.config["task"] = task
-
     def _vae_config(self):
         offload = self.config.get("vae_cpu_offload", self.config.get("cpu_offload", False))
         return {
-            "vae_path": find_torch_model_path(self.config, "vae_path", self.vae_name),
+            "vae_path": self._component_checkpoint("vae_path", self.vae_name),
             "device": torch.device("cpu") if offload else torch.device(AI_DEVICE),
             "parallel": False,
             "use_tiling": False,
@@ -140,8 +126,8 @@ class WanDancerRunner(WanRunner):
     @staticmethod
     def _to_comfy(video, crop_box):
         left, top, right, bottom = crop_box
-        video = video[0, :, :, top:bottom, left:right]
-        return video.permute(1, 2, 3, 0).float().add_(1).mul_(0.5).clamp_(0, 1).cpu()
+        cropped = video[:1, :, :, top:bottom, left:right]
+        return normalize_vae_frames_(cropped.float()).cpu()
 
     def _global_pipeline(self):
         width, height = self.config["size"][1], self.config["size"][0]
@@ -161,15 +147,14 @@ class WanDancerRunner(WanRunner):
         latents = self._denoise(inputs, self.input_info.seed)
 
         result = None
-        if is_main_process():
-            decoded = self.vae_decoder.decode_framewise(latents.to(GET_DTYPE()))
-            result = self._to_comfy(decoded, crop_box)
-            if self.input_info.save_result_path:
-                save_to_video(result, self.input_info.save_result_path, fps=self.config["fps"], method="ffmpeg")
-                logger.info(f"Wan-Dancer global video saved to {self.input_info.save_result_path}")
-        _barrier()
-        self.scheduler.clear()
-        return {"video": result if self.input_info.return_result_tensor and is_main_process() else None}
+        with sync_rank_errors("Wan-Dancer global output"):
+            if is_main_process():
+                decoded = self.vae_decoder.decode_framewise(latents.to(GET_DTYPE()))
+                result = self._to_comfy(decoded, crop_box)
+                if self.input_info.save_result_path:
+                    save_video(result, self.input_info.save_result_path, fps=self.config["fps"], method="ffmpeg")
+                    logger.info(f"Wan-Dancer global video saved to {self.input_info.save_result_path}")
+        return {"video": result if self.input_info.return_result_tensor else None}
 
     def _read_global_plan(self, total_frames, segment_count):
         capture = cv2.VideoCapture(self.input_info.video_path)
@@ -220,7 +205,7 @@ class WanDancerRunner(WanRunner):
         music_features, duration = split_music_features(self.input_info.audio_path)
         if not music_features:
             raise ValueError("Wan-Dancer local stage requires audio longer than 0.2 seconds.")
-        fps = float(self.config["fps"])
+        fps = self.config["fps"]
         total_frames = int(duration * fps)
         keyframes, masks = self._read_global_plan(total_frames, len(music_features))
 
@@ -241,33 +226,34 @@ class WanDancerRunner(WanRunner):
             vae_output = self._encode_keyframes(mapping, mask)
             inputs = self._make_inputs(text_output, mapping[0], reference, vae_output, music_feature, fps)
             latents = self._denoise(inputs, self.input_info.seed + index * 10, index, len(keyframes))
-            if is_main_process():
-                decoded_segments.append(self.vae_decoder.decode(latents.to(GET_DTYPE())))
-            _barrier()
+            with sync_rank_errors("Wan-Dancer segment decode"):
+                if is_main_process():
+                    decoded_segments.append(self.vae_decoder.decode(latents.to(GET_DTYPE())))
 
         result = None
-        if is_main_process():
-            decoded = torch.cat(decoded_segments, dim=2)
-            keep_frames = max(1, int((duration - 0.2) * fps))
-            decoded = decoded[:, :, :keep_frames]
-            result = self._to_comfy(decoded, crop_box)
-            if self.input_info.save_result_path:
-                save_to_video(result, self.input_info.save_result_path, fps=fps, method="ffmpeg")
-                mux_audio_from_video(self.input_info.audio_path, self.input_info.save_result_path)
-                logger.info(f"Wan-Dancer final video saved to {self.input_info.save_result_path}")
-        _barrier()
-        self.scheduler.clear()
-        return {"video": result if self.input_info.return_result_tensor and is_main_process() else None}
+        with sync_rank_errors("Wan-Dancer local output"):
+            if is_main_process():
+                decoded = torch.cat(decoded_segments, dim=2)
+                keep_frames = max(1, int((duration - 0.2) * fps))
+                decoded = decoded[:, :, :keep_frames]
+                result = self._to_comfy(decoded, crop_box)
+                if self.input_info.save_result_path:
+                    save_video(result, self.input_info.save_result_path, fps, method="ffmpeg", audio_path=self.input_info.audio_path)
+                    logger.info(f"Wan-Dancer final video saved to {self.input_info.save_result_path}")
+        return {"video": result if self.input_info.return_result_tensor else None}
 
     def run_pipeline(self, input_info):
         self.input_info = input_info
         if not input_info.image_path or not input_info.audio_path:
             raise ValueError("Wan-Dancer requires image_path and audio_path.")
         stage = self.config["dancer_stage"]
-        if stage == "global":
-            return self._global_pipeline()
-        if stage == "local":
-            if not input_info.video_path:
-                raise ValueError("Wan-Dancer local stage requires video_path from the global stage.")
-            return self._local_pipeline()
-        raise ValueError(f"Unknown Wan-Dancer stage: {stage}")
+        try:
+            if stage == "global":
+                return self._global_pipeline()
+            if stage == "local":
+                if not input_info.video_path:
+                    raise ValueError("Wan-Dancer local stage requires video_path from the global stage.")
+                return self._local_pipeline()
+            raise ValueError(f"Unknown Wan-Dancer stage: {stage}")
+        finally:
+            self.scheduler.clear()

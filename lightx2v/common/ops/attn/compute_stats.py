@@ -2,7 +2,7 @@
 
 QK+PV FLOPs per Q/K token pair = 2 * (QK dimension + V dimension).
 Logical pairs exclude tail padding; scheduled pairs include full tiles. This module
-normalizes inputs and computes areas without session/model/profiler state; the base exposes these helpers to backends.
+normalizes inputs and computes areas without session, model, or profiler state.
 """
 
 from lightx2v.common.ops.compute_stats import attention_flops, range_token_pairs, selected_token_pairs

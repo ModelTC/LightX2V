@@ -28,6 +28,7 @@ except ModuleNotFoundError:
 
 from lightx2v.common.ops.mm.fp8_f16_accum import validate_fp8_f16_accum_qmax
 from lightx2v.common.ops.mm.projection_group import _backend_apis_available, convrot_projection_mm
+from lightx2v_platform.ops.mm.w8a8 import validate_fp8
 
 try:
     import comfy_kitchen
@@ -37,8 +38,8 @@ except ImportError:
 
 
 @triton.jit
-def _gelu_quant_fp8_sgl_kernel(input_ptr, quantized_ptr, scale_ptr, width: tl.constexpr, block: tl.constexpr):
-    row = tl.program_id(0)
+def _gelu_quant_fp8_kernel(input_ptr, quantized_ptr, scale_ptr, width: tl.constexpr, block: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
     columns = tl.arange(0, block)
     x = tl.load(input_ptr + row * width + columns, columns < width, 0.0).to(tl.float32)
 
@@ -48,37 +49,34 @@ def _gelu_quant_fp8_sgl_kernel(input_ptr, quantized_ptr, scale_ptr, width: tl.co
     argument = (x + cubic * 0.044715) * 0.7978845608028654
     activated = (half_x * (1.0 + libdevice.tanh(argument))).to(tl.bfloat16).to(tl.float32)
 
-    absmax = tl.maximum(tl.max(tl.where(columns < width, tl.abs(activated), 0.0), 0), 0.0)
-    scale = tl.div_rn(absmax, 448.0)
-    inverse_scale = tl.div_rn(1.0, scale)
-    values = activated * inverse_scale
-    # SGL has no positive epsilon floor. Preserve its NaN clamp order when
-    # a zero row produces scale=0 and activated * inverse_scale is NaN.
-    values = tl.maximum(tl.minimum(values, 448.0), -448.0)
+    absmax = tl.maximum(tl.max(tl.where(columns < width, tl.abs(activated), 0.0), 0), 1e-12)
+    scale = absmax * (1.0 / 448.0)
+    values = tl.clamp(activated * (448.0 / absmax), -448.0, 448.0)
     tl.store(quantized_ptr + row * width + columns, values, columns < width)
     tl.store(scale_ptr + row, scale)
 
 
 def _validate_fp8_input(input_tensor):
     if input_tensor.ndim != 2 or input_tensor.dtype != torch.bfloat16:
-        raise ValueError("fused_gelu_quant_fp8_sgl requires a two-dimensional BF16 input")
+        raise ValueError("fused_gelu_quant_fp8 requires a two-dimensional BF16 input")
     if input_tensor.shape[1] == 0:
-        raise ValueError("fused_gelu_quant_fp8_sgl requires a nonempty hidden dimension")
+        raise ValueError("fused_gelu_quant_fp8 requires a nonempty hidden dimension")
 
 
-@torch.library.custom_op("lightx2v::fused_gelu_quant_fp8_sgl", mutates_args=(), device_types="cuda")
-def fused_gelu_quant_fp8_sgl(input_tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+@torch.library.custom_op("lightx2v::fused_gelu_quant_fp8", mutates_args=(), device_types="cuda")
+def fused_gelu_quant_fp8(input_tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Return FP8 activations and FP32 [tokens, 1] scales for BF16 GELU(tanh).
 
     This matches the compiled path with ``emulate_precision_casts``
     enabled. It is intended for finite activations and does not change input.
     """
     _validate_fp8_input(input_tensor)
+    validate_fp8(input_tensor.device)
     input_tensor = input_tensor.contiguous()
     quantized = torch.empty(input_tensor.shape, device=input_tensor.device, dtype=torch.float8_e4m3fn)
     scales = torch.empty((input_tensor.shape[0], 1), device=input_tensor.device, dtype=torch.float32)
     if input_tensor.shape[0]:
-        _gelu_quant_fp8_sgl_kernel[(input_tensor.shape[0],)](
+        _gelu_quant_fp8_kernel[(input_tensor.shape[0],)](
             input_tensor,
             quantized,
             scales,
@@ -90,8 +88,8 @@ def fused_gelu_quant_fp8_sgl(input_tensor: torch.Tensor) -> tuple[torch.Tensor, 
     return quantized, scales
 
 
-@fused_gelu_quant_fp8_sgl.register_fake
-def _fused_gelu_quant_fp8_sgl_fake(input_tensor):
+@fused_gelu_quant_fp8.register_fake
+def _fused_gelu_quant_fp8_fake(input_tensor):
     _validate_fp8_input(input_tensor)
     return (
         input_tensor.new_empty(input_tensor.shape, dtype=torch.float8_e4m3fn),
@@ -101,12 +99,11 @@ def _fused_gelu_quant_fp8_sgl_fake(input_tensor):
 
 @triton.jit
 def _gelu_quant_fp8_f16_accum_kernel(input_ptr, quantized_ptr, scale_ptr, width: tl.constexpr, qmax: tl.constexpr, activation_dtype: tl.constexpr, block: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     columns = tl.arange(0, block)
     x = tl.load(input_ptr + row * width + columns, columns < width, 0.0).to(tl.float32)
 
-    # Match compiled GELU's output rounding boundary before the original
-    # fp8_quantize_range_triton scale/clamp sequence.
+    # Preserve the compiled GELU rounding boundary before range quantization.
     half_x = x * 0.5
     cubic = (x * x) * x
     argument = (x + cubic * 0.044715) * 0.7978845608028654
@@ -128,6 +125,7 @@ def fused_gelu_quant_fp8_f16_accum(input_tensor: torch.Tensor, qmax: float) -> t
     """Combine GELU(tanh) and reduced-range FP8 activation quantization."""
     _validate_fp8_f16_input(input_tensor)
     qmax = validate_fp8_f16_accum_qmax(qmax)
+    validate_fp8(input_tensor.device)
     input_tensor = input_tensor.contiguous()
     quantized = torch.empty(input_tensor.shape, device=input_tensor.device, dtype=torch.float8_e4m3fn)
     scales = torch.empty(input_tensor.shape[0], device=input_tensor.device, dtype=torch.float32)
@@ -184,7 +182,7 @@ def prepare_convrot_gelu_fusion(device=None):
 
                     library = load(
                         name="lightx2v_convrot_gelu_sm120",
-                        sources=[str(Path(__file__).resolve().parents[4] / "lightx2v_kernel/nvidia/csrc/quantization/convrot_gelu_quant.cu")],
+                        sources=[str(Path(__file__).resolve().parents[4] / "lightx2v_kernel/nvidia/cuda/csrc/quantization/convrot_gelu_quant.cu")],
                         extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_120"],
                         is_python_module=False,
                         verbose=False,

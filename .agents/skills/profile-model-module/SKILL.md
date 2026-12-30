@@ -5,7 +5,7 @@ description: Profile real functions or modules in LightX2V models and explain th
 
 # Profile a Model Module
 
-Read the tool navigation and Profiler Agent Guide first. Use the README to choose the CLI or API. Choose the smallest scope that answers the question. This can be one synchronous function or module, or the same production call across ranks. [Tool navigation](../../../tools/AGENTS.md) · [Profiler Agent Guide](../../../tools/profile/AGENTS.md) · [README](../../../tools/profile/README.md)
+Follow the [Profiler Agent Guide](../../../tools/profile/AGENTS.md) and use the [profiler README](../../../tools/profile/README.md) to choose the CLI or API. Choose the smallest scope that answers the question. This can be one synchronous function or module, or the same production call across ranks.
 
 For host-only observation or standalone operation counts, use `--observe-only` or `--stats-only`, respectively, as described in the README. Both modes skip profiler startup. Use a clean or joint capture when you need a timeline.
 
@@ -24,6 +24,8 @@ For host-only observation or standalone operation counts, use `--observe-only` o
 | The same module across ranks and its communication | Use a separate directory for each rank, record the shared run or batch identity and actual TP/SP groups, then use `parallel_report` |
 
 Use `trace_report` for ordinary single-GPU traces as well. When loading and reset are outside the target, analyze the actual scope of the active calls. Include asynchronous GPU activity that continues after the host call returns. For multi-rank analysis, get TP/SP groups from actual group metadata and use `WORLD_SIZE` only as a rank count. Combine captures only from the same configuration and batch.
+
+For per-step GPU coverage, clip visible activity to each `ProfilerStep` window, merge overlaps per device, and divide the covered time by the full step duration.
 
 Get operation counts from facts recorded by the owning core or backend during the same call. Reserve `record_shapes` for shape debugging. Record coverage gaps for compiled graphs, uninstrumented entry points, or missing final regions. A separate eager statistics run can add context. Claim per-call attribution only for facts collected with the original trace. For large gaps, check same-process warmup and capture overhead first, then trace the actual dependencies behind CPU waits and GPU activity.
 

@@ -1,29 +1,7 @@
-"""
-Wan2.2 animate video generation example.
-This example demonstrates how to use LightX2V with Wan2.2 model for animate video generation.
+"""Run Wan2.2 Animate with prepared pose and face videos.
 
-First, run preprocessing:
-1. Set up environment: pip install -r /path/to/LightX2V/requirements_animate.txt
-2. For animate mode:
-   python /path/to/LightX2V/tools/preprocess/preprocess_data.py \
-       --ckpt_path /path/to/Wan2.2-Animate-14B/process_checkpoint \
-       --video_path /path/to/video \
-       --refer_path /path/to/ref_img \
-       --save_path /path/to/LightX2V/save_results/animate/process_results \
-       --resolution_area 1280 720 \
-       --retarget_flag
-3. For replace mode:
-   python /path/to/LightX2V/tools/preprocess/preprocess_data.py \
-       --ckpt_path /path/to/Wan2.2-Animate-14B/process_checkpoint \
-       --video_path /path/to/video \
-       --refer_path /path/to/ref_img \
-       --save_path /path/to/LightX2V/save_results/replace/process_results \
-       --resolution_area 1280 720 \
-       --iterations 3 \
-       --k 7 \
-       --w_len 1 \
-       --h_len 1 \
-       --replace_flag
+Follow tools/preprocess/wan_animate/SKILL.md to create the condition directory.
+Set the four-step LoRA path in the 4090D config and ref_image_paths to the original character image. Preprocessing does not create src_ref.png.
 """
 
 import json
@@ -31,7 +9,7 @@ from pathlib import Path
 
 from lightx2v import LightX2VPipeline
 
-config = json.loads((Path(__file__).resolve().parents[3] / "configs/wan22/wan_animate.json").read_text())
+config = json.loads((Path(__file__).resolve().parents[3] / "configs/wan22/4090/wan22_animate_4090d.json").read_text())
 config.update(
     {
         "model_path": "/path/to/Wan2.2-Animate-14B",

@@ -36,6 +36,7 @@ from lightx2v.common.offload.shared_pinned_arena import (
     SharedWeightManifest,
     TopologyRecord,
 )
+from lightx2v.utils.parallel import get_rank_and_world_size
 
 
 class SharedWeightCoordinationError(RuntimeError):
@@ -76,12 +77,6 @@ class SharedArenaAllocation:
 
     def close(self, *, synchronize_cuda: bool = True) -> None:
         self.arena.close(remove=False, synchronize_cuda=synchronize_cuda)
-
-
-def _distributed_rank_and_world() -> tuple[int, int]:
-    if dist.is_available() and dist.is_initialized():
-        return dist.get_rank(), dist.get_world_size()
-    return 0, 1
 
 
 class _CPUStatusExchange:
@@ -176,7 +171,7 @@ def _failure_message(stage: str, statuses: list[Mapping[str, Any]]) -> str | Non
 def coordinate_rank_local_error(stage: str, error: BaseException | None) -> None:
     """Make every rank fail when one rank reports a local shared-weight error."""
 
-    rank, world_size = _distributed_rank_and_world()
+    rank, world_size = get_rank_and_world_size()
     if world_size == 1:
         if error is not None:
             raise error
@@ -228,7 +223,7 @@ def materialize_shared_weight_arena(
     strand its peers in a later collective.
     """
 
-    rank, world_size = _distributed_rank_and_world()
+    rank, world_size = get_rank_and_world_size()
 
     try:
         if not callable(populate):

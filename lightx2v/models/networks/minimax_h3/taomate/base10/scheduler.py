@@ -21,8 +21,6 @@ class TaoMateBase10Scheduler(MiniMaxH3Scheduler):
         native_config = dict(config)
         native_config.update(infer_steps=9, video_flow_shift=12.0, audio_flow_shift=3.0)
         super().__init__(native_config)
-        self.milestones = ()
-        self.refined_text = None
 
     def prepare_request(self, *, text_token_tags, audio_seed, request_index, previous_clean, height, width):
         plan = request_plan(request_index)

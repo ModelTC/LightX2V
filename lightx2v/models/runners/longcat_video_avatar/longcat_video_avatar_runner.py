@@ -10,19 +10,20 @@ from diffusers.image_processor import VaeImageProcessor
 from loguru import logger
 
 from lightx2v.common.ops.guidance.nag_state import NAGRuntimeState, log_nag_schedule, resolve_nag_request
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.wan.t5.model import T5EncoderModel
 from lightx2v.models.networks.longcat_video_avatar.model import LongCatVideoAvatarModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.runners.longcat_video_avatar.buckets import select_image_size
 from lightx2v.models.schedulers.longcat_video_avatar.scheduler import LongCatVideoAvatarScheduler
-from lightx2v.models.video_encoders.hf.wan.vae import WanVAE, convert_to_channels_last_3d
+from lightx2v.models.video_encoders.hf.wan.checkpoint import convert_to_channels_last_3d
+from lightx2v.models.video_encoders.hf.wan.vae import WanVAE
 from lightx2v.server.metrics import monitor_cli
 from lightx2v.utils.envs import GET_DTYPE, GET_RECORDER_MODE
 from lightx2v.utils.profiler import ProfilingContext4DebugL1
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
 from lightx2v.utils.streaming_video import StreamingVideoWriter, video_chunk_to_uint8
-from lightx2v.utils.utils import wan_vae_to_comfy
+from lightx2v.utils.video_io import normalize_vae_frames_
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 OVERLAP_FRAMES = 13
@@ -360,9 +361,9 @@ class LongCatVideoAvatarRunner(DefaultRunner):
                 if end > skip:
                     frames = chunk[:, :, max(0, skip - position) :]
                     if info.return_result_tensor:
-                        result_chunks.append(wan_vae_to_comfy(frames.float()).cpu())
+                        result_chunks.append(normalize_vae_frames_(frames.float()).cpu())
                     elif self.video_writer:
-                        self.video_writer.submit(video_chunk_to_uint8(frames, device=frames.device))
+                        self.video_writer.submit(video_chunk_to_uint8(frames).cpu())
                 position = end
         except Exception:
             # Finish the reductions peers are waiting on before propagating a writer error.

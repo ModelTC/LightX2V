@@ -64,6 +64,38 @@ class ImageInferencer(BaseInferencer):
                 vae.to(backend.host_device)
                 backend.empty_cache()
 
+    def _denoise_latent(self, latent, pos_cond, neg_cond, num_inference_steps, sample_index, sample_count):
+        """Keep sampling separate from the shared image input, decoding and output path."""
+        logging_config = self.config.get("logging", {})
+        infer_log_every_steps = max(1, int(logging_config.get("infer_log_every_steps", 10)))
+
+        latent_hw = (latent.shape[-2], latent.shape[-1])
+        self.scheduler.set_timesteps(
+            num_inference_steps,
+            sigmas=self._inference_sigmas(
+                num_inference_steps,
+                latent_hw=latent_hw,
+            ),
+            latent_hw=latent_hw,
+        )
+        total_steps = len(self.scheduler.infer_timesteps)
+
+        for step_idx, _ in enumerate(self.scheduler.infer_timesteps):
+            # scheduler timesteps are in [0, 1000]
+            sigma = self.scheduler.infer_sigmas[step_idx].unsqueeze(0)  # shape (1,) required by diffusers
+            # sigma is in [0, 1]
+            model_output = self.cfg_guided_denoise(
+                latents=latent,
+                timestep_or_sigma=sigma,
+                pos_cond=pos_cond,
+                neg_cond=neg_cond,
+            )
+            latent = self.scheduler.step(model_output, step_idx, latent)
+            step = step_idx + 1
+            if sample_index is not None and (step == 1 or step % infer_log_every_steps == 0 or step == total_steps):
+                logger.info("[infer] sample={}/{} step={}/{}", sample_index + 1, sample_count, step, total_steps)
+        return latent
+
     @torch.no_grad()
     def infer(self):
         dataset = self.dataloader_val.dataset
@@ -79,9 +111,6 @@ class ImageInferencer(BaseInferencer):
         default_height = self.infer_config.get("default_height", 1024)
         default_width = self.infer_config.get("default_width", 1024)
         num_inference_steps = self.infer_config.get("num_inference_steps", 50)
-        logging_config = self.config.get("logging", {})
-        infer_log_every_steps = max(1, int(logging_config.get("infer_log_every_steps", 10)))
-
         base_seed = self.infer_config.get("seed", 42)
 
         vae = getattr(self.model, "vae", None)
@@ -144,33 +173,9 @@ class ImageInferencer(BaseInferencer):
                 else:
                     neg_cond = None
                 latent = self.model.prepare_infer_latents(height, width, generator)
-                latent_hw = (latent.shape[-2], latent.shape[-1])
-                self.scheduler.set_timesteps(
-                    num_inference_steps,
-                    sigmas=self._inference_sigmas(
-                        num_inference_steps,
-                        latent_hw=latent_hw,
-                    ),
-                    latent_hw=latent_hw,
-                )
-                total_steps = len(self.scheduler.infer_timesteps)
-
                 if has_sample:
                     logger.info("[infer] sample={}/{} seed={} size={}x{} start", i + 1, len(prompts), seed, height, width)
-                for step_idx, _ in enumerate(self.scheduler.infer_timesteps):
-                    # scheduler timesteps are in [0, 1000]
-                    sigma = self.scheduler.infer_sigmas[step_idx].unsqueeze(0)  # shape (1,) required by diffusers
-                    # sigma is in [0, 1]
-                    model_output = self.cfg_guided_denoise(
-                        latents=latent,
-                        timestep_or_sigma=sigma,
-                        pos_cond=pos_cond,
-                        neg_cond=neg_cond,
-                    )
-                    latent = self.scheduler.step(model_output, step_idx, latent)
-                    step = step_idx + 1
-                    if has_sample and (step == 1 or step % infer_log_every_steps == 0 or step == total_steps):
-                        logger.info("[infer] sample={}/{} step={}/{}", i + 1, len(prompts), step, total_steps)
+                latent = self._denoise_latent(latent, pos_cond, neg_cond, num_inference_steps, i if has_sample else None, len(prompts))
 
                 if not has_sample:
                     continue

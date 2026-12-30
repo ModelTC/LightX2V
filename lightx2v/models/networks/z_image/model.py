@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.distributed as dist
 from torch.nn import functional as F
@@ -7,11 +9,10 @@ from lightx2v.models.networks.z_image.infer.offload.transformer_infer import ZIm
 from lightx2v.models.networks.z_image.infer.post_infer import ZImagePostInfer
 from lightx2v.models.networks.z_image.infer.pre_infer import ZImagePreInfer
 from lightx2v.models.networks.z_image.infer.transformer_infer import ZImageTransformerInfer
+from lightx2v.models.networks.z_image.lora import prepare_lora_weights
 from lightx2v.models.networks.z_image.weights.post_weights import ZImagePostWeights
 from lightx2v.models.networks.z_image.weights.pre_weights import ZImagePreWeights
 from lightx2v.models.networks.z_image.weights.transformer_weights import ZImageTransformerWeights
-from lightx2v.utils.envs import *
-from lightx2v.utils.utils import *
 
 
 class ZImageTransformerModel(BaseTransformerModel):
@@ -27,6 +28,57 @@ class ZImageTransformerModel(BaseTransformerModel):
         self._init_infer_class()
         self._init_weights()
         self._init_infer()
+
+    def _apply_weights(self, weight_dict=None):
+        # The base model releases the checkpoint before runtime adapter switches.
+        if self.config.get("lora_mode", "merge") == "separate" and not self.dit_quantized and not self.lazy_load:
+            source = weight_dict if weight_dict is not None else self.original_weight_dict
+            self._lora_weight_shapes = {key: tensor.shape for key, tensor in source.items() if tensor.ndim == 2}
+        return super()._apply_weights(weight_dict)
+
+    def _load_lora_file(self, file_path, dtype=None):
+        weights = super()._load_lora_file(file_path, dtype=dtype)
+        return prepare_lora_weights(self, file_path, weights)
+
+    def _register_lora(self, lora_path, strength):
+        self._update_lora(lora_path, strength)
+
+    def _update_lora(self, lora_path, strength):
+        if self.config.get("lora_mode") != "separate" or isinstance(lora_path, dict):
+            raise ValueError("Z-Image dynamic LoRA requires lora_mode='separate' and one checkpoint path")
+        strength = float(strength)
+        if not math.isfinite(strength):
+            raise ValueError("Z-Image LoRA strength must be finite")
+        weights = self._load_lora_file(lora_path)
+
+        # Keep references only until registration succeeds. The old file may no longer exist.
+        previous = {}
+        for group in (self.pre_weight, self.transformer_weights, self.post_weight):
+            for _, layer in group.named_weight_leaves():
+                if getattr(layer, "has_lora_branch", False):
+                    layer.state_dict(previous)
+
+        # In-place updates assume identical ranks and leave omitted targets active.
+        super()._remove_lora()
+        try:
+            super()._update_lora(weights, strength)
+        except Exception:
+            super()._remove_lora()
+            if previous:
+                super()._update_lora(previous, self.lora_strength)
+            raise
+        self.lora_path, self.lora_strength = lora_path, strength
+        self._refresh_lora_buffer()
+
+    def _remove_lora(self):
+        super()._remove_lora()
+        self.lora_path = None
+        self._refresh_lora_buffer()
+
+    def _refresh_lora_buffer(self):
+        manager = getattr(getattr(self, "transformer_infer", None), "offload_manager", None)
+        if manager is not None:
+            manager.need_init_first_buffer = True
 
     def _init_infer_class(self):
         if self.config.get("feature_caching", "NoCaching") == "NoCaching":

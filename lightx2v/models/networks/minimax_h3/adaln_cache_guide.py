@@ -1,5 +1,7 @@
 """Shared instructions for setting up the MiniMax-H3 AdaLN cache."""
 
+from lightx2v.models.networks.minimax_h3 import EDIT_MODELS
+
 TOOL_DIR = "tools/cache_minimax_h3_adaln"
 MODEL_GUIDES = {
     "solarrenderer": (
@@ -22,6 +24,8 @@ MODEL_GUIDES = {
 
 
 def get_adaln_cache_guide(model_cls: str) -> str:
+    if model_cls in EDIT_MODELS:
+        return f"For {model_cls}, set adaln_cache_dir to the directory containing the AdaLN cache that matches the converted weights in dit_original_ckpt."
     guide = MODEL_GUIDES.get(model_cls)
     if guide is None:
         return f"Refer to the .sh files under {TOOL_DIR}/ for AdaLN cache generation."

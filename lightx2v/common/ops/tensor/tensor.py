@@ -1,15 +1,15 @@
-import os
 import re
-from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
 from lightx2v.common.offload.block_layout import BlockLoadContext
 from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
-from lightx2v.utils.envs import *
+from lightx2v.common.ops.utils import create_pin_tensor, get_lazy_load_file_path
+from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.registry_factory import TENSOR_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.offload import allow_pageable_weights
 from lightx2v_platform.ops.offload.weight_storage import StorageDescription, WeightStorage
 
 
@@ -55,12 +55,9 @@ class DefaultTensor:
 
     def _get_tensor(self, weight_dict=None, use_infer_dtype=False):
         if self.lazy_load:
-            if Path(self.lazy_load_file).is_file():
-                lazy_load_file_path = self.lazy_load_file
-            else:
-                lazy_load_file_path = os.path.join(self.lazy_load_file, f"block_{self.tensor_name.split('.')[1]}.safetensors")
-            with safe_open(lazy_load_file_path, framework="pt", device="cpu") as lazy_load_file:
-                tensor = lazy_load_file.get_tensor(self.tensor_name)
+            path = get_lazy_load_file_path(self.lazy_load_file, self.tensor_name)
+            with safe_open(path, framework="pt", device="cpu") as checkpoint:
+                tensor = checkpoint.get_tensor(self.tensor_name)
                 if use_infer_dtype:
                     tensor = tensor.to(self.infer_dtype)
         else:
@@ -68,6 +65,8 @@ class DefaultTensor:
         return tensor
 
     def _create_cpu_pin_tensor(self, tensor):
+        if allow_pageable_weights:
+            return create_pin_tensor(tensor)
         pin_tensor = torch.empty(tensor.shape, pin_memory=True, dtype=tensor.dtype)
         pin_tensor.copy_(tensor)
         del tensor
@@ -120,11 +119,8 @@ class DefaultTensor:
             self.tensor_name = re.sub(r"\.\d+", lambda m: f".{adapter_block_index}", self.tensor_name, count=1)
         else:
             self.tensor_name = re.sub(r"\.\d+", lambda m: f".{block_index}", self.tensor_name, count=1)
-        if Path(self.lazy_load_file).is_file():
-            lazy_load_file_path = self.lazy_load_file
-        else:
-            lazy_load_file_path = os.path.join(self.lazy_load_file, f"block_{block_index}.safetensors")
-        with safe_open(lazy_load_file_path, framework="pt", device="cpu") as lazy_load_file:
-            tensor = lazy_load_file.get_tensor(self.tensor_name).to(self.infer_dtype)
+        path = get_lazy_load_file_path(self.lazy_load_file, block_index=block_index)
+        with safe_open(path, framework="pt", device="cpu") as checkpoint:
+            tensor = checkpoint.get_tensor(self.tensor_name).to(self.infer_dtype)
             self.pin_tensor = self.pin_tensor.copy_(tensor)
         del tensor

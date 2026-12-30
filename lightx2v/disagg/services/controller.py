@@ -16,13 +16,13 @@ from typing import Any
 
 import zmq
 
+from lightx2v.common.request import get_input_value
 from lightx2v.disagg.conn import MONITOR_POLLING_PORT, REQUEST_POLLING_PORT, ReqManager
 from lightx2v.disagg.monitor import Monitor
 from lightx2v.disagg.rdma_buffer import RDMABuffer
 from lightx2v.disagg.rdma_server import RDMAServer
 from lightx2v.disagg.scheduler.round_robin import RoundRobinPolicy
 from lightx2v.disagg.services.base import BaseService
-from lightx2v.utils.request_defaults import get_input_value
 
 
 class ControllerService(BaseService):
@@ -2080,7 +2080,7 @@ class ControllerService(BaseService):
                 workload_config = self._to_plain(workload_config)
                 request_config = dict(config)
                 defaults = dict(config.get("request_defaults", {})) | dict(workload_config.get("request_defaults", {}))
-                request_config.update(self._to_plain(workload_config))
+                request_config.update(workload_config)
                 request_config["request_defaults"] = defaults
                 seed = get_input_value(workload_config, "seed", get_input_value(config, "seed", None))
                 request_config["seed"] = 42 if seed is None else seed

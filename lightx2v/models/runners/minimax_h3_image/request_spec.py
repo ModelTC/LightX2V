@@ -1,5 +1,4 @@
-from lightx2v.models.runners.request_args import IMAGE
-from lightx2v.utils.request_spec import Argument, RequestSpec
+from lightx2v.models.runners.request_args import IMAGE, Argument, RequestSpec
 
 
 class MiniMaxH3ImageSpec(RequestSpec):

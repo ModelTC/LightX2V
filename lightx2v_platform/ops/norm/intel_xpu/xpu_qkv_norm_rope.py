@@ -27,4 +27,4 @@ class XpuQKVNormRope:
                 return sycl_kernels.minimax_h3_qkv_norm_rope(*args, low_precision)
         if fused_qkv.triton is None:
             return None
-        return fused_qkv.split_qkv_norm_rope(*args)
+        return fused_qkv.split_prepared_qkv(*args)

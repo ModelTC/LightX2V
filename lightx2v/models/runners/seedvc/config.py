@@ -4,7 +4,7 @@ from pathlib import Path
 
 import yaml
 
-from lightx2v.utils.set_config import merge_config
+from lightx2v.models.runners.config import merge_config
 
 VARIANTS = {
     "svc": ("DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema_v2.pth", "config_dit_mel_seed_uvit_whisper_base_f0_44k.yml"),

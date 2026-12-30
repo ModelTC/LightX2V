@@ -2,7 +2,7 @@ import torch
 import torch.distributed as dist
 from torch.nn import functional as F
 
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 from .module_io import GridOutput, WanPreInferModuleOutput

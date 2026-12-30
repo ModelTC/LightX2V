@@ -75,33 +75,11 @@ General新组合复用通用prepare，按[descriptor合同](README.md#backend)�
 8. 新输入接线先做一次最小的真实producer→加载→production consumer数值核对，保持必要独立参考；记录容差及输出差异，不能把finite/shape检查当正确性。性能与质量分别运行，常规性能任务不重复全套参考。
 9. 保存输入/插件源码、依赖、suite、命令和退出状态。重启先核产物/进程与输入身份再续跑；文件变化必须改身份并开新实验，不静默混用旧raw。一次性实验脚本及tensor/raw等任务数据留本地；模型特有不等于一次性。对已承诺支持的模型，稳定可复用的adapter和必要验证应放在相应模型/backend侧随Git交付，不能依赖未提交本地插件、个人路径或旧会话；多个模型才复用的公共框架仍须有实际消费者依据。
 
-## 何时运行计算量回归
+## 按改动验证
 
-Agent主动按改动影响选择验证，不等待开发者逐次提醒；测试时机、环境、命令和收据在本节维护，不新增自动触发的CI。
-
-- 改公式、会话/采样或producer→consumer接线后，先运行受影响的测试文件或用例；跨职责的代码改动在交付前集中执行三组回归，首次使用新测试环境也应运行三组。
-- 仅改注释/文档且执行语义未变，可复用有明确源码身份的既有结果，记录未重测依据；不因一次普通bench任务或每次小改动默认重跑全部测试。
-- 使用独立CPU环境或已核实依赖相同的环境，保存源码/依赖身份、命令、日志及退出状态；需要结构化收据时导出JUnit到本次新产物目录。失败按原因修复后定向重验，不把跳过当通过。
-- CPU回归只证明数学和Python接线。native执行、数值或性能有实质变化时，另选必要的目标设备验证，遵守资源授权；不自动扩展GPU矩阵。
-
-先准备独立的Linux/Python 3.12环境，避免改动现有推理环境。以下命令从源码根目录执行：
-
-```bash
-python -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -r tests/requirements-compute-stats.txt
-CUDA_VISIBLE_DEVICES= PLATFORM=cuda SKIP_PLATFORM_CHECK=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 \
-  python -m pytest -q tests/test_compute_stats.py tests/test_core_op_stats.py tests/test_sparse_stats.py
-```
-
-已有同依赖环境可直接执行pytest。需要机器可读结果时，追加`--junitxml=/path/to/new-results/compute-stats.xml`，将路径换成本次新产物目录；同时保留日志、退出状态与源码/依赖身份。`PLATFORM=cuda`和`SKIP_PLATFORM_CHECK=1`只允许导入现有平台模块，实际用CPU wheel执行，不代表CUDA后端已通过。
-
-CPU wheel版本配对见[PyTorch官方安装表](https://pytorch.org/get-started/previous-versions/#v2110)。纯公式使用独立token oracle，接线测试保留实际重排/LUT/ranges、采样/异常和并发反例；默认GPU不可用时仍运行这些CPU用例，不以跳过代替通过。原生CUDA数值/性能仍另需目标环境验证。
-
-## 何时运行bench回归
-
-改变候选、回放、执行或报告逻辑后，按影响选择`test_operator_bench.py`、`test_moe_replay.py`、`test_bench_execution.py`；源码稳定后集中验证，已有证据按身份与受影响范围复用。SP显式比较由其所属SP功能单独验证，计算量采样/会话保障复用前节回归，不在bench重复建设。无自动CI，不因普通运行重跑全矩阵；CPU替身只证明Python合同，native路径改变另需实际后端验证。
-
-长期测试按未来失效风险保留：后续或上游可能改动、错误隐蔽、难凭指南临时重建的跨边界反例和独立oracle优先；很少改动只是参考，不能替代上游敏感性判断。直白接口/字段及一次性模型硬件验收先执行验证，脚本和证据可留任务包；不为全部新增分支自动增加永久测试，也不为减行删掉关键回归。正式功能和保留测试不得依赖本地材料。
+- 改动计算量公式或采样逻辑时，用小规模输入独立核算 token 对数，核对实际重排、LUT、ranges、采样上限和异常后的会话恢复。
+- 改动 benchmark 时，按影响验证候选筛选、输入回放、计时边界、续跑和报告。SP 数值对比使用 `validate-reference`。
+- 临时验证脚本和结果留在本地任务目录。CPU 验证覆盖数学和 Python 调用，原生后端、数值或性能变化需在获准的目标设备上另行验证。
 
 ## 硬件峰值与调优
 

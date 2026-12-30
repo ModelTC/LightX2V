@@ -8,13 +8,16 @@ LightX2V 支持对 DIT、VAE、T5 和 CLIP 模型进行量化推理，通过降�
 
 ## 🔧 量化模式
 
+LightX2V 自带的 Triton 算子提供普通 NVIDIA FP8 和 INT8 的激活量化、矩阵乘与融合反量化。无需编译 LightX2V CUDA 扩展，Triton 会在首次执行时即时编译。
+
+普通 W8A8 配置采用「算子名-实现方式」命名。按权重类型选择 `fp8-triton` 或 `int8-triton`。要迁移相应的 RMSNorm 配置，将 `rms_type`、`rms_norm_type` 或 `t5_rms_norm_type` 设为 `rmsnorm-triton`。A100 上的 FP8 请求会在初始化时报错，请使用 `int8-triton` 和匹配的权重。下表列出目标硬件，实际性能需逐卡测量。
+
 | 量化模式 | 权重量化 | 激活量化 | 计算内核 | 适用硬件 |
 |--------------|----------|----------|----------|----------|
-| `fp8-vllm` | FP8 通道对称 | FP8 通道动态对称 | [VLLM](https://github.com/vllm-project/vllm) | H100/H200/H800, RTX 40系等 |
-| `int8-vllm` | INT8 通道对称 | INT8 通道动态对称 | [VLLM](https://github.com/vllm-project/vllm) | A100/A800, RTX 30/40系等  |
-| `fp8-sgl` | FP8 通道对称 | FP8 通道动态对称 | [SGL](https://github.com/sgl-project/sglang/tree/main/sgl-kernel) | H100/H200/H800, RTX 40系等 |
-| `fp8-f16-accum` | FP8 通道对称 | FP8 行动态对称 | CUTLASS FP16 累加 | RTX 5090（SM120） |
-| `int8-sgl` | INT8 通道对称 | INT8 通道动态对称 | [SGL](https://github.com/sgl-project/sglang/tree/main/sgl-kernel) | A100/A800, RTX 30/40系等  |
+| `fp8-triton` | FP8 E4M3 逐输出通道 | FP8 逐 token 动态 | Triton，FP32 累加 | H100、RTX 5090、L40S、RTX 4090 |
+| `int8-triton` | INT8 逐输出通道 | INT8 逐 token 动态 | Triton，INT32 累加 | H100、RTX 5090、L40S、RTX 4090、A100 |
+| `fp8-f16-accum` | FP8 逐输出通道 | FP8 逐 token 动态 | CUTLASS，FP16 累加 | H100（SM90）、RTX 5090（SM120） |
+| `fp8-f32-accum` | FP8 逐输出通道 | FP8 逐 token 动态 | CUTLASS，FP32 累加 | H100（SM90） |
 | `fp8-q8f` | FP8 通道对称 | FP8 通道动态对称 | [Q8-Kernels](https://github.com/KONAKONA666/q8_kernels) | RTX 40系, L40S等 |
 | `int8-q8f` | INT8 通道对称 | INT8 通道动态对称 | [Q8-Kernels](https://github.com/KONAKONA666/q8_kernels) | RTX 40系, L40S等 |
 | `int8-torchao` | INT8 通道对称 | INT8 通道动态对称 | [TorchAO](https://github.com/pytorch/ao) | A100/A800, RTX 30/40系等 |
@@ -58,7 +61,7 @@ hf download lightx2v/Encoders-Lightx2v \
 
 ### 方式二：自行量化模型
 
-详细量化工具使用方法请参考：[模型转换文档](https://github.com/ModelTC/lightx2v/tree/main/tools/convert/readme_zh.md)
+通过[量化 Skill](https://github.com/ModelTC/lightx2v/blob/main/tools/convert/quantize/SKILL.md) 运行 Wan2.1 DiT、MiniMax-H3 DiT、视频 VAE 解码器和文本编码器的量化脚本，或为其他模型生成脚本。
 
 ---
 
@@ -68,53 +71,40 @@ hf download lightx2v/Encoders-Lightx2v \
 
 #### 支持的量化模式
 
-DIT 量化模式（`dit_quant_scheme`）支持：`fp8-vllm`、`int8-vllm`、`fp8-sgl`、`fp8-f16-accum`、`int8-sgl`、`fp8-q8f`、`int8-q8f`、`int8-torchao`、`int4-g128-marlin`、`fp8-b128-deepgemm`
+`dit_quant_scheme` 的常规选项为 `fp8-triton` 和 `int8-triton`。其他选项包括 `fp8-f16-accum`、`fp8-f32-accum`、`fp8-q8f`、`int8-q8f`、`int8-torchao`、`int4-g128-marlin` 与 `fp8-b128-deepgemm`，具体以模型和权重格式为准。
 
 #### 配置示例
 
 ```json
 {
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-sgl",
+    "dit_quant_scheme": "fp8-triton",
     "dit_quantized_ckpt": "/path/to/dit_quantized_model"
 }
 ```
 
 > 💡 **提示**：当运行脚本的 `model_path` 中只有一个 DIT 模型时，`dit_quantized_ckpt` 可以不用单独指定。
 
-#### MiniMax-H3 FP8 FP16 累加
+#### MiniMax-H3 专用 FP8 累加模式
 
-RTX 5090 上的 MiniMax-H3 可以通过 `fp8-f16-accum` 使用 FP8 输入和 FP16 累加。权重需要用
-`h3-fp8-f16-accum` profile 转换；普通 `fp8-sgl` checkpoint 不兼容。DiT 和 Video VAE decoder
-分别转换，profile 会独立选择使用 qmax 14 的投影层、保留其他层的标准 FP8 量化，并把策略写入
-safetensors metadata。
+H100 和 RTX 5090 可选择 `fp8-f16-accum`。H100 还可选择 `fp8-f32-accum`。两种专用模式均需要内置的 Triton 算子和匹配架构的 `lightx2v-kernel-nvidia-cuda`。参阅 [CUDA 扩展安装说明](https://github.com/ModelTC/LightX2V/tree/main/lightx2v_kernel/nvidia/cuda)。
+
+两种累加模式共用下方命令生成的权重。从原始浮点 DiT 权重开始，在仓库根目录执行。参考生成模型使用 `transformer_ref` 目录。
 
 ```bash
-python tools/convert/converter.py \
-    --source /path/to/MiniMax-H3/transformer \
-    --output /path/to/h3_quantized \
-    --output_name minimax_h3_dit_fp8_f16_accum \
-    --output_ext .safetensors \
-    --model_type h3 \
-    --device cuda \
-    --quantized \
-    --bits 8 \
-    --linear_type fp8 \
-    --quantization_profile h3-fp8-f16-accum \
-    --single_file
+python tools/convert/quantize/quantize_minimax_h3_dit.py \
+  --source /path/to/MiniMax-H3/transformer --linear_type fp8-f16-accum \
+  --output /path/to/minimax_h3_dit_fp8_f16_accum.safetensors
+```
 
-python tools/convert/converter.py \
-    --source /path/to/MiniMax-H3/vae \
-    --output /path/to/h3_quantized \
-    --output_name minimax_h3_video_vae_fp8_f16_accum \
-    --output_ext .safetensors \
-    --model_type h3_video_vae_decoder \
-    --device cuda \
-    --quantized \
-    --bits 8 \
-    --linear_type fp8 \
-    --quantization_profile h3-fp8-f16-accum \
-    --single_file
+脚本将 300 个注意力和 FFN 投影的权重 qmax 设为 14，50 个 AdaLN 投影使用标准 FP8 的 448，并将 `h3-fp8-f16-accum` 策略写入 safetensors 元数据。普通 `fp8-triton` 权重与该策略不兼容。
+
+下方配置还启用了视频 VAE 量化。从原始视频 VAE 权重量化解码器，编码器保持原样。使用 `video_vae_quant_scheme=fp8-triton` 时，改用 `--linear_type fp8`。
+
+```bash
+python tools/convert/quantize/quantize_minimax_h3_vae.py \
+  --source /path/to/MiniMax-H3/vae --linear_type fp8-f16-accum \
+  --output /path/to/minimax_h3_video_vae_fp8_f16_accum.safetensors
 ```
 
 ```json
@@ -134,14 +124,7 @@ python tools/convert/converter.py \
 当前 H3 策略固定使用 DiT activation qmax 7 和 Video VAE activation qmax 14，避免运行配置与
 checkpoint 的转换策略错配。
 
-DiT 仅对 Q/K/V、attention output 和 FFN projection 启用该内核，Video VAE 仅对 packed QKV、
-attention output 和 FFN projection 启用。扩展不可用或设备不是 SM120 时会回退到 `fp8-sgl`；
-DiT tensor parallel 当前也回退到 `fp8-sgl`。初始化日志会打印实际启用范围或回退原因。
-其他 pipeline 配置与该量化模式相互独立。
-
-该内核会按精确 GEMM shape 自动调优 CUTLASS tile 和 swizzle。首次遇到新 shape 时在 C++ 内遍历
-内置候选，winner 保存在当前进程的 C++ cache 中；同一进程的后续调用只执行 cache 查询。若 warmup
-覆盖正式请求的 shape，首次调优开销会在请求前完成。进程重启后会重新调优一次，不写用户目录。
+专用累加只用于 DiT 的 Q/K/V、注意力输出、FFN 投影和 Video VAE 解码器的合并 QKV、注意力输出、FFN 投影。普通 AdaLN 投影和解码器的 `proj_out` 使用 Triton FP8。设备或已安装的扩展不支持指定模式时，模型初始化会报错。
 
 ### MiniMax-H3 Video VAE Encoder Conv3D
 
@@ -161,28 +144,9 @@ FP32 累加使用标准 E4M3 全量程，不需要额外的命名 profile。FP16
 激活量化共同遵守的数值约束，因此 checkpoint 必须携带对应 profile。它是更激进的模式，部署前应完成
 输出质量准出。
 
-转换器的输入必须是运行时兼容的 H3 Video VAE FP8 混合 checkpoint：Decoder Linear 的权重和
-scale 已分别是 FP8 和 FP32，对应 bias 为 FP16；所有 Encoder tensor 则保持原始 FP32 dtype。转换器会校验
-但不会修改 Decoder，只量化 33 个 Encoder Conv3D 中已经验证的 27 个；其余 6 个敏感权重和所有
-Encoder bias 保持 FP32。转换器不负责把 BF16 Decoder 转换为 FP8。离线转换和运行时必须使用相同的
-Encoder FP8 mode。Decoder tensor 和 metadata 均原样保留，因此 `video_vae_quant_scheme` 必须与源
-Decoder 一致（`fp8-sgl` 或 `fp8-f16-accum`）。下例以满足上述 dtype 约束的 FP8-F16 Decoder checkpoint 为输入，
-追加 Encoder qmax 21 量化，不改变 Decoder 的 qmax 14 策略：
+两个 CUTLASS 模式需要单独生成脚本，处理 `quantize_minimax_h3_vae.py` 的输出。保留解码器权重、FP32 缩放值、FP16 偏置以及文件元数据。按编码器策略只量化 27 个 Conv3D 权重，另外 6 个权重和所有编码器偏置保留 FP32。`video_vae_quant_scheme` 与解码器匹配，`vae_encoder_conv_mode` 与编码器量化方式匹配。
 
-```bash
-python tools/convert/converter.py \
-    --source /path/to/minimax_h3_video_vae_fp8_f16_accum.safetensors \
-    --output /path/to/h3_quantized \
-    --output_name minimax_h3_video_vae_fp8_f16_accum_encoder_conv_q21 \
-    --output_ext .safetensors \
-    --model_type h3_video_vae_encoder \
-    --vae_encoder_conv_mode cutlass_fp8_f16_accum \
-    --device cuda \
-    --quantized \
-    --bits 8 \
-    --linear_type fp8 \
-    --single_file
-```
+> 使用量化 Skill 生成独立脚本，读取 `minimax_h3_video_vae_fp8_f16_accum.safetensors`。按 `cutlass_fp8_f16_accum` 编码器策略添加 Conv3D 量化，保留解码器权重和元数据。输出 `minimax_h3_video_vae_fp8_f16_accum_encoder_conv_q21.safetensors`。
 
 将匹配的 mode 和权重路径加入完整的启动 JSON，通过 `--config_json`，或 Python 的
 `create_generator(config_json=...)` 使用：
@@ -199,24 +163,32 @@ python tools/convert/converter.py \
 这些设置在加载 VAE 时确定，供后续请求共用。启动时仍用 `model_variant` 选择权重分支
 （`fl2av` 或 `ref2av`），请求通过 `task` 选择该分支支持的任务。请求覆盖继续使用
 `size=[height, width]`、`num_frames` 和 `save_result_path`；`fps`、compile、warmup 和
-`vae_encoder_conv_mode` 属于启动设置。上面的转换命令是离线权重转换工具，其输出参数描述
-checkpoint 文件，与推理结果的保存参数各有职责。
+`vae_encoder_conv_mode` 属于启动设置。
 
-FP8 Conv3D 当前仅支持 SM120，并要求安装由包含该算子的代码版本构建的 `lightx2v_kernel_nvidia`（或兼容的旧版 `lightx2v_kernel`）wheel。kernel
-会在新 Conv3D shape 首次出现时自动调优，并在当前进程内复用最优配置，不需要额外的离线调优步骤。
+FP8 Conv3D 当前仅支持 SM120。请安装包含该算子的 `lightx2v-kernel-nvidia-cuda` 包。首次执行新形状时自动调优，后续调用在进程内复用配置。
+
+### MiniMax-H3 文本编码器
+
+输入带索引的 BF16 `text_encoder` 目录。脚本导出 Qwen3-VL 语言模型第 0–49 层，投影使用 FP8，词嵌入和归一化权重保持 BF16。在[默认配置](../../../../configs/minimax_h3/minimax_h3.json)的本地副本中设置 `"text_encoder_quantized": true` 和 `"text_encoder_quant_scheme": "fp8-triton"`，并将 `text_encoder_quantized_ckpt` 指向输出文件。
+
+```bash
+python tools/convert/quantize/quantize_minimax_h3_text.py \
+  --source /path/to/MiniMax-H3/text_encoder \
+  --output /path/to/minimax_h3_text_encoder_fp8.safetensors
+```
 
 ### T5 模型量化
 
 #### 支持的量化模式
 
-T5 量化模式（`t5_quant_scheme`）支持：`int8-vllm`、`fp8-sgl`、`int8-q8f`、`fp8-q8f`、`int8-torchao`
+T5 量化模式（`t5_quant_scheme`）支持：`int8-triton`、`fp8-triton`、`int8-q8f`、`fp8-q8f`、`int8-torchao`
 
 #### 配置示例
 
 ```json
 {
     "t5_quantized": true,
-    "t5_quant_scheme": "fp8-sgl",
+    "t5_quant_scheme": "fp8-triton",
     "t5_quantized_ckpt": "/path/to/t5_quantized_model"
 }
 ```
@@ -227,14 +199,14 @@ T5 量化模式（`t5_quant_scheme`）支持：`int8-vllm`、`fp8-sgl`、`int8-q
 
 #### 支持的量化模式
 
-CLIP 量化模式（`clip_quant_scheme`）支持：`int8-vllm`、`fp8-sgl`、`int8-q8f`、`fp8-q8f`、`int8-torchao`
+CLIP 量化模式（`clip_quant_scheme`）支持：`int8-triton`、`fp8-triton`、`int8-q8f`、`fp8-q8f`、`int8-torchao`
 
 #### 配置示例
 
 ```json
 {
     "clip_quantized": true,
-    "clip_quant_scheme": "fp8-sgl",
+    "clip_quant_scheme": "fp8-triton",
     "clip_quantized_ckpt": "/path/to/clip_quantized_model"
 }
 ```
@@ -261,7 +233,7 @@ CLIP 量化模式（`clip_quant_scheme`）支持：`int8-vllm`、`fp8-sgl`、`in
 - [量化推理脚本](https://github.com/ModelTC/LightX2V/tree/main/scripts/quantization)
 
 ### 工具文档
-- [量化工具文档](https://github.com/ModelTC/lightx2v/tree/main/tools/convert/readme_zh.md)
+- [量化 Skill](https://github.com/ModelTC/lightx2v/blob/main/tools/convert/quantize/SKILL.md)
 - [LightCompress 量化文档](https://github.com/ModelTC/llmc/blob/main/docs/zh_cn/source/backend/lightx2v.md)
 
 ### 模型仓库

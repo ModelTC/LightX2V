@@ -39,11 +39,6 @@ class TBDubModel(WanModel):
         self.transformer_infer_class = TBDubTransformerInfer
         self.post_infer_class = TBDubPostInfer
 
-    def _keep_fp32_weight_scale(self, key):
-        if self.config.get("dit_quant_scheme") == "fp8-sgl" and key.endswith(".weight_scale"):
-            return True
-        return super()._keep_fp32_weight_scale(key)
-
     @torch.no_grad()
     def _seq_parallel_pre_process(self, pre_infer_out):
         world_size = dist.get_world_size(self.seq_p_group)

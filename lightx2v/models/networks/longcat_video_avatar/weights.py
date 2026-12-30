@@ -6,11 +6,11 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from lightx2v.common.checkpoint.weights import load_weights
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
 from lightx2v.common.ops.mm.mm_weight import MMWeight
 from lightx2v.models.schedulers.longcat_video_avatar.scheduler import lora_strengths_by_step
 from lightx2v.utils.registry_factory import CONV3D_WEIGHT_REGISTER, LN_WEIGHT_REGISTER, MM_WEIGHT_REGISTER, RMS_WEIGHT_REGISTER
-from lightx2v.utils.utils import load_weights
 
 
 class AvatarLoRALinear(MMWeight):
@@ -75,7 +75,7 @@ class AvatarFP8PhaseLinear(WeightModule):
         self.merged_weights = {}
         for strengths, index in phase_indices.items():
             phase = f"phase_{index}.{prefix}"
-            projection = linear(phase, "fp8-sgl", bias=bias)
+            projection = linear(phase, "fp8-triton", bias=bias)
             self.add_module(f"phase_{index}", projection)
             self.merged_weights[strengths] = projection
 

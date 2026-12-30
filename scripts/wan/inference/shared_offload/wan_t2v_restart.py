@@ -31,8 +31,8 @@ def main():
     name = args.name or config.get("cpu_weight_store") or "wan21"
     if args.mode == "preload":
         from lightx2v.common.offload.cpu_weight_store import serve
+        from lightx2v.models.runners.wan.config import find_torch_model_path
         from lightx2v.models.video_encoders.hf.wan.checkpoint import wan_vae_store_layout
-        from lightx2v.utils.model_paths import find_torch_model_path
 
         dit = Path(config.get("dit_original_ckpt") or config.get("transformer_model_path") or model)
         files = sorted(dit.glob("*.safetensors")) if dit.is_dir() else [dit]

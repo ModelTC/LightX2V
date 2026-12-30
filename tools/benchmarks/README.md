@@ -16,7 +16,7 @@
 
 | 测试类型 | 候选名称表达的维度 | 命名与显示规则 |
 |---|---|---|
-| `gemm` | 量化/计算格式、实现库、生产封装或直接调用 | 保留生产registry的`fp8-sgl`等精度-实现名；`Default`显示为Torch生产MM，`torch_linear`为直接MM，二者不冒充两种数学算法。 |
+| `gemm` | 量化/计算格式、实现库、生产封装或直接调用 | 沿用生产注册名 `fp8-triton`、`int8-triton`；`Default`显示为Torch生产MM，`torch_linear`为直接MM，二者不冒充两种数学算法。 |
 | `dense_attention` | 实现库及代际 | `flash_attn2/3/4`、`sage_attn2/3`、`torch_sdpa`；显示FA2/3/4、Sage2/3、Torch SDPA。Causal、GQA和shape属于输入合同。 |
 | `sparse_attention` | 稀疏算法、计算实现、生产调用入口 | ID统一为`算法.计算实现.入口`，如`sla.sage2.general`；显示SLA + Sage2（General）。 |
 | `moe` | 实现库、专家矩阵乘组织方式 | `torch_expert_loop`和`torch_grouped_mm`分别表示专家循环与分组MM；top-k、expert配置与实际路由属于输入。 |
@@ -58,7 +58,7 @@ shape dump / 理论 sweep / 真实 attention或MoE replay
 
 计算量由生产算子基类提供，bench使用同一数学函数；不解析kernel名称，不依赖profiler或`record_shapes`。
 
-`tools/compute_stats.py` 是离线数学转接模块，不是 CLI：例如 `from tools.compute_stats import gemm_flops; gemm_flops(3, 5, 7)` 得到 210。生产公式在 `lightx2v/common/ops/compute_stats.py`；转接用文件加载避免仅算几个乘法却触发 `lightx2v` 的平台/模型初始化。生产统计不反向依赖 tools。attention 的三种区域计算函数在 `lightx2v/common/ops/attn/compute_stats.py`，由 attention 基类公开，内部统一几何和面积→FLOPs换算。
+离线估算时，可用 `from tools.benchmarks.compute_stats import gemm_flops` 导入公式，`gemm_flops(3, 5, 7)` 返回 210。该模块直接加载 `lightx2v/common/ops/compute_stats.py`，避免触发设备初始化。attention 的三种区域计算函数在 `lightx2v/common/ops/attn/compute_stats.py`，由 attention 基类公开，内部统一几何和面积→FLOPs换算。
 
 Bench使用源码checkout；`tools`不随LightX2V wheel打包。默认推理与生产统计不依赖`tools`。`WorkloadStats` 是唯一显式入口，`families` 只选择算子类型，不按算法或实现库另开通道；这里的`attention`包含bench中分别比较的dense/sparse类型：
 
@@ -71,7 +71,7 @@ Bench使用源码checkout；`tools`不随LightX2V wheel打包。默认推理与�
 
 稀疏区域是准确算量的必要输入，选择attention后自动读取；采样超限时不再归约/导出。Dynamic由实际分支函数记录，General由选定consumer记录；不因算法叫SLA或Sparge而复制算术。MoE总量只需shape/专家配置；`moe_distribution=True`才额外读取生产专家分布，原始输入导出由callback单独开启。
 
-边界dtype是Tensor存储类型，未列的名字原样保存；NVFP4/MXFP4等量化方案、计算/累加精度需backend合同，不能从BF16输入或uint8存储猜出。common之外的独立平台模板、paged decode、任意ATen和编译图内部仍有缺口。HF量化Linear的`nn.Module.forward`尚未共享接入；直接SGL调用在执行时明确报告绕过共同MM基类，不猜计算量或增加专用通道。普通SGL MM仍由基类统计。其他不可见旁路仅声明覆盖边界，不声称自动发现。
+边界dtype是Tensor存储类型，未列的名字原样保存；NVFP4/MXFP4等量化方案、计算/累加精度需backend合同，不能从BF16输入或uint8存储猜出。common之外的独立平台模板、paged decode、任意ATen和编译图内部仍有缺口。HF量化Linear的`nn.Module.forward`尚未共享接入，普通量化 MM 由共同基类统计。其他不可见旁路仅声明覆盖边界，不声称自动发现。
 
 稀疏候选从生产路径接入：Dynamic支持SLA的Triton/Triton AR、Sage2/3、FA4、Magi；General支持SLA/SPARGE与Triton、Sage2/3、FA4、Magi、FlexBlock、FlashInfer的组合，另保留已有SparseSage/SparseFlash及外部Sparge入口。Dense后端在独立dense attention测试中比较。实际可尝试集合由架构、依赖及输入筛选，不表示这些组合已在所有设备验证。
 
@@ -81,7 +81,7 @@ Bench使用源码checkout；`tools`不随LightX2V wheel打包。默认推理与�
 
 | 计算 | 逻辑计算量 | 范围 |
 |---|---|---|
-| MM | `2 * batch * m * n * k` | 仅矩阵乘；SGL沿用MM公式 |
+| MM | `2 * batch * m * n * k` | 仅矩阵乘 |
 | Attention | `2 * token_pairs * (qk_dim + value_dim)` | QK/PV，不含路由、softmax或量化 |
 | Sparse attention | 上式使用实际选中的有效token对 | sparsity给出固定区域数；mask/ranges给出实际区域；尾块按有效长度计 |
 | Conv2d/3d | `2 * output.numel() * product(weight.shape[1:])` | 含卷积padding计算，weight已反映groups |
@@ -94,7 +94,7 @@ Dynamic稀疏观测的observed_backend映射到canonical候选ID，production_op
 统计默认关闭。只包住现有调用，不需要改模型各层的缩进：
 
 ```python
-from lightx2v.utils.workload_stats import WorkloadStats
+from lightx2v.common.workload_stats import WorkloadStats
 
 with WorkloadStats("/path/to/new-stats", families=["attention"], max_calls=1):
     run_target()  # 原生产调用
@@ -224,7 +224,7 @@ Replay manifest 使用 `operator_benchmark_qkv_replay_v1`，layout 为 `BSHD`，
 
 稀疏理论计算量为对应dense逻辑量×`keep_ratio`，不含选块取整、保护区、校准和padding。实际量来自raw `work`及其范围，不由速率或mask块密度反推；缺最终区域时不发布实际计算效率。展示位置、双效率和高亮统一见[固定报告模板](REPORT_TEMPLATE.md)。
 
-单算子默认稀疏率0.8（`keep_ratio=0.2`），suite显式保存，不改生产或SP默认。某family未指定`--backend`时，run探测并尝试全部eligible候选；`--backend FAMILY=...`显式限制后端，不过滤suite中的其他family，也不支持前缀通配符。目标case由suite决定。eligible仅是依赖/架构预检，实际失败单独保存；报告对账保留未测项。SP的`--dense-backend sage_attn2`可替换`flash_attn2`，再派生对应合法配置。候选选择与完整覆盖判断见[Agent指南](AGENTS.md#候选覆盖与补齐)。
+单算子默认稀疏率0.8（`keep_ratio=0.2`），suite显式保存，不改生产或SP默认。某family未指定`--backend`时，run探测并尝试全部eligible候选；`--backend FAMILY=...`显式限制后端，不过滤suite中的其他family，也不支持前缀通配符。每个 family 只能指定一次，列表内的后端名不能重复。目标case由suite决定。eligible仅是依赖/架构预检，实际失败单独保存；报告对账保留未测项。SP的`--dense-backend sage_attn2`可替换`flash_attn2`，再派生对应合法配置。候选选择与完整覆盖判断见[Agent指南](AGENTS.md#候选覆盖与补齐)。
 
 LightX2V的`SparseSageAttn2/3Weight`和`SparseFlashAttn4Weight`已有SLA/Sparge两条生产路由。`sla.*.specialized`保留SLA合同，`sparge.*.specialized`选择同一类的`sparge_mode`，共享加载与实际mask统计，不复制路由实现。新增组合尚需GPU验收，SP暂明确排除；外部`sparge.sage2.library`调用生产`SpargeAttnWeight`，再进入`spas_sage_attn.core.spas_sage2_attn_meansim_topk_cuda`，在库内完成选区与计算。无法提供最终mask时仍报告成功耗时；当前该路径无法提供最终区域，实际计算量留缺口，不把缺证据写成运行失败。
 
@@ -233,7 +233,7 @@ Sparse attention 同时输出两套口径：
 - `actual_tflops`：以本次实际选中有效token对的QK/PV计算量为分子，扣除尾块padding；不计routing FLOPs，但延迟包含每次调用的原生block-map/routing。缺少实际最终区域时为null，不用块密度估算替代；
 - `dense_equivalent_tflops`：以完整 dense work `4*B*H*Sq*Sk*D` 为分子，用于观察同 shape 的等效吞吐和加速收益。
 
-提供硬件 peak profile 后，报告分别输出 `actual_peak_efficiency` 和 `dense_equivalent_peak_efficiency`。两者都使用 suite 输入精度的普通 dense peak，不使用 2:4 structured-sparsity peak。前者使用该候选本次最终mask得到的有效QK/PV计算量；缺少最终区域时，实际计算量及对应速率为null，并记录缺口。它是逻辑计算效率；后者是等效效率，可能超过 100%，不能解释为实际 Tensor Core 利用率。若 backend 内部混合了量化 QK 与浮点 PV 等不同算术，该分母只是统一诊断基准；精确的硬件指令效率还需要 backend 声明计算混合比例。
+提供硬件 peak profile 后，报告分别输出 `actual_peak_efficiency` 和 `dense_equivalent_peak_efficiency`。两者都使用 suite 输入精度的普通 dense peak，不使用 2:4 structured-sparsity peak。单卡任一计时成功的 repeat 缺少实际计算量时，实际速率及其峰值比例留空。延迟和排名不受影响，JSON 仍保留可核实的稠密等价速率和峰值比例。等价比例可能超过 100%，不能解释为实际 Tensor Core 利用率。若 backend 内部混合了量化 QK 与浮点 PV 等不同算术，该分母只是统一诊断基准；精确的硬件指令效率还需要 backend 声明计算混合比例。
 
 ### Agent 协作入口
 
@@ -247,13 +247,13 @@ Sparse attention 同时输出两套口径：
 
 ## 运行
 
-内置 Torch 基线、LightX2V production MM registry、Flash/Sage attention 和 Torch grouped MoE adapter。常规 per-channel MM adapter 覆盖 vLLM、SGL、TorchAO、Q8F 和 Triton；需要 checkpoint 专用 packing、scale 或校准元数据的 registry key 会在 probe 中带原因排除。以下示例比较 production GEMM backend：
+内置 Torch 基线、LightX2V production MM registry、Flash/Sage attention 和 Torch grouped MoE adapter。常规 per-channel MM adapter 覆盖 Triton、TorchAO 和 Q8F；需要 checkpoint 专用 packing、scale 或校准元数据的 registry key 会在 probe 中带原因排除。以下示例比较 production GEMM backend：
 
 ```bash
 python3 -m tools.benchmarks.operator_bench run \
   --suite /tmp/my_model.json \
   --output-dir /tmp/my_model_h100 \
-  --backend gemm=Default,fp8-vllm \
+  --backend gemm=Default,fp8-triton \
   --repeat-runs 3 \
   --warmup 10 \
   --iterations 30 \
@@ -591,7 +591,7 @@ profile 未收录会标记 `peak_variant_missing`。来源：
 - capability/measurement error、显式 correctness failure、repeat 不足和不稳定结果不进入 `measured_winner`；
 - 性能排序与数值验证分开；数值未测不阻塞性能计时，任何性能结果都不自动批准质量；
 - “计算效率”表示逻辑计算量除以实测延迟（TFLOPS/TOPS）；名义peak算力给出峰值比例的分母。没有本次最终mask的稀疏估计量不进入开发者主表，保留缺口原因及已有区域统计。独立benchmark不默认采profiler；若报告链接其他诊断trace，必须注明它不是正式计时那次运行；
-- 稀疏的稠密等价计算效率为完整dense量除以同一耗时，可超过dense峰值，不代表物理利用率；实际区域未知时两项效率均留空。
+- 稀疏的稠密等价计算效率为完整dense量除以同一耗时，可超过dense峰值，不代表物理利用率；实际区域覆盖不全时，简表和主表的两项效率均留空。
 - GEMM 使用 `2*M*N*K`；dense attention/MoE 使用 effective work；sparse attention 同时报告实际 block work 和 dense-equivalent work；
 - 量化 GEMM 的 effective rate 包含动态 activation quantization 等 wrapper 开销，相对纯 Tensor Core 峰值的效率是端到端诊断指标；
 - 峰值 profile 必须与 raw 中的 GPU 名称和 CUDA capability 匹配，否则拒绝发布效率。

@@ -102,10 +102,10 @@ hf download Wan-AI/Wan2.2-I2V-A14B \
     --local-dir ./models/Wan2.2-I2V-A14B
 ```
 
-Set `model_path` and `lightx2v_path` inside `scripts/wan22/run_wan22_moe_i2v.sh`, then run from the repository root:
+Set `model_path` and `lightx2v_path` inside `scripts/wan22/run_wan22_i2v.sh`, then run from the repository root:
 
 ```bash
-bash scripts/wan22/run_wan22_moe_i2v.sh
+bash scripts/wan22/run_wan22_i2v.sh
 ```
 
 ### Available Model List
@@ -133,7 +133,7 @@ bash scripts/wan22/run_wan22_moe_i2v.sh
 
 ### Usage Tips
 
-> 💡 **Quantized Model Usage**: To use quantized models, refer to the [Model Conversion Script](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/readme_zh.md) for conversion, or directly use pre-converted quantized models in Format 2 below
+> 💡 **Quantized Model Usage**: To use quantized models, refer to the [quantization Skill](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/quantize/SKILL.md) for conversion, or directly use pre-converted quantized models in Format 2 below
 >
 > 💡 **Memory Optimization**: For devices with RTX 4090 24GB or smaller memory, it's recommended to combine quantization techniques with CPU offload features:
 > - Quantization Configuration: Refer to [Quantization Documentation](../method_tutorials/quantization.md)
@@ -190,10 +190,12 @@ wan2.1_i2v_720p/
 
 **Step 3: Configure Launch Script**
 
-Set `model_path` and `lightx2v_path` inside `scripts/wan/inference/distill/run_wan_i2v_distill_single_file.sh`, then run from the repository root:
+In a local copy of the [I2V distillation preset](https://github.com/ModelTC/LightX2V/blob/main/configs/distill/wan21/wan_i2v_distill_model_4step_cfg.json), remove `dit_original_ckpt` to discover the single DiT file or point it at the downloaded checkpoint. Set `--size 720 1280` in the script.
+
+Set `model_path` and `lightx2v_path` inside `scripts/wan/inference/distill/run_wan_i2v_distill_model.sh`, then run from the repository root:
 
 ```bash
-bash scripts/wan/inference/distill/run_wan_i2v_distill_single_file.sh
+bash scripts/wan/inference/distill/run_wan_i2v_distill_model.sh
 ```
 
 > 💡 **Tip**: When there's only one model file in the directory, LightX2V will automatically load it.
@@ -238,7 +240,7 @@ wan2.1_i2v_720p_multi/
 
 **Step 3: Specify Model in Configuration File**
 
-Edit configuration file (e.g., `configs/distill/wan_i2v_distill_4step_cfg.json`):
+In `configs/distill/wan21/wan_i2v_distill_model_4step_cfg.json`, replace the default 480p checkpoint with the 720p checkpoint. For FP8 or INT8, remove `dit_original_ckpt` before adding the quantization settings.
 
 Choose one of these three alternatives and merge its fields into the complete model config:
 
@@ -257,7 +259,7 @@ FP8:
 {
     "dit_quantized_ckpt": "./models/wan2.1_i2v_720p_multi/wan2.1_i2v_720p_scaled_fp8_e4m3_lightx2v_4step.safetensors",
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-vllm"
+    "dit_quant_scheme": "fp8-triton"
 }
 ```
 
@@ -267,7 +269,7 @@ INT8:
 {
     "dit_quantized_ckpt": "./models/wan2.1_i2v_720p_multi/wan2.1_i2v_720p_int8_lightx2v_4step.safetensors",
     "dit_quantized": true,
-    "dit_quant_scheme": "int8-vllm"
+    "dit_quant_scheme": "int8-triton"
 }
 ```
 ### Usage Tips
@@ -278,10 +280,10 @@ INT8:
 
 **Step 4: Start Inference**
 
-Set `model_path` and `lightx2v_path` inside `scripts/wan/inference/distill/run_wan_i2v_distill_single_file.sh`, then run from the repository root:
+Set `model_path`, `lightx2v_path` and `--size 720 1280` in `scripts/wan/inference/distill/run_wan_i2v_distill_model.sh`. Run the script from the repository root.
 
 ```bash
-bash scripts/wan/inference/distill/run_wan_i2v_distill_single_file.sh
+bash scripts/wan/inference/distill/run_wan_i2v_distill_model.sh
 ```
 
 > 💡 **Tip**: Other components (T5, CLIP, VAE, tokenizer, etc.) need to be manually organized into the model directory
@@ -317,15 +319,15 @@ hf download lightx2v/Wan2.2-Distill-Models \
 
 These downloads contain only DiT weights. Also prepare T5, VAE, tokenizer, and configuration files following the official model layout, and point `model_path` to the complete model directory.
 
-Keep the script's `configs/distill/wan22/wan_moe_i2v_distill_model.json` and set its `high_noise_original_ckpt` and `low_noise_original_ckpt` to the two downloaded files.
+Keep the script's `configs/distill/wan22/wan22_i2v_distill_model.json` and set its `high_noise_original_ckpt` and `low_noise_original_ckpt` to the two downloaded files.
 
-Set `model_path` and `lightx2v_path` inside `scripts/wan22/inference/distill/run_wan22_moe_i2v_distill.sh`, then run from the repository root:
+Set `model_path` and `lightx2v_path` inside `scripts/wan22/inference/distill/run_wan22_i2v_distill.sh`, then run from the repository root:
 
 ```bash
-bash scripts/wan22/inference/distill/run_wan22_moe_i2v_distill.sh
+bash scripts/wan22/inference/distill/run_wan22_i2v_distill.sh
 ```
 
-> 💡 **Tip**: For quantized weights, use `configs/distill/wan22/wan_moe_i2v_distill_quant.json` and configure the matching quantized paths, backend, and T5 weights; do not use original-precision files as quantized checkpoints.
+> For quantized weights, copy `configs/distill/wan22/wan22_i2v_distill_model.json`, set `dit_quantized` to `true` and specify `dit_quant_scheme`, `high_noise_quantized_ckpt` and `low_noise_quantized_ckpt`. Remove both original checkpoint paths.
 
 #### Scenario B: Multiple Model Files Per Directory
 
@@ -383,7 +385,7 @@ FP8:
     "high_noise_quantized_ckpt": "./models/wan2.2_models_multi/high_noise_model/wan2.2_i2v_A14b_high_noise_scaled_fp8_e4m3_lightx2v_4step.safetensors",
     "low_noise_quantized_ckpt": "./models/wan2.2_models_multi/low_noise_model/wan2.2_i2v_A14b_low_noise_scaled_fp8_e4m3_lightx2v_4step.safetensors",
     "dit_quantized": true,
-    "dit_quant_scheme": "fp8-vllm"
+    "dit_quant_scheme": "fp8-triton"
 }
 ```
 
@@ -394,7 +396,7 @@ INT8:
     "high_noise_quantized_ckpt": "./models/wan2.2_models_multi/high_noise_model/wan2.2_i2v_A14b_high_noise_int8_lightx2v_4step.safetensors",
     "low_noise_quantized_ckpt": "./models/wan2.2_models_multi/low_noise_model/wan2.2_i2v_A14b_low_noise_int8_lightx2v_4step.safetensors",
     "dit_quantized": true,
-    "dit_quant_scheme": "int8-vllm"
+    "dit_quant_scheme": "int8-triton"
 }
 ```
 
@@ -463,7 +465,7 @@ LoRA (Low-Rank Adaptation) models provide a lightweight model fine-tuning soluti
 
 LoRA files require a matching base model and cannot run independently. Set the weight path and strength through `lora_configs`; Wan2.2 MoE also needs `name` to select the high-noise or low-noise model.
 
-See the [LoRA deployment guide](../deploy_guides/lora_deploy.md#configuration-file-method) for configuration examples, static merging versus dynamic loading, and supported combinations. To produce a merged model file, use the [conversion guide](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/readme.md).
+See the [LoRA deployment guide](../deploy_guides/lora_deploy.md#configuration-file-method) for configuration examples, static merging versus dynamic loading, and supported combinations. To produce a merged model file, use the [LoRA merging instructions](https://github.com/ModelTC/LightX2V/blob/main/tools/convert/merge_lora/SKILL.md).
 
 ---
 

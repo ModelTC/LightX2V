@@ -18,8 +18,8 @@
 **.swp
 .vscode/
 .env
+.venv/
 .venvs/
-.log
 *.pid
 *.ipynb*
 build/

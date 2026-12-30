@@ -1,6 +1,5 @@
 import os
 import re
-from pathlib import Path
 
 import torch
 from loguru import logger
@@ -8,9 +7,9 @@ from safetensors import safe_open
 
 from lightx2v.common.offload.block_layout import BlockLoadContext
 from lightx2v.common.offload.shared_weight_map import consume_weight, is_store_tensor
-from lightx2v.utils.envs import *
+from lightx2v.utils.envs import GET_DTYPE
 from lightx2v_platform.base.global_var import AI_DEVICE
-from lightx2v_platform.ops.offload import copy_to_cpu, get_transposed_weight_copy
+from lightx2v_platform.ops.offload import copy_to_cpu, copy_weight_, get_transposed_weight_copy
 
 
 def resolve_block_name(name, block_index, adapter_block_index=None, is_post_adapter=False):
@@ -35,6 +34,15 @@ def resolve_block_name(name, block_index, adapter_block_index=None, is_post_adap
         return re.sub(r"\.\d+", lambda m: f".{block_index}", name, count=1)
 
 
+def get_lazy_load_file_path(lazy_load_file, weight_name_for_block=None, *, block_index=None):
+    """Resolve a single checkpoint or a block shard. Adapter keys can use a different index from their shard."""
+    if (weight_name_for_block is None and block_index is None) or os.path.isfile(lazy_load_file):
+        return lazy_load_file
+    if block_index is None:
+        block_index = weight_name_for_block.split(".")[1]
+    return os.path.join(lazy_load_file, f"block_{block_index}.safetensors")
+
+
 def get_source_tensor(source_name, weight_dict, lazy_load, lazy_load_file, use_infer_dtype, scale_force_fp32, bias_force_fp32, *, dtype=None):
     """Get the source tensor from either weight dictionary or lazy loading safetensors file.
 
@@ -52,15 +60,9 @@ def get_source_tensor(source_name, weight_dict, lazy_load, lazy_load_file, use_i
         The target tensor retrieved from the source with appropriate dtype conversion applied
     """
     if lazy_load:
-        if Path(lazy_load_file).is_file():
-            lazy_load_file_path = lazy_load_file
-        else:
-            lazy_load_file_path = os.path.join(
-                lazy_load_file,
-                f"block_{source_name.split('.')[1]}.safetensors",
-            )
-        with safe_open(lazy_load_file_path, framework="pt", device="cpu") as lazy_load_file:
-            tensor = lazy_load_file.get_tensor(source_name)
+        path = get_lazy_load_file_path(lazy_load_file, source_name)
+        with safe_open(path, framework="pt", device="cpu") as checkpoint:
+            tensor = checkpoint.get_tensor(source_name)
     else:
         tensor = weight_dict[source_name]
 
@@ -98,27 +100,6 @@ def create_pin_tensor(tensor, transpose=False, dtype=None):
     return pin_tensor
 
 
-def get_lazy_load_file_path(lazy_load_file, weight_name_for_block=None):
-    """Get the full file path for lazy loading, handling both file and directory inputs.
-
-    Args:
-        lazy_load_file: Base file or directory path for lazy loading
-        weight_name_for_block: Tensor weight name to generate block-specific file path (optional)
-
-    Returns:
-        Resolved full file path for lazy loading
-    """
-    if weight_name_for_block is None:
-        return lazy_load_file
-    if Path(lazy_load_file).is_file():
-        return lazy_load_file
-    else:
-        return os.path.join(
-            lazy_load_file,
-            f"block_{weight_name_for_block.split('.')[1]}.safetensors",
-        )
-
-
 def create_cuda_buffers(base_attrs, weight_dict, lazy_load, lazy_load_file, use_infer_dtype=None, scale_force_fp32=False, bias_force_fp32=False, *, dtype=None):
     """Create tensor buffers and move them to CUDA device (specified by AI_DEVICE).
 
@@ -139,10 +120,15 @@ def create_cuda_buffers(base_attrs, weight_dict, lazy_load, lazy_load_file, use_
     if isinstance(weight_dict, BlockLoadContext):
         return {attr: weight_dict.take(name, transpose) for name, attr, transpose in base_attrs}
     result = {}
+    copy_transposed = get_transposed_weight_copy()
     for name, attr_name, transpose in base_attrs:
         tensor = get_source_tensor(name, weight_dict, lazy_load, lazy_load_file, use_infer_dtype, scale_force_fp32, bias_force_fp32, dtype=dtype)
         if transpose:
             tensor = tensor.t()
+            if copy_transposed is not None and tensor.device.type == "cpu":
+                # Match the transposed view of the pinned source in each device slot.
+                result[attr_name] = copy_transposed(tensor, AI_DEVICE)
+                continue
         result[attr_name] = tensor.to(AI_DEVICE)
 
     return result
@@ -372,7 +358,7 @@ def load_state_dict(cls, base_attrs, lora_attrs, destination, block_index, adapt
         cuda_buffer_attr = f"{attr_name}_cuda_buffer"
         if actual_name in destination:
             if hasattr(cls, cuda_buffer_attr):
-                setattr(cls, attr_name, getattr(cls, cuda_buffer_attr).copy_(destination[actual_name], non_blocking=True))
+                setattr(cls, attr_name, copy_weight_(getattr(cls, cuda_buffer_attr), destination[actual_name], non_blocking=True))
         else:
             setattr(cls, attr_name, None)
     # Lora

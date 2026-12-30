@@ -1,4 +1,9 @@
 # Separate from the training env and legacy HPS/VideoAlign env.
 # Native Qwen3.5 support plus Transformers 5 processor_config.json compatibility.
-vllm==0.20.2
+torch==2.11.0
+torchvision==0.26.0
+numpy==2.2.6
+Pillow==11.3.0
+aiohttp==3.14.1
+omegaconf==2.3.0
 transformers==5.5.4

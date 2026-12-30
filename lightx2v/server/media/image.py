@@ -1,6 +1,9 @@
 import re
 
-from pillow_heif import get_file_mimetype
+try:  # HEIF/HEIC detection is optional.
+    from pillow_heif import get_file_mimetype
+except ImportError:  # pragma: no cover - environment dependent
+    get_file_mimetype = None
 
 from .base import MediaHandler
 
@@ -19,7 +22,7 @@ class ImageHandler(MediaHandler):
     def _extension_from_signature(self, data: bytes) -> str | None:
         if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
             return "webp"
-        if data[4:8] == b"ftyp":
+        if data[4:8] == b"ftyp" and get_file_mimetype is not None:
             extension = get_file_mimetype(data).removeprefix("image/").removesuffix("-sequence")
             if extension in ("heic", "heif"):
                 return extension

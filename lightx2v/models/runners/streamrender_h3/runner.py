@@ -12,8 +12,10 @@ import torch.nn.functional as F
 from loguru import logger
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from lightx2v.common.request import get_input_value
 from lightx2v.models.input_encoders.hf.minimax_h3.qwen3vl import MiniMaxH3Qwen3VLTextEncoder
 from lightx2v.models.networks.minimax_h3.streamrender.model import StreamRenderH3Model
+from lightx2v.models.runners.async_vae import AsyncVAEChunkDecoder
 from lightx2v.models.runners.base_runner import BaseRunner
 from lightx2v.models.runners.h3.autoregressive_runner import H3AutoregressiveRunnerMixin
 from lightx2v.models.runners.streamrender_h3.output import StreamRenderVideoOutput
@@ -23,11 +25,10 @@ from lightx2v.models.video_encoders.hf.streamrender_h3 import (
     StreamRenderH3TAEEncoder,
     prepare_picture,
 )
-from lightx2v.utils.async_vae import AsyncVAEChunkDecoder
+from lightx2v.utils.envs import seed_all
+from lightx2v.utils.parallel import is_main_process
 from lightx2v.utils.profiler import no_sync_profiling
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import seed_all
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 _QWEN_SDPA_PRIORITY = [
@@ -67,7 +68,7 @@ class StreamRenderH3Runner(H3AutoregressiveRunnerMixin, BaseRunner):
         self.model.set_scheduler(self.scheduler)
         vae_use_compile = bool(self.config.get("vae_use_compile", False))
         self.video_encoder = StreamRenderH3TAEEncoder(root / self.assets["tae"], device=AI_DEVICE, use_compile=vae_use_compile)
-        output_rank = not dist.is_initialized() or dist.get_rank() == 0
+        output_rank = is_main_process()
         self.video_decoder = StreamRenderH3CausalDecoder.from_model_path(root, device=AI_DEVICE, linear_dtype=torch.bfloat16, use_compile=vae_use_compile) if output_rank else None
         text_config = dict(self.config)
         text_config.update(
@@ -100,7 +101,7 @@ class StreamRenderH3Runner(H3AutoregressiveRunnerMixin, BaseRunner):
                 seed_all(self.input_info.seed)
                 picture, text, reference_size, generator = self._prepare_inference(self.input_info)
                 encoder_stream = self.video_encoder.create_stream()
-                output_rank = not dist.is_initialized() or dist.get_rank() == 0
+                output_rank = is_main_process()
                 decoder_stream = self.video_decoder.create_stream() if output_rank else None
                 reference_history = torch.empty((24, 0, reference_size[0] // 16, reference_size[1] // 16), device=AI_DEVICE)
                 video_history = torch.empty((24, 0, height // 16, width // 16), device=AI_DEVICE)
@@ -207,7 +208,7 @@ class StreamRenderH3Runner(H3AutoregressiveRunnerMixin, BaseRunner):
     def _publish_decoded(self, output, video, _index):
         if video is not None:
             pixels = video.transpose(1, 2)
-            self.record_video_chunk(pixels, layout="BCTHW", value_range=(0, 1))
+            self.record_video_chunk(pixels, value_range=(0, 1))
             output.append(pixels)
 
     def _prepare_inference(self, input_info):
@@ -263,19 +264,18 @@ class StreamRenderH3Runner(H3AutoregressiveRunnerMixin, BaseRunner):
         frames_total = int(input_info.num_frames or get_input_value(self.config, "num_frames"))
         picture, text, reference_size, generator = self._prepare_inference(input_info)
         encoder_stream = self.video_encoder.create_stream()
-        output_rank = not dist.is_initialized() or dist.get_rank() == 0
+        output_rank = is_main_process()
         decoder_stream = self.video_decoder.create_stream() if output_rank else None
         reference_history = torch.empty((24, 0, reference_size[0] // 16, reference_size[1] // 16), device=AI_DEVICE)
         video_history = torch.empty((24, 0, height // 16, width // 16), device=AI_DEVICE)
         audio_history = torch.empty((2, 32, 0), device=AI_DEVICE)
         output = StreamRenderVideoOutput(input_info.return_result_tensor if output_rank else False)
         async_decoder = (
-            AsyncVAEChunkDecoder.from_config(
+            AsyncVAEChunkDecoder(
                 self.config,
                 device=AI_DEVICE,
                 vae_decoder=self.video_decoder,
                 on_chunk=partial(self._publish_decoded, output),
-                dispatch_in_worker=True,
                 collect_outputs=False,
             )
             if output_rank

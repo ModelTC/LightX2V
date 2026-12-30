@@ -8,22 +8,20 @@ import torch.nn.functional as F
 import torchvision.transforms as T
 from loguru import logger
 
+from lightx2v.common.checkpoint.weights import load_weights
+
 # from lightx2v.attentions import attention
 from lightx2v.common.ops.attn import TorchSDPAWeight
 from lightx2v.models.input_encoders.hf.q_linear import (
     MusaQuantLinearFp8,
     Q8FQuantLinearFp8,
     Q8FQuantLinearInt8,
-    SglQuantLinearFp8,
+    QuantLinearFp8,
+    QuantLinearInt8,
     TorchaoQuantLinearFp8,
     TorchaoQuantLinearInt8,
-    TritonQuantLinearFp8,
-    TritonQuantLinearInt8,
-    VllmQuantLinearFp8,
-    VllmQuantLinearInt8,
 )
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
-from lightx2v.utils.utils import load_weights
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.mm.cambricon_mlu.q_linear import MluQuantLinearInt8
 from lightx2v_platform.ops.mm.iluvatar_cuda.q_linear import IluvatarQuantLinearInt8
@@ -92,14 +90,12 @@ class SelfAttention(nn.Module):
 
         # layers
         if quantized:
-            if quant_scheme in ["int8", "int8-vllm"]:
-                linear_cls = VllmQuantLinearInt8
-            elif quant_scheme in ["fp8", "fp8-sgl"]:
-                linear_cls = SglQuantLinearFp8
+            if quant_scheme == "int8-triton":
+                linear_cls = QuantLinearInt8
+            elif quant_scheme == "fp8-triton":
+                linear_cls = QuantLinearFp8
             elif quant_scheme == "fp8-musa":
                 linear_cls = MusaQuantLinearFp8
-            elif quant_scheme == "fp8-vllm":
-                linear_cls = VllmQuantLinearFp8
             elif quant_scheme == "int8-torchao":
                 linear_cls = TorchaoQuantLinearInt8
             elif quant_scheme == "fp8-torchao":
@@ -108,10 +104,6 @@ class SelfAttention(nn.Module):
                 linear_cls = Q8FQuantLinearInt8
             elif quant_scheme == "fp8-q8f":
                 linear_cls = Q8FQuantLinearFp8
-            elif quant_scheme == "int8-triton":
-                linear_cls = TritonQuantLinearInt8
-            elif quant_scheme == "fp8-triton":
-                linear_cls = TritonQuantLinearFp8
             elif quant_scheme == "int8-tmo":
                 linear_cls = MluQuantLinearInt8
             elif quant_scheme == "int8-npu":
@@ -200,14 +192,12 @@ class AttentionBlock(nn.Module):
 
         # layers
         if quantized:
-            if quant_scheme in ["int8", "int8-vllm"]:
-                linear_cls = VllmQuantLinearInt8
-            elif quant_scheme in ["fp8", "fp8-sgl"]:
-                linear_cls = SglQuantLinearFp8
+            if quant_scheme == "int8-triton":
+                linear_cls = QuantLinearInt8
+            elif quant_scheme == "fp8-triton":
+                linear_cls = QuantLinearFp8
             elif quant_scheme == "fp8-musa":
                 linear_cls = MusaQuantLinearFp8
-            elif quant_scheme == "fp8-vllm":
-                linear_cls = VllmQuantLinearFp8
             elif quant_scheme == "int8-torchao":
                 linear_cls = TorchaoQuantLinearInt8
             elif quant_scheme == "fp8-torchao":
@@ -216,10 +206,6 @@ class AttentionBlock(nn.Module):
                 linear_cls = Q8FQuantLinearInt8
             elif quant_scheme == "fp8-q8f":
                 linear_cls = Q8FQuantLinearFp8
-            elif quant_scheme == "int8-triton":
-                linear_cls = TritonQuantLinearInt8
-            elif quant_scheme == "fp8-triton":
-                linear_cls = TritonQuantLinearFp8
             elif quant_scheme == "int8-tmo":
                 linear_cls = MluQuantLinearInt8
             elif quant_scheme == "int8-npu":

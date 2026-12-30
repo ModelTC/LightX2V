@@ -1,23 +1,19 @@
 import gc
 import os
 
-import cv2
 import numpy as np
 import torch
-from PIL import Image
 from loguru import logger
 
+from lightx2v.common.request import ImageState, get_input_value
 from lightx2v.models.networks.flux2.model import Flux2DevTransformerModel, Flux2KleinTransformerModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.flux2.feature_caching.scheduler import Flux2DevSchedulerCaching, Flux2SchedulerCaching
 from lightx2v.models.schedulers.flux2.scheduler import Flux2DevScheduler, Flux2Scheduler
 from lightx2v.models.video_encoders.hf.flux2.vae import Flux2VAE
-from lightx2v.utils.image_io import save_image
-from lightx2v.utils.input_info import ImageState
-from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2, no_sync_profiling
+from lightx2v.utils.parallel import is_main_process
+from lightx2v.utils.profiler import ProfilingContext4DebugL1, ProfilingContext4DebugL2
 from lightx2v.utils.registry_factory import RUNNER_REGISTER
-from lightx2v.utils.request_defaults import get_input_value
-from lightx2v.utils.utils import is_main_process
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 torch_device_module = getattr(torch, AI_DEVICE)
@@ -298,7 +294,7 @@ class Flux2Runner(DefaultRunner):
 
     def run(self, total_steps=None):
         if self.config.get("pipefusion_parallel", False):
-            return self._run_pipefusion(total_steps)
+            return self._run_pipefusion()
         return self._run_sequential(total_steps)
 
     def _run_sequential(self, total_steps=None):
@@ -327,55 +323,24 @@ class Flux2Runner(DefaultRunner):
 
         return self.model.scheduler.latents, self.model.scheduler.generator
 
-    def _run_pipefusion(self, total_steps=None):
-        """PipeFusion denoising loop: pipeline driver controls all timesteps."""
-        from lightx2v.models.networks.flux2.infer.pipefusion import (
-            get_pipeline_runtime_state,
-            is_pipeline_last_stage,
-        )
+    def _run_pipefusion(self):
+        from lightx2v.models.networks.flux2.infer.pipefusion import Flux2PipelineDriver
 
-        if total_steps is None:
-            total_steps = self.model.scheduler.infer_steps
-
-        # Initialize pipeline runtime state (patch splitting)
-        pipeline_state = get_pipeline_runtime_state()
-        num_pipeline_patch = self.config.get("parallel", {}).get("num_pipeline_patch", 4)
-        warmup_steps = self.config.get("parallel", {}).get("pipeline_warmup_steps", 1)
-
-        pipeline_state.set_input_parameters(
-            num_pipeline_patch=num_pipeline_patch,
-            warmup_steps=warmup_steps,
-            total_tokens=self.input_info.latent_shape[1],
-        )
-
-        # Prepare inputs
-        latents = self.model.scheduler.latents
+        scheduler = self.model.scheduler
         text_encoder_output = self.inputs["text_encoder_output"]
-        prompt_embeds = text_encoder_output["prompt_embeds"]
-        text_ids = text_encoder_output.get("text_ids")
-        latent_image_ids = self.model.scheduler.latent_image_ids
-
-        timesteps = self.model.scheduler.timesteps
-
-        # Run pipeline
-        from lightx2v.models.networks.flux2.infer.pipefusion.pipeline_driver import (
-            Flux2PipelineDriver,
-        )
-
-        driver = Flux2PipelineDriver(self.model, self.config)
+        driver = Flux2PipelineDriver(self.model)
         latents = driver.run_pipeline(
-            latents=latents,
-            prompt_embeds=prompt_embeds,
-            text_ids=text_ids,
-            latent_image_ids=latent_image_ids,
-            timesteps=timesteps,
-            scheduler=self.model.scheduler,
+            latents=scheduler.latents,
+            prompt_embeds=text_encoder_output["prompt_embeds"],
+            text_ids=text_encoder_output["text_ids"],
+            latent_image_ids=scheduler.latent_image_ids,
+            timesteps=scheduler.timesteps,
+            scheduler=scheduler,
         )
+        if latents is not None:
+            scheduler.latents = latents
 
-        if latents is not None and is_pipeline_last_stage():
-            self.model.scheduler.latents = latents
-
-        return self.model.scheduler.latents, self.model.scheduler.generator
+        return scheduler.latents, scheduler.generator
 
     def get_custom_shape(self):
         default_aspect_ratios = {
@@ -467,33 +432,24 @@ class Flux2Runner(DefaultRunner):
 
     @ProfilingContext4DebugL1("RUN pipeline")
     def run_pipeline(self, input_info):
-        self.input_info = input_info
-        self.inputs = self.run_input_encoder()
-        logger.info(f"input_info: {self.input_info}")
-
-        self.set_latent_shape()
-
-        # Clear stale-KV cache at request start so a failed prior request can't
-        # leave stale KV / full K-V buffers behind (PipeFusion only).
-        if self.config.get("pipefusion_parallel", False) and getattr(self, "model", None) is not None and hasattr(self.model.transformer_infer, "clear_kv_cache"):
-            self.model.transformer_infer.clear_kv_cache()
-
-        latents, generator = self.run_dit()
-
-        # In PipeFusion mode, only the last stage has final latents
-        if self.config.get("pipefusion_parallel", False):
+        pipefusion = self.config.get("pipefusion_parallel", False)
+        if pipefusion:
             from lightx2v.models.networks.flux2.infer.pipefusion import is_pipeline_last_stage
 
             if input_info.return_result_tensor:
-                # Final latents/images exist only on the last pipeline stage and
-                # there is no cross-rank gather implemented, so rank 0 cannot
-                # return them under the standard tensor-return contract.
-                raise NotImplementedError("PipeFusion does not support return_result_tensor yet; the result exists only on the last pipeline stage.")
+                raise NotImplementedError("PipeFusion only produces images on the last stage and cannot return tensors on rank 0.")
+            self.model.transformer_infer.clear_kv_cache()
 
-            if is_pipeline_last_stage():
-                # Offload transformer weights before VAE decode to avoid OOM,
-                # then move them back afterwards so a resident runner (serving)
-                # can process the next request with weights on the device.
+        self.input_info = input_info
+        self.inputs = self.run_input_encoder()
+        logger.info(f"input_info: {self.input_info}")
+        self.set_latent_shape()
+
+        latents, generator = self.run_dit()
+        if pipefusion:
+            is_output_rank = is_pipeline_last_stage()
+            if is_output_rank:
+                # Make space for VAE decoding and restore the weights for the next request.
                 self.model.transformer_weights.to_cpu()
                 torch_device_module.empty_cache()
                 gc.collect()
@@ -504,21 +460,13 @@ class Flux2Runner(DefaultRunner):
             else:
                 images = None
         else:
+            is_output_rank = is_main_process()
             images = self.run_vae_decoder(latents)
         self.end_run()
 
-        # Save image: in PipeFusion mode, last stage has the image;
-        # in normal mode, main process (rank 0) has it.
-        if not input_info.return_result_tensor and input_info.save_result_path is not None:
-            should_save = is_pipeline_last_stage() if self.config.get("pipefusion_parallel", False) else is_main_process()
-            if should_save and images is not None:
-                method = self.config.get("save_image_method", "opencv")
-                with no_sync_profiling(), ProfilingContext4DebugL1(f"Save Image ({method}): {input_info.save_result_path}", time_unit="ms"):
-                    pixels = images[0].detach().cpu().float().permute(1, 2, 0).numpy()
-                    pixels = (pixels * 255).round().astype(np.uint8)
-                    image = Image.fromarray(pixels) if method == "pil" else cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-                    save_image(image, input_info.save_result_path, method)
-                logger.info(f"Image saved: {input_info.save_result_path}")
+        if is_output_rank and not input_info.return_result_tensor and input_info.save_result_path:
+            self.save_image_tensor(images[0], input_info.save_result_path)
+            logger.info(f"Image saved: {input_info.save_result_path}")
 
         del latents, generator
         torch_device_module.empty_cache()

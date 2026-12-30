@@ -5,6 +5,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from loguru import logger
 
+from lightx2v.common.checkpoint.quantized import ACTIVATION_QMAX, WAN_QUANTIZATION_PROFILE, validate_fp8_checkpoint
 from lightx2v.common.offload.shared_weight_coordinator import coordinate_rank_local_error
 from lightx2v.common.ops.mm.fp8_f16_accum import fp8_f16_accum_mm_unavailable_reason, validate_fp8_f16_accum_qmax
 from lightx2v.common.ops.mm.mm_weight import MMWeightWfp8channelAfp8channelF16Accum, unwrap_tp_weight
@@ -31,16 +32,13 @@ from lightx2v.models.networks.wan.infer.transformer_infer import (
 )
 from lightx2v.models.networks.wan.shared_block_weights import (
     WAN_SENSITIVE_LAYERS,
-    WanFp8VllmSharedBlockAdapter,
+    WanFp8SharedBlockAdapter,
     wan_dit_store_layout,
 )
 from lightx2v.models.networks.wan.weights.pre_weights import WanPreWeights
 from lightx2v.models.networks.wan.weights.transformer_weights import (
     WanTransformerWeights,
 )
-from lightx2v.utils.envs import *
-from lightx2v.utils.fp8_f16_accum_checkpoint import ACTIVATION_QMAX, WAN_QUANTIZATION_PROFILE, validate_checkpoint
-from lightx2v.utils.utils import *
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -59,7 +57,7 @@ class WanModel(BaseTransformerModel):
             if reason is not None:
                 raise RuntimeError(f"Wan fp8-f16-accum is unavailable: {reason}")
             if not config.get("dummy_model", False):
-                validate_checkpoint(config.get("dit_quantized_ckpt", model_path), profile=WAN_QUANTIZATION_PROFILE)
+                validate_fp8_checkpoint(config.get("dit_quantized_ckpt", model_path), profile=WAN_QUANTIZATION_PROFILE)
         super().__init__(model_path, config, device, model_type, lora_path, lora_strength)
         if self.lazy_load:
             self.remove_keys.extend(["blocks."])
@@ -148,20 +146,18 @@ class WanModel(BaseTransformerModel):
     def _load_ckpt(self, unified_dtype, sensitive_layer):
         if not self.config.get("cpu_weight_store"):
             return super()._load_ckpt(unified_dtype, sensitive_layer)
-        path = self.config.get("dit_original_ckpt") or self.config.get("transformer_model_path") or self.model_path
-        return self._attach_store_ckpt(path)
+        return self._attach_store_ckpt(self._checkpoint_path(quantized=False))
 
     def _load_quant_ckpt(self, unified_dtype, sensitive_layer):
         if not self.config.get("cpu_weight_store"):
             return super()._load_quant_ckpt(unified_dtype, sensitive_layer)
-        path = self.config.get("dit_quantized_ckpt") or self.model_path
-        return self._attach_store_ckpt(path)
+        return self._attach_store_ckpt(self._checkpoint_path(quantized=True))
 
     def _load_shared_cpu_weights(self, unified_dtype, sensitive_layer):
         """Load rank-private non-block tensors plus NUMA-shared DiT blocks."""
         local_error = None
         try:
-            adapter = WanFp8VllmSharedBlockAdapter(self.config, lora_path=self.lora_path)
+            adapter = WanFp8SharedBlockAdapter(self.config, lora_path=self.lora_path)
             non_block_path = os.path.join(self.config["dit_quantized_ckpt"], "non_block.safetensors")
             if not os.path.isfile(non_block_path):
                 raise FileNotFoundError(f"Wan non-block checkpoint not found: {non_block_path}")
@@ -234,69 +230,63 @@ class WanModel(BaseTransformerModel):
             raise ValueError(f"Cannot split {key} shape {tuple(tensor.shape)} across tensor parallel size {self.tp_size} on dimension {split_dim}")
         return tensor.chunk(self.tp_size, dim=split_dim)
 
-    def _should_load_weights(self):
-        if self.use_tp and self._use_local_tp_load():
-            return True
-        return super()._should_load_weights()
-
-    def _use_local_tp_load(self):
+    def _uses_rank0_loading(self):
+        if not self.use_tp:
+            return super()._uses_rank0_loading()
         mode = self.config.get("parallel", {}).get("tp_load_mode", "broadcast")
         if mode not in ("broadcast", "local"):
             raise ValueError(f"Unsupported Wan TP load mode: {mode!r}; expected 'broadcast' or 'local'.")
-        return mode == "local"
+        return mode == "broadcast"
 
-    def _shard_weights_locally(self, weight_dict):
+    def _load_checkpoint_weights(self, unified_dtype, sensitive_layer, *, load_from_rank0):
+        weight_dict = super()._load_checkpoint_weights(unified_dtype, sensitive_layer, load_from_rank0=load_from_rank0)
+        if not self.use_tp or load_from_rank0:
+            return weight_dict
+
         local_weights = {}
         for key, tensor in weight_dict.items():
             shards = self._split_tensor_for_tp(key, tensor)
             local_weights[key] = (tensor if shards is None else shards[self.tp_rank].contiguous()).to(self.device)
         return local_weights
 
+    def _split_weights_for_broadcast(self, weight_dict):
+        processed, meta = {}, {}
+        for key, tensor in weight_dict.items():
+            shards = self._split_tensor_for_tp(key, tensor)
+            if shards is None:
+                processed[key] = tensor
+                meta[key] = {"shape": tensor.shape, "dtype": tensor.dtype, "is_tp": False}
+            else:
+                for rank, shard in enumerate(shards):
+                    processed[f"{key}__tp_{rank}"] = shard.contiguous()
+                meta[key] = {"shape": shards[0].shape, "dtype": shards[0].dtype, "is_tp": True}
+        return processed, meta
+
     def _load_weights_from_rank0(self, weight_dict, is_weight_loader):
         if not self.use_tp:
             return super()._load_weights_from_rank0(weight_dict, is_weight_loader)
 
-        if self._use_local_tp_load():
-            if not is_weight_loader or weight_dict is None:
-                raise RuntimeError("Wan TP local loading requires every rank to load the shared checkpoint")
-            return self._shard_weights_locally(weight_dict)
-
         src_rank = 0
         target_device = self._rank_device()
 
-        if is_weight_loader:
-            processed, meta = {}, {}
-            for key, tensor in weight_dict.items():
-                shards = self._split_tensor_for_tp(key, tensor)
-                if shards is None:
-                    processed[key] = tensor
-                    meta[key] = {"shape": tensor.shape, "dtype": tensor.dtype, "is_tp": False}
-                else:
-                    for rank, shard in enumerate(shards):
-                        processed[f"{key}__tp_{rank}"] = shard.contiguous()
-                    meta[key] = {"shape": shards[0].shape, "dtype": shards[0].dtype, "is_tp": True}
-            obj_list = [meta]
-        else:
-            obj_list = [None]
-
-        dist.broadcast_object_list(obj_list, src=src_rank)
-        synced_meta = obj_list[0]
+        processed, synced_meta = self._prepare_tp_broadcast(weight_dict, is_weight_loader)
 
         distributed = {k: torch.empty(m["shape"], dtype=m["dtype"], device=target_device) for k, m in synced_meta.items()}
 
+        # Only global rank 0 reads the checkpoint, so every TP group needs the same broadcasts.
         for key in sorted(synced_meta.keys()):
             m = synced_meta[key]
             if m["is_tp"]:
                 for r in range(self.tp_size):
                     buf = processed[f"{key}__tp_{r}"].to(target_device) if is_weight_loader else torch.empty(m["shape"], dtype=m["dtype"], device=target_device)
-                    dist.broadcast(buf, src=src_rank, group=self.tp_group)
+                    dist.broadcast(buf, src=src_rank)
                     if r == self.tp_rank:
                         distributed[key].copy_(buf)
                     del buf
             else:
                 if is_weight_loader:
                     distributed[key].copy_(processed[key].to(target_device))
-                dist.broadcast(distributed[key], src=src_rank, group=self.tp_group)
+                dist.broadcast(distributed[key], src=src_rank)
 
         return {name: tensor.to(self.device) for name, tensor in distributed.items()}
 

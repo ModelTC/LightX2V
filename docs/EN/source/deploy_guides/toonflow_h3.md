@@ -25,7 +25,7 @@ The launch commands below use two H200 GPUs on one Linux host. H3 Image runs on 
 
 ### Prepare the environment, weights, and cache
 
-Activate a CUDA-enabled LightX2V environment and install the required dependencies, or use the official LightX2V Docker image. The example configurations use SageAttention 2. The video configuration also uses `sgl-kernel`, and the Qwen3-VL encoder in H3 Image requires `transformers>=5.15.0`. The host needs enough system RAM for the weights that the chosen configuration offloads to the CPU. [LightX2V installation](../getting_started/quickstart.md)
+Use a CUDA-enabled LightX2V environment or the existing Docker image. The examples use SageAttention 2. The Qwen3-VL encoder in H3 Image requires `transformers>=5.15.0`. Reserve enough host RAM for the weights offloaded to the CPU. See [LightX2V installation](../getting_started/quickstart.md).
 
 Open two terminals on the GPU host. In each terminal, change to the root of the same LightX2V checkout, activate the same Python environment, and run the shared setup below. If you already have the weights, use your existing model directories. Both services use the single-GPU configurations supplied with the repository.
 
@@ -81,7 +81,7 @@ CUDA_VISIBLE_DEVICES="1" LIGHTX2V_CACHE_DIR="$PWD/save_results/toonflow/video" \
     --host 127.0.0.1 --port 18541 --metric_port 18543
 ```
 
-For multi-GPU inference, the repository provides `torchrun` launch scripts for both models. Both scripts default to four GPUs with SP4. For video on two GPUs, use `minimax_h3_tp.json` with TP2. Set the repository path, model path, and GPU IDs in each script, and set `--nproc_per_node` to the number of GPUs assigned to that service. In the video launcher, use `--model-variant ref2av`. Keep the listening address, API port, and metrics port shown above for each service. [H3 Image multi-GPU launcher](../../../../scripts/minimax_h3_image/server/start_server_sp4.sh) · [H3 Video multi-GPU launcher](../../../../scripts/minimax_h3/server/start_server_parallel.sh)
+For multi-GPU inference, the repository provides `torchrun` launch scripts for both models. Both scripts default to four GPUs with SP4. Set the repository path, model path, and GPU IDs in each script, and set `--nproc_per_node` to the number of GPUs assigned to that service. In the video launcher, use `--model-variant ref2av`. Keep the listening address, API port, and metrics port shown above for each service. [H3 Image multi-GPU launcher](../../../../scripts/minimax_h3_image/server/start_server_sp4.sh) · [H3 Video multi-GPU launcher](../../../../scripts/minimax_h3/server/start_server_parallel.sh)
 
 ### Forward the service ports (optional)
 

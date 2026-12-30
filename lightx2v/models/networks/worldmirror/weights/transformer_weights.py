@@ -32,9 +32,10 @@ Key-naming: hard-coded to match the HY-WorldMirror-2.0 checkpoint layout
 from __future__ import annotations
 
 import torch
+from loguru import logger
 
 from lightx2v.common.modules.weight_module import WeightModule, WeightModuleList
-from lightx2v.utils.global_paras import CALIB
+from lightx2v.common.ops.mm.mm_weight import MMWeight
 from lightx2v.utils.registry_factory import (
     CONV2D_WEIGHT_REGISTER,
     LN_WEIGHT_REGISTER,
@@ -47,6 +48,46 @@ _CAMERA_LN_EPS = 1e-5
 # and use a slightly larger epsilon in the source impl (``nn.LayerNorm`` default
 # = 1e-5) — keeping them separate avoids a silent numerical drift.
 _QK_LN_EPS = 1e-5
+
+
+class _CalibrationMM(MMWeight):
+    """Track the input range across WorldMirror scenes for FP8 inference."""
+
+    def __init__(self, weight_name, bias_name, *, ema):
+        super().__init__(weight_name, bias_name)
+        self.ema = ema
+        self.running_absmax = None
+        self.count = 0
+
+    def apply(self, input_tensor):
+        if self.ema:
+            # Preserve the original EMA sampling cadence (calls 1, 3, 5, ...).
+            if self.count % 2 == 0:
+                value = input_tensor.detach().abs().max().cpu()
+                self.running_absmax = value if self.running_absmax is None else 0.9 * self.running_absmax + 0.1 * value
+            self.count += 1
+        else:
+            value = input_tensor.detach().abs().max().cpu().float()
+            self.running_absmax = value if self.running_absmax is None else torch.maximum(self.running_absmax, value)
+
+        weight, bias = self.weight, self.bias
+        if weight.dtype != input_tensor.dtype and input_tensor.dtype in (torch.float16, torch.bfloat16):
+            weight = weight.to(input_tensor.dtype)
+            if bias is not None:
+                bias = bias.to(input_tensor.dtype)
+
+        output = input_tensor.new_empty((input_tensor.shape[0], weight.shape[1]))
+        if bias is not None:
+            return torch.addmm(bias, input_tensor, weight, out=output)
+        return torch.mm(input_tensor, weight, out=output)
+
+
+def _linear(name, mm_type, force_fp32):
+    if force_fp32:
+        mm_type = "Default-ForceFp32"
+    if mm_type in ("CalibMax", "Calib"):
+        return _CalibrationMM(f"{name}.weight", f"{name}.bias", ema=mm_type == "Calib")
+    return MM_WEIGHT_REGISTER[mm_type](f"{name}.weight", f"{name}.bias")
 
 
 class VitBlockWeights(WeightModule):
@@ -68,14 +109,7 @@ class VitBlockWeights(WeightModule):
         super().__init__()
         self.block_name = block_name
         # --- Attention ---
-        qkv_scheme = "Default-ForceFp32" if use_fp32_attn_qkv else mm_type
-        self.add_module(
-            "attn_qkv",
-            MM_WEIGHT_REGISTER[qkv_scheme](
-                f"{block_name}.attn.qkv.weight",
-                f"{block_name}.attn.qkv.bias",
-            ),
-        )
+        self.add_module("attn_qkv", _linear(f"{block_name}.attn.qkv", mm_type, use_fp32_attn_qkv))
         if qk_norm:
             self.add_module(
                 "attn_q_norm",
@@ -97,14 +131,7 @@ class VitBlockWeights(WeightModule):
         # per-tensor activation quantization — an optional fp32 override
         # mirrors the "keep the shortcut side clean" trick common in fp8
         # transformer recipes.
-        proj_scheme = "Default-ForceFp32" if use_fp32_attn_proj else mm_type
-        self.add_module(
-            "attn_proj",
-            MM_WEIGHT_REGISTER[proj_scheme](
-                f"{block_name}.attn.proj.weight",
-                f"{block_name}.attn.proj.bias",
-            ),
-        )
+        self.add_module("attn_proj", _linear(f"{block_name}.attn.proj", mm_type, use_fp32_attn_proj))
         # --- Pre-norms ---
         self.add_module(
             "norm1",
@@ -123,22 +150,8 @@ class VitBlockWeights(WeightModule):
             ),
         )
         # --- MLP ---
-        fc1_scheme = "Default-ForceFp32" if use_fp32_fc1 else mm_type
-        self.add_module(
-            "mlp_fc1",
-            MM_WEIGHT_REGISTER[fc1_scheme](
-                f"{block_name}.mlp.fc1.weight",
-                f"{block_name}.mlp.fc1.bias",
-            ),
-        )
-        fc2_scheme = "Default-ForceFp32" if use_fp32_fc2 else mm_type
-        self.add_module(
-            "mlp_fc2",
-            MM_WEIGHT_REGISTER[fc2_scheme](
-                f"{block_name}.mlp.fc2.weight",
-                f"{block_name}.mlp.fc2.bias",
-            ),
-        )
+        self.add_module("mlp_fc1", _linear(f"{block_name}.mlp.fc1", mm_type, use_fp32_fc1))
+        self.add_module("mlp_fc2", _linear(f"{block_name}.mlp.fc2", mm_type, use_fp32_fc2))
 
 
 class CameraHeadParamPredictorWeights(WeightModule):
@@ -153,22 +166,8 @@ class CameraHeadParamPredictorWeights(WeightModule):
 
     def __init__(self, *, mm_type: str, use_fp32_fc1: bool = False, use_fp32_fc2: bool = True):
         super().__init__()
-        fc1_scheme = "Default-ForceFp32" if use_fp32_fc1 else mm_type
-        self.add_module(
-            "fc1",
-            MM_WEIGHT_REGISTER[fc1_scheme](
-                "cam_head.param_predictor.fc1.weight",
-                "cam_head.param_predictor.fc1.bias",
-            ),
-        )
-        fc2_scheme = "Default-ForceFp32" if use_fp32_fc2 else mm_type
-        self.add_module(
-            "fc2",
-            MM_WEIGHT_REGISTER[fc2_scheme](
-                "cam_head.param_predictor.fc2.weight",
-                "cam_head.param_predictor.fc2.bias",
-            ),
-        )
+        self.add_module("fc1", _linear("cam_head.param_predictor.fc1", mm_type, use_fp32_fc1))
+        self.add_module("fc2", _linear("cam_head.param_predictor.fc2", mm_type, use_fp32_fc2))
 
 
 class DPTOutputConv2Weights(WeightModule):
@@ -239,22 +238,8 @@ class WorldMirrorTransformerWeights(WeightModule):
         self.config = config
         self.depth = depth
         self.cam_trunk_depth = cam_trunk_depth
-        # run_calib forces every MM leaf to a calibration scheme so a
-        # forward-pass sweep fills ``CALIB["absmax"]`` with per-layer input
-        # absmax. Inference accuracy is intentionally identical to Default
-        # (Calib variants do standard fp32 mm and only piggyback on the
-        # forward to record stats), so the collected scales correspond to
-        # the reference numerical path.
-        #
-        # Default is ``CalibMax`` (running-max absmax) because the fp8
-        # activation quantizer benefits from a no-clip scale — WorldMirror
-        # has occasional high-magnitude attention outliers that EMA would
-        # smooth past. The legacy ``Calib`` scheme (EMA, designed for
-        # NVFP4) is still reachable via ``run_calib_mode="ema"``.
-        run_calib = bool(config.get("run_calib", False)) if hasattr(config, "get") else False
-        calib_mode = config.get("run_calib_mode", "max") if hasattr(config, "get") else "max"
-        if run_calib:
-            mm_type = {"max": "CalibMax", "ema": "Calib"}.get(calib_mode, "CalibMax")
+        if config.get("run_calib", False):
+            mm_type = "Calib" if config.get("run_calib_mode", "max") == "ema" else "CalibMax"
         else:
             mm_type = config.get("dit_quant_scheme", "Default")
         self._mm_type = mm_type
@@ -266,13 +251,8 @@ class WorldMirrorTransformerWeights(WeightModule):
         # few blocks shape patch features directly from the Dino backbone
         # and the last few feed DPT heads; empirically both regions are
         # disproportionately sensitive to fp8 activation quantization.
-        fp32_first = int(config.get("fp32_first_n_blocks", 0) or 0) if hasattr(config, "get") else 0
-        fp32_last = int(config.get("fp32_last_n_blocks", 0) or 0) if hasattr(config, "get") else 0
-
-        def _block_mm_type(i: int) -> str:
-            if i < fp32_first or i >= depth - fp32_last:
-                return "Default-ForceFp32"
-            return mm_type
+        fp32_first = config.get("fp32_first_n_blocks") or 0
+        fp32_last = config.get("fp32_last_n_blocks") or 0
 
         # Per-sublayer edge protection (task ζ): while ``use_fp32_<sublayer>``
         # forces that layer fp32 across every block (most conservative),
@@ -284,8 +264,8 @@ class WorldMirrorTransformerWeights(WeightModule):
         # of the ViT trunk. Leaving a knob per sublayer means we can push
         # proj into fp8 in 70%+ of blocks while still protecting the edges.
         def _sublayer_edge(key: str):
-            first = int(config.get(f"fp32_{key}_first_n_blocks", 0) or 0) if hasattr(config, "get") else 0
-            last = int(config.get(f"fp32_{key}_last_n_blocks", 0) or 0) if hasattr(config, "get") else 0
+            first = config.get(f"fp32_{key}_first_n_blocks") or 0
+            last = config.get(f"fp32_{key}_last_n_blocks") or 0
             return first, last
 
         _qkv_first, _qkv_last = _sublayer_edge("attn_qkv")
@@ -310,14 +290,14 @@ class WorldMirrorTransformerWeights(WeightModule):
                 return True
             if edge_last and i >= depth - edge_last:
                 return True
-            return bool(config.get(key, False)) if hasattr(config, "get") else False
+            return config.get(key, False)
 
         self.add_module(
             "frame_blocks",
             WeightModuleList(
                 VitBlockWeights(
                     f"visual_geometry_transformer.frame_blocks.{i}",
-                    mm_type=_block_mm_type(i),
+                    mm_type=mm_type,
                     ln_type=ln_type,
                     qk_norm=vgt_qk_norm,
                     use_fp32_fc2=_block_use_fp32(i, "use_fp32_fc2"),
@@ -333,7 +313,7 @@ class WorldMirrorTransformerWeights(WeightModule):
             WeightModuleList(
                 VitBlockWeights(
                     f"visual_geometry_transformer.global_blocks.{i}",
-                    mm_type=_block_mm_type(i),
+                    mm_type=mm_type,
                     ln_type=ln_type,
                     qk_norm=vgt_qk_norm,
                     use_fp32_fc2=_block_use_fp32(i, "use_fp32_fc2"),
@@ -349,20 +329,19 @@ class WorldMirrorTransformerWeights(WeightModule):
         # world-space position. Keeping it fp32 is cheap (4 blocks, ~15 MB)
         # and recovers the last bit of gaussian-count agreement. Opt in via
         # ``cam_refine_fp32`` in the runtime config.
-        cam_refine_fp32 = bool(config.get("cam_refine_fp32", False)) if hasattr(config, "get") else False
-        cam_mm_type = "Default-ForceFp32" if cam_refine_fp32 else mm_type
+        cam_refine_fp32 = config.get("cam_refine_fp32", False)
         self.add_module(
             "cam_refine_blocks",
             WeightModuleList(
                 VitBlockWeights(
                     f"cam_head.refine_net.{i}",
-                    mm_type=cam_mm_type,
+                    mm_type=mm_type,
                     ln_type=ln_type,
                     qk_norm=cam_qk_norm,
-                    use_fp32_fc2=cam_refine_fp32 or (bool(config.get("use_fp32_fc2", False)) if hasattr(config, "get") else False),
-                    use_fp32_attn_proj=cam_refine_fp32 or (bool(config.get("use_fp32_attn_proj", False)) if hasattr(config, "get") else False),
-                    use_fp32_attn_qkv=cam_refine_fp32 or (bool(config.get("use_fp32_attn_qkv", False)) if hasattr(config, "get") else False),
-                    use_fp32_fc1=cam_refine_fp32 or (bool(config.get("use_fp32_fc1", False)) if hasattr(config, "get") else False),
+                    use_fp32_fc2=cam_refine_fp32 or config.get("use_fp32_fc2", False),
+                    use_fp32_attn_proj=cam_refine_fp32 or config.get("use_fp32_attn_proj", False),
+                    use_fp32_attn_qkv=cam_refine_fp32 or config.get("use_fp32_attn_qkv", False),
+                    use_fp32_fc1=cam_refine_fp32 or config.get("use_fp32_fc1", False),
                     ln_eps=_CAMERA_LN_EPS,
                 )
                 for i in range(cam_trunk_depth)
@@ -376,7 +355,7 @@ class WorldMirrorTransformerWeights(WeightModule):
         # runs them at fp32 — putting them in the WM tree just formalises
         # that in the Default-ForceFp32 scheme, cleaning up the "identify
         # fp32 critical by isinstance" heuristic in bf16 cast.
-        self._extended_scope = bool(config.get("wm_extended_scope", False)) if hasattr(config, "get") else False
+        self._extended_scope = config.get("wm_extended_scope", False)
         if self._extended_scope:
             # cam_head.param_predictor: fc1 follows quant scheme; fc2 is
             # always fp32 because MlpFP32.forward_infer casts the input.
@@ -384,7 +363,7 @@ class WorldMirrorTransformerWeights(WeightModule):
                 "cam_param_predictor",
                 CameraHeadParamPredictorWeights(
                     mm_type=mm_type,
-                    use_fp32_fc1=bool(config.get("use_fp32_param_predictor_fc1", False)) if hasattr(config, "get") else False,
+                    use_fp32_fc1=config.get("use_fp32_param_predictor_fc1", False),
                     use_fp32_fc2=True,
                 ),
             )
@@ -395,7 +374,7 @@ class WorldMirrorTransformerWeights(WeightModule):
             # output_conv2 container — registering it would just immediately
             # KeyError at load time because the disabled head's keys are
             # not in the safetensors. Mapping mirrors model.py:_HEAD_MAPPING.
-            disable_heads = config.get("disable_heads", None) if hasattr(config, "get") else None
+            disable_heads = config.get("disable_heads")
             disabled = set(disable_heads or [])
             head_disable_map = {
                 "depth": "depth_head",
@@ -431,11 +410,10 @@ class WorldMirrorTransformerWeights(WeightModule):
     # ------------------------------------------------------------------
     def load(self, weight_dict):
         cfg = self.config
-        auto_quant = bool(cfg.get("weight_auto_quant", False)) if hasattr(cfg, "get") else False
-        if not auto_quant:
+        if not cfg.get("weight_auto_quant", False):
             super().load(weight_dict)
             return
-        for _, leaf in self._walk_leaves():
+        for _, leaf in self.named_weight_leaves():
             load_func = getattr(leaf, "load_func", None)
             if load_func is None or getattr(leaf, "weight_scale_name", None) is None:
                 leaf.load(weight_dict)
@@ -462,38 +440,22 @@ class WorldMirrorTransformerWeights(WeightModule):
             if hasattr(leaf, "post_process"):
                 leaf.post_process()
 
-    # ------------------------------------------------------------------
-    # Calibration export: after running inference under ``run_calib=True``
-    # (which swaps every MM leaf to the ``Calib`` scheme), the global
-    # ``CALIB["absmax"]`` dict carries the per-weight-name absmax for
-    # activations. Convert each entry to an fp8-pertensor ``input_scale =
-    # absmax / 448`` and save to a safetensors so subsequent runs can load
-    # it and feed it into the quantized load path.
-    # ------------------------------------------------------------------
-    def export_calibration(self, path: str, fp8_e4m3_max: float = 448.0):
-        """Write per-layer input_scale safetensors for the WM leaves.
-
-        Called after one or more inference runs performed with
-        ``run_calib=True``. The resulting file contains keys of the form
-        ``<weight_name stripped of .weight>.input_scale`` holding a 1-dim
-        fp32 tensor equal to ``absmax_input / 448`` (the fp8 e4m3 max).
-
-        Returns the number of scale entries written.
-        """
+    def export_calibration(self, path: str, fp8_e4m3_max: float = 448.0) -> int:
+        """Save FP32 input scales accumulated across scenes by this model."""
         from safetensors.torch import save_file
 
-        out: dict[str, torch.Tensor] = {}
-        for _, leaf in self._walk_leaves():
-            wn = getattr(leaf, "weight_name", None)
-            if wn is None:
+        out = {}
+        values = []
+        for _, leaf in self.named_weight_leaves():
+            if not isinstance(leaf, _CalibrationMM) or leaf.running_absmax is None:
                 continue
-            absmax = CALIB.get("absmax", {}).get(wn)
-            if absmax is None:
-                continue
-            scale = (absmax.float() / fp8_e4m3_max).to(torch.float32).reshape(1)
-            scale_key = wn.removesuffix(".weight") + ".input_scale"
-            out[scale_key] = scale.clone()
+            key = leaf.weight_name.removesuffix(".weight") + ".input_scale"
+            out[key] = (leaf.running_absmax.float() / fp8_e4m3_max).reshape(1)
+            values.append(float(leaf.running_absmax))
+        if not out:
+            raise ValueError("No WorldMirror calibration samples to export")
         save_file(out, path)
+        logger.info(f"[calib] absmax stats: n={len(values)} min={min(values):.3e} max={max(values):.3e} mean={sum(values) / len(values):.3e}")
         return len(out)
 
     # ------------------------------------------------------------------
@@ -509,9 +471,7 @@ class WorldMirrorTransformerWeights(WeightModule):
         latter also needs re-pinning because ``torch.empty(..., pin_memory=
         True).to(dtype)`` would drop the pin_memory flag.
         """
-        import torch
-
-        for _, leaf in self._walk_leaves():
+        for _, leaf in self.named_weight_leaves():
             is_force_fp32 = leaf.__class__.__name__ in (
                 "MMWeightForceFp32",
                 "Conv2dWeightForceFp32",
@@ -566,23 +526,9 @@ class WorldMirrorTransformerWeights(WeightModule):
         here would just blow their weights away.
         """
         block_swap_prefixes = ("frame_blocks.", "global_blocks.", "cam_refine_blocks.")
-        for leaf_name, leaf in self._walk_leaves():
+        for leaf_name, leaf in self.named_weight_leaves():
             if not leaf_name.startswith(block_swap_prefixes):
                 continue
             for attr in ("weight", "bias", "weight_scale", "input_scale"):
                 if not hasattr(leaf, attr):
                     setattr(leaf, attr, None)
-
-    def _walk_leaves(self, prefix: str = ""):
-        """Yield (name, leaf) for every MM/LN leaf in the tree."""
-
-        def _recurse(mod, pfx):
-            for name, sub in mod._modules.items():
-                if sub is None:
-                    continue
-                if isinstance(sub, (WeightModule, WeightModuleList)):
-                    yield from _recurse(sub, pfx + name + ".")
-                else:
-                    yield pfx + name, sub
-
-        yield from _recurse(self, prefix)

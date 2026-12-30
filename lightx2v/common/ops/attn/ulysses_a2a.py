@@ -41,6 +41,10 @@ class TorchUlyssesA2A:
         return output_tensor, work
 
 
+# Bind once so direct SP/EP calls and the backend factory use the same collective.
+TorchUlyssesA2A = A2A_BACKEND_REGISTER.get("torch", TorchUlyssesA2A)
+
+
 class RoundRobinUlyssesA2A:
     """Pairwise round-robin exchange used by the legacy 4090 path."""
 

@@ -1,0 +1,35 @@
+{
+  "attn_type": "flash_attn3",
+  "dit_quantized": true,
+  "dit_quant_scheme": "fp8-triton",
+  "text_encoder_quantized": true,
+  "text_encoder_quant_scheme": "fp8-triton",
+  "dense_weight_sharding": true,
+  "use_turbo_vae": true,
+  "magi2_direct_video_output": true,
+  "vae_decode_parallel": true,
+  "lazy_load": false,
+  "text_encoder_cpu_offload": true,
+  "vae_cpu_offload": true,
+  "cpu_offload": false,
+  "use_compile": false,
+  "warmup": false,
+  "load_workers": 4,
+  "parallel": {
+    "cfg_p_size": 1,
+    "seq_p_size": 8,
+    "seq_p_attn_type": "ulysses",
+    "ep_size": 8,
+    "overlap_ep": true
+  },
+  "request_defaults": {
+    "seconds": 5.0,
+    "aspect_ratio": "16:9",
+    "infer_steps": 16,
+    "video_shift": 7.0,
+    "audio_shift": 3.0,
+    "generate_audio": true,
+    "video_decoder": "turbo",
+    "seed": 42
+  }
+}

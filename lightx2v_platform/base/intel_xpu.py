@@ -62,7 +62,3 @@ class IntelXpuDevice:
         local_rank = int(os.environ["LOCAL_RANK"])
         torch.xpu.set_device(local_rank)
         dist.init_process_group(backend="xccl")
-
-
-# Register alias "xpu" for backward compatibility
-PLATFORM_DEVICE_REGISTER["xpu"] = IntelXpuDevice

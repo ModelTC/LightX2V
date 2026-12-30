@@ -75,6 +75,7 @@ SAMPLE_PROCESSOR_REGISTER = Register()
 
 
 _MODEL_MODULES = {
+    "z_image_turbo": "lightx2v_train.model_zoo.z_image.z_image_turbo",
     "flux2_dev": "lightx2v_train.model_zoo.flux2.flux2_dev",
     "flux2_dev_edit": "lightx2v_train.model_zoo.flux2.flux2_dev_edit",
     "flux2_klein": "lightx2v_train.model_zoo.flux2.flux2_klein",
@@ -94,6 +95,7 @@ _MODEL_MODULES = {
 }
 
 _TRAINER_MODULES = {
+    "d_opsd": "lightx2v_train.trainers.d_opsd.trainer",
     "video_cfg_distill": "lightx2v_train.trainers.cfg_distill.trainer",
     "video_cfg_trajectory_distill": "lightx2v_train.trainers.cfg_trajectory_distill.trainer",
     "autoregressive_dmd": "lightx2v_train.trainers.dmd.autoregressive_dmd",
@@ -109,6 +111,7 @@ _TRAINER_MODULES = {
 }
 
 _INFERENCER_MODULES = {
+    "d_opsd_image_infer": "lightx2v_train.infer.d_opsd_image",
     "image_infer": "lightx2v_train.infer.image",
     "lingbot_video_t2v_infer": "lightx2v_train.infer.video",
     "wan_t2v_infer": "lightx2v_train.infer.video",
@@ -119,6 +122,7 @@ _INFERENCER_MODULES = {
 }
 
 _SAMPLE_PROCESSOR_MODULES = {
+    "z_image_turbo": "lightx2v_train.model_zoo.z_image.data_process",
     "flux2_dev": "lightx2v_train.model_zoo.flux2.data_process",
     "flux2_dev_edit": "lightx2v_train.model_zoo.flux2.data_process",
     "flux2_klein": "lightx2v_train.model_zoo.flux2.data_process",
@@ -146,6 +150,8 @@ def _ensure_data_registered(data_name):
         return
     if data_name == "image_dataset":
         import lightx2v_train.data.image_dataset  # noqa: F401
+    elif data_name == "paired_caption_dataset":
+        import lightx2v_train.data.paired_caption_dataset  # noqa: F401
     elif data_name == "cache_dataset":
         import lightx2v_train.data.cache_dataset  # noqa: F401
     elif data_name in {"prompt_dataset", "video_dataset"}:
@@ -229,7 +235,7 @@ def build_data(config, train_or_val, sample_processor=None):
             "sample_processor": sample_processor,
             "unconditional_prompt": getattr(sample_processor, "unconditional_prompt", " "),
         }
-        if data_name in {"image_dataset", "video_dataset"}
+        if data_name in {"image_dataset", "paired_caption_dataset", "video_dataset"}
         else {}
     )
     return DATA_REGISTER[data_name](data_config_split, train_or_val=train_or_val, **kwargs)

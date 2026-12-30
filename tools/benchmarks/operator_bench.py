@@ -296,6 +296,7 @@ def parse_backend_assignments(values: list[str]) -> dict[str, list[str]]:
         if not separator or family not in FAMILIES or not backends:
             raise ValueError(f"backend must use FAMILY=NAME1,NAME2: {value}")
         require(family not in result, f"duplicate backend family: {family}")
+        require(len(backends) == len(set(backends)), f"duplicate backend name: {value}")
         result[family] = backends
     return result
 
@@ -327,7 +328,7 @@ def environment(device: str) -> dict[str, Any]:
         }
     smi = _command(["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,utilization.gpu", "--format=csv,noheader,nounits"])
     value["nvidia_smi"] = smi.stdout.splitlines() if smi is not None and smi.returncode == 0 else []
-    commit = _command(["git", "rev-parse", "HEAD"])
+    commit = _command(["git", "-C", os.path.dirname(__file__), "rev-parse", "HEAD"])
     value["git_commit"] = commit.stdout.strip() if commit is not None and commit.returncode == 0 else None
     return value
 
@@ -456,7 +457,7 @@ def _sparse_work(prepared):
     """Read production compute facts outside timing; retain no QKV or mask."""
     import tempfile
 
-    from lightx2v.utils.workload_stats import WorkloadStats
+    from lightx2v.common.workload_stats import WorkloadStats
 
     with tempfile.TemporaryDirectory(prefix="lightx2v-bench-stats-") as directory:
         with WorkloadStats(Path(directory) / "stats", families=["attention"], max_calls=2):
@@ -669,12 +670,6 @@ def run_suite(
     return {"written": written, "skipped_existing": len(existing), "status_counts": dict(statuses), "raw": str(output)}
 
 
-def _matches(record: dict[str, Any], case: dict[str, Any]) -> bool:
-    raw = record.get("case") if isinstance(record.get("case"), dict) else {}
-    source = raw.get("source") if isinstance(raw.get("source"), dict) else {}
-    return source.get("canonical_case_id") == case["case_id"] and _input_identity(raw) == _input_identity(case)
-
-
 def _peak_family(precision: dict[str, Any]) -> str | None:
     for value in (precision.get("peak_family"), precision.get("quant"), precision.get("weight_dtype"), precision.get("input_dtype")):
         lowered = normalize_dtype(value, "")
@@ -767,12 +762,14 @@ def build_recommendation_report(
         for record in records:
             run = (record.get("case") or {}).get("run") or {}
             require(run.get("catalog_fingerprint") == fingerprint, "raw backend catalog differs from report catalog")
+    cases = {case["case_id"]: case for case in shape_suite["cases"]}
     matched: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
     unmatched = 0
     for record in records:
-        cases = [case for case in shape_suite["cases"] if _matches(record, case)]
-        if len(cases) == 1:
-            matched[cases[0]["case_id"]].append(record)
+        raw = record.get("case") or {}
+        case_id = (raw.get("source") or {}).get("canonical_case_id")
+        if case_id in cases and _input_identity(raw) == _input_identity(cases[case_id]):
+            matched[case_id].append(record)
         else:
             unmatched += 1
     matched_records = [record for items in matched.values() for record in items]
@@ -822,15 +819,13 @@ def build_recommendation_report(
         for backend, items in sorted(grouped.items()):
             run_ids = [str(item.get("run_id")) for item in items]
             require(len(run_ids) == len(set(run_ids)), f"duplicate run id: {case['case_id']}.{backend}")
-            contracts = {json.dumps(item["case"].get("run") or {}, sort_keys=True) for item in items}
-            precisions = {json.dumps(item["case"].get("precision") or {}, sort_keys=True) for item in items}
-            require(len(contracts) == 1 and len(precisions) == 1, f"mixed raw contract: {case['case_id']}.{backend}")
-            precision = json.loads(next(iter(precisions)))
-            ok = [item for item in items if item.get("status") == "ok"]
+            precision = items[0]["case"].get("precision") or {}
+            require(all((item["case"].get("precision") or {}) == precision for item in items), f"mixed raw contract: {case['case_id']}.{backend}")
+            ok_metrics = [item["metrics"] for item in items if item.get("status") == "ok"]
             errors = [item for item in items if item.get("status") != "ok"]
-            autotune_configs = {json.dumps(item["metrics"].get("autotune"), sort_keys=True) for item in ok}
-            require(len(autotune_configs) <= 1, f"mixed autotune contract: {case['case_id']}.{backend}")
-            latencies = [float(item["metrics"]["latency_ms_mean"]) for item in ok]
+            autotune = ok_metrics[0].get("autotune") if ok_metrics else None
+            require(all(metrics.get("autotune") == autotune for metrics in ok_metrics), f"mixed autotune contract: {case['case_id']}.{backend}")
+            latencies = [metrics["latency_ms_mean"] for metrics in ok_metrics]
             median = statistics.median(latencies) if latencies else None
             spread_ms = max(latencies) - min(latencies) if latencies else None
             spread_pct = spread_ms / median * 100 if median and spread_ms is not None else None
@@ -839,46 +834,40 @@ def build_recommendation_report(
                 status = "correctness_failed"
             elif any(_fatal_cuda_error(item.get("error") or {}) for item in errors):
                 status = "measurement_error"
-            elif errors and not ok:
+            elif errors and not ok_metrics:
                 stages = {(item.get("error") or {}).get("stage") for item in errors}
                 status = "unavailable" if stages <= {"support", "prepare"} else "measurement_error"
             elif errors:
                 status = "measurement_error"
-            elif len(ok) < required_runs:
+            elif len(ok_metrics) < required_runs:
                 status = "insufficient_runs"
             elif spread_pct is not None and spread_pct > max_spread_pct and spread_ms > max_spread_ms:
                 status = "unstable"
             else:
                 status = "accepted"
-            rate_values = []
-            rate_metric = None
-            for item in ok:
-                for name in RATE_UNITS:
-                    if name != "dense_equivalent_tflops" and item["metrics"].get(name) is not None:
-                        rate_metric = name
-                        rate_values.append(float(item["metrics"][name]))
-                        break
-            rate = statistics.median(rate_values) if rate_values else None
-            rate_unit = RATE_UNITS.get(rate_metric)
-            dense_equivalent_values = [float(item["metrics"]["dense_equivalent_tflops"]) for item in ok if item["metrics"].get("dense_equivalent_tflops") is not None]
-            dense_equivalent_rate = statistics.median(dense_equivalent_values) if dense_equivalent_values else None
+            sparse = case["operator_family"] == "sparse_attention"
             # 只汇总raw中实际记录的计算量/块密度，不反推，也不掩盖缺失的repeat。
             compute_ranges = {}
             for field in ("work", "dense_equivalent_work", "block_density_actual"):
-                counts = [item["metrics"].get(field) for item in ok]
+                counts = [metrics.get(field) for metrics in ok_metrics]
                 compute_ranges[field] = [min(counts), max(counts)] if counts and all(count is not None for count in counts) else None
-            sparse = case["operator_family"] == "sparse_attention"
-            if sparse and ok:
+            dense_equivalent_values = [metrics["dense_equivalent_tflops"] for metrics in ok_metrics if metrics.get("dense_equivalent_tflops") is not None]
+            dense_equivalent_rate = statistics.median(dense_equivalent_values) if dense_equivalent_values else None
+            rate_metric = None
+            if sparse:
                 require(
-                    rate_metric == "actual_tflops"
-                    or rate_metric is None
-                    and all("work" in item["metrics"] and item["metrics"]["work"] is None and item["metrics"].get("actual_compute_count_available") is False for item in ok),
-                    f"sparse raw lacks actual rate: {case['case_id']}.{backend}",
-                )
-                require(
-                    len(dense_equivalent_values) == len(ok),
+                    len(dense_equivalent_values) == len(ok_metrics),
                     f"sparse raw lacks dense-equivalent rate: {case['case_id']}.{backend}",
                 )
+                # 旧 raw 的 actual_tflops 可能由块密度估算，只有显式标记的实际采样可用。
+                if not all(metrics.get("actual_compute_count_available") for metrics in ok_metrics):
+                    compute_ranges["work"] = compute_ranges["block_density_actual"] = None
+                if compute_ranges["work"] is not None:
+                    rate_metric = "actual_tflops"
+            elif ok_metrics:
+                rate_metric = next((name for name in RATE_UNITS if name != "dense_equivalent_tflops" and name in ok_metrics[0]), None)
+            rate = statistics.median(metrics[rate_metric] for metrics in ok_metrics) if rate_metric else None
+            rate_unit = RATE_UNITS.get(rate_metric)
             family = _peak_family(precision)
             peak_entry, peak_variant, peak_status = _select_peak(platform_value, family, precision)
             peak = peak_entry.get("dense_rate") if peak_entry else None
@@ -886,13 +875,13 @@ def build_recommendation_report(
                 peak_status = "rate_unavailable"
             elif peak_status == "available" and peak_entry.get("unit") != rate_unit:
                 peak_status = "unit_mismatch"
-            efficiency = rate / float(peak) if rate is not None and peak and peak_status == "available" else None
-            dense_equivalent_efficiency = dense_equivalent_rate / float(peak) if dense_equivalent_rate is not None and peak and peak_status == "available" else None
+            efficiency = rate / peak if peak_status == "available" else None
+            dense_equivalent_efficiency = dense_equivalent_rate / peak if dense_equivalent_rate is not None and peak_entry and peak_entry["unit"] == "TFLOPS" else None
             assessments[backend] = {
                 "status": status,
                 "accepted": status == "accepted",
                 "correctness": [{"run_id": item.get("run_id"), **(item.get("correctness") or {"checked": False})} for item in items],
-                "autotune": json.loads(next(iter(autotune_configs))) if autotune_configs else None,
+                "autotune": autotune,
                 "latency_ms": median,
                 "spread_pct": spread_pct,
                 "spread_ms": spread_ms,
@@ -1181,13 +1170,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "run":
             shape_suite = load_suite(args.suite)
+            assignments = parse_backend_assignments(args.backend)
             raw_path = args.output_dir / "raw.jsonl"
             registry = load_registry(args.plugin)
             candidate_catalog = probe_backend_catalog(registry, args.device)
             run_summary = run_suite(
                 shape_suite,
                 raw_path,
-                parse_backend_assignments(args.backend),
+                assignments,
                 args.plugin,
                 repeat_runs=args.repeat_runs,
                 warmup=args.warmup,

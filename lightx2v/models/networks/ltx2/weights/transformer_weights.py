@@ -25,9 +25,6 @@ class LTX2TransformerWeights(WeightModule):
         self.mm_type = config.get("dit_quant_scheme", "Default")
         if self.mm_type != "Default":
             assert config.get("dit_quantized") is True
-        if config.get("do_mm_calib", False):
-            self.mm_type = "Calib"
-            assert not config.get("cpu_offload", False)
         self.lazy_load = self.config.get("lazy_load", False)
         self.skip_fp8_block_index = self.config.get("skip_fp8_block_index", [])
         self.register_offload_buffers(config, lazy_load_path, lora_path)
@@ -101,7 +98,7 @@ class LTX2TransformerBlock(WeightModule):
         # implementation is selected consistently by rms_norm_type.
         self.add_module(
             "norm",
-            RMS_WEIGHT_REGISTER[config.get("rms_norm_type", "sgl-kernel")](
+            RMS_WEIGHT_REGISTER[config.get("rms_norm_type", "rmsnorm-triton")](
                 weight_name=None,
                 create_cuda_buffer=create_cuda_buffer,
                 create_cpu_buffer=create_cpu_buffer,
@@ -348,7 +345,7 @@ class LTX2Attention(WeightModule):
 
         self.lazy_load = lazy_load
         self.lazy_load_file = lazy_load_file
-        self.attn_rms_norm_type = self.config.get("rms_norm_type", "sgl-kernel")
+        self.attn_rms_norm_type = self.config.get("rms_norm_type", "rmsnorm-triton")
         self.apply_gated_attention = self.config.get("apply_gated_attention", False)
         self.add_module(
             "rope",
@@ -551,7 +548,7 @@ class LTX2AttentionTP(WeightModule):
 
         self.lazy_load = lazy_load
         self.lazy_load_file = lazy_load_file
-        self.attn_rms_norm_type = self.config.get("rms_norm_type", "sgl-kernel")
+        self.attn_rms_norm_type = self.config.get("rms_norm_type", "rmsnorm-triton")
         self.apply_gated_attention = self.config.get("apply_gated_attention", False)
         self.add_module(
             "rope",
