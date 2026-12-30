@@ -2,12 +2,12 @@ import torch
 import torch.distributed as dist
 from torch.nn import functional as F
 
-from lightx2v.common.checkpoint.lora import prepare_diffusers_lora
 from lightx2v.models.networks.base_model import BaseTransformerModel
 from lightx2v.models.networks.z_image.infer.offload.transformer_infer import ZImageOffloadTransformerInfer
 from lightx2v.models.networks.z_image.infer.post_infer import ZImagePostInfer
 from lightx2v.models.networks.z_image.infer.pre_infer import ZImagePreInfer
 from lightx2v.models.networks.z_image.infer.transformer_infer import ZImageTransformerInfer
+from lightx2v.models.networks.z_image.lora import prepare_lora_weights
 from lightx2v.models.networks.z_image.weights.post_weights import ZImagePostWeights
 from lightx2v.models.networks.z_image.weights.pre_weights import ZImagePreWeights
 from lightx2v.models.networks.z_image.weights.transformer_weights import ZImageTransformerWeights
@@ -36,16 +36,7 @@ class ZImageTransformerModel(BaseTransformerModel):
 
     def _load_lora_file(self, file_path, dtype=None):
         weights = super()._load_lora_file(file_path, dtype=dtype)
-        weights, pairs = prepare_diffusers_lora(file_path, weights, self.config.get("lora_configs"), allow_diffs=True)
-        if self.dit_quantized or self.lazy_load:
-            return weights
-
-        shapes = self._lora_weight_shapes if self.config.get("lora_mode", "merge") == "separate" else {key: tensor.shape for key, tensor in self.original_weight_dict.items()}
-        for key, pair in pairs.items():
-            shape = (weights[pair["up_key"]].shape[0], weights[pair["down_key"]].shape[1])
-            if shapes.get(key) != shape:
-                raise ValueError(f"Z-Image LoRA target or shape mismatch: {key}")
-        return weights
+        return prepare_lora_weights(self, file_path, weights)
 
     def _init_infer_class(self):
         if self.config.get("feature_caching", "NoCaching") == "NoCaching":

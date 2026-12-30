@@ -8,7 +8,7 @@ from loguru import logger
 
 from lightx2v.common.request import ImageState, get_input_value
 from lightx2v.models.input_encoders.hf.z_image.qwen3_model import Qwen3Model_TextEncoder
-from lightx2v.models.networks.lora_adapter import TransformerLoraAdapter
+from lightx2v.models.networks.z_image.lora import ZImageLoraAdapter
 from lightx2v.models.networks.z_image.model import ZImageTransformerModel
 from lightx2v.models.runners.default_runner import DefaultRunner
 from lightx2v.models.schedulers.z_image.scheduler import ZImageScheduler
@@ -44,7 +44,7 @@ class ZImageRunner(DefaultRunner):
 
         model = ZImageTransformerModel(os.path.join(self.config["model_path"], "transformer"), self.config, self.init_device, **lora_kwargs)
         if loras and not separate:
-            TransformerLoraAdapter(model).apply_lora(loras)
+            ZImageLoraAdapter(model).apply_lora(loras)
         return model
 
     def load_text_encoder(self):
