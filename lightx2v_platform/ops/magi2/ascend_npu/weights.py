@@ -7,15 +7,23 @@ from lightx2v.models.networks.magi2.weights.common import Magi2ModalityLinearWei
 from .mindie_fused_mhmoe import MINDIE_BF16_LEAF_NAMES, MINDIE_FUSED_BF16_MOE_BACKEND, MINDIE_MOE_BACKENDS, MINDIE_PACKED_LEAF_NAMES, MX_GROUP_SIZE
 
 
-class _MXFP8Projection(Magi2ModalityLinearWeights):
+class _MXProjection(Magi2ModalityLinearWeights):
+    """Modality-aware container for the offline MX (group-32 E8M0) attention projections."""
+
+    def __init__(self, config, weight_name, **kwargs):
+        super().__init__(config, weight_name, **kwargs)
+        # MXFP8 stores one byte per element; MXFP4 packs two FP4 values per byte.
+        self.elem_factor = 2 if config.get("dit_quant_scheme") == "mxfp4-npu" else 1
+
     def split_weight_dict(self, weight_dict):
         # The shared splitter handles the weight. Split group-32 scales on the same modality boundaries.
         if self.linears is not None and self.weight_name in weight_dict:
             scales = weight_dict.pop(self.weight_name + "_scale", None)
             if scales is not None:
-                shape = (self.num_modality * self.out_features, weight_dict[self.weight_name].shape[-1] // MX_GROUP_SIZE)
+                k = weight_dict[self.weight_name].shape[-1] * self.elem_factor
+                shape = (self.num_modality * self.out_features, k // MX_GROUP_SIZE)
                 if scales.shape != shape:
-                    raise ValueError(f"{self.weight_name}: expected MXFP8 scales {shape}, got {tuple(scales.shape)}")
+                    raise ValueError(f"{self.weight_name}: expected MX scales {shape}, got {tuple(scales.shape)}")
                 for mm, scale in zip(self.linears, scales.chunk(self.num_modality, dim=0)):
                     weight_dict[mm.weight_name + "_scale"] = scale
         super().split_weight_dict(weight_dict)
@@ -25,9 +33,9 @@ def projection_weights(config, weight_name, **kwargs):
     scheme = config.get("attn_quant_scheme")
     if scheme:
         config = dict(config, dit_quant_scheme=scheme)
-    if config.get("dit_quant_scheme") != "mxfp8-npu":
+    if config.get("dit_quant_scheme") not in ("mxfp8-npu", "mxfp4-npu"):
         return Magi2ModalityLinearWeights(config, weight_name, **kwargs)
-    projection = _MXFP8Projection(config, weight_name, **kwargs)
+    projection = _MXProjection(config, weight_name, **kwargs)
     for mm in projection.linears or (projection.linear,):
         mm.set_config(config)
     return projection

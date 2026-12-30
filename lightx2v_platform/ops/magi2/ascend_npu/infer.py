@@ -14,6 +14,7 @@ from .kernels import rainfusion_attention
 from .mindie_fused_mhmoe import (
     MINDIE_FUSED_BF16_MOE_BACKEND,
     MINDIE_FUSED_MOE_BACKEND,
+    MINDIE_FUSED_W4A4_MOE_BACKEND,
     MINDIE_FUSED_W8A8_MOE_BACKEND,
     begin_mhmoe_step,
     clear_mindie_caches,
@@ -24,6 +25,7 @@ _MOE_PRECISION = {
     MINDIE_FUSED_MOE_BACKEND: "mixed",
     MINDIE_FUSED_BF16_MOE_BACKEND: "bf16",
     MINDIE_FUSED_W8A8_MOE_BACKEND: "w8a8",
+    MINDIE_FUSED_W4A4_MOE_BACKEND: "w4a4",
 }
 
 

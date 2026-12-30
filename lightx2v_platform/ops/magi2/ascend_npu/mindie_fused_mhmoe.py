@@ -15,11 +15,13 @@ tensors plus scales to MindIE-SD's two-phase public API:
 * :func:`mindiesd.fused_mhmoe` runs every forward with the cached bundle and
   the per-request ``modality_group_sizes``.
 
-Three quantization paths are supported by this adapter:
+Four quantization paths are supported by this adapter:
 
 * ``moe_precision="mixed"``  : routed W4A4 MXFP4 + shared/modality W8A8 MXFP8;
 * ``moe_precision="w8a8"``   : routed + shared/modality all W8A8 MXFP8
   (``packing="mxfp8_e4m3fn"`` -> ``local_moe_ffn_w8a8``);
+* ``moe_precision="w4a4"``   : routed + shared/modality all W4A4 MXFP4
+  (``packing="mxfp4_e2m1"`` on both -> ``local_moe_ffn_w4a4``);
 * ``moe_precision="bf16"``   : no quantization, BF16 routed + shared/modality.
 
 The ``w8a8`` path uses the same two-phase interface: MindIE-SD infers the
@@ -53,18 +55,21 @@ NATIVE_MOE_BACKEND = "native"
 MINDIE_FUSED_MOE_BACKEND = "mindie_fused"
 MINDIE_FUSED_BF16_MOE_BACKEND = "mindie_fused_bf16"
 MINDIE_FUSED_W8A8_MOE_BACKEND = "mindie_fused_w8a8"
+MINDIE_FUSED_W4A4_MOE_BACKEND = "mindie_fused_w4a4"
 MINDIE_MOE_BACKENDS = (
     MINDIE_FUSED_MOE_BACKEND,
     MINDIE_FUSED_BF16_MOE_BACKEND,
     MINDIE_FUSED_W8A8_MOE_BACKEND,
+    MINDIE_FUSED_W4A4_MOE_BACKEND,
 )
 VALID_MOE_BACKENDS = (NATIVE_MOE_BACKEND,) + MINDIE_MOE_BACKENDS
 
 MX_GROUP_SIZE = 32
 QUANT_PRECISION_MIXED = "mixed"
 QUANT_PRECISION_W8A8 = "w8a8"
+QUANT_PRECISION_W4A4 = "w4a4"
 QUANT_PRECISION_BF16 = "bf16"
-VALID_MOE_PRECISIONS = (QUANT_PRECISION_MIXED, QUANT_PRECISION_W8A8, QUANT_PRECISION_BF16)
+VALID_MOE_PRECISIONS = (QUANT_PRECISION_MIXED, QUANT_PRECISION_W8A8, QUANT_PRECISION_W4A4, QUANT_PRECISION_BF16)
 
 # Raw official-BF16 target names (relative to ``blocks.N.mlp``) that are replaced
 # by packed uint8 (mixed) or transposed/stacked BF16 (bf16) weights under
@@ -480,6 +485,64 @@ def quantize_mindie_moe_unit(
     return out
 
 
+def quantize_mindie_w4a4_moe_unit(
+    raw: dict[str, torch.Tensor],
+    *,
+    prefix: str,
+    hidden_size: int,
+    moe_head_dim: int,
+    intermediate_size: int,
+    num_modality: int,
+    routed_rows: int | None = None,
+) -> dict[str, torch.Tensor]:
+    """Pop the raw official BF16 MoE tensors and return all-W4A4 (MXFP4) packed tensors.
+
+    Every routed gate/up/down and shared/modality expert is quantized with OCP
+    MXFP4 E2M1 (clip 7.25, group 32, E8M0 scales) and handed to MindIE-SD
+    ``fused_mhmoe`` as ``MHMoEQuantWeight(packing="mxfp4_e2m1")`` plus
+    ``SharedExpertWeights(packing="mxfp4_e2m1")``; MindIE-SD infers the shared
+    packing from the packed ``w_fc1`` width (``hidden // 2``) and dispatches the
+    pure W4A4 d512 kernel ``local_moe_ffn_w4a4``.  Leaf names match
+    :func:`quantize_mindie_moe_unit`.  Packed shapes (two FP4 values per byte
+    along the reduction axis, scales one byte per 32 unpacked elements):
+
+    * routed gate/up ``[rows, I, D // 2]`` + scale ``[rows, I, D // 32]``;
+    * routed down ``[rows, D, I // 2]`` + scale ``[rows, D, I // 32]``;
+    * shared/modality fc1 ``[1+N, 2I, hidden // 2]`` + scale ``[1+N, 2I, hidden // 32]``;
+    * shared/modality fc2 ``[1+N, hidden, I // 2]`` + scale ``[1+N, hidden, I // 32]``.
+    """
+    w13, w2, shared1, shared2, mod1, mod2 = _pop_and_validate_raw_moe(
+        raw,
+        prefix=prefix,
+        hidden_size=hidden_size,
+        moe_head_dim=moe_head_dim,
+        intermediate_size=intermediate_size,
+        num_modality=num_modality,
+        routed_rows=routed_rows,
+    )
+    out: dict[str, torch.Tensor] = {}
+    packed_prefix = f"{prefix}.mindie"
+
+    # Routed experts: MXFP4 along the head_dim (gate/up) / intermediate (down) inner axis.
+    gate = w13[:, :intermediate_size, :].contiguous()
+    up = w13[:, intermediate_size:, :].contiguous()
+    for name, tensor in (("w_gate", gate), ("w_up", up), ("w_down", w2.contiguous())):
+        q, s = quantize_mxfp4_tensor(tensor)
+        out[f"{packed_prefix}.{name}_weight"] = q
+        out[f"{packed_prefix}.{name}_weight_scale"] = s
+
+    # Shared + modality experts: MXFP4 stacked [gate; up], expert 0 = shared, 1.. = modalities.
+    fc1 = torch.cat([shared1.unsqueeze(0), mod1.view(num_modality, 2 * intermediate_size, hidden_size)], dim=0).contiguous()
+    fc2 = torch.cat([shared2.unsqueeze(0), mod2.view(num_modality, hidden_size, intermediate_size)], dim=0).contiguous()
+    q1, s1 = quantize_mxfp4_tensor(fc1)
+    q2, s2 = quantize_mxfp4_tensor(fc2)
+    out[f"{packed_prefix}.w_shared_fc1"] = q1
+    out[f"{packed_prefix}.w_shared_fc1_scale"] = s1
+    out[f"{packed_prefix}.w_shared_fc2"] = q2
+    out[f"{packed_prefix}.w_shared_fc2_scale"] = s2
+    return out
+
+
 def quantize_mindie_w8a8_moe_unit(
     raw: dict[str, torch.Tensor],
     *,
@@ -649,7 +712,7 @@ def _prepare_weights(
     ``shared_expert`` (slot 0) and ``modality_expert`` (slots 1..3).  Both are
     adjacent slices of the same storage, so MindIE-SD's merge is zero-copy.
     """
-    quantized = moe_precision in (QUANT_PRECISION_MIXED, QUANT_PRECISION_W8A8)
+    quantized = moe_precision in (QUANT_PRECISION_MIXED, QUANT_PRECISION_W8A8, QUANT_PRECISION_W4A4)
     shared_count = int(w_shared_fc1.shape[0])
     expected_shared_count = 1 + 3
     if shared_count != expected_shared_count:
@@ -951,6 +1014,7 @@ __all__ = [
     "MINDIE_FUSED_MOE_BACKEND",
     "MINDIE_FUSED_BF16_MOE_BACKEND",
     "MINDIE_FUSED_W8A8_MOE_BACKEND",
+    "MINDIE_FUSED_W4A4_MOE_BACKEND",
     "MINDIE_MOE_BACKENDS",
     "VALID_MOE_BACKENDS",
     "MINDIE_RAW_MOE_KEYS",
@@ -962,6 +1026,7 @@ __all__ = [
     "quantize_mxfp8_tensor",
     "quantize_mindie_moe_unit",
     "quantize_mindie_w8a8_moe_unit",
+    "quantize_mindie_w4a4_moe_unit",
     "prepare_mindie_bf16_moe_unit",
     "fused_mhmoe_forward",
     "clear_mindie_caches",
