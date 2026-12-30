@@ -39,6 +39,8 @@ bash scripts/z_image/z_image_turbo_t2i.sh
 
 `merge` 在启动时将 LoRA 合入非量化权重。`separate` 保留一个可动态切换的 LoRA。两种模式都会从导出文件读取 alpha，建议先用 `strength=1.0`。
 
+在上述未启用懒加载和分块卸载的 BF16 配置中，将 `lora_mode` 设为 `separate`，即可在两次推理之间调用 `pipe.runner.switch_lora(path, strength=1.0)` 切换不同 Rank 或目标层的 LoRA。请确认返回值为 `True` 后再生成图片。调用 `pipe.runner.switch_lora("")` 可恢复基础模型。包含直接权重增量（`.diff`）的文件请使用 `merge`。
+
 ## Python API
 
 [z_image_turbo.py](inference/z_image_turbo.py) 使用 FP8 DiT 权重和 CPU 卸载。额外从 [Z-Image-Turbo-Quantized](https://huggingface.co/lightx2v/Z-Image-Turbo-Quantized) 下载 `z_image_turbo_scaled_fp8_e4m3fn.safetensors`，并修改示例中的 `model_path`、`dit_quantized_ckpt` 和 `save_result_path`。

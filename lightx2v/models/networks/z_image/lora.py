@@ -43,6 +43,8 @@ def prepare_lora_weights(model, path, weights):
 
     loader = LoRALoader()
     normalized = {key: factors.pop(key) for key in loader.extract_lora_diffs(factors).values()}
+    if normalized and model.config.get("lora_mode") == "separate":
+        raise ValueError("Use lora_mode='merge' for Z-Image direct weight deltas")
     for key, pair in loader.extract_lora_pairs(factors).items():
         down, up = factors.pop(pair["down_key"]), factors.pop(pair["up_key"])
         if down.ndim != 2 or up.ndim != 2 or down.shape[0] < 1 or down.shape[0] != up.shape[1]:

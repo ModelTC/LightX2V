@@ -39,6 +39,8 @@ To load a Student LoRA exported by LightX2V Train, add these fields to [the BF16
 
 Use `merge` to fold the adapter into the dense weights at startup, or `separate` to keep one switchable adapter. Both modes read alpha from the exported file. Start with `strength` set to `1.0`.
 
+For this BF16 configuration without lazy loading or block offload, set `lora_mode` to `separate` and call `pipe.runner.switch_lora(path, strength=1.0)` between requests to replace the adapter, even if its rank or target layers differ. Check the return value before generating. Call `pipe.runner.switch_lora("")` to restore the base model. Use `merge` for direct weight deltas (`.diff`).
+
 ## Python API
 
 [z_image_turbo.py](inference/z_image_turbo.py) reads the [FP8 configuration](../../configs/z_image/z_image_turbo_t2i_fp8.json). Download FP8 weights from [Z-Image-Turbo-Quantized](https://huggingface.co/lightx2v/Z-Image-Turbo-Quantized), then set `dit_quantized_ckpt` in that JSON. Set `model_path` and `save_result_path` in the script; configure offload in the JSON if needed.

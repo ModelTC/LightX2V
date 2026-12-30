@@ -153,13 +153,8 @@ def restore_training_state(trainer, directory):
         raise ValueError(f"Invalid saved optimizer, EMA or scheduler step {step}")
     pairs = trainer.ema.pairs
     names = list(pairs)
-    # Checkpoints saved before in-place injection used PeftModel parameter names.
-    legacy_names = [f"base_model.model.{name}" for name in names]
     for key in ("student", "teacher", "masters", "ema"):
-        saved_names = list(state[key])
-        if saved_names == legacy_names:
-            state[key] = dict(zip(names, state[key].values(), strict=True))
-        elif saved_names != names:
+        if list(state[key]) != names:
             raise ValueError(f"{key} adapter names or parameter order changed.")
     _sampler(trainer.dataloader_train).load_state_dict(state["sampler"])
     for (name, (student, teacher)), master in zip(pairs.items(), trainer.masters, strict=True):
