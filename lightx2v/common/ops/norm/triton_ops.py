@@ -9,6 +9,8 @@ import triton.language as tl  # type: ignore
 from torch import Tensor
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
+from lightx2v_platform.ops.norm import get_rms_norm_triton_tile_limit
+
 try:
     from magi_compiler import magi_register_custom_op
 except ImportError:
@@ -979,6 +981,10 @@ def rms_norm_kernel(
     S, D = x_view.shape
 
     BLOCK_SIZE_SEQ = min(16, triton.next_power_of_2(max(1, S // 512)))
+    BLOCK_SIZE_DIM = triton.next_power_of_2(D)
+    tile_limit = get_rms_norm_triton_tile_limit(x.device)
+    if tile_limit is not None:
+        BLOCK_SIZE_SEQ = min(BLOCK_SIZE_SEQ, max(1, tile_limit // BLOCK_SIZE_DIM))
     grid = (triton.cdiv(S, BLOCK_SIZE_SEQ),)
 
     with torch.cuda.device(x.device):
@@ -989,7 +995,7 @@ def rms_norm_kernel(
             S,
             D,
             eps,
-            BLOCK_SIZE_DIM=triton.next_power_of_2(D),
+            BLOCK_SIZE_DIM=BLOCK_SIZE_DIM,
             BLOCK_SIZE_SEQ=BLOCK_SIZE_SEQ,
             MATCH_TORCH_RMS_CAST=match_torch_rms_cast,
         )
