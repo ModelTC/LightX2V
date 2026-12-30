@@ -20,7 +20,9 @@ class LongCatVideoAvatarScheduler(BaseScheduler):
         raw_sigmas = torch.linspace(1, 0, train_steps, dtype=torch.float32)[::stride]
         shift = config["sample_shift"]
         sigmas = shift * raw_sigmas / (1 + (shift - 1) * raw_sigmas)
+        # Keep sigmas on CPU for step selection. The Euler step only needs the differences on device.
         self.sigmas = torch.cat((sigmas, sigmas.new_zeros(1)))
+        self.sigma_deltas = self.sigmas[:-1] - self.sigmas[1:]
         self.timesteps = sigmas * train_steps
         self.noise_pred = None
 
@@ -41,7 +43,7 @@ class LongCatVideoAvatarScheduler(BaseScheduler):
         if anchor is not None:
             self.latents = torch.cat((anchor, self.latents), dim=2)
             self.num_cond_latents += 1
-        self.sigmas = self.sigmas.to(device)
+        self.sigma_deltas = self.sigma_deltas.to(device)
         self.timesteps = self.timesteps.to(device)
 
     def step_pre(self, step_index):
@@ -50,8 +52,7 @@ class LongCatVideoAvatarScheduler(BaseScheduler):
 
     def step_post(self):
         # The upstream pipeline negates the DiT prediction before its Euler step.
-        sigma_delta = self.sigmas[self.step_index] - self.sigmas[self.step_index + 1]
-        self.latents[:, :, self.num_cond_latents :] += sigma_delta * self.noise_pred
+        self.latents[:, :, self.num_cond_latents :] += self.sigma_deltas[self.step_index] * self.noise_pred
         self.noise_pred = None
 
     def clear(self):

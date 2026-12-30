@@ -4,6 +4,8 @@ from functools import lru_cache
 import torch
 import torch.distributed as dist
 
+from lightx2v.common.nag import NAG
+
 from .infer import AvatarPostInfer, AvatarPreInfer, AvatarTransformerInfer
 from .weights import AvatarWeights
 
@@ -30,6 +32,7 @@ def _make_step_modulation_cache(scheduler, pre_infer, weights):
 
 class LongCatVideoAvatarModel:
     def __init__(self, config, device):
+        self.nag = NAG.from_config(config)
         self.weights = AvatarWeights(config, device)
         self.cache_condition_kv = config.get("cache_condition_kv", False)
         self.group = config["device_mesh"].get_group(mesh_dim="seq_p") if config.get("seq_parallel", False) else None
@@ -38,7 +41,7 @@ class LongCatVideoAvatarModel:
         self.spatial_split = (rows, size // rows)
         self.rank = dist.get_rank(self.group) if self.group is not None else 0
         self.pre_infer = AvatarPreInfer(config, self.weights.pre)
-        self.transformer_infer = AvatarTransformerInfer(config, self.group, self.spatial_split)
+        self.transformer_infer = AvatarTransformerInfer(config, self.group, self.spatial_split, self.nag)
         self.post_infer = AvatarPostInfer(config, self.weights, self.group, self.spatial_split)
 
     def set_scheduler(self, scheduler):

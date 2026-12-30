@@ -98,6 +98,9 @@ class LongCatVideoAvatarRunner(DefaultRunner):
                 self.scheduler.step_post()
         return self.scheduler.latents
 
+    def init_nag(self):
+        self._nag_text_cache = {}
+
     def init_scheduler(self):
         self.scheduler = LongCatVideoAvatarScheduler(self.config)
 
@@ -196,6 +199,40 @@ class LongCatVideoAvatarRunner(DefaultRunner):
         return info
 
     def _run_input_encoder_local_s2v(self):
+        prompts = {"text": self.input_info.prompt}
+        if self.model.nag is None:
+            return self._encode_inputs(prompts)
+
+        nag_prompt = self.model.nag.negative_prompt
+        if isinstance(nag_prompt, dict):
+            mode = "single" if len(self.input_info.audio_path) == 1 else "multi"
+            nag_prompt = nag_prompt[mode]
+
+        if nag_prompt not in self._nag_text_cache:
+            prompts["nag_text"] = nag_prompt
+        encoded = self._encode_inputs(prompts)
+        if "nag_text" in prompts:
+            self._nag_text_cache[nag_prompt] = encoded["nag_text"]
+        else:
+            encoded["nag_text"] = self._nag_text_cache[nag_prompt]
+        return encoded
+
+    def _encode_inputs(self, prompts):
+        if self.text_tp_group is None:
+            encoded = self._run_and_broadcast(self._encode_on_rank0, prompts)
+        else:
+            # All ranks must enter T5 collectives after the audio and image broadcast.
+            encoded = self._run_and_broadcast(self._encode_on_rank0, {})
+            encoded.update(self._encode_text(prompts))
+
+        for key in prompts:
+            encoded[key] = self.model.pre_infer.project_text(encoded[key])
+        return encoded
+
+    def _encode_text(self, prompts):
+        return {key: self.text_encoder.infer([prompt])[0] for key, prompt in prompts.items()}
+
+    def _encode_on_rank0(self, prompts):
         if self.model.rank != 0:
             return {}
         info = self.input_info
@@ -204,9 +241,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
         silent_background = bool(info.bbox and info.bbox.get("others"))
         audio, waveform, sample_rate = self.audio_encoder.prepare_tracks(info.audio_path, total_frames, fps, info.audio_type, silent_background)
         frame_size = info.size
-        inputs = {"audio": audio}
-        if self.text_tp_group is None:
-            inputs["text"] = self.text_encoder.infer([info.prompt])[0]
+        inputs = {"audio": audio, **self._encode_text(prompts)}
         if info.image_path:
             with Image.open(info.image_path) as image:
                 image = ImageOps.exif_transpose(image).convert("RGB")
@@ -368,9 +403,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
         self.video_writer = None
         result_chunks = []
         self.check_stop()
-        encoded = self._run_and_broadcast(self.run_input_encoder)
-        text = self.text_encoder.infer([input_info.prompt])[0] if self.text_tp_group is not None else encoded.pop("text")
-        projected_text = self.model.pre_infer.project_text(text)
+        encoded = self.run_input_encoder()
         audio = encoded["audio"]
         radius = self.config["audio_window"] // 2
         indices = torch.arange(input_info.num_frames, device=self.init_device)[:, None] + torch.arange(-radius, radius + 1, device=self.init_device)
@@ -383,7 +416,9 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             start = index * (input_info.num_frames - OVERLAP_FRAMES)
             segment_audio = audio[:, (indices + start).clamp(0, audio.shape[1] - 1)]
             # All continuation segments in this request share the same anchored grid.
-            self.inputs = self.model.prepare_condition(projected_text, segment_audio, encoded.get("speaker_masks"), rope=self.inputs["rope"] if index > 1 else None)
+            self.inputs = self.model.prepare_condition(encoded["text"], segment_audio, encoded.get("speaker_masks"), rope=self.inputs["rope"] if index > 1 else None)
+            if "nag_text" in encoded:
+                self.inputs["nag_text"] = encoded["nag_text"]
             latents = run_segment(index)
             self.check_stop()
             has_next_segment = index + 1 < input_info.num_segments

@@ -45,6 +45,10 @@ def load_config(deployment_config):
 
 
 def _validate_config(config):
+    if config.get("enable_nag", False):
+        prompt = config.get("nag", {}).get("negative_prompt")
+        if isinstance(prompt, dict) and not all(isinstance(prompt.get(key), str) for key in ("single", "multi")):
+            raise ValueError("LongCat nag.negative_prompt requires string values for 'single' and 'multi'")
     if type(config["infer_steps"]) is not int or config["infer_steps"] != 8 or config["fps"] != 25:
         raise ValueError("LongCat-Video-Avatar 1.6 uses 8 distillation steps and 25 fps")
     mix_steps, mix_alpha = config["mix_steps"], config["mix_alpha"]

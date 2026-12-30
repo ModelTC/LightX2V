@@ -254,7 +254,11 @@ class DefaultRunner(BaseRunner):
         self.progress_callback = callback
 
     def run_segment(self, segment_idx=0):
-        infer_steps = self.model.scheduler.infer_steps
+        scheduler = self.model.scheduler
+        infer_steps = scheduler.infer_steps
+        nag_steps = None
+        if self.config.get("enable_nag", False):
+            nag_steps = self.model.nag.active_steps(scheduler.sigmas[:infer_steps])
 
         for step_index in range(infer_steps):
             # only for single segment, check stop signal every step
@@ -269,13 +273,15 @@ class DefaultRunner(BaseRunner):
                 logger.info(f"==> step_index: {step_index + 1} / {infer_steps}")
 
                 with ProfilingContext4DebugL1("step_pre"):
-                    self.model.scheduler.step_pre(step_index=step_index)
+                    scheduler.step_pre(step_index=step_index)
 
                 with ProfilingContext4DebugL1("🚀 infer_main"):
+                    if nag_steps is not None:
+                        self.inputs["nag_active"] = nag_steps[step_index]
                     self.model.infer(self.inputs)
 
                 with ProfilingContext4DebugL1("step_post"):
-                    self.model.scheduler.step_post()
+                    scheduler.step_post()
 
                 if self.progress_callback:
                     current_step = segment_idx * infer_steps + step_index + 1
@@ -285,7 +291,7 @@ class DefaultRunner(BaseRunner):
         if segment_idx is not None and segment_idx == self.video_segment_num - 1:
             del self.inputs
 
-        return self.model.scheduler.latents
+        return scheduler.latents
 
     def maybe_empty_cache(self, *, force: bool = False, collect_garbage: bool = False) -> bool:
         """Collect Python garbage when requested and release cached device memory under pressure."""

@@ -1,0 +1,27 @@
+{
+  "infer_steps": 8,
+  "enable_cfg": false,
+  "fps": 25,
+  "mix_steps": 4,
+  "mix_alpha": 1.0,
+  "attn_type": "flash_attn3",
+  "audio_vocal_separation": true,
+  "enable_nag": true,
+  "nag": {
+    "scale": 16,
+    "tau": 3.5,
+    "alpha": 0.65,
+    "sigma_end": 0.9,
+    "negative_prompt": {
+      "single": "White Chinese subtitles appear at the bottom of the screen.",
+      "multi": "Two people talking to each other. White Chinese subtitles appear at the bottom of the screen."
+    }
+  },
+  "request_defaults": {
+    "seed": 42,
+    "num_frames": 93,
+    "resolution": "480p",
+    "num_segments": 1,
+    "audio_type": "para"
+  }
+}

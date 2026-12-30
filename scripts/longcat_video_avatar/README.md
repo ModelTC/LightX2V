@@ -56,3 +56,45 @@ For example, pass `--num_segments 2` on the command line or `"num_segments": 2` 
 | Set exact dimensions | CLI `--size 512 768` or HTTP `"size": [512, 768]` gives a height of 512 and a width of 768. Height must be divisible by 16 × grid rows and width by 16 × grid columns. For eight GPUs the multiples are 32 and 64, respectively. |
 
 An explicit `size` takes priority, followed by an explicit `resolution`, then the deployment's `request_defaults`. [Single-GPU config](../../configs/longcat_video_avatar/h800/s2v_bf16.json) · [Four-GPU config](../../configs/longcat_video_avatar/h800/s2v_bf16_sp4.json)
+
+## Subtitle suppression with NAG
+
+To suppress unwanted subtitles in generated videos, set `"enable_nag": true` at the top level of the file passed to `--config_json`. NAG and `warmup` cannot be enabled at the same time.
+
+On a single H800, pass the [NAG example config](../../configs/longcat_video_avatar/h800/s2v_bf16_nag.json) to `--config_json` to use the following recommended settings for LongCat-Video-Avatar 1.6.
+
+```json
+{
+  "enable_nag": true,
+  "nag": {
+    "scale": 16,
+    "tau": 3.5,
+    "alpha": 0.65,
+    "sigma_end": 0.9,
+    "negative_prompt": {
+      "single": "White Chinese subtitles appear at the bottom of the screen.",
+      "multi": "Two people talking to each other. White Chinese subtitles appear at the bottom of the screen."
+    }
+  }
+}
+```
+
+When NAG is enabled, omitted fields in `nag` use their default values.
+
+| `nag` field | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `scale` | 5 | `> 1` | Guidance strength. |
+| `tau` | 2.5 | `>= 0` | Caps the magnitude of the guided output at `tau` times the original magnitude before blending. |
+| `alpha` | 0.25 | `(0, 1]` | Weight of the guided output in the blend. |
+| `sigma_end` | 0 | `[0, 1]` | Guidance stops when the noise level falls below this value. Set it to 0 to apply NAG at every denoising step. |
+
+### Negative prompts
+
+To specify separate negative prompts by track count, include both fields in `nag.negative_prompt`.
+
+- `single` applies when `audio_path` contains one path.
+- `multi` applies when `audio_path` contains two paths, even if the tracks play in sequence (`"audio_type": "add"`).
+
+To use the same negative prompt for one or two tracks, set `nag.negative_prompt` to a string such as `"Subtitles."`.
+
+If you omit `nag.negative_prompt` or set it to `null`, LongCat uses the default prompt `"Subtitles appear at the bottom of the screen."` for both track counts.
