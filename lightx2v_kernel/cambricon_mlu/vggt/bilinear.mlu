@@ -1,0 +1,70 @@
+#include <bang.h>
+#include <cnrt.h>
+
+// NHWC, five square views. A stripe contains at most 48 KiB per row.
+// Cache the two horizontally interpolated rows, including across output rows.
+constexpr int stripe_elements = 12288;
+constexpr int views = 5;
+
+__mlu_entry__ void dpt_bilinear(const float* input, float* output, int width, int size, int channels, float scale) {
+    __nram__ float source[stripe_elements];
+    __nram__ float rows[2][stripe_elements];
+    __nram__ float left[stripe_elements], right[stripe_elements];
+    __nram__ float wl[stripe_elements], wr[stripe_elements];
+    __nram__ uint32_t offsets[stripe_elements / 128];
+
+    const int span = stripe_elements / channels;
+    const int stripes = (size + span - 1) / span;
+    const int stripe = taskId % stripes;
+    const int col = stripe * span;
+    const int cols = (size - col < span) ? size - col : span;
+    const int count = cols * channels;
+    const int pixel_bytes = channels * sizeof(float);
+
+    // The final pixel uses the last interval at weight 1 (no out-of-bounds gather).
+    const int first = col * (width - 1) / (size - 1);
+    int last = first;
+    for (int i = 0; i < cols; ++i) {
+        const int x = col + i;
+        last = (x == size - 1) ? width - 2 : x * (width - 1) / (size - 1);
+        const float t = (x == size - 1) ? 1.0f : x * scale - last;
+        offsets[i] = (last - first) * pixel_bytes;
+        __bang_write_value(wl + i * channels, channels, 1.0f - t);
+        __bang_write_value(wr + i * channels, channels, t);
+    }
+
+    // Give cores on the same stripe contiguous ranges of rows across the batch.
+    const int rank = taskId / stripes;
+    const int workers = (taskDim - 1 - stripe) / stripes + 1;
+    const int begin = views * size * rank / workers;
+    const int end = views * size * (rank + 1) / workers;
+    int cached = -1;
+    for (int line = begin; line < end; ++line) {
+        const int view = line / size;
+        const int y = line % size;
+        const int low = (y == size - 1) ? width - 2 : y * (width - 1) / (size - 1);
+        const int top = view * width + low;
+        const float t = (y == size - 1) ? 1.0f : y * scale - low;
+        for (int row = top; row <= top + 1; ++row) {
+            if (row <= cached) continue;
+            __memcpy(source, input + (row * width + first) * channels, (last - first + 2) * pixel_bytes, GDRAM2NRAM);
+            __gather(left, source, offsets, pixel_bytes, NRAM2NRAM, pixel_bytes, cols);
+            __gather(right, source + channels, offsets, pixel_bytes, NRAM2NRAM, pixel_bytes, cols);
+            __bang_mul(left, left, wl, count);
+            __bang_mul(right, right, wr, count);
+            __bang_add(rows[row & 1], left, right, count);
+            cached = row;
+        }
+        __bang_mul_scalar(left, rows[top & 1], 1.0f - t, count);
+        __bang_mul_scalar(right, rows[(top + 1) & 1], t, count);
+        __bang_add(left, left, right, count);
+        __memcpy(output + (line * size + col) * channels, left, count * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+extern "C" int launch_bilinear(const float* input, float* output, int width, int size, int channels, cnrtQueue_t queue) {
+    cnrtDim3_t grid = {32, 1, 1};
+    const float scale = static_cast<float>(width - 1) / (size - 1);
+    dpt_bilinear<<<grid, cnrtFuncTypeBlock, queue>>>(input, output, width, size, channels, scale);
+    return static_cast<int>(cnrtGetLastError());
+}

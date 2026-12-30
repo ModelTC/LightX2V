@@ -1,4 +1,4 @@
-"""MLU image operations and optional VGGT two-axis rotary embeddings."""
+"""MLU image operations and optional VGGT inference kernels."""
 
 import ctypes
 import os
@@ -7,19 +7,62 @@ from functools import lru_cache
 import torch
 
 from lightx2v_platform.ops.utils import image as common
-from lightx2v_platform.ops.utils.image import interpolate, position_embedding, scale_residual
+from lightx2v_platform.ops.utils.image import position_embedding, scale_residual
 
 __all__ = ["RotaryEmbedding2D", "interpolate", "position_embedding", "scale_residual"]
 
 
 @lru_cache(maxsize=1)
-def _load_kernel(path):
+def _library(path):
     if not os.path.isabs(path):
         raise ValueError("LIGHTX2V_VGGT_MLU_KERNEL requires an absolute path")
-    kernel = ctypes.CDLL(path).launch_grid
+    return ctypes.CDLL(path)
+
+
+@lru_cache(maxsize=1)
+def _load_kernel(path):
+    kernel = _library(path).launch_grid
     kernel.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_void_p]
     kernel.restype = ctypes.c_int
     return kernel
+
+
+# (channels, input width, output width) for the two 518px VGGT DPT heads.
+_DPT_SIZES = {(256, 19, 37), (256, 37, 74), (256, 74, 148), (256, 148, 296), (128, 296, 518)}
+
+
+@lru_cache(maxsize=1)
+def _bilinear_kernel(path):
+    # Older RoPE-only libraries remain valid.
+    kernel = getattr(_library(path), "launch_bilinear", None)
+    if kernel is not None:
+        kernel.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        kernel.restype = ctypes.c_int
+    return kernel
+
+
+def _dpt_kernel(x, size):
+    path = os.environ.get("LIGHTX2V_VGGT_MLU_KERNEL")
+    if not path or x.device.type != "mlu" or x.dtype != torch.float32 or x.requires_grad or not x.is_contiguous(memory_format=torch.channels_last):
+        return None
+    batch, channels, height, width = x.shape
+    if batch != 5 or height != width or size[0] != size[1] or (channels, width, size[0]) not in _DPT_SIZES:
+        return None
+    return _bilinear_kernel(path)
+
+
+def interpolate(x, size=None, scale_factor=None, mode="bilinear", align_corners=True):
+    size = common._output_size(x, size, scale_factor)
+    kernel = _dpt_kernel(x, size) if mode == "bilinear" and align_corners else None
+    if kernel is None:
+        return common.interpolate(x, size=size, mode=mode, align_corners=align_corners)
+
+    with torch.mlu.device(x.device):
+        y = torch.empty((*x.shape[:2], *size), device=x.device, dtype=x.dtype, memory_format=torch.channels_last)
+        status = kernel(x.data_ptr(), y.data_ptr(), x.shape[-1], size[0], x.shape[1], torch.mlu.current_stream().mlu_stream)
+        if status:
+            raise RuntimeError(f"VGGT DPT resize launch failed with CNRT error {status}")
+        return y
 
 
 class RotaryEmbedding2D(common.RotaryEmbedding2D):
