@@ -8,8 +8,6 @@ from .. import SDXLOps, UNetState
 
 
 class MetaXOps(SDXLOps):
-    fast_png = True
-
     @staticmethod
     def available():
         return (

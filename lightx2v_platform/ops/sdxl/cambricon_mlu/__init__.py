@@ -21,8 +21,6 @@ class SDXLMixedLayerNorm(LayerNormWeightTemplate):
 
 
 class MLUOps(SDXLOps):
-    fast_png = True
-
     @staticmethod
     def available():
         from lightx2v_platform.ops.attn.cambricon_mlu.flash_attn import tmo

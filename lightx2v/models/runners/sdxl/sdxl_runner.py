@@ -1,3 +1,4 @@
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -44,9 +45,12 @@ class SDXLRunner(BaseRunner):
         if kind == "pil" and (output or not input_info.return_result_tensor):
             pictures = VaeImageProcessor.numpy_to_pil(VaeImageProcessor.pt_to_numpy(images))
             if output:
+                save_options = {}
+                if output.suffix.lower() == ".png":
+                    save_options = {"compress_level": 1, "compress_type": zlib.Z_RLE}
                 for index, picture in enumerate(pictures):
                     path = output if len(pictures) == 1 else output.with_name(f"{output.stem}_{index:03d}{output.suffix}")
-                    self.model.ops.save_image(picture, path)
+                    picture.save(path, **save_options)
             if not input_info.return_result_tensor:
                 images = pictures[0] if len(pictures) == 1 else pictures
         elif kind == "np":
