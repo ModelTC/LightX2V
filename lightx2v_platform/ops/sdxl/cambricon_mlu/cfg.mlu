@@ -1,0 +1,33 @@
+#include <bang.h>
+#include <cnrt.h>
+
+// Each task updates disjoint rows of the negative and positive CFG samples.
+template <int Width>
+__mlu_entry__ void cfg_add(bfloat16_t* x, const bfloat16_t* delta, const bfloat16_t* bias, int elements) {
+    constexpr int kTile = 40960;
+    constexpr int kBytes = kTile * sizeof(bfloat16_t);
+    __nram__ bfloat16_t negative[kTile], positive[kTile], update[kTile], row_bias[Width];
+    __memcpy(row_bias, bias, Width * sizeof(bfloat16_t), GDRAM2NRAM);
+    for (int offset = taskId * kTile; offset < elements; offset += taskDim * kTile) {
+        __memcpy(negative, x + offset, kBytes, GDRAM2NRAM);
+        __memcpy(positive, x + elements + offset, kBytes, GDRAM2NRAM);
+        __memcpy(update, delta + offset, kBytes, GDRAM2NRAM);
+        __bang_cycle_add(negative, negative, row_bias, kTile, Width);
+        __bang_add(positive, positive, update, kTile);
+        __memcpy(x + offset, negative, kBytes, NRAM2GDRAM);
+        __memcpy(x + elements + offset, positive, kBytes, NRAM2GDRAM);
+    }
+}
+
+extern "C" int cfg_merge(bfloat16_t* x, const bfloat16_t* delta, const bfloat16_t* bias,
+                         int tokens, int width, cnrtQueue_t stream) {
+    cnrtDim3_t grid = {32, 1, 1};
+    if (tokens == 4096 && width == 640) {
+        cfg_add<640><<<grid, cnrtFuncTypeBlock, stream>>>(x, delta, bias, tokens * width);
+    } else if (tokens == 1024 && width == 1280) {
+        cfg_add<1280><<<grid, cnrtFuncTypeBlock, stream>>>(x, delta, bias, tokens * width);
+    } else {
+        return -1;
+    }
+    return int(cnrtGetLastError());
+}

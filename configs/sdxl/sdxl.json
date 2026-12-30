@@ -1,0 +1,7 @@
+{
+    "infer_steps": 50,
+    "cfg_scale": 5.0,
+    "request_defaults": {
+        "size": [1024, 1024]
+    }
+}
