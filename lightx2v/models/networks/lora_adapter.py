@@ -49,3 +49,10 @@ class LoraAdapter:
         self.model._apply_weights(self.model.original_weight_dict)
         gc.collect()
         torch.cuda.empty_cache()
+
+
+class TransformerLoraAdapter(LoraAdapter):
+    """Use the transformer's separate-mode reader for merged LoRA as well."""
+
+    def _load_lora_file(self, file_path):
+        return self.model._load_lora_file(file_path, dtype=self.lora_dtype)

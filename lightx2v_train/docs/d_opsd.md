@@ -26,7 +26,7 @@ Select one available GPU and run the launcher. Optionally pass a custom YAML pat
 CUDA_VISIBLE_DEVICES=0 bash scripts/run_z_image_turbo_d_opsd.sh
 ```
 
-The default run takes 1,000 optimizer steps and saves every 100 steps. Each `checkpoint-XXXXXXXXX/` contains the training state and an exported PEFT adapter in `student_lora/`. Load the adapter with `PeftModel.from_pretrained(base_transformer, adapter_dir)`.
+The preset runs 1,000 optimizer steps and saves `training_state.pt` every 100 steps. With `training.d_opsd.export_student: true`, each checkpoint also contains `student_lora/pytorch_lora_weights.safetensors`. Use this file directly for [Z-Image inference](../../scripts/z_image/README.md#lora) in either `merge` or `separate` mode.
 
 To continue in the same output directory, set `resume.auto_resume: true` and rerun the command. To start from a specific checkpoint, set `resume.path` to its directory, leave auto-resume off and use a fresh output directory. Keep the weights and dataset unchanged. The step limit includes completed updates.
 

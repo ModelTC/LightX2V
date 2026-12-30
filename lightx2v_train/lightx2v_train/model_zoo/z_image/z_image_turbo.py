@@ -4,7 +4,7 @@ from pathlib import Path
 
 import torch
 from diffusers import ZImagePipeline
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig
 
 from lightx2v_train.model_capabilities import OPSDCapability
 from lightx2v_train.model_zoo.base import BaseModel
@@ -19,6 +19,7 @@ from .condition_encoder import ZImageConditionEncoder
 class ZImageTurboModel(BaseModel):
     """One frozen Z-Image backbone with student and EMA teacher PEFT adapters."""
 
+    pipeline_cls = ZImagePipeline
     lora_targets = (
         "feed_forward.w1",
         "feed_forward.w2",
@@ -43,7 +44,7 @@ class ZImageTurboModel(BaseModel):
         config = self.config["model"]
         model_path = config["pretrained_model_name_or_path"]
         # Initialize adapters on the FP32 CPU model before casting to training precision.
-        self.pipeline = ZImagePipeline.from_pretrained(
+        self.pipeline = self.pipeline_cls.from_pretrained(
             model_path,
             local_files_only=True,
             low_cpu_mem_usage=False,
@@ -104,21 +105,17 @@ class ZImageTurboModel(BaseModel):
         image = self.vae.decode(latent, return_dict=False)[0]
         return self.pipeline.image_processor.postprocess(image, output_type="pil")
 
-    def add_lora(self, rank, alpha, target_modules, *, rank_pattern=None, alpha_pattern=None):
+    def add_lora(self, rank, alpha, target_modules):
         config = LoraConfig(
             r=rank,
             lora_alpha=alpha,
             init_lora_weights="gaussian",
             target_modules=list(self.lora_targets) if target_modules is None else target_modules,
-            rank_pattern=rank_pattern or {},
-            alpha_pattern=alpha_pattern or {},
         )
-        self.transformer = get_peft_model(self.transformer, config, adapter_name="student")
-        self.transformer.add_adapter("teacher", config)
+        self.transformer.add_adapter(config, adapter_name="student")
+        self.transformer.add_adapter(config, adapter_name="teacher")
         self.transformer.set_adapter("student")
         self.transformer.to(device=self.device, dtype=self.transformer_param_dtype)
-        self.pipeline.transformer = self.transformer
-        # Parameter references are stable after single-rank PEFT wrapping and device placement.
         self._adapter_pairs = self._pair_adapters()
         with torch.no_grad():
             for student, teacher in self._adapter_pairs.values():
@@ -151,12 +148,14 @@ class ZImageTurboModel(BaseModel):
         try:
             with torch.no_grad():
                 if role == "base":
-                    with self.transformer.disable_adapter():
-                        yield
-                    return
-                self.transformer.set_adapter("teacher")
-                for _, teacher in self._adapter_pairs.values():
-                    teacher.requires_grad_(False)
+                    self.transformer.disable_adapters()
+                else:
+                    self.transformer.set_adapter("teacher")
+                    for _, teacher in self._adapter_pairs.values():
+                        teacher.requires_grad_(False)
                 yield
         finally:
-            self.transformer.set_adapter("student")
+            if role == "base":
+                self.transformer.enable_adapters()
+            else:
+                self.transformer.set_adapter("student")

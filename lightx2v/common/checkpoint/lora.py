@@ -1,11 +1,14 @@
 """Match and merge LoRA factors and direct weight deltas."""
 
+import json
 import math
+import os
 import re
 from collections.abc import Container
 
 import torch
 from loguru import logger
+from safetensors import safe_open
 
 _LORA_SUFFIXES = {
     ".lora_up.weight": ".lora_down.weight",
@@ -27,6 +30,48 @@ def normalize_lora_key(key: str) -> str:
             key = key.removeprefix(prefix)
             break
     return key.replace("lora_A", "lora_down").replace("lora_B", "lora_up")
+
+
+def prepare_diffusers_lora(path, weights, lora_configs, *, allow_diffs=False):
+    """Normalize Diffusers factors after the base loader has stripped the component prefix."""
+    normalized = {}
+    for name, tensor in weights.items():
+        key = name.replace(".default.weight", ".weight").replace(".lora.", ".lora_")
+        if key.endswith((".lora_up", ".lora_down")):
+            key += ".weight"
+        if key in normalized:
+            raise ValueError(f"Duplicate LoRA tensor after normalization: {key}")
+        normalized[key] = tensor
+
+    with safe_open(path, framework="pt", device="cpu") as source:
+        metadata = json.loads((source.metadata() or {}).get("lora_adapter_metadata", "{}"))
+    if any(metadata.get("transformer." + key) for key in ("use_rslora", "use_dora", "alpha_pattern")):
+        raise ValueError("Transformer LoRA does not support rsLoRA, DoRA or alpha_pattern")
+    path = os.path.abspath(path)
+    alpha = next((item.get("alpha") for item in lora_configs or () if os.path.abspath(item["path"]) == path), None)
+    if alpha is None:
+        alpha = metadata.get("transformer.lora_alpha")
+
+    loader = LoRALoader()
+    pairs = loader.extract_lora_pairs(normalized)
+    expected = set(loader.extract_lora_diffs(normalized).values()) if allow_diffs else set()
+    for key, pair in pairs.items():
+        alpha_key = pair["base_key"] + ".alpha"
+        expected.update((pair["down_key"], pair["up_key"], alpha_key))
+        down, up = normalized[pair["down_key"]], normalized[pair["up_key"]]
+        if down.ndim != 2 or up.ndim != 2 or down.shape[0] < 1 or down.shape[0] != up.shape[1]:
+            raise ValueError(f"Invalid LoRA pair shapes: {key}")
+        pair_alpha = pair["alpha"] if pair["alpha"] is not None else alpha
+        if pair_alpha is None:
+            continue
+        pair_alpha = float(pair_alpha)
+        if not math.isfinite(pair_alpha) or pair_alpha <= 0:
+            raise ValueError(f"LoRA requires a positive finite alpha: {key}")
+        normalized[alpha_key] = torch.tensor(pair_alpha, dtype=torch.float32, device=down.device)
+
+    if not expected or normalized.keys() - expected:
+        raise ValueError(f"Unsupported or incomplete LoRA factors in {path}")
+    return normalized, pairs
 
 
 class LoRALoader:

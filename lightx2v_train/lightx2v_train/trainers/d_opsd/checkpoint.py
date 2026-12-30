@@ -15,8 +15,6 @@ from loguru import logger
 from lightx2v_train.runtime.checkpoint import parse_checkpoint_iteration
 from lightx2v_train.runtime.monitor import config_without_secrets
 
-from .export import export_student
-
 _MARKER = "d_opsd-v1"
 
 
@@ -53,8 +51,8 @@ def _sampler(loader):
 def _signature(trainer):
     """Fields that determine the next update. A constant LR run may extend its horizon."""
     options = asdict(trainer.options)
-    options.pop("export_student", None)
-    training = {key: trainer.training_config.get(key, None) for key in ("method", "train_type", "lora", "optimizer", "gradient_checkpointing", "allow_tf32")}
+    options.pop("export_student")
+    training = {key: trainer.training_config.get(key) for key in ("method", "train_type", "lora", "optimizer", "gradient_checkpointing", "allow_tf32")}
     if trainer.lora_target_modules is None:
         training["lora"] = {**trainer._get_lora_config(), "target_modules": list(trainer.model.lora_targets)}
     return {
@@ -124,7 +122,7 @@ def save_training_state(trainer, iteration, limit):
         if trainer.validation_due(iteration):
             (staging / "validation.json").write_text(json.dumps(trainer.validation_plan()))
         if trainer.options.export_student:
-            export_student(trainer.model, staging / "student_lora")
+            trainer.model.save_lora_weights(staging, adapter_name="student", weights_subdir="student_lora")
         (staging / "_SUCCESS").write_text(_MARKER + "\n")
         staging.rename(final)
     finally:
@@ -155,8 +153,13 @@ def restore_training_state(trainer, directory):
         raise ValueError(f"Invalid saved optimizer, EMA or scheduler step {step}")
     pairs = trainer.ema.pairs
     names = list(pairs)
+    # Checkpoints saved before in-place injection used PeftModel parameter names.
+    legacy_names = [f"base_model.model.{name}" for name in names]
     for key in ("student", "teacher", "masters", "ema"):
-        if list(state[key]) != names:
+        saved_names = list(state[key])
+        if saved_names == legacy_names:
+            state[key] = dict(zip(names, state[key].values(), strict=True))
+        elif saved_names != names:
             raise ValueError(f"{key} adapter names or parameter order changed.")
     _sampler(trainer.dataloader_train).load_state_dict(state["sampler"])
     for (name, (student, teacher)), master in zip(pairs.items(), trainer.masters, strict=True):
