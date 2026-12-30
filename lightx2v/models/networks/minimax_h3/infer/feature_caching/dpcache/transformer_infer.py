@@ -41,10 +41,11 @@ def calibration_signature(config):
         "dpcache_samples",
     )
     signature = {key: config.get(key) for key in keys}
-    # Sparse attention parameters change the calibrated feature trajectory.
+    # A different sparse schedule or set of BF16 blocks changes the calibrated trajectory.
     # Keep existing dense-attention signatures compatible.
-    if config.get("attn_type") == "sol_attn":
-        signature["sol_attn_setting"] = config.get("sol_attn_setting", {})
+    if config.get("attn_type") in ("sol_attn", "aiter_attn_fp8"):
+        setting = f"{config['attn_type']}_setting"
+        signature[setting] = config.get(setting, {})
         signature["refiner_attn_type"] = config.get("refiner_attn_type")
     return signature
 
