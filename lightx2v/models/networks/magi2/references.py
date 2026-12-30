@@ -39,8 +39,8 @@ IMAGE_BUCKETS = (
 PAD_CELL = 16
 
 
-def parse_groups(value) -> list[dict]:
-    """Validate and normalize reference groups from a JSON string, file path, list of dicts, or None."""
+def parse_group_paths(value) -> list[dict]:
+    """Read and validate the groups before resolving images or probing media."""
     if value is None:
         return []
     if isinstance(value, str):
@@ -63,11 +63,19 @@ def parse_groups(value) -> list[dict]:
             raise ValueError("expected an image_path, a video_path (with optional audio_path), or a standalone audio_path")
         if any(not isinstance(p, str) for p in paths.values()):
             raise ValueError("reference paths must be strings")
+        groups.append(paths)
+    _check_counts(groups)
+    return groups
+
+
+def parse_groups(value) -> list[dict]:
+    """Normalize reference groups and check their media on the inference worker."""
+    groups = parse_group_paths(value)
+    for paths in groups:
         video = paths.get("video_path")
         if video is not None and paths.get("audio_path") == video and not video_has_audio(video):
             del paths["audio_path"]
-        groups.append(paths)
-    _check_limits(groups)
+    _check_durations(groups)
     return groups
 
 
@@ -88,7 +96,7 @@ def split_groups(groups: list[dict]) -> tuple[list[str], list[str], list[str], l
     return images, videos, audios, parents
 
 
-def _check_limits(groups: list[dict]) -> None:
+def _check_counts(groups: list[dict]) -> None:
     images, videos, audios, parents = split_groups(groups)
     standalone = [a for a, p in zip(audios, parents) if p == -1]
     errors = [
@@ -100,6 +108,14 @@ def _check_limits(groups: list[dict]) -> None:
         )
         if len(items) > limit
     ]
+    if errors:
+        raise ValueError("references exceed limits: " + "; ".join(errors))
+
+
+def _check_durations(groups: list[dict]) -> None:
+    videos = [g["video_path"] for g in groups if "video_path" in g]
+    standalone = [g["audio_path"] for g in groups if "audio_path" in g and "video_path" not in g]
+    errors = []
     low, high = CLIP_SECONDS
     for name, paths in (("videos", videos), ("standalone audios", standalone)):
         seconds = [s for s in map(media_seconds, paths) if s is not None]

@@ -110,6 +110,15 @@ class GenerationService:
                 task_data["ref_image_paths"] = await self._resolve_image_path(reference_images)
                 logger.info(f"Task {message.task_id} reference image paths: {task_data['ref_image_paths']}")
 
+            if task_data.get("reference_groups"):
+                from lightx2v.models.networks.magi2.references import parse_group_paths
+
+                groups = parse_group_paths(task_data["reference_groups"])
+                for group in groups:
+                    if "image_path" in group:
+                        group["image_path"] = await self._resolve_image_path(group["image_path"])
+                task_data["reference_groups"] = groups
+
             if hasattr(message, "image_mask_path") and message.image_mask_path:
                 task_data["image_mask_path"] = await self._resolve_image_path(message.image_mask_path)
                 logger.info(f"Task {message.task_id} image mask path: {task_data.get('image_mask_path')}")

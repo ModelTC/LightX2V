@@ -53,7 +53,7 @@ MAGI2_OFFICIAL_COMMON = {
     "reference_groups": Argument(
         type=str | list[dict],
         input_info_default=[],
-        help="Multimodal reference media groups: JSON list/file of {image_path} | {video_path[, audio_path]} | {audio_path}.",
+        help="JSON list/file of {image_path} | {video_path[, audio_path]} | {audio_path}. The HTTP API accepts server paths, HTTP(S) URLs, raw Base64 or data:image/...;base64,... for image_path.",
     ),
 }
 
