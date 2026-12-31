@@ -10,15 +10,33 @@ MAGI-2 支持文生音视频、首帧图生音视频和多模态参考生成。�
 
 ## 下载权重
 
-将 `model_path` 设为模型根目录，然后运行以下命令，从 Hugging Face 下载 [MAGI-2 权重](https://huggingface.co/sand-ai/MAGI-2)、文本编码器和音视频 VAE 权重。
+以下两种下载方式任选其一。将 `model_path` 设为本地模型根目录。
+
+### 🔥 FP8 权重（推荐）
+
+[lightx2v/MAGI-2-FP8](https://huggingface.co/lightx2v/MAGI-2-FP8) 包含经过 FP8 量化的 DiT 和 Qwen3.5 文本编码器，以及保留原始精度的音视频 VAE。完整模型约 521 GB，一条命令即可下载全部组件。
+
+```bash
+model_path=/path/to/MAGI-2-FP8
+hf download lightx2v/MAGI-2-FP8 --local-dir "$model_path"
+```
+
+将 `--model_path` 指向下载目录。H100 FA3 预设会从权重索引自动识别 FP8，无需修改 JSON 配置。
+
+### 原始 BF16 权重
+
+分别下载 [sand-ai/MAGI-2](https://huggingface.co/sand-ai/MAGI-2)、文本编码器和音视频 VAE 权重。
 
 ```bash
 model_path=/path/to/MAGI-2
-hf download sand-ai/MAGI-2 --local-dir "$model_path"
+hf download sand-ai/MAGI-2 --local-dir "$model_path/base"
+hf download sand-ai/MAGI-2-TurboVAED --local-dir "$model_path/turbo_vae"
 hf download Qwen/Qwen3.5-27B --local-dir "$model_path/text_encoder"
 hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$model_path/vae"
 hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$model_path/ear_vae"
 ```
+
+下载全部组件后，也可以[在本地将 BF16 模型转换为 FP8](../../tools/convert/quantize/SKILL.md#magi-2)。
 
 ## 在 8 张 H100 上推理
 
@@ -30,7 +48,7 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$model
 docker pull lightx2v/lightx2v:261230-torch211-cu130
 ```
 
-### 使用原始 BF16 权重生成音视频
+### 使用 FP8 或 BF16 权重生成音视频
 
 下载完成后，在同一终端执行以下命令。该示例使用 16 步去噪，生成一段 10 秒的 720p 视频，帧率为 25 fps，包含同步音频。
 
@@ -51,14 +69,14 @@ torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
 
 ### 选择启动脚本
 
-在所选脚本中，将 `lightx2v_path` 设为仓库根目录，`model_path` 设为对应的权重目录。**文生音视频脚本默认都使用 FP8 权重。** 如果使用刚下载的 BF16 权重，请将稠密版脚本中的 `--config_json` 改为上例的 BF16 配置路径。
+在所选脚本中，将 `lightx2v_path` 设为仓库根目录，`model_path` 设为对应的权重目录。**文生音视频脚本默认都使用 FP8 权重。** 如果使用原始 BF16 权重，请将稠密版脚本中的 `--config_json` 改为上例的 FA3 配置路径。
 
 | 任务 | 启动脚本 | H100 默认配置 |
 | --- | --- | --- |
 | 文生音视频（T2AV） | [run_magi2_t2av_8gpu.sh](run_magi2_t2av_8gpu.sh) | FP8 + 自研 Sage2 |
 | 文生音视频（变分辨率） | [run_magi2_t2av_8gpu_progressive.sh](run_magi2_t2av_8gpu_progressive.sh) | FP8 + 自研 Sage2 |
 | 文生音视频（稀疏注意力） | [run_magi2_t2av_8gpu_sparse.sh](run_magi2_t2av_8gpu_sparse.sh) | FP8 + 自研 Sage2（80% 稀疏） |
-| 首帧图生音视频（I2AV，`--image_path`） | [run_magi2_i2av_8gpu.sh](run_magi2_i2av_8gpu.sh) | BF16 + FA3 |
+| 首帧图生音视频（I2AV，`--image_path`） | [run_magi2_i2av_8gpu.sh](run_magi2_i2av_8gpu.sh) | BF16 或 FP8 + FA3 |
 | 多模态参考生成（`--reference_groups`） | [run_magi2_ref_8gpu.sh](run_magi2_ref_8gpu.sh) | BF16 + FA3 |
 | HTTP 服务 | [server/start_server_8gpu.sh](server/start_server_8gpu.sh) | BF16 + FA3 |
 

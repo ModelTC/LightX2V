@@ -10,15 +10,33 @@ Generate video with synchronized audio from a text prompt, a first frame, or mul
 
 ## Download weights
 
-Set `model_path` to the model directory. Run the commands below to download the [MAGI-2 weights](https://huggingface.co/sand-ai/MAGI-2) from Hugging Face along with the text encoder and the audio and video VAEs.
+Choose one of the two options below. Set `model_path` to the directory where you want to store the model.
+
+### 🔥 FP8 weights (Recommended)
+
+[lightx2v/MAGI-2-FP8](https://huggingface.co/lightx2v/MAGI-2-FP8) includes the FP8 DiT and Qwen3.5 text encoder, plus the audio and video VAEs in their original precision. The complete download is about 521 GB.
+
+```bash
+model_path=/path/to/MAGI-2-FP8
+hf download lightx2v/MAGI-2-FP8 --local-dir "$model_path"
+```
+
+Pass the downloaded directory as `--model_path`. The H100 FA3 preset detects FP8 from the weight indexes without any changes to the JSON configuration.
+
+### Original BF16 weights
+
+Download [sand-ai/MAGI-2](https://huggingface.co/sand-ai/MAGI-2) and its text encoder and audio and video VAEs.
 
 ```bash
 model_path=/path/to/MAGI-2
-hf download sand-ai/MAGI-2 --local-dir "$model_path"
+hf download sand-ai/MAGI-2 --local-dir "$model_path/base"
+hf download sand-ai/MAGI-2-TurboVAED --local-dir "$model_path/turbo_vae"
 hf download Qwen/Qwen3.5-27B --local-dir "$model_path/text_encoder"
 hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$model_path/vae"
 hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$model_path/ear_vae"
 ```
+
+You can also [convert the complete BF16 directory to FP8 locally](../../tools/convert/quantize/SKILL.md#magi-2).
 
 ## Run inference on 8 H100 GPUs
 
@@ -30,9 +48,9 @@ For NVIDIA inference, you can pull the LightX2V Docker image on the host.
 docker pull lightx2v/lightx2v:261230-torch211-cu130
 ```
 
-### First run with BF16 weights
+### First run with FP8 or BF16 weights
 
-In the same shell, use the weights downloaded above to generate a 10-second video with audio at 720p and 25 fps. The BF16 preset uses 16 denoising steps.
+In the same shell, use the weights downloaded above to generate a 10-second video with audio at 720p and 25 fps. The FA3 preset uses 16 denoising steps.
 
 ```bash
 lightx2v_path="$PWD"
@@ -51,14 +69,14 @@ torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
 
 ### Choose a launcher
 
-Set `lightx2v_path` to the repository root and `model_path` to the matching weights directory in the script you choose. **All T2AV launchers default to FP8.** To use the original BF16 weights, set `--config_json` in the dense launcher to the BF16 preset shown above.
+Set `lightx2v_path` to the repository root and `model_path` to the matching weights directory in the script you choose. **All T2AV launchers default to FP8.** To use the original BF16 weights, set `--config_json` in the dense launcher to the FA3 preset shown above.
 
 | Task | Script | Default H100 preset |
 | --- | --- | --- |
 | Text to audio and video (T2AV) | [run_magi2_t2av_8gpu.sh](run_magi2_t2av_8gpu.sh) | FP8 + Triton Sage2 |
 | T2AV with progressive resolution | [run_magi2_t2av_8gpu_progressive.sh](run_magi2_t2av_8gpu_progressive.sh) | FP8 + Triton Sage2 |
 | Text to audio and video with sparse attention | [run_magi2_t2av_8gpu_sparse.sh](run_magi2_t2av_8gpu_sparse.sh) | FP8 + Sparse Sage2 (80%) |
-| First frame to audio and video (I2AV, `--image_path`) | [run_magi2_i2av_8gpu.sh](run_magi2_i2av_8gpu.sh) | BF16 + FA3 |
+| First frame to audio and video (I2AV, `--image_path`) | [run_magi2_i2av_8gpu.sh](run_magi2_i2av_8gpu.sh) | BF16 or FP8 + FA3 |
 | Multimodal references (`--reference_groups`) | [run_magi2_ref_8gpu.sh](run_magi2_ref_8gpu.sh) | BF16 + FA3 |
 | HTTP server | [server/start_server_8gpu.sh](server/start_server_8gpu.sh) | BF16 + FA3 |
 

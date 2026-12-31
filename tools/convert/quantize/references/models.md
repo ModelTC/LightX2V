@@ -4,6 +4,22 @@
 
 Read only the matching component. Counts below are checks for the named presets. Derive the actual layer set from the selected revision, loader and checkpoint headers.
 
+## MAGI-2
+
+The [converter](../quantize_magi2.py) preserves shard names and tensor layouts. [Export the full model](../SKILL.md#magi-2) with [per-channel E4M3](backends.md) (qmax 448).
+
+| Component | FP8 weights | Original precision |
+| --- | --- | --- |
+| DiT (`base/`) | 304 matrices (QKV, attention output, dense FFN, split/merge, shared and modality-specific experts) + 72 routed expert tensors | Pre/post adapters, mHC, routers, `linear_g`, norms, attention sinks |
+| Qwen3.5-27B (`text_encoder/`) | Language MLP gate/up/down, self-attention Q/K/V/O, linear attention `in_proj_qkv`, `in_proj_z`, `out_proj` | Vision tower, embeddings, norms, convolutions, DeltaNet controls (`in_proj_a`, `in_proj_b`), LM head, MTP |
+
+Copy Wan, Turbo and EAR VAEs and `base/audio_latent_stats.safetensors` unchanged.
+
+- Append `_scale` to each full weight key. Store FP32 scales in the same shard, shaped `[out, 1]` for matrices or `[experts, out, 1]` for `W_gate_up` and `W_down` (independent per expert).
+- The [DiT loader](../../../../lightx2v/models/networks/magi2/checkpoint_io.py) applies EP slicing and gate/up interleaving to weights and scales together.
+- The [Qwen encoder](../../../../lightx2v/models/input_encoders/hf/magi2/joint_qwen35_encoder.py) runs layers 0–61, using 387 of the 400 FP8 projections exported across 64 layers.
+- In both `model.safetensors.index.json` files, include scales in `weight_map` and all indexed tensor bytes in `metadata.total_size`. The [loader](../../../../lightx2v/models/runners/magi2/config.py) reads `metadata.quant_scheme="fp8-triton"` per component. The preset selects attention separately via `attn_type`.
+
 ## Wan and SekoTalk
 
 - **Wan2.1.** Check attention, FFN and I2V image projections. For Wan Animate check the face adapter separately. For Self Forcing inspect `generator_ema` before selecting weights.
