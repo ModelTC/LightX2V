@@ -193,6 +193,10 @@ def build_data(config, train_or_val, sample_processor=None):
         split_config.pop("max_samples", None)
 
     data_name = split_config.get("name", "image_dataset")
+    if data_name == "cache_dataset" and train_or_val == "train":
+        schedule = config.get("scheduler", {}).get("sigma_schedule") or {}
+        if schedule.get("enabled", False):
+            split_config["aligned_sampling"] = True
     if train_or_val == "train" and data_name in {"prompt_dataset", "cache_dataset"}:
         generation_shapes = config.get("training", {}).get("dmd", {}).get("generation_shapes")
         if generation_shapes is not None:

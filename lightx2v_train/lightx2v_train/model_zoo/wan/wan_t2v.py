@@ -244,6 +244,13 @@ class WanT2VModel(BaseModel):
             raise RuntimeError("Wan transformer is not loaded. Set model.load_transformer=True for training.")
         return self.transformer
 
+    def build_training_flops_estimator(self):
+        from lightx2v_train.model_zoo.wan.flops import build_estimator
+
+        if self.use_causal_transformer:
+            raise ValueError("Training MFU requires a non-causal Wan T2V denoiser.")
+        return build_estimator(unwrap_ddp_module(self.denoiser_module()))
+
     def add_lora(self, rank, alpha, target_modules):
         lora_config = LoraConfig(
             r=rank,

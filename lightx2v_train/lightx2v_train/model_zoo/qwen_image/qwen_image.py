@@ -229,6 +229,11 @@ class QwenImageModel(BaseModel):
     def denoiser_module(self):
         return self.transformer
 
+    def build_training_flops_estimator(self):
+        from .flops import build_estimator
+
+        return build_estimator(self.denoiser_module())
+
     def _transformer_blocks(self):
         return self.transformer.transformer_blocks
 

@@ -75,6 +75,8 @@ class CacheDataset(Dataset):
         conditioning["active"] = "unconditional" if use_unconditional else "positive"
         conditioning["prompt"] = conditioning.get("unconditional_prompt", self.unconditional_prompt) if use_unconditional else record["prompt"]
         cache["meta"]["training_cache_path"] = str(cache_path)
+        if getattr(self, "aligned_sampling", False):
+            cache["meta"]["dataset_index"] = index
         return cache
 
     def _read_manifest(self, metadata_path):
@@ -158,6 +160,7 @@ def build_cache_dataset(
         generation_shapes=data_config_split.get("generation_shapes"),
     )
     world_size = get_data_parallel_world_size()
+    dataset.aligned_sampling = data_config_split.get("aligned_sampling", False)
     shuffle = data_config_split.get("shuffle", train_or_val == "train")
     drop_last = data_config_split.get("drop_last", False)
     sampler = None
@@ -172,7 +175,7 @@ def build_cache_dataset(
         )
         shuffle = False
         drop_last = False
-    elif world_size > 1 and train_or_val == "train":
+    elif (world_size > 1 or dataset.aligned_sampling) and train_or_val == "train":
         sampler = DistributedSampler(
             dataset,
             num_replicas=world_size,

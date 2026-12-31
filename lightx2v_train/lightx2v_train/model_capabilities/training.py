@@ -30,6 +30,7 @@ class SFTStepContext:
     noise_scheduler: Any
     running_dtype: torch.dtype
     broadcast: Callable[[Any], Any]
+    sigma_override: Tensor | None = None
 
 
 class FlowMatchingSFTCapability(ModelCapability):

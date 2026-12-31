@@ -8,9 +8,9 @@ from lightx2v_train.utils.utils import get_running_dtype
 
 
 class RectifiedFlowMatchingScheduler:
-    def __init__(self, config):
+    def __init__(self, config, *, device=None):
         self.config = config
-        self.device = get_device()
+        self.device = get_device() if device is None else torch.device(device)
 
         scheduler_config = config["scheduler"]
         self.num_train_timesteps = scheduler_config.get("num_train_timesteps", 1000)
@@ -45,12 +45,12 @@ class RectifiedFlowMatchingScheduler:
         self.infer_timesteps = None
         self.num_inference_steps = None
 
-    def sample_timestep_or_sigma(self, latent_hw=None, seq_len=None):
+    def sample_timestep_or_sigma(self, latent_hw=None, seq_len=None, *, generator=None):
         if self.timestep_distribution == "logitnormal":
-            timestep_or_sigma = torch.randn((1,), device=self.device, dtype=torch.float32) * self.logitnormal_std + self.logitnormal_mean
+            timestep_or_sigma = torch.randn((1,), device=self.device, dtype=torch.float32, generator=generator) * self.logitnormal_std + self.logitnormal_mean
             timestep_or_sigma = torch.sigmoid(timestep_or_sigma)
         elif self.timestep_distribution == "uniform":
-            timestep_or_sigma = torch.rand((1,), device=self.device)
+            timestep_or_sigma = torch.rand((1,), device=self.device, generator=generator)
         elif self.timestep_distribution == "shifted_logit_normal":
             if seq_len is None:
                 raise ValueError("scheduler.timestep_distribution='shifted_logit_normal' requires seq_len.")

@@ -344,11 +344,10 @@ class GenericFlowMatchingCapability(BoundCapability, FlowMatchingSFTCapability):
             )
             noise = broadcast(torch.randn_like(latent))
             latent_hw = latent.shape[-2:]
-            timestep_or_sigma = broadcast(
-                scheduler.sample_timestep_or_sigma(
-                    latent_hw=latent_hw,
-                )
-            )
+            # Consume the usual draw so replaying sigma does not change subsequent local noise.
+            sampled = scheduler.sample_timestep_or_sigma(latent_hw=latent_hw)
+            override = getattr(context, "sigma_override", None)
+            timestep_or_sigma = broadcast(sampled if override is None else override)
             noisy_latent = scheduler.add_noise(
                 latent,
                 noise,

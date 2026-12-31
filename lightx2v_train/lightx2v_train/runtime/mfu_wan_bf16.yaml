@@ -1,0 +1,19 @@
+# Wan validation nodes, 2026-12-18. Per-node raw results are in wan_mfu/results/gemm.json.
+# BF16 GEMM (16384^3, 20 warmup, 32 iterations x 7). Units: decimal TFLOP/s.
+# Single card: median across isolated medians. Eight cards: concurrent median.
+devices:
+  NVIDIA H100 80GB HBM3:
+    benchmark_file: H100/wan_mfu/results/gemm.json
+    measured_by_world_size:
+      1: {measured_total_tflops: 720.0482232324014}
+      8: {measured_total_tflops: 5580.479638436357}
+  MLU590-M9D:
+    benchmark_file: MLU590/wan_mfu/results/gemm.json
+    measured_by_world_size:
+      1: {measured_total_tflops: 193.21490106863246}
+      8: {measured_total_tflops: 1445.590912515606}
+  MetaX C500:
+    benchmark_file: C500/wan_mfu/results/gemm.json
+    measured_by_world_size:
+      1: {measured_total_tflops: 189.25328591682427}
+      8: {measured_total_tflops: 1480.3451123529198}

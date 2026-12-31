@@ -1,0 +1,50 @@
+# Project nominal BF16 ratings, in decimal TFLOP/s. The peak_* field names are kept
+# for compatibility. Ratings are the project's comparison convention.
+# One card = median of eight isolated device medians. Eight cards = measured concurrent total.
+benchmark:
+  name: dense_bf16_mm_nt_v1
+  date_utc: "2026-12-16"
+  matrix: [16384, 16384, 16384]
+  warmup: 20
+  iterations: 32
+  repeats: 7
+  script_sha256: 0166159c006dd40eaab1164f4769d519387b65038209d302950cb39ce2762aa0
+devices:
+  NVIDIA H100 80GB HBM3:
+    peak_tflops_per_device: 989.5
+    peak_total_tflops_8: 7916.0
+    peak_source: project_nominal_bf16
+    benchmark_file: run-20261216T210814Z-system.json
+    measured_by_world_size:
+      1: {measured_total_tflops: 722.4750867478133}
+      8: {measured_total_tflops: 5734.472873588621}
+  NVIDIA A100-SXM4-40GB:
+    peak_tflops_per_device: 312.0
+    peak_total_tflops_8: 2496.0
+    peak_source: project_nominal_bf16
+    benchmark_file: run-20261216T210813Z-a100.json
+    measured_by_world_size:
+      1: {measured_total_tflops: 270.49284842784135}
+      8: {measured_total_tflops: 2137.3751994108893}
+  MLU590-M9D:
+    peak_tflops_per_device: 280.0
+    peak_total_tflops_8: 2240.0
+    peak_source: project_nominal_bf16
+    benchmark_file: run-20261216T210813Z-mlu.json
+    measured_by_world_size:
+      1: {measured_total_tflops: 194.48294082912395}
+      8: {measured_total_tflops: 1478.9778772439}
+  Ascend910B:
+    peak_tflops_per_device: 376.0
+    peak_total_tflops_8: 3008.0
+    peak_source: project_nominal_bf16
+    measured_by_world_size: {}
+  MetaX C500:
+    # PCIe 64 GiB / 350 W / 702-M01301, not the OAM variant.
+    peak_tflops_per_device: 240.0
+    peak_total_tflops_8: 1920.0
+    peak_source: project_nominal_bf16
+    benchmark_file: run-20261216T210813Z-c500.json
+    measured_by_world_size:
+      1: {measured_total_tflops: 187.75729128398874}
+      8: {measured_total_tflops: 1469.2310794855287}
