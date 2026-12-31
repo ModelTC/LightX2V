@@ -16,7 +16,158 @@ from torch import Tensor, nn
 
 from lightx2v_platform.base.global_var import AI_DEVICE, PLATFORM
 
+try:
+    import triton
+    import triton.language as tl
+
+    _TRITON_AVAILABLE = True
+except ImportError:  # pragma: no cover - host dependent
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _TRITON_AVAILABLE = False
+
 torch_device_module = getattr(torch, AI_DEVICE)
+
+# Plain row-major ACL formats: NCHW (0), ND (2), NCDHW (30).
+_PLAIN_NPU_FORMATS = (0, 2, 30)
+_GRID_CAP_CACHE: dict[tuple[str, int], int] = {}
+
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _hy15_channel_rmsnorm_swish_kernel(
+        x_ptr,
+        gamma_ptr,
+        bias_ptr,
+        y_ptr,
+        num_slices,
+        pixels,
+        scale,
+        C: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        ACT_SWISH: tl.constexpr,
+    ):
+        """One-pass channel-first RMSNorm (+ optional swish) on contiguous ``(B, C, ...)``."""
+        pid = tl.program_id(0).to(tl.int64)
+        nprogs = tl.num_programs(0).to(tl.int64)
+        zero64 = tl.full((), 0, tl.int64)
+        num_slices = zero64 + num_slices
+        pixels = zero64 + pixels
+        p_blocks = tl.cdiv(pixels, BLOCK_P)
+        total_tasks = num_slices * p_blocks
+        offs_c = tl.arange(0, BLOCK_C).to(tl.int64)
+        c_mask = offs_c < C
+        offs_p = tl.arange(0, BLOCK_P).to(tl.int64)
+        c_pixels = C * pixels
+
+        g = tl.load(gamma_ptr + offs_c, mask=c_mask, other=0.0).to(tl.float32) * scale
+        if HAS_BIAS:
+            b = tl.load(bias_ptr + offs_c, mask=c_mask, other=0.0).to(tl.float32)
+
+        for task in range(pid, total_tasks, nprogs):
+            s = task // p_blocks
+            pb = task % p_blocks
+            p_idx = pb * BLOCK_P + offs_p
+            p_mask = p_idx < pixels
+            m = c_mask[:, None] & p_mask[None, :]
+            base = s * c_pixels + offs_c[:, None] * pixels + p_idx[None, :]
+            x = tl.load(x_ptr + base, mask=m, other=0.0).to(tl.float32)
+            sum_sq = tl.sum(x * x, axis=0)
+            inv = tl.rsqrt(tl.maximum(sum_sq, 1e-24))
+            val = x * inv[None, :] * g[:, None]
+            if HAS_BIAS:
+                val = val + b[:, None]
+            val = val.to(y_ptr.dtype.element_ty)
+            if ACT_SWISH:
+                vf = val.to(tl.float32)
+                val = (vf / (1.0 + tl.exp(-vf))).to(y_ptr.dtype.element_ty)
+            tl.store(y_ptr + base, val, mask=m)
+
+
+def _get_triton_grid_cap(device: torch.device) -> int:
+    idx = device.index if device.index is not None else 0
+    key = (device.type, idx)
+    cached = _GRID_CAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cap = 48
+    if device.type == "cuda":
+        cap = max(1, torch.cuda.get_device_properties(idx).multi_processor_count * 4)
+    elif device.type == "npu":
+        try:
+            props = triton.runtime.driver.active.utils.get_device_properties(idx)
+            cap = max(1, int(props.get("num_vectorcore", 48)))
+        except Exception:
+            cap = 48
+    _GRID_CAP_CACHE[key] = cap
+    return cap
+
+
+def _is_plain_npu_layout(x: torch.Tensor) -> bool:
+    try:
+        import torch_npu
+
+        return int(torch_npu.get_npu_format(x)) in _PLAIN_NPU_FORMATS
+    except Exception:
+        return False
+
+
+def _try_fused_rmsnorm(x: Tensor, gamma: Tensor, bias: Tensor | float, scale: float, *, act_swish: bool = False) -> Optional[Tensor]:
+    if (
+        not _TRITON_AVAILABLE
+        or x.device.type not in ("cuda", "npu")
+        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or x.ndim not in (4, 5)
+        or not x.is_contiguous()
+        or x.numel() == 0
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    c = x.shape[1]
+    if c <= 0 or c > 1024:
+        return None
+    if x.device.type == "npu" and not _is_plain_npu_layout(x):
+        return None
+    if gamma.device != x.device or gamma.dtype != x.dtype or gamma.numel() != c:
+        return None
+    has_bias = isinstance(bias, torch.Tensor)
+    if has_bias:
+        if bias.device != x.device or bias.dtype != x.dtype or bias.numel() != c:
+            return None
+    elif bias != 0.0:
+        return None
+    b = x.shape[0]
+    pixels = x.numel() // (b * c)
+    if pixels <= 0:
+        return None
+    block_c = triton.next_power_of_2(c)
+    if x.device.type == "npu":
+        block_p = max(8, min(64, 8192 // block_c))
+    else:
+        block_p = 64 if block_c <= 128 else (32 if block_c <= 256 else 16)
+    g_flat = gamma.reshape(-1).contiguous()
+    b_flat = bias.reshape(-1).contiguous() if has_bias else g_flat
+    out = torch.empty_like(x)
+    grid = (min(_get_triton_grid_cap(x.device), b * triton.cdiv(pixels, block_p)),)
+    _hy15_channel_rmsnorm_swish_kernel[grid](
+        x,
+        g_flat,
+        b_flat,
+        out,
+        b,
+        pixels,
+        float(scale),
+        C=c,
+        BLOCK_C=block_c,
+        BLOCK_P=block_p,
+        HAS_BIAS=has_bias,
+        ACT_SWISH=act_swish,
+    )
+    return out
 
 
 _REPLICATE_PAD_FLOAT32_PLATFORMS = {
@@ -115,7 +266,18 @@ class RMS_norm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else 0.0
 
     def forward(self, x):
+        if self.channel_first:
+            fused = _try_fused_rmsnorm(x, self.gamma, self.bias, self.scale, act_swish=False)
+            if fused is not None:
+                return fused
         return F.normalize(x, dim=(1 if self.channel_first else -1)) * self.scale * self.gamma + self.bias
+
+    def forward_swish(self, x):
+        if self.channel_first:
+            fused = _try_fused_rmsnorm(x, self.gamma, self.bias, self.scale, act_swish=True)
+            if fused is not None:
+                return fused
+        return swish(self.forward(x))
 
 
 class Conv3d(nn.Conv3d):
@@ -201,11 +363,10 @@ def prepare_causal_attention_mask(n_frame: int, n_hw: int, dtype, device, batch_
     Returns:
         torch.Tensor: Causal attention mask.
     """
-    seq_len = n_frame * n_hw
-    mask = torch.full((seq_len, seq_len), float("-inf"), dtype=dtype, device=device)
-    for i in range(seq_len):
-        i_frame = i // n_hw
-        mask[i, : (i_frame + 1) * n_hw] = 0
+    frame_idx = torch.arange(n_frame, device=device).repeat_interleave(n_hw)
+    zero = torch.tensor(0.0, dtype=dtype, device=device)
+    neg_inf = torch.tensor(float("-inf"), dtype=dtype, device=device)
+    mask = torch.where(frame_idx[:, None] >= frame_idx[None, :], zero, neg_inf)
     if batch_size is not None:
         mask = mask.unsqueeze(0).expand(batch_size, -1, -1)
     return mask
@@ -262,17 +423,17 @@ class ResnetBlock(nn.Module):
             self.nin_shortcut = Conv3d(in_channels, out_channels, kernel_size=1, stride=1, padding=0)
 
     def forward(self, x):
-        h = x
-        h = self.norm1(h)
-        h = swish(h)
+        h = self.norm1.forward_swish(x)
         h = self.conv1(h)
 
-        h = self.norm2(h)
-        h = swish(h)
+        h = self.norm2.forward_swish(h)
         h = self.conv2(h)
 
         if self.in_channels != self.out_channels:
             x = self.nin_shortcut(x)
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and h.dtype == x.dtype:
+            h.add_(x)
+            return h
         return x + h
 
 
@@ -312,6 +473,9 @@ class Downsample(nn.Module):
             B, C, T, H, W = shortcut.shape
             shortcut = shortcut.view(B, h.shape[1], self.group_size, T, H, W).mean(dim=2)
 
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and h.dtype == shortcut.dtype:
+            h.add_(shortcut)
+            return h
         return h + shortcut
 
 
@@ -350,6 +514,9 @@ class Upsample(nn.Module):
             h = rearrange(h, "b (r1 r2 r3 c) f h w -> b c (f r1) (h r2) (w r3)", r1=r1, r2=2, r3=2)
             shortcut = x.repeat_interleave(repeats=self.repeats, dim=1)
             shortcut = rearrange(shortcut, "b (r1 r2 r3 c) f h w -> b c (f r1) (h r2) (w r3)", r1=r1, r2=2, r3=2)
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and h.dtype == shortcut.dtype:
+            h.add_(shortcut)
+            return h
         return h + shortcut
 
 
@@ -428,8 +595,7 @@ class Encoder(nn.Module):
         # end
         group_size = self.block_out_channels[-1] // (2 * self.z_channels)
         shortcut = rearrange(h, "b (c r) f h w -> b c r f h w", r=group_size).mean(dim=2)
-        h = self.norm_out(h)
-        h = swish(h)
+        h = self.norm_out.forward_swish(h)
         h = self.conv_out(h)
         h += shortcut
         return h
@@ -511,8 +677,7 @@ class Decoder(nn.Module):
                 h = forward_with_checkpointing(self.up[i_level].upsample, h, use_checkpointing=use_checkpointing)
 
         # end
-        h = self.norm_out(h)
-        h = swish(h)
+        h = self.norm_out.forward_swish(h)
         h = self.conv_out(h)
         return h
 
@@ -609,22 +774,28 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
     def blend_h(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
         """Blend tensor b horizontally into a at blend_extent region."""
         blend_extent = min(a.shape[-1], b.shape[-1], blend_extent)
-        for x in range(blend_extent):
-            b[:, :, :, :, x] = a[:, :, :, :, -blend_extent + x] * (1 - x / blend_extent) + b[:, :, :, :, x] * (x / blend_extent)
+        if blend_extent > 0:
+            w = torch.arange(blend_extent, device=b.device, dtype=torch.float32) / blend_extent
+            w = w.view(1, 1, 1, 1, blend_extent).to(b.dtype)
+            b[:, :, :, :, :blend_extent] = a[:, :, :, :, -blend_extent:] * (1 - w) + b[:, :, :, :, :blend_extent] * w
         return b
 
     def blend_v(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
         """Blend tensor b vertically into a at blend_extent region."""
         blend_extent = min(a.shape[-2], b.shape[-2], blend_extent)
-        for y in range(blend_extent):
-            b[:, :, :, y, :] = a[:, :, :, -blend_extent + y, :] * (1 - y / blend_extent) + b[:, :, :, y, :] * (y / blend_extent)
+        if blend_extent > 0:
+            w = torch.arange(blend_extent, device=b.device, dtype=torch.float32) / blend_extent
+            w = w.view(1, 1, 1, blend_extent, 1).to(b.dtype)
+            b[:, :, :, :blend_extent, :] = a[:, :, :, -blend_extent:, :] * (1 - w) + b[:, :, :, :blend_extent, :] * w
         return b
 
     def blend_t(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
         """Blend tensor b temporally into a at blend_extent region."""
         blend_extent = min(a.shape[-3], b.shape[-3], blend_extent)
-        for x in range(blend_extent):
-            b[:, :, x, :, :] = a[:, :, -blend_extent + x, :, :] * (1 - x / blend_extent) + b[:, :, x, :, :] * (x / blend_extent)
+        if blend_extent > 0:
+            w = torch.arange(blend_extent, device=b.device, dtype=torch.float32) / blend_extent
+            w = w.view(1, 1, blend_extent, 1, 1).to(b.dtype)
+            b[:, :, :blend_extent, :, :] = a[:, :, -blend_extent:, :, :] * (1 - w) + b[:, :, :blend_extent, :, :] * w
         return b
 
     def spatial_tiled_encode(self, x: torch.Tensor):
