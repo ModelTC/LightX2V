@@ -37,12 +37,12 @@ def _rotary_kernel(X, Cos, Sin, Out, HEADS: tl.constexpr, WIDTH: tl.constexpr, R
     tl.store(Out + row * WIDTH + col, result, valid)
 
 
-@torch.library.custom_op("lightx2v_solar::rotary", mutates_args=(), device_types="cuda")
+@torch.library.custom_op("lightx2v_solar::rotary", mutates_args=(), device_types=("cuda", "xpu"))
 def rotary_cuda(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     x, cos, sin = x.contiguous(), cos.contiguous(), sin.contiguous()
     output = torch.empty_like(x)
     tokens, heads, width = x.shape
-    with torch.cuda.device(x.device):
+    with torch.get_device_module(x.device).device(x.device):
         _rotary_kernel[(tokens * heads,)](x, cos, sin, output, heads, width, cos.shape[-1], triton.next_power_of_2(width), enable_fp_fusion=False)
     return output
 
@@ -66,7 +66,7 @@ class SolarRope(RopeTemplate):
         width = cos.shape[-1]
         if cos.shape != sin.shape or cos.ndim != 2 or x.ndim != 3 or cos.shape[0] != x.shape[0] or width <= 0 or width > x.shape[-1] or width % 2 or (rotary_dim is not None and rotary_dim != width):
             raise ValueError("Solar RoPE requires [tokens,heads,channels] and matching [tokens,even_rotary_channels] sin/cos")
-        return rotary_cuda(x, cos, sin) if x.is_cuda else rotary_torch(x, cos, sin)
+        return rotary_cuda(x, cos, sin) if x.device.type in ("cuda", "xpu") else rotary_torch(x, cos, sin)
 
     def apply(self, query, key, freqs, rotary_dim=None, **kwargs):
         return self.apply_single(query, freqs, rotary_dim), self.apply_single(key, freqs, rotary_dim)

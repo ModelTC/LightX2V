@@ -35,7 +35,7 @@ _DTYPES = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16, torch.float32
 
 
 # Keep the explicit rounding and no-FMA contract opaque to Inductor.
-@torch.library.custom_op("lightx2v::lora_consumer_swiglu", mutates_args=(), device_types="cuda")
+@torch.library.custom_op("lightx2v::lora_consumer_swiglu", mutates_args=(), device_types=("cuda", "xpu"))
 def swiglu(base: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
     dtype = base.dtype
     output = torch.empty((base.shape[0], base.shape[1] // 2), dtype=dtype, device=base.device)
@@ -48,7 +48,7 @@ def _swiglu_fake(base, delta):
     return base.new_empty((base.shape[0], base.shape[1] // 2))
 
 
-@torch.library.custom_op("lightx2v::lora_consumer_gated_residual", mutates_args=(), device_types="cuda")
+@torch.library.custom_op("lightx2v::lora_consumer_gated_residual", mutates_args=(), device_types=("cuda", "xpu"))
 def gated_residual(base: torch.Tensor, delta: torch.Tensor, residual: torch.Tensor, gate: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     sum_dtype = base.dtype
     product_dtype = torch.promote_types(sum_dtype, gate.dtype)
