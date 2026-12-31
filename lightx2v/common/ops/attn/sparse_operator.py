@@ -84,7 +84,7 @@ class SparseSageAttentionV2Operator:
         self._sage2_block_sparse_attn = sage2_block_sparse_attn
         self.operator_setting = operator_setting
 
-        self.arch = get_cuda_arch(torch.cuda.current_device())
+        self.arch = get_cuda_arch()
         if self.arch == "sm90":
             self.q_block_size, self.k_block_size = 64, 128
         else:

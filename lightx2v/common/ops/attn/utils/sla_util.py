@@ -81,6 +81,26 @@ def get_block_map(q, k, topk_ratio, BLKQ=64, BLKK=64, fuse_centered_pool=True, c
     return sparse_map, lut, topk
 
 
-def get_cuda_arch(device_index):
+def get_cuda_arch(device_index=None):
+    """Return the CUDA compute capability as ``sm<major><minor>``.
+
+    Returns ``None`` when CUDA is unavailable (e.g. on Intel XPU or CPU), so
+    callers that branch on the architecture take their generic path.
+    """
+    if not torch.cuda.is_available():
+        return None
+    if device_index is None:
+        device_index = torch.cuda.current_device()
     major, minor = torch.cuda.get_device_capability(device_index)
     return f"sm{major}{minor}"
+
+
+def sla_num_stages(device, default: int, xpu_cap: int = 2) -> int:
+    """Clamp software-pipelining stages for backends with a smaller register file.
+
+    The 3-5 stage pipelines tuned for Ampere/Hopper can spill registers on
+    Intel Xe, so keep XPU launches at ``xpu_cap`` or fewer stages.
+    """
+    if torch.device(device).type == "xpu":
+        return min(default, xpu_cap)
+    return default

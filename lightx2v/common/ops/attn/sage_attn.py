@@ -212,7 +212,7 @@ class SparseSageAttn2Weight(AttnWeightTemplate):
         self.config = {}
         self.topk = 1 - self.sparsity_ratio
 
-        self.arch = get_cuda_arch(torch.cuda.current_device())
+        self.arch = get_cuda_arch()
         if self.arch == "sm90":
             self.BLKQ, self.BLKK = 64, 128
         else:

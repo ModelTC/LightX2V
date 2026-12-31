@@ -2,9 +2,15 @@ import torch
 import triton
 import triton.language as tl
 
+from lightx2v.common.ops.attn.utils.sla_util import sla_num_stages
+
 
 @torch.compiler.assume_constant_result
 def _forward_launch_options(device, dim, block_m, block_n):
+    device = torch.device(device)
+    if device.type == "xpu":
+        # Intel Xe has a smaller register file; keep software pipelining shallow.
+        return 4, 2
     if dim >= 128 and torch.cuda.get_device_capability(device) == (12, 0):
         if dim == 128 and block_m == block_n == 128:
             return 8, 2
@@ -381,7 +387,7 @@ class _attention_ar(torch.autograd.Function):
             BLOCK_M,
             BLOCK_N,
             num_warps=4 if q.shape[-1] == 64 else 8,
-            num_stages=4 if q.shape[-1] == 64 else 5,
+            num_stages=sla_num_stages(q.device, 4 if q.shape[-1] == 64 else 5),
         )
 
         grid = (N_BLOCKS, B * H)
@@ -406,7 +412,7 @@ class _attention_ar(torch.autograd.Function):
             BLOCK_N,
             BLOCK_SLICE_FACTOR=BLOCK_M // 64,
             num_warps=4 if q.shape[-1] == 64 else 8,
-            num_stages=4 if q.shape[-1] == 64 else 5,
+            num_stages=sla_num_stages(q.device, 4 if q.shape[-1] == 64 else 5),
         )
 
         return dq, dk, dv, None, None, None, None, None, None
