@@ -1,7 +1,7 @@
 #!/bin/bash
 
 lightx2v_path=/path/to/LightX2V
-model_path=/path/to/MAGI-2
+model_path=/path/to/MAGI-2-FP8
 
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 source "$lightx2v_path/scripts/base/base.sh"
