@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from lightx2v.models.networks.hunyuan_video.infer.offload.transformer_infer import HunyuanVideo15OffloadTransformerInfer
+from lightx2v.utils.device_utils import empty_device_cache
 from lightx2v_platform.base.global_var import AI_DEVICE
 
 
@@ -96,7 +97,7 @@ class HunyuanVideo15TransformerInferMagCaching(HunyuanVideo15OffloadTransformerI
             ori_img = ori_img.to("cpu")
             ori_txt = ori_txt.to("cpu")
             del ori_img, ori_txt
-            torch.cuda.empty_cache()
+            empty_device_cache(AI_DEVICE)
             gc.collect()
 
     def infer_using_cache(self, infer_module_out):
@@ -229,4 +230,4 @@ class HunyuanTransformerInferTeaCaching(HunyuanVideo15OffloadTransformerInfer):
         self.previous_residual_odd = None
         self.previous_modulated_input_even = None
         self.previous_residual_even = None
-        torch.cuda.empty_cache()
+        empty_device_cache(AI_DEVICE)
