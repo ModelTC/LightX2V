@@ -49,7 +49,7 @@ if triton is not None:
         stride_sin_row,
         BLOCK_HS_HALF: tl.constexpr,
     ):
-        row_idx = tl.program_id(0)
+        row_idx = tl.program_id(0).to(tl.int64)
         token_idx = (row_idx // num_heads) % num_tokens
 
         x_row_ptr = x_ptr + row_idx * stride_x_row
@@ -78,24 +78,26 @@ if triton is not None:
 
 
 def apply_split_half_rotary_triton(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    output = torch.empty_like(x)
+    output = torch.empty_like(x, memory_format=torch.contiguous_format)
     num_tokens, num_heads, head_size = x.shape
     x_reshaped = x.contiguous().view(-1, head_size)
     output_reshaped = output.view(-1, head_size)
+    cos_c = cos.contiguous()
+    sin_c = sin.contiguous()
     block_hs_half = triton.next_power_of_2(head_size // 2)
     grid = (num_tokens * num_heads,)
     with torch.cuda.device(x.device):
         _split_half_rotary_kernel[grid](
             output_reshaped,
             x_reshaped,
-            cos.contiguous(),
-            sin.contiguous(),
+            cos_c,
+            sin_c,
             num_heads,
             head_size,
             num_tokens,
             x_reshaped.stride(0),
-            cos.stride(0),
-            sin.stride(0),
+            cos_c.stride(0),
+            sin_c.stride(0),
             BLOCK_HS_HALF=block_hs_half,
         )
     return output

@@ -13,8 +13,8 @@ def compress_kernel(
     CENTER=None,
     CENTERED: tl.constexpr = False,
 ):
-    idx_l = tl.program_id(0)
-    idx_bh = tl.program_id(1)
+    idx_l = tl.program_id(0).to(tl.int64)
+    idx_bh = tl.program_id(1).to(tl.int64)
 
     offs_l = idx_l * BLOCK_L + tl.arange(0, BLOCK_L)
     offs_d = tl.arange(0, D)
