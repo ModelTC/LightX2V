@@ -422,7 +422,7 @@ def _layer_norm_fwd_1pass_kernel(
     HAS_B1: tl.constexpr,
 ):
     # Map the program id to the row of X and Y it should compute.
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     X += row * stride_x_row
     Y += row * stride_y_row
     if HAS_RESIDUAL:
@@ -799,7 +799,7 @@ def _norm_infer_kernel(
     # Dynamo lifts Python floats as FP64 scalars. Keep the reduction and
     # normalization in FP32 even when eps arrives through a compiled graph.
     eps = tl.cast(eps, tl.float32)
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     X += row * stride_x_row
     Y += row * stride_y_row
     if HAS_WEIGHT:
