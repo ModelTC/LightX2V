@@ -8,10 +8,12 @@ from contextlib import closing
 from .mindie_fused_mhmoe import (
     MINDIE_FUSED_BF16_MOE_BACKEND,
     MINDIE_FUSED_MOE_BACKEND,
+    MINDIE_FUSED_W4A4_MOE_BACKEND,
     MINDIE_FUSED_W8A8_MOE_BACKEND,
     MINDIE_RAW_MOE_KEYS,
     prepare_mindie_bf16_moe_unit,
     quantize_mindie_moe_unit,
+    quantize_mindie_w4a4_moe_unit,
     quantize_mindie_w8a8_moe_unit,
     validate_mindie_official_arch,
 )
@@ -19,6 +21,7 @@ from .mindie_fused_mhmoe import (
 _PACK_MOE = {
     MINDIE_FUSED_MOE_BACKEND: quantize_mindie_moe_unit,
     MINDIE_FUSED_W8A8_MOE_BACKEND: quantize_mindie_w8a8_moe_unit,
+    MINDIE_FUSED_W4A4_MOE_BACKEND: quantize_mindie_w4a4_moe_unit,
     MINDIE_FUSED_BF16_MOE_BACKEND: prepare_mindie_bf16_moe_unit,
 }
 

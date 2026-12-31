@@ -13,6 +13,7 @@ _RAINFUSION_DEFAULTS = {
     "inner_precise": 4,
     "bsa_backend": "cann",
     "protect_first_frame": True,
+    "drop_sink": False,
 }
 
 
@@ -34,24 +35,29 @@ def _validate_rainfusion_setting(setting: dict | None) -> dict:
         raise ValueError(f"rainfusion_attn_setting.sparsity must be a number in [0, 1), got {sparsity!r}")
     out["sparsity"] = float(sparsity)
     precision = out["precision"]
-    if not isinstance(precision, str) or precision.lower() not in ("bf16", "fp16", "fp8", "mix"):
+    if not isinstance(precision, str) or precision.lower() not in ("bf16", "fp16", "fp8", "mix", "mxfp4"):
         raise ValueError(
             "rainfusion_attn_setting.precision must be 'bf16', 'fp16', 'fp8' "
-            "(8-bit QKV attention kernel via MindIE-SD RF-v3 BSA) or 'mix' "
+            "(8-bit QKV attention kernel via MindIE-SD RF-v3 BSA), 'mix' "
             "(EQBSA QMode1: per-block INT8 Q/K + per-channel FP8 V with fused "
-            "learnable_sink); 'mxfp8'/'mxfp4' are not available in this integration, got "
+            "learnable_sink) or 'mxfp4' (EQBSA QMode2: FP4 E2M1 Q/K/V with E8M0 "
+            "scales -- the 80% sparsity is kept but the learnable_sink is NOT, "
+            "so the run is rejected when the checkpoint provides attention sinks); "
+            "'mxfp8' is not available in this integration, got "
             f"{precision!r}"
         )
     out["precision"] = precision.lower()
     if out["inner_precise"] != 4 or isinstance(out["inner_precise"], bool):
         raise ValueError(f"rainfusion_attn_setting.inner_precise must be 4 on Ascend A5 (rf_v3), got {out['inner_precise']!r}")
-    if out["precision"] == "mix":
+    if out["precision"] in ("mix", "mxfp4"):
         if out["bsa_backend"] != "eagle":
-            raise ValueError("rainfusion_attn_setting.bsa_backend must be 'eagle' when precision is 'mix' (EQBSA)")
+            raise ValueError(f"rainfusion_attn_setting.bsa_backend must be 'eagle' when precision is {out['precision']!r} (EQBSA)")
     elif out["bsa_backend"] != "cann":
-        raise ValueError("rainfusion_attn_setting.bsa_backend must be 'cann' unless precision is 'mix' (EQBSA)")
+        raise ValueError("rainfusion_attn_setting.bsa_backend must be 'cann' unless precision is 'mix' or 'mxfp4' (EQBSA)")
     if not isinstance(out["protect_first_frame"], bool):
         raise ValueError("rainfusion_attn_setting.protect_first_frame must be a boolean")
+    if not isinstance(out["drop_sink"], bool):
+        raise ValueError("rainfusion_attn_setting.drop_sink must be a boolean")
     return out
 
 
@@ -68,21 +74,23 @@ def configure(config: dict) -> None:
     attn_quant_scheme = config.get("attn_quant_scheme")
     if (moe_backend != "native" or attn_quant_scheme is not None) and config.get("dit_quant_scheme") not in (None, "Default"):
         raise ValueError("MindIE MoE and attention overrides require a BF16 base checkpoint")
-    if attn_quant_scheme is not None and attn_quant_scheme not in ("Default", "mxfp8-npu"):
+    if attn_quant_scheme is not None and attn_quant_scheme not in ("Default", "mxfp8-npu", "mxfp4-npu"):
         raise ValueError(
-            f"MAGI-2 attn_quant_scheme supports None/'Default' (BF16 QKV/O projections) or 'mxfp8-npu' (online W8A8 MXFP8 QKV/O projections from the BF16 checkpoint), got {attn_quant_scheme!r}"
+            "MAGI-2 attn_quant_scheme supports None/'Default' (BF16 QKV/O projections), "
+            "'mxfp8-npu' (online W8A8 MXFP8 QKV/O projections from the BF16 checkpoint) or "
+            f"'mxfp4-npu' (online W4A4 MXFP4 QKV/O projections from the BF16 checkpoint), got {attn_quant_scheme!r}"
         )
-    if attn_quant_scheme == "mxfp8-npu":
+    if attn_quant_scheme in ("mxfp8-npu", "mxfp4-npu"):
         if config.get("lazy_load", False):
-            raise ValueError("MAGI-2 attn_quant_scheme='mxfp8-npu' requires lazy_load=false")
+            raise ValueError(f"MAGI-2 attn_quant_scheme={attn_quant_scheme!r} requires lazy_load=false")
         if config.get("cpu_offload", False) and config.get("offload_granularity", "block") != "block":
-            raise ValueError("MAGI-2 attn_quant_scheme='mxfp8-npu' supports only block-granularity CPU offload (offload_granularity='block')")
+            raise ValueError(f"MAGI-2 attn_quant_scheme={attn_quant_scheme!r} supports only block-granularity CPU offload (offload_granularity='block')")
     attn_offline_ckpt = config.get("magi2_attn_quant_ckpt")
     if attn_offline_ckpt is not None:
         if not isinstance(attn_offline_ckpt, str) or not attn_offline_ckpt.strip():
             raise ValueError("magi2_attn_quant_ckpt must be a non-empty directory path string or null")
-        if attn_quant_scheme != "mxfp8-npu":
-            raise ValueError("magi2_attn_quant_ckpt (offline msModelSlim MXFP8 attention projections) requires attn_quant_scheme='mxfp8-npu'")
+        if attn_quant_scheme not in ("mxfp8-npu", "mxfp4-npu"):
+            raise ValueError(f"magi2_attn_quant_ckpt (offline msModelSlim quantized attention projections) requires attn_quant_scheme in ('mxfp8-npu', 'mxfp4-npu'), got {attn_quant_scheme!r}")
         if config.get("cpu_offload_block_contiguous", False):
             raise ValueError("magi2_attn_quant_ckpt does not support cpu_offload_block_contiguous")
 
