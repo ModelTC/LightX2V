@@ -360,7 +360,7 @@ def _enforce_frame_constraints(candidate_indices, sparse_samples, min_frames, ma
 def _read_window_frames(cap, merged_windows, total_frames):
     """Read all frames from merged windows."""
     all_frames = []
-    current_pos = -1
+    current_pos = 0
 
     for window_idx, (window_start, window_end, _) in enumerate(merged_windows):
         current_pos = _advance_cap_to_frame(cap, current_pos, window_start)
