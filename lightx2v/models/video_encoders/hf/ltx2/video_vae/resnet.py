@@ -5,7 +5,7 @@ from torch import nn
 
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.convolution import make_conv_nd, make_linear_nd
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.enums import NormLayerType, PaddingModeType
-from lightx2v.models.video_encoders.hf.ltx2.video_vae.normalization import PixelNorm
+from lightx2v.models.video_encoders.hf.ltx2.video_vae.normalization import PixelNorm, try_fused_pixel_norm
 from lightx2v.models.video_encoders.hf.ltx2.video_vae.timestep_embedding import PixArtAlphaCombinedTimestepSizeEmbeddings
 
 
@@ -117,14 +117,12 @@ class ResnetBlock3D(nn.Module):
         timestep: Optional[torch.Tensor] = None,
         generator: Optional[torch.Generator] = None,
     ) -> torch.Tensor:
-        hidden_states = input_tensor
-        batch_size = hidden_states.shape[0]
-
-        hidden_states = self.norm1(hidden_states)
+        batch_size = input_tensor.shape[0]
+        scale1 = shift1 = scale2 = shift2 = None
         if self.timestep_conditioning:
             if timestep is None:
                 raise ValueError("'timestep' parameter must be provided when 'timestep_conditioning' is True")
-            ada_values = self.scale_shift_table[None, ..., None, None, None].to(device=hidden_states.device, dtype=hidden_states.dtype) + timestep.reshape(
+            ada_values = self.scale_shift_table[None, ..., None, None, None].to(device=input_tensor.device, dtype=input_tensor.dtype) + timestep.reshape(
                 batch_size,
                 4,
                 -1,
@@ -134,9 +132,16 @@ class ResnetBlock3D(nn.Module):
             )
             shift1, scale1, shift2, scale2 = ada_values.unbind(dim=1)
 
-            hidden_states = hidden_states * (1 + scale1) + shift1
-
-        hidden_states = self.non_linearity(hidden_states)
+        fused1 = None
+        if isinstance(self.norm1, PixelNorm) and self.norm1.dim == 1 and type(self.non_linearity) is nn.SiLU:
+            fused1 = try_fused_pixel_norm(input_tensor, self.norm1.eps, scale=scale1, shift=shift1, silu=True)
+        if fused1 is not None:
+            hidden_states = fused1
+        else:
+            hidden_states = self.norm1(input_tensor)
+            if self.timestep_conditioning:
+                hidden_states = hidden_states * (1 + scale1) + shift1
+            hidden_states = self.non_linearity(hidden_states)
 
         hidden_states = self.conv1(hidden_states, causal=causal)
 
@@ -147,12 +152,16 @@ class ResnetBlock3D(nn.Module):
                 generator=generator,
             )
 
-        hidden_states = self.norm2(hidden_states)
-
-        if self.timestep_conditioning:
-            hidden_states = hidden_states * (1 + scale2) + shift2
-
-        hidden_states = self.non_linearity(hidden_states)
+        fused2 = None
+        if isinstance(self.norm2, PixelNorm) and self.norm2.dim == 1 and type(self.non_linearity) is nn.SiLU:
+            fused2 = try_fused_pixel_norm(hidden_states, self.norm2.eps, scale=scale2, shift=shift2, silu=True)
+        if fused2 is not None:
+            hidden_states = fused2
+        else:
+            hidden_states = self.norm2(hidden_states)
+            if self.timestep_conditioning:
+                hidden_states = hidden_states * (1 + scale2) + shift2
+            hidden_states = self.non_linearity(hidden_states)
 
         hidden_states = self.dropout(hidden_states)
 
@@ -165,15 +174,14 @@ class ResnetBlock3D(nn.Module):
                 generator=generator,
             )
 
-        input_tensor = self.norm3(input_tensor)
+        residual = self.conv_shortcut(self.norm3(input_tensor))
+        del input_tensor
 
-        batch_size = input_tensor.shape[0]
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and hidden_states.dtype == residual.dtype:
+            hidden_states.add_(residual)
+            return hidden_states
 
-        input_tensor = self.conv_shortcut(input_tensor)
-
-        output_tensor = input_tensor + hidden_states
-
-        return output_tensor
+        return residual + hidden_states
 
 
 class UNetMidBlock3D(nn.Module):
