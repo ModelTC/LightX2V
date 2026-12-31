@@ -26,11 +26,26 @@ from lightx2v.utils.registry_factory import COMPILE_BACKEND_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
 from lightx2v_platform.ops.magi2 import get_extension
 
+try:
+    import triton
+    import triton.language as tl
+
+    _TRITON_AVAILABLE = True
+except ImportError:  # pragma: no cover - host dependent
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _TRITON_AVAILABLE = False
+
 torch_device_module = getattr(torch, AI_DEVICE)
 _collect_windows = get_extension("turbo_vae", "collect_windows")
 _collect_host_windows = get_extension("turbo_vae", "collect_host_windows")
 _upsample_one = get_extension("turbo_vae", "upsample_one")
 _resolve_window_sizes = get_extension("turbo_vae", "resolve_window_sizes")
+_is_plain_layout = get_extension("turbo_vae", "is_plain_layout")
+_triton_grid_cap = get_extension("turbo_vae", "triton_grid_cap")
+_triton_block_p = get_extension("turbo_vae", "triton_block_p")
+_has_custom_rms_norm = get_extension("turbo_vae", "rms_norm_channels") is not None
+_has_custom_pad_time = get_extension("turbo_vae", "pad_time_replicate") is not None
 
 LATENTS_MEAN: tuple[float, ...] = (
     -0.2289,
@@ -137,6 +152,154 @@ LATENTS_STD: tuple[float, ...] = (
 _RESNET_INNER_NORM_EPS = 1e-8
 _TURBO_TRAINING_PREFIXES = ("aligned_feature_projection_heads.",)
 _CANVAS_COLOR = (255, 255, 255)
+_FUSED_NORM_CHANNELS = (64, 128, 256, 512)
+_ACT_TO_CODE = {None: 0, "silu": 1, "relu": 2}
+_CONV3D_MAX_SLICE_BYTES = 384 << 20
+_CUDA_GRID_CAP_CACHE: dict[int, int] = {}
+
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _channel_rmsnorm_act_kernel(
+        x_ptr,
+        y_ptr,
+        num_slices,
+        t_dim,
+        pixels,
+        eps,
+        channels: tl.constexpr,
+        block_p: tl.constexpr,
+        act: tl.constexpr,
+        transposed: tl.constexpr,
+    ):
+        """One-pass channel RMSNorm + optional SiLU/ReLU emitting contiguous NCDHW output.
+
+        When ``transposed`` is False the input is contiguous ``(B, C, T*H*W)``; when True
+        the input is a zero-copy ``(B, T, C, H, W)`` view (such as ``Magi2TurboUpsample``
+        output) and the store fuses the transpose back to contiguous ``(B, C, T, H, W)``.
+        """
+        pid = tl.program_id(0).to(tl.int64)
+        nprogs = tl.num_programs(0).to(tl.int64)
+        zero64 = tl.full((), 0, tl.int64)
+        num_slices = zero64 + num_slices
+        t_dim = zero64 + t_dim
+        pixels = zero64 + pixels
+        p_blocks = tl.cdiv(pixels, block_p)
+        total_tasks = num_slices * p_blocks
+        offs_c = tl.arange(0, channels).to(tl.int64)
+        offs_p = tl.arange(0, block_p).to(tl.int64)
+        c_pixels = channels * pixels
+        t_pixels = t_dim * pixels
+
+        for task in range(pid, total_tasks, nprogs):
+            s = task // p_blocks
+            pb = task % p_blocks
+            p_idx = pb * block_p + offs_p
+            p_mask = p_idx < pixels
+            in_base = s * c_pixels + offs_c[:, None] * pixels + p_idx[None, :]
+            x = tl.load(x_ptr + in_base, mask=p_mask[None, :], other=0.0).to(tl.float32)
+            mean_sq = tl.sum(x * x, axis=0) / channels
+            inv = tl.rsqrt(mean_sq + eps)
+            out = (x * inv[None, :]).to(y_ptr.dtype.element_ty)
+            if act == 1:
+                z = out.to(tl.float32)
+                out = (z / (1.0 + tl.exp(-z))).to(y_ptr.dtype.element_ty)
+            elif act == 2:
+                out = tl.where(out < 0.0, 0.0, out).to(y_ptr.dtype.element_ty)
+            if transposed:
+                bi = s // t_dim
+                ti = s % t_dim
+                out_slice_off = (bi * channels) * t_pixels + ti * pixels
+                out_base = out_slice_off + offs_c[:, None] * t_pixels + p_idx[None, :]
+                tl.store(y_ptr + out_base, out, mask=p_mask[None, :])
+            else:
+                tl.store(y_ptr + in_base, out, mask=p_mask[None, :])
+
+
+def _default_triton_grid_cap(device: torch.device) -> int:
+    if _triton_grid_cap is not None:
+        return _triton_grid_cap(device)
+    if device.type == "cuda":
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        cap = _CUDA_GRID_CAP_CACHE.get(idx)
+        if cap is None:
+            cap = max(1, torch.cuda.get_device_properties(idx).multi_processor_count * 4)
+            _CUDA_GRID_CAP_CACHE[idx] = cap
+        return cap
+    return 48
+
+
+def _default_triton_block_p(channels: int) -> int:
+    if _triton_block_p is not None:
+        return _triton_block_p(channels)
+    if channels <= 128:
+        return 64
+    if channels <= 256:
+        return 32
+    return 16
+
+
+def _try_fused_rms_norm_channels(x: torch.Tensor, eps: float, act: str | None = None) -> torch.Tensor | None:
+    if (
+        not _TRITON_AVAILABLE
+        or _has_custom_rms_norm
+        or act not in _ACT_TO_CODE
+        or x.device.type not in ("cuda", "npu")
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or x.ndim != 5
+        or x.size(1) not in _FUSED_NORM_CHANNELS
+        or x.numel() == 0
+        or (torch.is_grad_enabled() and x.requires_grad)
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    is_contig = x.is_contiguous()
+    if not is_contig and not x.transpose(1, 2).is_contiguous():
+        return None
+    if _is_plain_layout is not None and not _is_plain_layout(x):
+        return None
+
+    b, c, t, h, w = x.shape
+    out = torch.empty((b, c, t, h, w), dtype=x.dtype, device=x.device)
+    if is_contig:
+        num_slices = b
+        t_dim = 1
+        pixels = t * h * w
+    else:
+        num_slices = b * t
+        t_dim = t
+        pixels = h * w
+
+    block_p = _default_triton_block_p(c)
+    total_tasks = num_slices * triton.cdiv(pixels, block_p)
+    grid = (min(_default_triton_grid_cap(x.device), total_tasks),)
+    _channel_rmsnorm_act_kernel[grid](
+        x,
+        out,
+        num_slices,
+        t_dim,
+        pixels,
+        eps,
+        channels=c,
+        block_p=block_p,
+        act=_ACT_TO_CODE[act],
+        transposed=not is_contig,
+    )
+    return out
+
+
+def _temporal_chunk_sizes(frames: int, bytes_per_frame: int, max_slice_bytes: int) -> list[int] | None:
+    if frames <= 1 or bytes_per_frame <= 0 or max_slice_bytes <= 0:
+        return None
+    if frames * bytes_per_frame <= max_slice_bytes:
+        return None
+    max_frames = max(1, max_slice_bytes // bytes_per_frame)
+    if max_frames >= frames:
+        return None
+    num_chunks = (frames + max_frames - 1) // max_frames
+    base_len, rem = divmod(frames, num_chunks)
+    return [base_len + (1 if idx < rem else 0) for idx in range(num_chunks)]
 
 
 def _act_fn(name: str) -> nn.Module:
@@ -163,8 +326,24 @@ def pad_time_replicate(x: torch.Tensor, kernel_t: int) -> torch.Tensor:
 
 @_select_vae_op
 def rms_norm_channels(x: torch.Tensor, eps: float) -> torch.Tensor:
+    fused = _try_fused_rms_norm_channels(x, eps, act=None)
+    if fused is not None:
+        return fused
     variance = x.float().pow(2).mean(dim=1, keepdim=True)
     return (x * torch.rsqrt(variance + eps)).to(x.dtype)
+
+
+@_select_vae_op
+def rms_norm_channels_act(x: torch.Tensor, eps: float, act: str | None = None) -> torch.Tensor:
+    fused = _try_fused_rms_norm_channels(x, eps, act=act)
+    if fused is not None:
+        return fused
+    y = rms_norm_channels(x, eps=eps)
+    if act == "silu":
+        return F.silu(y)
+    if act == "relu":
+        return F.relu(y)
+    return y
 
 
 @_select_vae_op
@@ -190,6 +369,44 @@ class Magi2TurboConv3d(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        temporal_pad = (self.kernel_t - 1) // 2
+        if (
+            temporal_pad > 0
+            and self.kernel_t % 2 == 1
+            and self.conv.stride[0] == 1
+            and self.conv.dilation[0] == 1
+            and not _has_custom_pad_time
+            and x.device.type in ("cuda", "npu")
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            bytes_per_frame = x.size(0) * x.size(1) * x.size(3) * x.size(4) * x.element_size()
+            chunk_sizes = _temporal_chunk_sizes(x.size(2), bytes_per_frame, _CONV3D_MAX_SLICE_BYTES)
+            if chunk_sizes is not None:
+                t_total = x.size(2)
+                out: torch.Tensor | None = None
+                t0 = 0
+                for cur in chunk_sizes:
+                    t1 = t0 + cur
+                    parts: list[torch.Tensor] = []
+                    if t0 < temporal_pad:
+                        parts.append(x[:, :, :1].repeat(1, 1, temporal_pad - t0, 1, 1))
+                    parts.append(x[:, :, max(0, t0 - temporal_pad) : min(t_total, t1 + temporal_pad)])
+                    if t1 + temporal_pad > t_total:
+                        parts.append(x[:, :, -1:].repeat(1, 1, t1 + temporal_pad - t_total, 1, 1))
+                    x_slice = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+                    y_slice = self.conv(x_slice)
+                    if out is None:
+                        out = torch.empty(
+                            (y_slice.size(0), y_slice.size(1), t_total, y_slice.size(3), y_slice.size(4)),
+                            dtype=y_slice.dtype,
+                            device=y_slice.device,
+                        )
+                    out[:, :, t0:t1].copy_(y_slice)
+                    del x_slice, y_slice, parts
+                    t0 = t1
+                assert out is not None
+                return out
         return self.conv(pad_time_replicate(x, self.kernel_t))
 
 
@@ -232,12 +449,35 @@ class Magi2TurboResnetBlock(nn.Module):
         self.conv2 = conv_cls(in_channels=out_channels, out_channels=out_channels, kernel_size=kernel_size)
         self.conv_shortcut = conv_cls(in_channels=in_channels, out_channels=out_channels, kernel_size=1) if in_channels != out_channels else None
 
+    @staticmethod
+    def _fused_act_name(module: nn.Module) -> str | None:
+        if type(module) is nn.SiLU:
+            return "silu"
+        if type(module) is nn.ReLU:
+            return "relu"
+        return None
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.conv1(self.nonlinearity(rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS)))
-        h = self.conv2(self.nonlinearity2(rms_norm_channels(h, eps=_RESNET_INNER_NORM_EPS)))
+        act1 = self._fused_act_name(self.nonlinearity)
+        if act1 is not None:
+            h = rms_norm_channels_act(x, eps=_RESNET_INNER_NORM_EPS, act=act1)
+        else:
+            h = self.nonlinearity(rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS))
+        h = self.conv1(h)
+        act2 = self._fused_act_name(self.nonlinearity2)
+        if act2 is not None:
+            h = rms_norm_channels_act(h, eps=_RESNET_INNER_NORM_EPS, act=act2)
+        else:
+            h = self.nonlinearity2(rms_norm_channels(h, eps=_RESNET_INNER_NORM_EPS))
+        h = self.conv2(h)
+        residual = rms_norm_channels(x, eps=self.norm_eps) if self.conv_shortcut is not None else x
+        del x
         if self.conv_shortcut is not None:
-            x = self.conv_shortcut(rms_norm_channels(x, eps=self.norm_eps))
-        return h + x
+            residual = self.conv_shortcut(residual)
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling() and h.dtype == residual.dtype:
+            h.add_(residual)
+            return h
+        return h + residual
 
 
 class Magi2TurboMidBlock(nn.Module):
@@ -411,13 +651,19 @@ class Magi2TurboDecoder3d(nn.Module):
         for up_block in self.up_blocks:
             x = up_block(x, is_first_chunk=is_first_chunk)
         if self.upsampler2d_1 is not None:
-            x = self.conv_act(rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS))
+            if type(self.conv_act) is nn.SiLU:
+                x = rms_norm_channels_act(x, eps=_RESNET_INNER_NORM_EPS, act="silu")
+            else:
+                x = self.conv_act(rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS))
             batch = x.shape[0]
             x = rearrange(x, "b c t h w -> (b t) c h w")
             x = self.upsampler2d_1(x)
             x = rearrange(x, "(b t) c h w -> b c t h w", b=batch)
-        x = rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS)
-        x = self.conv_out(self.conv_act(x))
+        if type(self.conv_act) is nn.SiLU:
+            x = rms_norm_channels_act(x, eps=_RESNET_INNER_NORM_EPS, act="silu")
+        else:
+            x = self.conv_act(rms_norm_channels(x, eps=_RESNET_INNER_NORM_EPS))
+        x = self.conv_out(x)
         return unpatchify(x, patch_size=self.patch_size) if self.use_unpatchify else x
 
 

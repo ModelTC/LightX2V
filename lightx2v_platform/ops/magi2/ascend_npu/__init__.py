@@ -3,7 +3,7 @@
 
 from importlib import import_module
 
-__all__ = ["kernels", "model", "runner", "weights"]
+__all__ = ["kernels", "model", "runner", "turbo_vae", "weights"]
 
 
 def __getattr__(name):
