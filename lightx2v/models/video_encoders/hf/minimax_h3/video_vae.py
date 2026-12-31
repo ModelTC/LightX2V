@@ -1019,10 +1019,18 @@ class MiniMaxH3VideoVAE(nn.Module):
 
             decoder.fused_add_norm = scaled_add_rms_norm
 
-    def enable_decode_parallel(self, group=None, *, tile_batch_size: int = 1) -> None:
-        """Enable tiled decoding on every rank, optionally reusing a full-world group."""
+    def set_decode_tile_batch_size(self, tile_batch_size: int) -> None:
+        """Decode up to this many spatial tiles of a window per decoder call."""
         if type(tile_batch_size) is not int or tile_batch_size < 1:
             raise ValueError("vae_decode_tile_batch_size must be a positive integer")
+        if tile_batch_size > 1 and self.quant_scheme in {"fp8-sgl", "fp8-f16-accum", "fp8-f32-accum"}:
+            # SglQuantLinearFp8 quantizes the tokens of a single tile per call.
+            raise ValueError(f"vae_decode_tile_batch_size must be 1 for a {self.quant_scheme} video VAE")
+        self.decode_tile_batch_size = tile_batch_size
+
+    def enable_decode_parallel(self, group=None, *, tile_batch_size: int = 1) -> None:
+        """Enable tiled decoding on every rank, optionally reusing a full-world group."""
+        self.set_decode_tile_batch_size(tile_batch_size)
         if not self.use_tiling:
             raise RuntimeError("MiniMax-H3 VAE decode parallel requires tiling")
         if not dist.is_initialized() or dist.get_world_size() <= 1:
@@ -1032,7 +1040,6 @@ class MiniMaxH3VideoVAE(nn.Module):
             raise ValueError("MiniMax-H3 VAE decode group must contain all ranks in global order")
         self.decode_group = dist.new_group() if group is None else group
         dist.all_reduce(torch.zeros(1, device=self.execution_device), group=self.decode_group)
-        self.decode_tile_batch_size = tile_batch_size
         self.decode_parallel = True
 
     def enable_encode_parallel(self) -> None:
