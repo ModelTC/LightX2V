@@ -58,6 +58,7 @@ def exchange_qkv_fp8(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, q_weight
         q_weight=q_weight,
         k_weight=k_weight,
         eps=eps,
+        USE_CUDA_LIBDEVICE=q.device.type == "cuda",
         num_warps=4,
     )
     received = torch.empty_like(packed)
@@ -126,7 +127,7 @@ def exchange_output_fp8(value: torch.Tensor, group_name: str, size: int) -> torc
 
     from lightx2v.common.ops.attn.kernels import ulysses_layout as kernels
 
-    kernels._check_cuda_layout(value)
+    kernels._check_triton_contiguous(value)
     length, shard_heads, dim = value.shape
     kernels._check_hidden_dims(dim, "packed attention fp8 path")
     # Match the tail padding applied before sequence sharding, without a copy.

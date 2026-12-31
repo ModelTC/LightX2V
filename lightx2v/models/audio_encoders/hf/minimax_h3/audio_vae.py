@@ -324,7 +324,7 @@ class MiniMaxH3AudioActivation1d(nn.Module):
         self.use_fused = isinstance(activation, MiniMaxH3AudioSnakeBeta) and ratio == 2 and kernel_size == 12
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.use_fused and hidden_states.is_cuda:
+        if self.use_fused and hidden_states.device.type in ("cuda", "xpu"):
             from .triton_ops import anti_alias_activation
 
             return anti_alias_activation(hidden_states, self.upsample.filter, self.downsample.lowpass.filter, self.act.alpha, self.act.beta)
