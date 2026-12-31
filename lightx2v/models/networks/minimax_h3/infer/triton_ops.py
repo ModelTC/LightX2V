@@ -26,7 +26,7 @@ class MiniMaxH3TritonRope(TorchRealRope):
     def apply_single(self, x, freqs, rotary_dim=None, **kwargs):
         cos, sin = freqs
         rotary_dim = cos.shape[-1] if rotary_dim is None else rotary_dim
-        if x.is_cuda and triton is not None and self.compute_dtype == torch.float32:
+        if x.device.type in ("cuda", "xpu") and triton is not None and self.compute_dtype == torch.float32:
             return apply_partial_split_half_rotary_triton(x, cos, sin, rotary_dim)
         return super().apply_single(x, freqs, rotary_dim=rotary_dim, **kwargs)
 
@@ -83,8 +83,8 @@ def apply_partial_split_half_rotary_triton(
 ) -> torch.Tensor:
     if triton is None:
         raise RuntimeError("Triton is required for MiniMax-H3 Triton RoPE")
-    if not x.is_cuda:
-        raise ValueError("MiniMax-H3 Triton RoPE requires a CUDA tensor")
+    if x.device.type not in ("cuda", "xpu"):
+        raise ValueError("MiniMax-H3 Triton RoPE requires a CUDA or XPU tensor")
     if x.ndim != 3:
         raise ValueError(f"MiniMax-H3 Triton RoPE expects [L, H, D], got {tuple(x.shape)}")
     if cos.shape != sin.shape or cos.ndim != 2:
@@ -105,7 +105,7 @@ def apply_partial_split_half_rotary_triton(
     output = torch.empty_like(x)
     block_size = triton.next_power_of_2(head_size)
     grid = (num_tokens * num_heads,)
-    with torch.cuda.device(x.device):
+    with torch.get_device_module(x.device).device(x.device):
         _partial_split_half_rotary_kernel[grid](
             output,
             x,
