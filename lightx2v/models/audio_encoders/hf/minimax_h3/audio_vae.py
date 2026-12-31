@@ -34,6 +34,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.utils.parametrizations import weight_norm
 
+from lightx2v.models.audio_encoders.hf.snake_kernel import snake
 from lightx2v.models.video_encoders.hf.minimax_h3.weights import (
     SafetensorsSubsetReport,
     load_safetensors_subset,
@@ -90,9 +91,7 @@ class MiniMaxH3AudioSnakeBeta(nn.Module):
         self.beta = nn.Parameter(torch.zeros(channels))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        alpha = torch.exp(self.alpha.unsqueeze(0).unsqueeze(-1))
-        beta = torch.exp(self.beta.unsqueeze(0).unsqueeze(-1))
-        return hidden_states + (beta + 1e-9).reciprocal() * torch.sin(alpha * hidden_states).pow(2)
+        return snake(hidden_states, self.alpha, self.beta, logscale=True)
 
 
 class MiniMaxH3AudioSnake1d(nn.Module):
@@ -101,7 +100,7 @@ class MiniMaxH3AudioSnake1d(nn.Module):
         self.alpha = nn.Parameter(torch.ones(1, channels, 1))
 
     def forward(self, hidden_states):
-        return hidden_states + (self.alpha + 1e-9).reciprocal() * torch.sin(self.alpha * hidden_states).pow(2)
+        return snake(hidden_states, self.alpha)
 
 
 class MiniMaxH3AudioResidualUnit(nn.Module):

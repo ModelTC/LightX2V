@@ -1,8 +1,10 @@
 # Implementation adapted from https://github.com/EdwardDixon/snake under the MIT license.
 
 import torch
-from torch import nn, pow, sin
+from torch import nn
 from torch.nn import Parameter
+
+from lightx2v.models.audio_encoders.hf.snake_kernel import snake
 
 
 class Snake(nn.Module):
@@ -51,12 +53,7 @@ class Snake(nn.Module):
         Applies the function to the input elementwise.
         Snake ∶= x + 1/a * sin^2 (xa)
         """
-        alpha = self.alpha.unsqueeze(0).unsqueeze(-1)  # line up with x to [B, C, T]
-        if self.alpha_logscale:
-            alpha = torch.exp(alpha)
-        x = x + (1.0 / (alpha + self.no_div_by_zero)) * pow(sin(x * alpha), 2)
-
-        return x
+        return snake(x, self.alpha, logscale=self.alpha_logscale, eps=self.no_div_by_zero)
 
 
 class SnakeBeta(nn.Module):
@@ -111,11 +108,4 @@ class SnakeBeta(nn.Module):
         Applies the function to the input elementwise.
         SnakeBeta ∶= x + 1/b * sin^2 (xa)
         """
-        alpha = self.alpha.unsqueeze(0).unsqueeze(-1)  # line up with x to [B, C, T]
-        beta = self.beta.unsqueeze(0).unsqueeze(-1)
-        if self.alpha_logscale:
-            alpha = torch.exp(alpha)
-            beta = torch.exp(beta)
-        x = x + (1.0 / (beta + self.no_div_by_zero)) * pow(sin(x * alpha), 2)
-
-        return x
+        return snake(x, self.alpha, self.beta, logscale=self.alpha_logscale, eps=self.no_div_by_zero)
