@@ -75,7 +75,7 @@ class StreamingVideoWriter:
         self._put(frames.clone(memory_format=torch.contiguous_format))
         self.frames += frames.shape[0]
 
-    def _encode(self):
+    def _video_options(self):
         height, width = self._frame_size
         video_input = [
             "-f",
@@ -89,6 +89,8 @@ class StreamingVideoWriter:
             "-i",
             "pipe:0",
         ]
+        # PyAV's AVRational has no __round__. Keep the exact input rate above.
+        gop = str(max(1, round(float(self.fps))))
         video_codec = [
             "-c:v",
             "libx264",
@@ -97,9 +99,9 @@ class StreamingVideoWriter:
             "-tune",
             "zerolatency",
             "-g",
-            str(max(1, round(self.fps))),
+            gop,
             "-keyint_min",
-            str(max(1, round(self.fps))),
+            gop,
             "-sc_threshold",
             "0",
             "-crf",
@@ -109,8 +111,12 @@ class StreamingVideoWriter:
             "-pix_fmt",
             "yuv420p",
         ]
+        return video_input, video_codec
+
+    def _encode(self):
         process = None
         try:
+            video_input, video_codec = self._video_options()
             audio_input, output = self._mux_options(self._expected_frames)
             with tempfile.TemporaryFile() as errors:
                 command = ["ffmpeg", "-nostdin", "-v", "error", "-y", *video_input, *audio_input, *video_codec, *output, self.temporary_path]
