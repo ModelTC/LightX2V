@@ -18,7 +18,7 @@ from lightx2v.utils.parallel import is_main_process
 from lightx2v_platform.ops.magi2 import get_extension, select_kernel
 from lightx2v_platform.ops.mm import w8a8
 
-from . import sage2_dispatch
+from . import npu_dit_triton, sage2_dispatch
 
 try:
     from triton.experimental import gluon
@@ -190,7 +190,13 @@ def _swiglu7_interleaved_torch(x: torch.Tensor) -> torch.Tensor:
 @torch.library.custom_op("lightx2v::magi2_swiglu7_interleaved", mutates_args=())
 @select_kernel
 def magi2_swiglu7_interleaved_op(x: torch.Tensor) -> torch.Tensor:
-    if not x.is_cuda or x.numel() == 0:
+    if x.numel() == 0:
+        return _swiglu7_interleaved_torch(x)
+    if x.device.type == "npu":
+        if _triton_enabled and x.ndim >= 1 and x.shape[-1] % 2 == 0 and npu_dit_triton.can_use_npu_triton(x):
+            return npu_dit_triton.magi2_swiglu7_interleaved_npu(x)
+        return _swiglu7_interleaved_torch(x)
+    if not x.is_cuda:
         return _swiglu7_interleaved_torch(x)
     if not x.is_contiguous():
         x = x.contiguous()
@@ -2532,7 +2538,21 @@ def _fused_sp_out_gate(
     seq_full, local_h, head_dim = out.shape
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
     seq_local = seq_full // sp_size
-    if not _triton_enabled or not out.is_cuda or head_dim != 128:
+    is_npu = out.device.type == "npu"
+    can_use_triton = (
+        _triton_enabled
+        and (
+            out.is_cuda
+            or (
+                is_npu
+                and gate.ndim == 2
+                and gate.shape == (seq_local, sp_size * local_h)
+                and npu_dit_triton.can_use_npu_triton(out, gate)
+            )
+        )
+        and head_dim == 128
+    )
+    if not can_use_triton:
         if sp_size > 1 and sp_group is not None:
             out = _ulysses_out_a2a(out, sp_group, quant_scheme, exchange)
         return (out.float() * torch.sigmoid(gate.float()).unsqueeze(-1)).to(out.dtype).reshape(seq_local, sp_size * local_h * head_dim)
@@ -2544,6 +2564,8 @@ def _fused_sp_out_gate(
         recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     else:
         recv_buf = out.view(1, seq_local, local_h, head_dim).contiguous()
+    if is_npu:
+        return npu_dit_triton.magi2_unpack_out_gate_npu(recv_buf, gate)
     return _gate_received(recv_buf, gate)
 
 
