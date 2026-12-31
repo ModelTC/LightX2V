@@ -102,3 +102,11 @@ Set `--config_json` to the preset for your hardware and weights.
 | MetaX C500 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 | Cambricon MLU590 | [BF16 offload](../../configs/magi2/platforms/mlu590/magi2_8gpu.json) |
 | Biren BR166M | [540p / 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p / 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
+
+## Community benchmark: streaming experts from two NVMe drives
+
+On two RTX 5090 D GPUs (32 GB each) with 96 GB of host RAM, a locally modified LightX2V runtime streamed RBA NVFP4 experts from disk. In every MoE layer, rank 0 read heads 0–7 from one drive and rank 1 read heads 8–15 from the other. This lets both ranks read the same layer concurrently. Alternating whole layers would put both readers on the same drive.
+
+With three reference images, seed 42 and a 720p target at 12.5 fps, the first three of six denoising steps took **247.758 s on one drive and 203.843 s on two** (17.72% less time). This was one paired run, single drive first. It measures only those steps, excludes encoding and decoding, and does not establish end-to-end performance for the standard launchers above.
+
+See the [runtime changes and measurement method](https://github.com/DAGroup-PKU/RBA-MAGI-2/tree/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d) and [per-rank timings (CSV)](https://github.com/DAGroup-PKU/RBA-MAGI-2/blob/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d/storage.csv).

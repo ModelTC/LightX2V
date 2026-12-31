@@ -102,3 +102,11 @@ torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
 | MetaX C500 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 | 寒武纪 MLU590 | [BF16 卸载](../../configs/magi2/platforms/mlu590/magi2_8gpu.json) |
 | 壁仞 BR166M | [540p / 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p / 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
+
+## 社区实测：用两块 NVMe 硬盘并行读取专家权重
+
+在配备两张 RTX 5090 D（各 32 GB 显存）和 96 GB 内存的机器上，本次测试使用本地修改版 LightX2V 从硬盘按需读取 RBA NVFP4 专家权重。每个 MoE 层都按专家头分盘，进程 0 从一块盘读取 0–7 号头，进程 1 从另一块盘读取 8–15 号头。这样两个进程可以同时读取同一层。如果按层号奇偶分盘，两个进程在处理同一层时仍会访问同一块盘。
+
+固定三张参考图和种子 42，目标为 720p、12.5 fps。在六步采样的前三步中，**单盘用时 247.758 秒，双盘用时 203.843 秒**，耗时减少 17.72%。本次仅做一组对照，先测单盘再测双盘。计时只覆盖前三步，不含编码和解码，不能据此推算上述标准启动脚本的端到端性能。
+
+详见[运行环境、技术改动和测量方法](https://github.com/DAGroup-PKU/RBA-MAGI-2/tree/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d)及[各进程原始计时数据（CSV）](https://github.com/DAGroup-PKU/RBA-MAGI-2/blob/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d/storage.csv)。
