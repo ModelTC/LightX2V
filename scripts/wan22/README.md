@@ -42,6 +42,20 @@ When switching to a preset with `enable_cfg: false`, remove `--negative_prompt` 
 
 MoE T2V and I2V use different weights. Both TI2V tasks share [wan22_ti2v.json](../../configs/wan22/wan22_ti2v.json). For an RTX 4090, set `cpu_offload` and `vae_offload_cache` to `true` and set both `self_attn_1_type` and `cross_attn_1_type` to `"flash_attn2"`.
 
+### MIOpen Conv3D tuning on AMD ROCm
+
+Wan2.2 I2V can tune its VAE convolutions into a reusable MIOpen user database. Use the same `MIOPEN_USER_DB_PATH` for both runs. The first run performs exhaustive search and is expected to be much slower; later runs reuse the generated database:
+
+```bash
+export model_path=/path/to/Wan2.2-I2V-A14B
+export MIOPEN_USER_DB_PATH="$HOME/.cache/lightx2v/miopen/wan22_moe_i2v"
+
+bash scripts/platforms/amd_rocm/run_wan22_moe_i2v_miopen.sh tune
+bash scripts/platforms/amd_rocm/run_wan22_moe_i2v_miopen.sh run
+```
+
+Both modes enable PyTorch's cuDNN-compatible backend, which dispatches to MIOpen on ROCm. Only `tune` sets `MIOPEN_FIND_ENFORCE=3`; `run` explicitly clears it. Remove the database directory before `tune` to force a clean retune after changing the GPU architecture, MIOpen build, frame count, or resolution.
+
 Animate2 accepts a reference image and a driving video. Set the component paths in the [single-GPU config](../../configs/wan22/animate/wan22_animate2_distill.json).
 
 ## Server

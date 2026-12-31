@@ -42,6 +42,20 @@ bash scripts/wan22/run_wan22_t2v.sh
 
 MoE 的 T2V、I2V 使用不同权重。TI2V 两种任务共用 [wan22_ti2v.json](../../configs/wan22/wan22_ti2v.json)。使用 RTX 4090 时，将 `cpu_offload` 和 `vae_offload_cache` 设为 `true`，并将 `self_attn_1_type` 和 `cross_attn_1_type` 都设为 `"flash_attn2"`。
 
+### AMD ROCm MIOpen Conv3D 调优
+
+Wan2.2 I2V 可以将 VAE 卷积的搜索结果写入可复用的 MIOpen user DB。两次运行必须使用同一个 `MIOPEN_USER_DB_PATH`。第一次执行 exhaustive search，耗时会明显更长；后续运行直接复用生成的数据库：
+
+```bash
+export model_path=/path/to/Wan2.2-I2V-A14B
+export MIOPEN_USER_DB_PATH="$HOME/.cache/lightx2v/miopen/wan22_moe_i2v"
+
+bash scripts/platforms/amd_rocm/run_wan22_moe_i2v_miopen.sh tune
+bash scripts/platforms/amd_rocm/run_wan22_moe_i2v_miopen.sh run
+```
+
+两个模式都会启用 PyTorch 的 cuDNN 兼容后端，在 ROCm 上该后端会调用 MIOpen。只有 `tune` 会设置 `MIOPEN_FIND_ENFORCE=3`，`run` 会明确清除该变量。更换 GPU 架构、MIOpen 版本、帧数或分辨率后，如需重新调优，先删除数据库目录再执行 `tune`。
+
 Animate2 直接接收参考图片和驱动视频。在 [单卡配置](../../configs/wan22/animate/wan22_animate2_distill.json) 中填写各组件的权重路径。
 
 ## 服务
