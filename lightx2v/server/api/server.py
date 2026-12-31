@@ -116,7 +116,8 @@ class ApiServer:
         try:
             pending_elapsed_ms = (datetime.now() - task_info.start_time).total_seconds() * 1000
             logger.info(f"Task {task_id} scheduler pending wait {pending_elapsed_ms:.2f} ms")
-            task_manager.start_task(task_id)
+            if task_manager.start_task(task_id) is None:
+                return
 
             if task_info.stop_event.is_set():
                 logger.info(f"Task {task_id} cancelled before processing")

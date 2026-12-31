@@ -101,12 +101,16 @@ class TaskManager:
 
             return task_info
 
-    def start_task(self, task_id: str) -> TaskInfo:
+    def start_task(self, task_id: str) -> Optional[TaskInfo]:
         with self._lock:
             if task_id not in self._tasks:
                 raise KeyError(f"Task {task_id} not found")
 
             task = self._tasks[task_id]
+            # Cancellation can win between selecting the pending task and starting it.
+            if task.status != TaskStatus.PENDING:
+                return None
+
             task.status = TaskStatus.PROCESSING
             task.start_time = datetime.now()
 
