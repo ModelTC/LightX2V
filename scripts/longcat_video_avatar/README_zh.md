@@ -59,7 +59,11 @@ bash scripts/longcat_video_avatar/run_longcat_video_avatar_s2v_sp4.sh
 
 ## NAG 字幕抑制
 
-要抑制视频中自动生成的字幕，可在 `--config_json` 指定的文件顶层设置 `"enable_nag": true`。NAG 与 `warmup` 不能同时开启。
+如果生成的视频出现异常字幕，可尝试开启 NAG 重新生成。
+
+在 `--config_json` 指定的文件顶层设置 `"enable_nag": true`，允许请求使用 NAG。`enable_nag` 与 `warmup` 不能同时开启。
+
+**每次请求默认不使用 NAG。** 需要抑制字幕时，在 HTTP 请求中传入 `"use_nag": true`，或在 CLI 命令中添加 `--use_nag`。
 
 使用单张 H800 时，可将 `--config_json` 指向 [NAG 示例配置](../../configs/longcat_video_avatar/h800/s2v_bf16_nag.json)。该文件已包含以下 LongCat-Video-Avatar 1.6 推荐参数。
 

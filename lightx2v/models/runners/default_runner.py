@@ -257,7 +257,7 @@ class DefaultRunner(BaseRunner):
         scheduler = self.model.scheduler
         infer_steps = scheduler.infer_steps
         nag_steps = None
-        if self.config.get("enable_nag", False):
+        if self.config.get("enable_nag", False) and self.input_info.use_nag:
             nag_steps = self.model.nag.active_steps(scheduler.sigmas[:infer_steps])
 
         for step_index in range(infer_steps):

@@ -151,6 +151,8 @@ class LongCatVideoAvatarRunner(DefaultRunner):
 
     def create_input_info(self, request_data):
         info = super().create_input_info(request_data)
+        if info.use_nag and not self.config.get("enable_nag", False):
+            raise ValueError("use_nag=true requires enable_nag=true at startup")
         if isinstance(info.audio_path, str):
             info.audio_path = [info.audio_path]
         if not isinstance(info.audio_path, list) or len(info.audio_path) not in (1, 2) or not all(isinstance(path, str) and path.strip() for path in info.audio_path):
@@ -200,7 +202,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
 
     def _run_input_encoder_local_s2v(self):
         prompts = {"text": self.input_info.prompt}
-        if self.model.nag is None:
+        if not self.input_info.use_nag:
             return self._encode_inputs(prompts)
 
         nag_prompt = self.model.nag.negative_prompt

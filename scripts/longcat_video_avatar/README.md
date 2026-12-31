@@ -59,7 +59,11 @@ An explicit `size` takes priority, followed by an explicit `resolution`, then th
 
 ## Subtitle suppression with NAG
 
-To suppress unwanted subtitles in generated videos, set `"enable_nag": true` at the top level of the file passed to `--config_json`. NAG and `warmup` cannot be enabled at the same time.
+If a generated video contains unwanted subtitles, try regenerating it with NAG.
+
+Set `"enable_nag": true` at the top level of the file passed to `--config_json` to allow requests to use NAG. You cannot enable both `enable_nag` and `warmup`.
+
+**NAG is off by default for every request.** To suppress subtitles, send `"use_nag": true` in the HTTP request or add `--use_nag` to the CLI command.
 
 On a single H800, pass the [NAG example config](../../configs/longcat_video_avatar/h800/s2v_bf16_nag.json) to `--config_json` to use the following recommended settings for LongCat-Video-Avatar 1.6.
 
