@@ -110,3 +110,9 @@ torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
 固定三张参考图和种子 42，目标为 720p、12.5 fps。在六步采样的前三步中，**单盘用时 247.758 秒，双盘用时 203.843 秒**，耗时减少 17.72%。本次仅做一组对照，先测单盘再测双盘。计时只覆盖前三步，不含编码和解码，不能据此推算上述标准启动脚本的端到端性能。
 
 详见[运行环境、技术改动和测量方法](https://github.com/DAGroup-PKU/RBA-MAGI-2/tree/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d)及[各进程原始计时数据（CSV）](https://github.com/DAGroup-PKU/RBA-MAGI-2/blob/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d/storage.csv)。
+
+### 长序列与显存占用
+
+MAGI-2 Base 有 4 路残差流，每路宽度为 6,144。每卡序列长度达到 **87,382 个位置**时，mHC 输出的元素偏移量会超出有符号 32 位整数范围。统计序列长度时还要计入音频、文本、参考素材和填充位置。
+
+我们在同一台机器上应用了 [#1875 的 64 位索引改动](https://github.com/ModelTC/LightX2V/pull/1875)，并[单独验证了长序列](https://github.com/DAGroup-PKU/RBA-MAGI-2/pull/4)。用两张参考图复跑 10 秒、10 步任务，音视频潜变量与改动前逐元素一致，PyTorch 显存分配峰值仍为**每卡 24.76 GiB**。在 720p、12.5 fps 下，15 秒双图和 20 秒纯文本任务均通过了单步去噪测试。30 秒双图任务在首个 MoE 层显存不足。

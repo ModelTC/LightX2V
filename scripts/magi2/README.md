@@ -110,3 +110,9 @@ On two RTX 5090 D GPUs (32 GB each) with 96 GB of host RAM, a locally modified L
 With three reference images, seed 42 and a 720p target at 12.5 fps, the first three of six denoising steps took **247.758 s on one drive and 203.843 s on two** (17.72% less time). This was one paired run, single drive first. It measures only those steps, excludes encoding and decoding, and does not establish end-to-end performance for the standard launchers above.
 
 See the [runtime changes and measurement method](https://github.com/DAGroup-PKU/RBA-MAGI-2/tree/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d) and [per-rank timings (CSV)](https://github.com/DAGroup-PKU/RBA-MAGI-2/blob/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d/storage.csv).
+
+### Long sequences and GPU memory
+
+MAGI-2 Base uses four streams of width 6,144. At **87,382 packed positions per rank**, mHC output offsets exceed the signed 32-bit range. Include audio, text, references and padding when counting positions.
+
+In a [separate check on the same GPUs](https://github.com/DAGroup-PKU/RBA-MAGI-2/pull/4), we applied the [64-bit index change from #1875](https://github.com/ModelTC/LightX2V/pull/1875) locally. A 10-second, two-image, 10-step replay matched the original audio and video latents exactly. Peak PyTorch allocations stayed at **24.76 GiB per GPU**. At 720p and 12.5 fps, 15 seconds with two images and 20 seconds with text alone each passed one denoising step. At 30 seconds with two images, the first MoE layer ran out of memory.
