@@ -28,6 +28,7 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
         if self.use_magi_compile:
             configure_dynamo_for_magi_compile()
             logger.info("Using Magi Compile (split: pre-attn / cross-attn eager / post-attn)")
+        self.seq_p_valid_len = None
         self.infer_func = self.infer_calculating
 
         self.zero_cond_t = config.get("zero_cond_t", False)
@@ -214,6 +215,7 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
                 head_parallel=self.enable_head_parallel,
                 aux_first=True,
                 attention_kwargs={},
+                valid_seq_len=self.seq_p_valid_len,
             )
             if txt_attn_output is None:
                 raise RuntimeError("Qwen image joint attention expected a text auxiliary output.")
