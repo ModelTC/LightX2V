@@ -7,10 +7,152 @@ import os
 
 import torch
 
+from . import mhc_triton as _mhc_triton
 from ._stage_timer import stage_timer
 
-mhc_triton_device = "npu" if os.environ.get("MAGI2_MHC_TRITON", "1") != "0" else None
+# Dedicated Ascend NPU persistent-grid mHC kernels are dispatched via the
+# backend hooks below rather than routing NPU into the CUDA Triton mHC kernels.
+mhc_triton_device = None
 clone_mhc_views = True
+
+
+def _npu_mhc_enabled() -> bool:
+    return os.environ.get("MAGI2_MHC_TRITON", "1") != "0"
+
+
+def clear_mhc_caches() -> None:
+    _mhc_triton.clear_npu_mhc_caches()
+
+
+def mhc_pre_norm_fused_impl(
+    streams,
+    mhc_norm_weight,
+    phi_fused,
+    alpha_pre,
+    bias_pre,
+    matmul_scale,
+    mhc_eps,
+    out_norm_weight,
+    out_norm_eps,
+    modality_ids,
+    mhc_num_modality,
+    out_num_modality,
+    *,
+    modality_runs_fn,
+    capturing: bool = False,
+):
+    if not _npu_mhc_enabled() or not _mhc_triton.can_use_npu_mhc(streams, mhc_norm_weight, phi_fused, alpha_pre, bias_pre, out_norm_weight, modality_ids):
+        return None
+    return _mhc_triton.magi2_mhc_pre_norm_fused_npu(
+        streams,
+        mhc_norm_weight,
+        phi_fused,
+        alpha_pre,
+        bias_pre,
+        matmul_scale,
+        mhc_eps,
+        out_norm_weight,
+        out_norm_eps,
+        modality_ids,
+        mhc_num_modality,
+        out_num_modality,
+        modality_runs_fn=modality_runs_fn,
+        capturing=capturing,
+    )
+
+
+def mhc_sinkhorn_mix_output_impl(
+    streams,
+    block_out,
+    h_post,
+    h_res,
+    alpha_post,
+    bias_post,
+    alpha_res,
+    bias_res,
+    matmul_scale,
+    sinkhorn_iters,
+    eps,
+):
+    if not _npu_mhc_enabled() or not _mhc_triton.can_use_npu_mhc(
+        streams,
+        block_out,
+        h_post,
+        h_res,
+        alpha_post,
+        bias_post,
+        alpha_res,
+        bias_res,
+        require_bf16=False,
+    ):
+        return None
+    return _mhc_triton.magi2_mhc_sinkhorn_mix_output_npu(
+        streams,
+        block_out,
+        h_post,
+        h_res,
+        alpha_post,
+        bias_post,
+        alpha_res,
+        bias_res,
+        matmul_scale,
+        sinkhorn_iters,
+        eps,
+    )
+
+
+def v2_mhc_pre_norm_fused_impl(
+    streams,
+    proj_weight,
+    bias,
+    mhc_eps,
+    out_norm_weight,
+    out_norm_eps,
+    modality_ids,
+    mhc_num_modality,
+    out_num_modality,
+    *,
+    modality_runs_fn,
+    capturing: bool = False,
+):
+    if not _npu_mhc_enabled() or not _mhc_triton.can_use_npu_mhc(streams, proj_weight, bias, out_norm_weight, modality_ids):
+        return None
+    return _mhc_triton.magi2_v2_mhc_pre_norm_fused_npu(
+        streams,
+        proj_weight,
+        bias,
+        mhc_eps,
+        out_norm_weight,
+        out_norm_eps,
+        modality_ids,
+        mhc_num_modality,
+        out_num_modality,
+        modality_runs_fn=modality_runs_fn,
+        capturing=capturing,
+    )
+
+
+def v2_mhc_sinkhorn_mix_output_impl(
+    streams,
+    block_out,
+    h_post,
+    h_res,
+    sinkhorn_iters,
+    eps,
+    *,
+    inplace: bool = False,
+):
+    if not _npu_mhc_enabled() or not _mhc_triton.can_use_npu_mhc(streams, block_out, h_post, h_res, require_bf16=False):
+        return None
+    return _mhc_triton.magi2_v2_mhc_sinkhorn_mix_output_npu(
+        streams,
+        block_out,
+        h_post,
+        h_res,
+        sinkhorn_iters,
+        eps,
+        inplace=inplace,
+    )
 
 
 def is_current_stream_capturing():

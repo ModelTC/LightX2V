@@ -63,6 +63,11 @@ _is_capturing = select_kernel(torch.cuda.is_current_stream_capturing, "is_curren
 _triton_enabled = get_extension("kernels", "triton_enabled", True)
 _mhc_triton_device = get_extension("kernels", "mhc_triton_device")
 _clone_mhc_views = get_extension("kernels", "clone_mhc_views", False)
+_mhc_pre_norm_fused_backend = get_extension("kernels", "mhc_pre_norm_fused_impl")
+_mhc_sinkhorn_mix_output_backend = get_extension("kernels", "mhc_sinkhorn_mix_output_impl")
+_v2_mhc_pre_norm_fused_backend = get_extension("kernels", "v2_mhc_pre_norm_fused_impl")
+_v2_mhc_sinkhorn_mix_output_backend = get_extension("kernels", "v2_mhc_sinkhorn_mix_output_impl")
+_clear_backend_mhc_caches = get_extension("kernels", "clear_mhc_caches")
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +161,8 @@ def clear_magi2_runtime_caches() -> None:
     _QKV_G_FUSED_CACHE.clear()
     _W_PHI_PAD_CACHE.clear()
     _V2_MHC_W_PAD_CACHE.clear()
+    if _clear_backend_mhc_caches is not None:
+        _clear_backend_mhc_caches()
     _GATE_BF16X3_CACHE.clear()
     _MODALITY_RUNS_CACHE.clear()
 
@@ -1637,6 +1644,25 @@ def magi2_mhc_pre_norm_fused_op(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
+    if _triton_enabled and _mhc_pre_norm_fused_backend is not None:
+        out = _mhc_pre_norm_fused_backend(
+            streams,
+            mhc_norm_weight,
+            phi_fused,
+            alpha_pre,
+            bias_pre,
+            matmul_scale,
+            mhc_eps,
+            out_norm_weight,
+            out_norm_eps,
+            modality_ids,
+            mhc_num_modality,
+            out_num_modality,
+            modality_runs_fn=cached_modality_runs,
+            capturing=_is_capturing(),
+        )
+        if out is not None:
+            return out
     w_phi_pad = _get_mhc_w_phi_pad(mhc_norm_weight, phi_fused, mhc_num_modality)
     block_c = triton.next_power_of_2(hidden)
     if not _triton_enabled or not streams.is_cuda or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
@@ -1769,6 +1795,22 @@ def magi2_mhc_sinkhorn_mix_output_op(
     eps: float,
 ) -> torch.Tensor:
     tokens, num_stream, hidden = streams.shape
+    if _triton_enabled and _mhc_sinkhorn_mix_output_backend is not None:
+        out = _mhc_sinkhorn_mix_output_backend(
+            streams,
+            block_out,
+            h_post,
+            h_res,
+            alpha_post,
+            bias_post,
+            alpha_res,
+            bias_res,
+            matmul_scale,
+            sinkhorn_iters,
+            eps,
+        )
+        if out is not None:
+            return out
     if not _triton_enabled or not streams.is_cuda or num_stream != 4:
         post = 2.0 * torch.sigmoid(alpha_post * matmul_scale * h_post + bias_post)
         h = alpha_res * matmul_scale * h_res.float() + bias_res
@@ -1971,6 +2013,22 @@ def magi2_v2_mhc_pre_norm_fused_op(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     tokens, num_stream, hidden = streams.shape
     k_dim = num_stream * hidden
+    if _triton_enabled and _v2_mhc_pre_norm_fused_backend is not None:
+        out = _v2_mhc_pre_norm_fused_backend(
+            streams,
+            proj_weight,
+            bias,
+            mhc_eps,
+            out_norm_weight,
+            out_norm_eps,
+            modality_ids,
+            mhc_num_modality,
+            out_num_modality,
+            modality_runs_fn=cached_modality_runs,
+            capturing=_is_capturing(),
+        )
+        if out is not None:
+            return out
     block_c = triton.next_power_of_2(hidden)
     if not _triton_enabled or not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4 or k_dim % 128 or streams.dtype != torch.bfloat16 or block_c > 8192:
         flat = streams.reshape(tokens, k_dim).float()
@@ -2097,6 +2155,18 @@ def magi2_v2_mhc_sinkhorn_mix_output_op(
 def mix_residual_streams(streams, block_out, h_post, h_res, sinkhorn_iters, eps, *, inplace=False):
     # One program reads all four streams for its own token and channel tile before writing.
     tokens, num_stream, hidden = streams.shape
+    if _triton_enabled and _v2_mhc_sinkhorn_mix_output_backend is not None:
+        out = _v2_mhc_sinkhorn_mix_output_backend(
+            streams,
+            block_out,
+            h_post,
+            h_res,
+            sinkhorn_iters,
+            eps,
+            inplace=inplace,
+        )
+        if out is not None:
+            return out
     if not _triton_enabled or not (streams.is_cuda or streams.device.type == _mhc_triton_device) or num_stream != 4:
         post = (2.0 * torch.sigmoid(h_post.float())).to(streams.dtype).float()
         m = torch.softmax(h_res.float().view(tokens, num_stream, num_stream), dim=-1) + eps
