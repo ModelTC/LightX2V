@@ -538,6 +538,78 @@ def apply_qk_rms_norm(
     return query, key
 
 
+def _rms_fp32_qwen_fallback(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    dtype = x.dtype
+    xf = x.to(torch.float32)
+    var = xf.pow(2).mean(-1, keepdim=True)
+    y = (xf * torch.rsqrt(var + eps)).to(dtype)
+    return weight * y
+
+
+def _qk_norm_3drope_torch_inplace(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    w_qt: torch.Tensor,
+    w_qhw: torch.Tensor,
+    w_kt: torch.Tensor,
+    w_khw: torch.Tensor,
+    cos_sin,
+    eps: float,
+    hf_generation_bf16: bool,
+) -> None:
+    cos_t, sin_t, cos_h, sin_h, cos_w, sin_w = cos_sin
+    if hf_generation_bf16:
+
+        def _rotate(x, c, s):
+            c3 = c.unsqueeze(0) if c.ndim == 2 else c
+            s3 = s.unsqueeze(0) if s.ndim == 2 else s
+            first, second = x.chunk(2, dim=-1)
+            return x * c3.transpose(0, 1) + torch.cat((-second, first), dim=-1) * s3.transpose(0, 1)
+
+        def _norm_rope(x, wt, whw):
+            xt, xhw = x.chunk(2, dim=-1)
+            h, w = _rms_fp32_qwen_fallback(xhw, whw, eps).chunk(2, dim=-1)
+            return torch.cat(
+                (_rotate(_rms_fp32_qwen_fallback(xt, wt, eps), cos_t, sin_t), _rotate(h, cos_h, sin_h), _rotate(w, cos_w, sin_w)),
+                dim=-1,
+            )
+
+        q.copy_(_norm_rope(q, w_qt, w_qhw))
+        k.copy_(_norm_rope(k, w_kt, w_khw))
+        return
+
+    head_dim = q.shape[-1]
+    half, quarter, eighth = head_dim // 2, head_dim // 4, head_dim // 8
+    c_t = (cos_t.squeeze(0) if cos_t.ndim == 3 else cos_t)[:, :quarter].unsqueeze(1).float()
+    s_t = (sin_t.squeeze(0) if sin_t.ndim == 3 else sin_t)[:, :quarter].unsqueeze(1).float()
+    c_h = (cos_h.squeeze(0) if cos_h.ndim == 3 else cos_h)[:, :eighth].unsqueeze(1).float()
+    s_h = (sin_h.squeeze(0) if sin_h.ndim == 3 else sin_h)[:, :eighth].unsqueeze(1).float()
+    c_w = (cos_w.squeeze(0) if cos_w.ndim == 3 else cos_w)[:, :eighth].unsqueeze(1).float()
+    s_w = (sin_w.squeeze(0) if sin_w.ndim == 3 else sin_w)[:, :eighth].unsqueeze(1).float()
+
+    def _norm_rope_fp32(x, wt, whw):
+        x_t = _rms_fp32_qwen_fallback(x[..., :half], wt, eps)
+        x_hw = _rms_fp32_qwen_fallback(x[..., half:], whw, eps)
+        x_t_h1, x_t_h2 = x_t[..., :quarter].float(), x_t[..., quarter:].float()
+        x_h, x_w = x_hw[..., :quarter], x_hw[..., quarter:]
+        x_h_h1, x_h_h2 = x_h[..., :eighth].float(), x_h[..., eighth:].float()
+        x_w_h1, x_w_h2 = x_w[..., :eighth].float(), x_w[..., eighth:].float()
+        return torch.cat(
+            [
+                x_t_h1 * c_t - x_t_h2 * s_t,
+                x_t_h2 * c_t + x_t_h1 * s_t,
+                x_h_h1 * c_h - x_h_h2 * s_h,
+                x_h_h2 * c_h + x_h_h1 * s_h,
+                x_w_h1 * c_w - x_w_h2 * s_w,
+                x_w_h2 * c_w + x_w_h1 * s_w,
+            ],
+            dim=-1,
+        ).to(x.dtype)
+
+    q.copy_(_norm_rope_fp32(q, w_qt, w_qhw))
+    k.copy_(_norm_rope_fp32(k, w_kt, w_khw))
+
+
 class RMSWeightFusedQKNorm3DRope:
     """
     Holds two pairs of dual-RMSNorm weights (Q and K) and applies
@@ -560,10 +632,12 @@ class RMSWeightFusedQKNorm3DRope:
         eps=1e-6,
         lora_prefix="diffusion_model.blocks",
         lora_path="",
+        hf_generation_bf16=False,
     ):
         from .triton_ops import fused_qk_norm_3drope
 
         self._kernel = fused_qk_norm_3drope
+        self._hf_generation_bf16 = bool(hf_generation_bf16)
         self.q_weight_name_t = q_weight_name_t
         self.q_weight_name_hw = q_weight_name_hw
         self.k_weight_name_t = k_weight_name_t
@@ -591,6 +665,41 @@ class RMSWeightFusedQKNorm3DRope:
         k : [seq, num_kv_heads, head_dim] bfloat16
         """
         cos_t, sin_t, cos_h, sin_h, cos_w, sin_w = cos_sin
+        hf_bf16 = self._hf_generation_bf16 or getattr(self._kernel, "__name__", "") == "fused_hf_bf16_rope"
+        if not torch.compiler.is_compiling():
+            from lightx2v_platform.ops.rope import get_qk_norm_3drope_backend
+
+            backend = get_qk_norm_3drope_backend()
+            if backend is not None and backend.try_fused_qk_norm_3drope(
+                q,
+                k,
+                self._w_qt,
+                self._w_qhw,
+                self._w_kt,
+                self._w_khw,
+                cos_t,
+                sin_t,
+                cos_h,
+                sin_h,
+                cos_w,
+                sin_w,
+                eps=self.eps,
+                hf_generation_bf16=hf_bf16,
+            ):
+                return
+        if not q.is_cuda:
+            _qk_norm_3drope_torch_inplace(
+                q,
+                k,
+                self._w_qt,
+                self._w_qhw,
+                self._w_kt,
+                self._w_khw,
+                cos_sin,
+                eps=self.eps,
+                hf_generation_bf16=hf_bf16,
+            )
+            return
         self._kernel(
             q,
             k,

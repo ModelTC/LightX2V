@@ -302,8 +302,25 @@ class NeoppTransformerInfer(BaseTransformerInfer, torch.nn.Module):
             # Triton fused path: dual-RMSNorm + 3D Neox-RoPE in one kernel launch (in-place).
             attn_w.qk_norm.apply(query_states, key_states, cos_sin)
         else:
-            # Pure torch path: expanded dual-RMSNorm + 3D Neox-RoPE.
-            query_states, key_states = self._qk_norm_rope_torch(attn_w, query_states, key_states, cos_sin, hidden_states.dtype)
+            used_platform_kernel = False
+            if not torch.compiler.is_compiling() and query_states.dtype == hidden_states.dtype and key_states.dtype == hidden_states.dtype:
+                from lightx2v_platform.ops.rope import get_qk_norm_3drope_backend
+
+                backend = get_qk_norm_3drope_backend()
+                if backend is not None:
+                    used_platform_kernel = backend.try_fused_qk_norm_3drope_from_norms(
+                        query_states,
+                        key_states,
+                        attn_w.q_norm_mot_gen,
+                        attn_w.q_norm_hw_mot_gen,
+                        attn_w.k_norm_mot_gen,
+                        attn_w.k_norm_hw_mot_gen,
+                        cos_sin,
+                        hf_generation_bf16=bool(self.config.get("hf_generation_bf16", False)),
+                    )
+            if not used_platform_kernel:
+                # Pure torch path: expanded dual-RMSNorm + 3D Neox-RoPE.
+                query_states, key_states = self._qk_norm_rope_torch(attn_w, query_states, key_states, cos_sin, hidden_states.dtype)
 
         value_states = attn_w.v_proj_mot_gen.apply(hidden_states)
         value_states = value_states.view(-1, self.num_kv_heads, self.head_dim)  # [seq, num_kv_heads, head_dim]
