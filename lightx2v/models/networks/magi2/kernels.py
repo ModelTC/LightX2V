@@ -139,7 +139,7 @@ def cached_modality_runs(modality_ids: torch.Tensor, *, host_ids: torch.Tensor |
 
 
 def split_modality_ids(ids: torch.Tensor, chunk: int) -> tuple[torch.Tensor, ...]:
-    """Project known modality boundaries into each MLP chunk without reading GPU data."""
+    """Project known modality boundaries into each token chunk without reading GPU data."""
     runs = cached_modality_runs(ids)
     views = ids.split(chunk)
     for index, view in enumerate(views):
@@ -2253,6 +2253,7 @@ def _qknorm_rope_pack_kernel(
     mod_ptr,
     out_ptr,
     T,
+    out_stride_peer: tl.int64,
     qkv_stride_t: tl.int64,
     eps,
     num_q: tl.constexpr,
@@ -2292,7 +2293,7 @@ def _qknorm_rope_pack_kernel(
         dest_h = local_q + local_kv + (hv % local_kv)
 
     src_base = t * qkv_stride_t + src_h * D
-    dst_base = ((sp_r * T + t) * local_heads + dest_h) * D
+    dst_base = sp_r * out_stride_peer + (t * local_heads + dest_h) * D
 
     if src_h >= num_q + num_kv:
         d_full = tl.arange(0, D)
@@ -2434,13 +2435,13 @@ def _qknorm_rope_pack_torch_fallback(
     return _rope(q), _rope(k), v.to(out_dtype)
 
 
-def _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_size):
+def _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_size, *, out=None):
     seq_local = qkv.size(0)
     rot_d = rope.size(-1)
     local_q = num_q // sp_size
     local_kv = max(1, num_kv // sp_size)
     total_local_heads = local_q + 2 * local_kv
-    send_buf = qkv.new_empty((sp_size, seq_local, total_local_heads, head_dim))
+    send_buf = out if out is not None else qkv.new_empty((sp_size, seq_local, total_local_heads, head_dim))
     _qknorm_rope_pack_kernel[(sp_size * total_local_heads, triton.cdiv(seq_local, 16))](
         qkv,
         q_norm_w.contiguous(),
@@ -2449,6 +2450,7 @@ def _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, nu
         modality_ids.contiguous(),
         send_buf,
         seq_local,
+        send_buf.stride(0),
         qkv.stride(0),
         eps,
         num_q=num_q,
@@ -2463,6 +2465,10 @@ def _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, nu
         num_warps=4,
     )
     return send_buf
+
+
+def can_pack_sp_heads(x, head_dim, rot_d):
+    return _triton_enabled and x.is_cuda and head_dim == 128 and 64 <= rot_d <= 128 and rot_d % 2 == 0
 
 
 def _fused_qknorm_rope_sp_prep(
@@ -2481,9 +2487,10 @@ def _fused_qknorm_rope_sp_prep(
     exchange=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     sp_size = 1 if sp_group is None else dist.get_world_size(sp_group)
-    seq_local = qkv.shape[0]
-    rot_d = rope.shape[-1]
-    if not _triton_enabled or not qkv.is_cuda or head_dim != 128 or rot_d % 2 != 0 or rot_d // 2 > 64 or head_dim - rot_d < 0 or head_dim - rot_d > 64:
+    if qkv.ndim == 4:
+        # Chunked projection already exchanged the [peer, token, head, dim] buffer.
+        return _unpack_sp_heads(qkv, num_q, num_kv)
+    if not can_pack_sp_heads(qkv, head_dim, rope.size(-1)):
         q, k, v = _qknorm_rope_pack_torch_fallback(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, qkv.dtype)
         if sp_size > 1 and sp_group is not None:
             return _ulysses_packed_qkv_a2a(q, k, v, sp_group, quant_scheme, exchange)
@@ -2491,20 +2498,23 @@ def _fused_qknorm_rope_sp_prep(
 
     if qkv.stride(1) != 1:
         qkv = qkv.contiguous()
-    local_q = num_q // sp_size
-    local_kv = max(1, num_kv // sp_size)
-    total_local_heads = local_q + 2 * local_kv
     send_buf = _pack_sp_heads(qkv, q_norm_w, k_norm_w, rope, modality_ids, num_modality, num_q, num_kv, head_dim, eps, sp_size)
     if sp_size > 1 and sp_group is not None:
         recv_buf = _sp_exchange(send_buf, sp_group, quant_scheme, exchange)
     else:
         recv_buf = send_buf
     del send_buf
+    return _unpack_sp_heads(recv_buf, num_q, num_kv)
 
+
+def _unpack_sp_heads(recv_buf, num_q, num_kv):
+    sp_size, seq_local, total_local_heads, head_dim = recv_buf.shape
+    local_q = num_q // sp_size
+    local_kv = max(1, num_kv // sp_size)
     seq_full = sp_size * seq_local
-    q_out = qkv.new_empty((seq_full, local_q, head_dim))
-    k_out = qkv.new_empty((seq_full, local_kv, head_dim))
-    v_out = qkv.new_empty((seq_full, local_kv, head_dim))
+    q_out = recv_buf.new_empty((seq_full, local_q, head_dim))
+    k_out = recv_buf.new_empty((seq_full, local_kv, head_dim))
+    v_out = recv_buf.new_empty((seq_full, local_kv, head_dim))
     # CUDA limits grid.y to 65535. A padded 1M-token sequence needs larger tiles.
     tokens_per_block = 32 if seq_full > 65535 * 16 else 16
     _unpack_qkv_kernel[(total_local_heads, triton.cdiv(seq_full, tokens_per_block))](
@@ -2832,7 +2842,7 @@ def _magi2_sink_attn_qkv_fake(
     sage2_sparsity: float = 0.8,
     sparse_blocks: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return qkv.new_empty((qkv.shape[0], num_q * head_dim))
+    return qkv.new_empty((gate.shape[0], num_q * head_dim))
 
 
 def _run_ffa_block_attn(
