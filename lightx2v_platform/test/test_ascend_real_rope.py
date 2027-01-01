@@ -35,6 +35,34 @@ def test_can_use_real_rope_npu_rejects_cpu():
     assert apply_real_rope_npu(x, (cos, sin)) is None
 
 
+def test_real_rope_triton_module_avoids_lightx2v_import():
+    import ast
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "ops/rope/ascend_npu/real_rope_triton.py"
+    tree = ast.parse(src.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("lightx2v."):
+            raise AssertionError(f"Platform module must not import shared lightx2v package: {node.module}")
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "lightx2v" or alias.name.startswith("lightx2v."):
+                    raise AssertionError(f"Platform module must not import shared lightx2v package: {alias.name}")
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
+def test_can_use_real_rope_npu_requires_ascend_triton(monkeypatch):
+    import lightx2v_platform.ops.rope.ascend_npu.real_rope_triton as rt
+
+    dev = torch.device("npu:0")
+    x = torch.randn(32, 8, 128, device=dev, dtype=torch.bfloat16)
+    cos = torch.randn(32, 64, device=dev, dtype=torch.float32)
+    sin = torch.randn(32, 64, device=dev, dtype=torch.float32)
+    monkeypatch.setattr(rt, "_has_ascend_triton", lambda: False)
+    assert not can_use_real_rope_npu(x, (cos, sin))
+    assert apply_real_rope_npu(x, (cos, sin)) is None
+
+
 @pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
 def test_platform_backend_resolves_ascend_real_rope(monkeypatch):
     import lightx2v_platform.base.ascend_npu  # noqa: F401

@@ -9,11 +9,10 @@ semantics for both ``interleaved`` and ``split_half`` layouts.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 
 import torch
-
-from lightx2v.common.ops.rope.template import broadcast_freqs
 
 try:
     import torch_npu
@@ -30,12 +29,40 @@ except ImportError:
 # Plain row-major Ascend NPU formats safe for raw Triton pointer access (NCHW / ND / NCDHW).
 _PLAIN_NPU_FORMATS = frozenset({0, 2, 30})
 _NPU_VECTORCORE_CACHE: dict[int, int] = {}
+_ASCEND_TRITON_AVAILABLE: bool | None = None
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _COMPUTE_MODE_MAP = {
     torch.float32: 0,
     torch.bfloat16: 1,
     torch.float16: 2,
 }
+
+
+def _broadcast_freqs(freqs: torch.Tensor, target: torch.Tensor, unsqueeze_dim: int = -2) -> torch.Tensor:
+    while freqs.ndim < target.ndim:
+        freqs = freqs.unsqueeze(unsqueeze_dim)
+    return freqs
+
+
+def _has_ascend_triton() -> bool:
+    """Return True only when the installed Triton runtime provides an Ascend NPU backend."""
+    global _ASCEND_TRITON_AVAILABLE
+    if _ASCEND_TRITON_AVAILABLE is not None:
+        return _ASCEND_TRITON_AVAILABLE
+    if triton is None:
+        _ASCEND_TRITON_AVAILABLE = False
+        return False
+    try:
+        from triton.runtime import driver
+
+        target = driver.active.get_current_target()
+        if getattr(target, "backend", None) == "npu":
+            _ASCEND_TRITON_AVAILABLE = True
+            return True
+    except (ImportError, RuntimeError, AttributeError, TypeError, ValueError):
+        pass
+    _ASCEND_TRITON_AVAILABLE = importlib.util.find_spec("triton.backends.ascend") is not None
+    return _ASCEND_TRITON_AVAILABLE
 
 
 def _env_enabled() -> bool:
@@ -106,7 +133,7 @@ def _resolve_plan(
     rotary_dim: int | None,
     unsqueeze_dim: int,
 ):
-    if triton is None or torch_npu is None or not _env_enabled() or torch.is_grad_enabled() or torch.compiler.is_compiling():
+    if not _has_ascend_triton() or torch_npu is None or not _env_enabled() or torch.is_grad_enabled() or torch.compiler.is_compiling():
         return None
     if not (
         isinstance(x, torch.Tensor)
@@ -148,8 +175,8 @@ def _resolve_plan(
         return None
 
     target_ndim = x.ndim
-    cos_b = broadcast_freqs(cos, x, unsqueeze_dim)
-    sin_b = broadcast_freqs(sin, x, unsqueeze_dim)
+    cos_b = _broadcast_freqs(cos, x, unsqueeze_dim)
+    sin_b = _broadcast_freqs(sin, x, unsqueeze_dim)
     if (
         cos_b.ndim != target_ndim
         or sin_b.ndim != target_ndim
