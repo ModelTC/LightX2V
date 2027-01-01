@@ -5,6 +5,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from lightx2v_platform.ops.ihc import get_ihc_backend
+
 
 @triton.jit
 def _read_kernel(states, pre, out, D: tl.constexpr, BLOCK: tl.constexpr):
@@ -50,6 +52,12 @@ def read(states, w):
         first, second = logits.chunk(2, dim=-1)
         pre = torch.sigmoid(w.bias_pre.tensor + w.alpha_pre.tensor * first) + 1e-6
         post = 2 * torch.sigmoid(w.bias_post.tensor + w.alpha_post.tensor * second) + 1e-6
+    if not torch.compiler.is_compiling():
+        backend = get_ihc_backend()
+        if backend is not None:
+            values = backend.try_ihc_read_mix(flat, pre, states.dtype)
+            if values is not None:
+                return values, post
     values = states.new_empty(n, d)
     block = 512
     _read_kernel[(n, triton.cdiv(d, block))](flat, pre, values, d, block, enable_fp_fusion=False)
@@ -59,6 +67,12 @@ def read(states, w):
 def write(states, update, post):
     n, streams, d = states.shape
     assert streams == 2 and states.stride(-1) == 1 and update.is_contiguous()
+    if not torch.compiler.is_compiling():
+        backend = get_ihc_backend()
+        if backend is not None:
+            out = backend.try_ihc_write(states, update, post)
+            if out is not None:
+                return out
     out = states.new_empty(n, streams, d)
     block = 1024
     _write_kernel[(triton.cdiv(out.numel(), block),)](
