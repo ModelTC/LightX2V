@@ -121,6 +121,11 @@ def test_triton_packs_sp16_like_sp8():
     args = (qkv, *weights, rope, ids, 3, 64, 8, 128, 1e-6)
     packed8 = _pack_sp_heads(*args, 8)
     packed16 = _pack_sp_heads(*args, 16)
+    for packed in (packed8, packed16):
+        sliced = torch.full_like(packed, float("nan"))
+        for rows in (slice(0, 16), slice(16, 17)):
+            _pack_sp_heads(qkv[rows], *weights, rope[rows], ids[rows], 3, 64, 8, 128, 1e-6, len(packed), out=sliced[:, rows])
+        torch.testing.assert_close(sliced, packed, rtol=0, atol=0)
     for lane in range(2):
         torch.testing.assert_close(packed16[lane::2, :, :4], packed8[:, :, lane * 4 : lane * 4 + 4], rtol=0, atol=0)
         torch.testing.assert_close(packed16[lane::2, :, 4:], packed8[:, :, 8:], rtol=0, atol=0)

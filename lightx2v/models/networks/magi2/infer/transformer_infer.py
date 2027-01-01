@@ -22,6 +22,9 @@ from lightx2v.models.networks.magi2.infer.module_io import (
     Magi2RefinerPreInferOut,
 )
 from lightx2v.models.networks.magi2.kernels import (
+    _pack_sp_heads,
+    _sp_exchange,
+    can_pack_sp_heads,
     combine_moe_outputs,
     get_ep_exchange,
     get_gate_bf16x3,
@@ -361,6 +364,8 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
                 self._chunk_size = chunk
                 self._chunk_views = split_modality_ids(ids, chunk)
             views = self._chunk_views
+        else:
+            self._chunk_ids = self._chunk_views = None
         return pre.rope, ids, pre.used_tokens, pre.sparse_blocks, views
 
     def _mix(self, streams, block_out, post, res):
@@ -368,6 +373,46 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         if self.config.get("token_chunk_size") and not self.use_compile:
             return mix_residual_streams(*args, inplace=True)
         return magi2_v2_mhc_sinkhorn_mix_output_op(*args)
+
+    def _project_qkv(self, attn_w, x, rope, modality_ids):
+        """Return the ordinary projection or the received SP buffer for chunked BF16."""
+        if (
+            self.use_compile
+            or torch.version.cuda is None
+            or self._chunk_ids is not modality_ids
+            or self.sp_size == 1
+            or self.sp_head_chunk
+            or self.seq_p_quant_scheme
+            or x.dtype != torch.bfloat16
+            or not can_pack_sp_heads(x, self.head_dim, rope.size(-1))
+            or not attn_w.linear_qkv.is_plain_bf16
+        ):
+            return attn_w.linear_qkv.apply(x, modality_ids)
+
+        local_heads = self.num_heads // self.sp_size + 2 * max(1, self.num_kv_heads // self.sp_size)
+        send = x.new_empty((self.sp_size, len(x), local_heads, self.head_dim))
+        start = 0
+        for ids in self._chunk_views:
+            end = start + len(ids)
+            qkv = attn_w.linear_qkv.apply(x[start:end], ids).contiguous()
+            _pack_sp_heads(
+                qkv,
+                attn_w.q_norm.weight,
+                attn_w.k_norm.weight,
+                rope[start:end],
+                ids,
+                attn_w.num_modality,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                attn_w.q_norm.eps,
+                self.sp_size,
+                out=send[:, start:end],
+            )
+            del qkv
+            start = end
+        # Release the send buffer before allocating the three full attention inputs.
+        return _sp_exchange(send, self.sp_group, None)
 
     def _infer_attention(
         self,
@@ -378,7 +423,7 @@ class Magi2TransformerInfer(_Magi2BaseTransformerInfer):
         used_tokens: int,
         sparse_blocks: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        qkv = attn_w.linear_qkv.apply(x, modality_ids)
+        qkv = self._project_qkv(attn_w, x, rope, modality_ids)
         gate = attn_w.linear_g.apply(x, modality_ids)
         sinks_t = attn_w.sinks.tensor.squeeze(0) if attn_w.sinks.tensor.ndim == 2 and attn_w.sinks.tensor.shape[0] == 1 else attn_w.sinks.tensor
         sinks_local = sinks_t[..., self._sink_start : self._sink_end].contiguous()
