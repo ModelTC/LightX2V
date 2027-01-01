@@ -18,6 +18,7 @@ from lightx2v.common.ops.silu_mul import fused_silu_mul, silu_mul
 
 _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 _NPU_ONLY = pytest.mark.skipif(not _HAS_NPU, reason="Requires Ascend NPU")
+_NPU_TRITON_ONLY = pytest.mark.skipif(not (_HAS_NPU and triton is not None), reason="Requires Ascend NPU with Triton")
 
 
 def test_triton_pointwise_devices_includes_npu():
@@ -93,7 +94,7 @@ def test_silu_mul_npu_parity(rows, width, dtype, packed):
         torch.testing.assert_close(fused_silu_mul(gate, value).float(), ref.float(), atol=2e-2, rtol=1e-2)
 
 
-@_NPU_ONLY
+@_NPU_TRITON_ONLY
 def test_npu_guards_fractal_nz_strided_autograd_and_compile():
     x = torch.randn(16, 64, device="npu", dtype=torch.bfloat16)
     scale = torch.randn(4, 64, device="npu", dtype=torch.bfloat16)
