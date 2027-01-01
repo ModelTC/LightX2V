@@ -76,8 +76,10 @@ class _PatchEmbed(nn.Module):
         self.proj = nn.Conv3d(self.in_channels, config["hidden_size"], kernel_size=kernel, stride=kernel, bias=True)
 
     def forward(self, pixels):
-        pixels = pixels.view(-1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size)
-        return self.proj(pixels.to(self.proj.weight.dtype)).view(-1, self.proj.out_channels)
+        # Kernel == stride and each row is one flattened patch, so the Conv3d is one GEMM; on ROCm with cudnn off
+        # the Conv3d would run as slow_conv3d.
+        pixels = pixels.view(-1, self.proj.weight[0].numel())
+        return F.linear(pixels.to(self.proj.weight.dtype), self.proj.weight.flatten(1), self.proj.bias)
 
 
 class _VisionAttention(nn.Module):
