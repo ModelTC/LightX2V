@@ -9,6 +9,7 @@ class NpuDevice:
     name = "ascend_npu"
     magi2_backend = "lightx2v_platform.ops.magi2.ascend_npu"
     block_offload_backend = "lightx2v_platform.ops.offload.ascend_npu.NpuBlockOffload"
+    real_rope_backend = "lightx2v_platform.ops.rope.ascend_npu.real_rope_triton.apply_real_rope_npu"
 
     @staticmethod
     def init_device_env():

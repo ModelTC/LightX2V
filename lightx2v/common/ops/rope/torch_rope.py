@@ -4,6 +4,7 @@ import torch
 
 from lightx2v.common.magi_custom_op_mode import use_magi_custom_ops
 from lightx2v.utils.registry_factory import ROPE_REGISTER
+from lightx2v_platform.ops.rope import get_real_rope_backend
 
 try:
     from magi_compiler import magi_register_custom_op
@@ -124,6 +125,19 @@ class TorchRealRope(RopeTemplate):
         rotary_dim = rotary_dim or x.shape[-1]
         if rotary_dim % 2:
             raise ValueError(f"rotary_dim must be even, got {rotary_dim}.")
+        if not torch.compiler.is_compiling():
+            backend = get_real_rope_backend()
+            if backend is not None:
+                fused = backend(
+                    x,
+                    freqs,
+                    layout=self.layout,
+                    compute_dtype=self.compute_dtype,
+                    rotary_dim=rotary_dim,
+                    unsqueeze_dim=unsqueeze_dim,
+                )
+                if fused is not None:
+                    return fused
         x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
         cos, sin, pairwise = self._cos_sin(freqs, rotary_dim)
         x_float = x_rot.to(self.compute_dtype)
