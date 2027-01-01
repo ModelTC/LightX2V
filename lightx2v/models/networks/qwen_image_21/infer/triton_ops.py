@@ -4,6 +4,7 @@ import triton.language as tl
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.norm import get_residual_add_backend
 
 torch_device_module = getattr(torch, AI_DEVICE)
 
@@ -63,6 +64,14 @@ def _residual_add_kernel(X, Update, Gate, Output, NUMEL: tl.constexpr, WIDTH: tl
 
 def fused_residual_add(x, update, gate):
     """Compute x + gate * update, including the block's final FP16 clamp."""
+    if x.numel() == 0:
+        return torch.empty_like(x)
+    if not (torch.compiler.is_compiling() or _get_current_dispatch_mode() is not None):
+        backend = get_residual_add_backend()
+        if backend is not None:
+            result = backend.fused_residual_add(x, update, gate)
+            if result is not None:
+                return result
     output = torch.empty_like(x)
     kernel = _residual_add_kernel
     if torch.compiler.is_compiling() or _get_current_dispatch_mode() is not None:
