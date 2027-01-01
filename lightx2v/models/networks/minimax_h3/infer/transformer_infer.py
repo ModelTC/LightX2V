@@ -51,10 +51,15 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         self.qkv_norm_rope = QKV_NORM_ROPE_REGISTER[self.qkv_norm_rope_type]()
         cuda_triton = AI_DEVICE == "cuda" and torch.version.cuda is not None and fused_qkv.triton is not None
         cuda_bf16 = cuda_triton and self.infer_dtype == GET_SENSITIVE_DTYPE() == torch.bfloat16
+        self._fused_adaln_backend = None
         if cuda_bf16 and not self.use_lora_consumer and self.hidden_size == 5376 and config.get("rms_type", "torch_native") == "rmsnorm-triton":
             from lightx2v.models.networks.minimax_h3.infer.fused_adaln import fused_adaln
 
             self._adaln = fused_adaln
+        elif not self.use_lora_consumer and self.infer_dtype == GET_SENSITIVE_DTYPE() and self.infer_dtype in (torch.bfloat16, torch.float16):
+            from lightx2v_platform.ops.norm import get_fused_adaln_backend
+
+            self._fused_adaln_backend = get_fused_adaln_backend()
         if config.get("seq_parallel", False):
             self.seq_p_group = config["device_mesh"].get_group(mesh_dim="seq_p")
             parallel = config["parallel"]
@@ -181,6 +186,10 @@ class MiniMaxH3TransformerInfer(BaseTransformerInfer):
         return indexed_affine(norm.apply(hidden_states), scale, shift, indices, modulate=True)
 
     def _adaln(self, norm, hidden_states, shift, scale, indices, branch=None, gate=None):
+        if self._fused_adaln_backend is not None and not torch.compiler.is_compiling():
+            fused = self._fused_adaln_backend.try_fused_adaln(norm, hidden_states, shift, scale, indices, branch=branch, gate=gate)
+            if fused is not None:
+                return fused
         if branch is not None:
             hidden_states = gated_residual_consumer(branch, hidden_states, gate, indices)
         return hidden_states, self._modulated_norm(norm, hidden_states, shift, scale, indices)
