@@ -32,6 +32,17 @@ def _is_plain_npu_nd(tensor: torch.Tensor) -> bool:
     return torch_npu.get_npu_format(tensor) in _ACL_PLAIN_ND_FORMATS
 
 
+@functools.lru_cache(maxsize=1)
+def _has_npu_triton_backend() -> bool:
+    if triton is None:
+        return False
+    try:
+        target = triton.runtime.driver.active.get_current_target()
+    except Exception:
+        return False
+    return getattr(target, "backend", None) == "npu"
+
+
 @functools.lru_cache(maxsize=8)
 def _npu_vector_core_count(device_index: int) -> int:
     props = torch.npu.get_device_properties(device_index)
@@ -143,6 +154,8 @@ def can_use_fused_adaln_npu(
     gate: torch.Tensor | None = None,
 ) -> bool:
     if triton is None or torch_npu is None or torch.compiler.is_compiling():
+        return False
+    if not _has_npu_triton_backend():
         return False
     if _get_current_dispatch_mode() is not None:
         return False

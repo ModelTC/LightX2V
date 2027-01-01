@@ -90,6 +90,18 @@ def test_platform_dispatch_and_cpu_rejection():
     with pytest.raises(ValueError):
         fused_adaln(norm, x, s, s, idx)
 
+    if npu_mod.triton is not None:
+        npu_mod._has_npu_triton_backend.cache_clear()
+        try:
+            with mock.patch.object(
+                npu_mod.triton.runtime.driver.active,
+                "get_current_target",
+                return_value=types.SimpleNamespace(backend="cuda"),
+            ):
+                assert not npu_mod._has_npu_triton_backend()
+        finally:
+            npu_mod._has_npu_triton_backend.cache_clear()
+
 
 def test_two_sided_platform_boundary_ast():
     repo_root = pathlib.Path(__file__).resolve().parents[2]
@@ -203,6 +215,32 @@ def test_guards_compile_autograd_format_and_sensitive_dtype():
     with mock.patch.object(torch_npu, "get_npu_format", return_value=29):
         assert not can_use_fused_adaln_npu(norm, x, shift, scale, idx)
 
+    # Non-NPU Triton backend (e.g., CUDA/ROCm-only Triton on an Ascend host) must fall back cleanly.
+    npu_mod._has_npu_triton_backend.cache_clear()
+    try:
+        with mock.patch.object(
+            npu_mod.triton.runtime.driver.active,
+            "get_current_target",
+            return_value=types.SimpleNamespace(backend="cuda"),
+        ):
+            assert not npu_mod._has_npu_triton_backend()
+            assert not can_use_fused_adaln_npu(norm, x, shift, scale, idx)
+            assert try_fused_adaln(norm, x, shift, scale, idx) is None
+    finally:
+        npu_mod._has_npu_triton_backend.cache_clear()
+
+    try:
+        with mock.patch.object(
+            npu_mod.triton.runtime.driver.active,
+            "get_current_target",
+            side_effect=RuntimeError("no active npu driver"),
+        ):
+            assert not npu_mod._has_npu_triton_backend()
+            assert not can_use_fused_adaln_npu(norm, x, shift, scale, idx)
+            assert try_fused_adaln(norm, x, shift, scale, idx) is None
+    finally:
+        npu_mod._has_npu_triton_backend.cache_clear()
+
     # Unsupported dtypes, missing gate, non-contiguous x, mismatched shapes rejected.
     assert not can_use_fused_adaln_npu(_FakeNpuNorm(w.float()), x.float(), shift.float(), scale.float(), idx)
     assert not can_use_fused_adaln_npu(norm, x, shift, scale, idx, branch=branch, gate=None)
@@ -232,3 +270,21 @@ def test_guards_compile_autograd_format_and_sensitive_dtype():
         assert r2 is x
         _, o2_ref = _eager_adaln(norm, x, shift, scale, idx)
         assert torch.equal(o2, o2_ref)
+
+    # Model-level _adaln also falls back cleanly to eager when Triton targets a non-NPU backend.
+    npu_mod._has_npu_triton_backend.cache_clear()
+    try:
+        with (
+            mock.patch.object(
+                npu_mod.triton.runtime.driver.active,
+                "get_current_target",
+                return_value=types.SimpleNamespace(backend="cuda"),
+            ),
+            mock.patch.object(npu_mod, "_launch_fused_adaln_npu", side_effect=AssertionError("must not launch without NPU triton")),
+        ):
+            r3, o3 = MiniMaxH3TransformerInfer._adaln(stub, norm, x, shift, scale, idx, branch=branch, gate=gate)
+            r3_ref, o3_ref = _eager_adaln(norm, x, shift, scale, idx, branch=branch, gate=gate)
+            assert torch.equal(r3, r3_ref)
+            assert torch.equal(o3, o3_ref)
+    finally:
+        npu_mod._has_npu_triton_backend.cache_clear()
