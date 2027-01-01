@@ -12,7 +12,8 @@ except ImportError:
     torch_npu = None
 
 from lightx2v.models.networks.magi2 import kernels as magi2_kernels
-from lightx2v.models.networks.magi2 import npu_mhc_triton as npu_mhc
+from lightx2v_platform.ops.magi2.ascend_npu import kernels as ascend_kernels
+from lightx2v_platform.ops.magi2.ascend_npu import mhc_triton as npu_mhc
 
 _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 _NPU_TRITON_ONLY = pytest.mark.skipif(not (_HAS_NPU and npu_mhc.triton is not None), reason="Requires Ascend NPU with Triton")
@@ -317,5 +318,5 @@ def test_magi2_mhc_npu_guards_fractal_nz_autograd_compile_and_env(monkeypatch):
         patch.object(npu_mhc, "_mhc_pre_mix_rmsnorm_npu_kernel", _TrapKernel()),
         patch.object(npu_mhc, "_mhc_post_mix_npu_kernel", _TrapKernel()),
     ):
-        assert not magi2_kernels._npu_mhc_triton_enabled()
+        assert not ascend_kernels._npu_mhc_enabled()
         _run_all_ops()
