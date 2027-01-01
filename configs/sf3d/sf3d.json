@@ -1,0 +1,8 @@
+{
+    "bake_resolution": 1024,
+    "foreground_ratio": 0.85,
+    "deterministic_algorithms": true,
+    "request_defaults": {
+        "seed": 42
+    }
+}
