@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 
 from lightx2v.common.magi_custom_op_mode import use_magi_custom_ops
+from lightx2v.common.ops.rope.kernels.triton_rope import apply_real_rope_triton
 from lightx2v.utils.registry_factory import ROPE_REGISTER
 
 try:
@@ -126,6 +127,17 @@ class TorchRealRope(RopeTemplate):
             raise ValueError(f"rotary_dim must be even, got {rotary_dim}.")
         x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
         cos, sin, pairwise = self._cos_sin(freqs, rotary_dim)
+        if unsqueeze_dim == -2 and not torch.compiler.is_compiling():
+            fused = apply_real_rope_triton(
+                x,
+                cos,
+                sin,
+                rotary_dim,
+                self.layout,
+                compute_dtype=self.compute_dtype,
+            )
+            if fused is not None:
+                return fused
         x_float = x_rot.to(self.compute_dtype)
         if pairwise:
             if self.layout == "interleaved":
