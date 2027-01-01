@@ -9,6 +9,7 @@ class NpuDevice:
     name = "ascend_npu"
     magi2_backend = "lightx2v_platform.ops.magi2.ascend_npu"
     block_offload_backend = "lightx2v_platform.ops.offload.ascend_npu.NpuBlockOffload"
+    ulysses_prepost_backend = "lightx2v_platform.ops.a2a.ascend_npu.ulysses_prepost_triton"
 
     @staticmethod
     def init_device_env():

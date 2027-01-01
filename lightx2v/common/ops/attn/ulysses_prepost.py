@@ -1,5 +1,7 @@
 import torch
 
+from lightx2v_platform.ops.a2a import get_ulysses_prepost_backend
+
 from .utils.seq_p import pack_seq_p_tensor, unpack_seq_p_tensor, validate_quant_scheme
 
 try:
@@ -43,6 +45,12 @@ class TorchUlyssesPrePost:
                 raise ValueError("single-head pack requires equal q/k/v head counts.")
             if not 0 <= head_index < q_shard_heads:
                 raise ValueError(f"head_index must be in [0, {q_shard_heads}), got {head_index}.")
+            if qkv_fusion and quant_scheme is None:
+                platform_backend = get_ulysses_prepost_backend()
+                if platform_backend is not None:
+                    fused = platform_backend.pack_qkv_fused(q, k, v, world_size, head_index=head_index)
+                    if fused is not None:
+                        return ((fused, None),)
             q = q.reshape(local_len, world_size, q_shard_heads, hidden_dims)
             k = k.reshape(local_len, world_size, q_shard_heads, hidden_dims)
             v = v.reshape(local_len, world_size, q_shard_heads, hidden_dims)
@@ -59,6 +67,12 @@ class TorchUlyssesPrePost:
             )
 
         if qkv_fusion and q.shape == k.shape == v.shape:
+            if quant_scheme is None:
+                platform_backend = get_ulysses_prepost_backend()
+                if platform_backend is not None:
+                    fused = platform_backend.pack_qkv_fused(q, k, v, world_size)
+                    if fused is not None:
+                        return ((fused, None),)
             q = q.reshape(local_len, world_size, q_shard_heads, hidden_dims)
             k = k.reshape(local_len, world_size, q_shard_heads, hidden_dims)
             v = v.reshape(local_len, world_size, q_shard_heads, hidden_dims)
@@ -93,6 +107,21 @@ class TorchUlyssesPrePost:
             q_shard_heads = kv_shard_heads = 1
 
         if len(packed) == 1:
+            if packed[0][1] is None and aux_k is not None and aux_k.ndim == 3 and aux_k.shape[0] > 0 and q.shape[1] == k.shape[1] == aux_k.shape[1]:
+                platform_backend = get_ulysses_prepost_backend()
+                if platform_backend is not None:
+                    unpacked = platform_backend.unpack_qkv_aux(
+                        packed[0][0],
+                        aux_q,
+                        aux_k,
+                        aux_v,
+                        rank,
+                        world_size,
+                        aux_first,
+                        head_index=head_index,
+                    )
+                    if unpacked is not None:
+                        return unpacked
             qkv = unpack_seq_p_tensor(packed[0], q.dtype, hidden_dims)
             global_q, global_k, global_v = qkv.flatten(0, 1).unbind(1)
             if allow_strided and aux_k is None and packed[0][1] is None:
