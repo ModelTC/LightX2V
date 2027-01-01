@@ -120,3 +120,30 @@ torchrun --standalone --nproc_per_node=8 -m lightx2v.infer \
 | MetaX C500 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 | 寒武纪 MLU590 | [BF16 卸载](../../configs/magi2/platforms/mlu590/magi2_8gpu.json) |
 | 壁仞 BR166M | [540p / 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p / 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
+
+## 社区实测：用两块 NVMe 硬盘并行读取专家权重
+
+在配备两张 RTX 5090 D（各 32 GB 显存）和 96 GB 内存的机器上，本次测试使用本地修改版 LightX2V 从硬盘按需读取 RBA NVFP4 专家权重。每个 MoE 层都按专家头分盘，进程 0 从一块盘读取 0–7 号头，进程 1 从另一块盘读取 8–15 号头。这样两个进程可以同时读取同一层。如果按层号奇偶分盘，两个进程在处理同一层时仍会访问同一块盘。
+
+固定三张参考图和种子 42，目标为 720p、12.5 fps。在六步采样的前三步中，**单盘用时 247.758 秒，双盘用时 203.843 秒**，耗时减少 17.72%。本次仅做一组对照，先测单盘再测双盘。计时只覆盖前三步，不含编码和解码，不能据此推算上述标准启动脚本的端到端性能。
+
+详见[运行环境、技术改动和测量方法](https://github.com/DAGroup-PKU/RBA-MAGI-2/tree/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d)及[各进程原始计时数据（CSV）](https://github.com/DAGroup-PKU/RBA-MAGI-2/blob/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d/storage.csv)。
+
+### 长序列与显存占用
+
+MAGI-2 Base 有 4 路残差流，每路宽度为 6,144。每卡序列长度达到 **87,382 个位置**时，mHC 输出的元素偏移量会超出有符号 32 位整数范围。统计序列长度时还要计入音频、文本、参考素材和填充位置。
+
+我们在同一台机器上应用了 [#1875 的 64 位索引改动](https://github.com/ModelTC/LightX2V/pull/1875)，并[单独验证了长序列](https://github.com/DAGroup-PKU/RBA-MAGI-2/pull/4)。用两张参考图复跑 10 秒、10 步任务，音视频潜变量与改动前逐元素一致，PyTorch 显存分配峰值仍为**每卡 24.76 GiB**。在 720p、12.5 fps 下，15 秒双图和 20 秒纯文本任务均通过了单步去噪测试。30 秒双图任务在首个 MoE 层显存不足。
+
+### 让读盘与计算重叠，减少临时显存
+
+我们在本地双卡版本中适配了 [RBA 的 PRO 6000 实现](https://github.com/DAGroup-PKU/RBA-MAGI-2/tree/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/inference/backends/pro6000)。每组都用双盘、相同四张参考图和种子 42，视频规格为 10 秒、12.5 fps。每次只执行 10 步 Euler 采样的前 4 或 5 步。
+
+| 改动 | 比较范围 | 结果 |
+| --- | --- | --- |
+| 从路由后按行读取改成按层提前读入整个专家头，每个进程使用 6 个锁页内存槽 | 896×512，第 3–4 步 | 平均每步从 50.45 秒降至 40.93 秒，每卡平均等权重时间从 21.53 秒降至 3.40 秒。双卡锁页缓冲从 2.53 增至 5.06 GiB。 |
+| 保持 6 个槽，每盘读取线程从 1 个增至 2 个 | 896×512，第 3–5 步 | 读盘量接近，平均每步从 40.82 秒增至 42.84 秒。 |
+| 每次投影 16,384 行，将经过 RoPE 的 Q、K 和原始 V 直接写入 BF16 通信缓冲区 | 896×512，第 1 步 | 单卡 PyTorch 分配峰值从 8.854 降至 8.137 GiB，后续双卡常驻专家头从 77 个增至 80 个。 |
+| 用主机内存缓存打包后的专家头，排除显存已有的副本，内存紧张时缩容 | 1280×720，第 1–5 步 | 每进程从 20 个头增长到 22 个，上限 28 个。全系统双盘读取量从 1,140.30 降至 1,071.27 GiB，采样用时从 298.67 秒变为 299.59 秒。 |
+
+[逐步数据](https://github.com/kuangrenaigc-stack/RBA-MAGI-2/blob/77ad99ecd2d7a06c8672f539f07dc882ec97bfd0/docs/benchmarks/dual-5090d/followup-steps.csv)和[测量方法](https://github.com/DAGroup-PKU/RBA-MAGI-2/pull/4)均来自每个方案各跑一次的短测。每对实验逐步核对了两卡的音视频潜变量和路由计数，结果一致。各组基线不同，只能组内比较。分块投影节省显存，内存缓存减少读盘，两项都没有测出明确的单步加速。用时不含启动及编解码。

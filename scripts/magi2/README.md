@@ -120,3 +120,30 @@ Set `--config_json` to the preset for your hardware and weights.
 | MetaX C500 | [BF16](../../configs/magi2/platforms/metax_c500/magi2_c500_16gpu_sp16_ep16_offload.json) |
 | Cambricon MLU590 | [BF16 offload](../../configs/magi2/platforms/mlu590/magi2_8gpu.json) |
 | Biren BR166M | [540p / 12.5 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_540p_12p5hz.json) · [720p / 25 fps](../../configs/magi2/platforms/biren_br166m/magi2_biren_8gpu_sp8_ep8_720p_25hz.json) |
+
+## Community benchmark: streaming experts from two NVMe drives
+
+On two RTX 5090 D GPUs (32 GB each) with 96 GB of host RAM, a locally modified LightX2V runtime streamed RBA NVFP4 experts from disk. In every MoE layer, rank 0 read heads 0–7 from one drive and rank 1 read heads 8–15 from the other. This lets both ranks read the same layer concurrently. Alternating whole layers would put both readers on the same drive.
+
+With three reference images, seed 42 and a 720p target at 12.5 fps, the first three of six denoising steps took **247.758 s on one drive and 203.843 s on two** (17.72% less time). This was one paired run, single drive first. It measures only those steps, excludes encoding and decoding, and does not establish end-to-end performance for the standard launchers above.
+
+See the [runtime changes and measurement method](https://github.com/DAGroup-PKU/RBA-MAGI-2/tree/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d) and [per-rank timings (CSV)](https://github.com/DAGroup-PKU/RBA-MAGI-2/blob/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/docs/benchmarks/dual-5090d/storage.csv).
+
+### Long sequences and GPU memory
+
+MAGI-2 Base uses four streams of width 6,144. At **87,382 packed positions per rank**, mHC output offsets exceed the signed 32-bit range. Include audio, text, references and padding when counting positions.
+
+In a [separate check on the same GPUs](https://github.com/DAGroup-PKU/RBA-MAGI-2/pull/4), we applied the [64-bit index change from #1875](https://github.com/ModelTC/LightX2V/pull/1875) locally. A 10-second, two-image, 10-step replay matched the original audio and video latents exactly. Peak PyTorch allocations stayed at **24.76 GiB per GPU**. At 720p and 12.5 fps, 15 seconds with two images and 20 seconds with text alone each passed one denoising step. At 30 seconds with two images, the first MoE layer ran out of memory.
+
+### Overlapping reads and reducing temporary allocations
+
+We adapted the [RBA PRO 6000 implementation](https://github.com/DAGroup-PKU/RBA-MAGI-2/tree/8745c3ca7bc9d9e8e7beca6e0e802b53a0c9f77e/inference/backends/pro6000) in a local two-rank runtime. We kept both drives, four image references, seed 42 and 10 seconds at 12.5 fps fixed. Each pair covers the first four or five steps of a ten-step Euler schedule.
+
+| Change | Comparison window | Result |
+| --- | --- | --- |
+| Read whole heads in layer order into six pinned slots per rank instead of reading rows after routing | 896×512, steps 3–4 | Mean step time fell from 50.45 to 40.93 s. Mean wait for weights per rank fell from 21.53 to 3.40 s. Pinned staging grew from 2.53 to 5.06 GiB across the two ranks. |
+| Increase readers per drive from one to two with the same six slots | 896×512, steps 3–5 | Mean step time rose from 40.82 to 42.84 s with similar read volume. |
+| Project 16,384 rows at a time and write Q/K after RoPE and V directly into the BF16 exchange buffer | 896×512, step 1 | Peak PyTorch allocation fell from 8.854 to 8.137 GiB per GPU. The two GPUs later retained 80 heads instead of 77. |
+| Cache packed heads in host RAM, excluding GPU copies, and shrink the cache under pressure | 1280×720, steps 1–5 | The cache grew from 20 to 22 heads per rank with a limit of 28. System-wide NVMe reads fell from 1,140.30 to 1,071.27 GiB. Sampling took 299.59 s versus 298.67 s without the cache. |
+
+[Step measurements](https://github.com/kuangrenaigc-stack/RBA-MAGI-2/blob/77ad99ecd2d7a06c8672f539f07dc882ec97bfd0/docs/benchmarks/dual-5090d/followup-steps.csv) and [method](https://github.com/DAGroup-PKU/RBA-MAGI-2/pull/4) cover a single run per variant. Both latent tensors and routing counts matched on each rank at every paired step. Compare within each pair only. The projection and host cache saved memory and reads respectively, with no clear step-time gain. These measurements exclude startup and codecs.
