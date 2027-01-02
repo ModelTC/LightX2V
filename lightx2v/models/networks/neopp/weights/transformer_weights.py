@@ -147,6 +147,7 @@ class NeoppAttentionWeights(WeightModule):
                     f"{prefix}.q_norm_hw_mot_gen.weight",
                     f"{prefix}.k_norm_mot_gen.weight",
                     f"{prefix}.k_norm_hw_mot_gen.weight",
+                    hf_generation_bf16=config.get("hf_generation_bf16", False),
                 ),
             )
             if config.get("hf_generation_bf16", False):
