@@ -6,6 +6,7 @@ from loguru import logger
 
 from lightx2v.common.magi_custom_op_mode import configure_dynamo_for_magi_compile, set_magi_custom_op_mode
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
+from lightx2v_platform.ops.norm import get_qwen_image_dit_backend
 
 try:
     from magi_compiler import magi_compile
@@ -128,8 +129,21 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
     ):
         img_mod_params = img_attn_phase.img_mod.apply(temb_img_silu)
         img_mod1, img_mod2 = img_mod_params.chunk(2, dim=-1)
-        img_normed = img_attn_phase.img_norm1.apply(hidden_states)
-        img_modulated, img_gate1 = self._modulate(img_normed, img_mod1, modulate_index)
+        qwen_backend = get_qwen_image_dit_backend()
+        fused_mod = None
+        if qwen_backend is not None and modulate_index is not None:
+            fused_mod = qwen_backend.try_fused_layernorm_modulate_select01(
+                img_attn_phase.img_norm1,
+                hidden_states,
+                img_mod1,
+                modulate_index,
+            )
+        if fused_mod is not None:
+            img_modulated, img_gate1 = fused_mod
+            del fused_mod
+        else:
+            img_normed = img_attn_phase.img_norm1.apply(hidden_states)
+            img_modulated, img_gate1 = self._modulate(img_normed, img_mod1, modulate_index)
 
         img_query = img_attn_phase.to_q.apply(img_modulated)
         img_key = img_attn_phase.to_k.apply(img_modulated)
@@ -140,15 +154,30 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
         img_key = img_key.unflatten(-1, (img_attn_phase.heads, -1))
         img_value = img_value.unflatten(-1, (img_attn_phase.heads, -1))
 
-        if img_attn_phase.norm_q is not None:
-            img_query = img_attn_phase.norm_q.apply(img_query)
-        if img_attn_phase.norm_k is not None:
-            img_key = img_attn_phase.norm_k.apply(img_key)
-
-        if img_positions is None:
-            img_query, img_key = img_attn_phase.rope.apply(img_query, img_key, img_freqs)
+        fused_qk = None
+        if qwen_backend is not None:
+            fused_qk = qwen_backend.try_fused_qk_rmsnorm_rope(
+                img_attn_phase.norm_q,
+                img_attn_phase.norm_k,
+                img_attn_phase.rope,
+                img_query,
+                img_key,
+                img_freqs,
+                positions=img_positions,
+            )
+        if fused_qk is not None:
+            img_query, img_key = fused_qk
+            del fused_qk
         else:
-            img_query, img_key = img_attn_phase.rope.apply(img_query, img_key, img_freqs, positions=img_positions)
+            if img_attn_phase.norm_q is not None:
+                img_query = img_attn_phase.norm_q.apply(img_query)
+            if img_attn_phase.norm_k is not None:
+                img_key = img_attn_phase.norm_k.apply(img_key)
+
+            if img_positions is None:
+                img_query, img_key = img_attn_phase.rope.apply(img_query, img_key, img_freqs)
+            else:
+                img_query, img_key = img_attn_phase.rope.apply(img_query, img_key, img_freqs, positions=img_positions)
 
         return img_query, img_key, img_value, img_gate1, img_mod2
 
@@ -170,15 +199,31 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
         txt_key = txt_key.unflatten(-1, (txt_attn_phase.heads, -1))
         txt_value = txt_value.unflatten(-1, (txt_attn_phase.heads, -1))
 
-        if txt_attn_phase.norm_added_q is not None:
-            txt_query = txt_attn_phase.norm_added_q.apply(txt_query)
-        if txt_attn_phase.norm_added_k is not None:
-            txt_key = txt_attn_phase.norm_added_k.apply(txt_key)
-
-        if txt_positions is None:
-            txt_query, txt_key = txt_attn_phase.rope.apply(txt_query, txt_key, txt_freqs)
+        qwen_backend = get_qwen_image_dit_backend()
+        fused_qk = None
+        if qwen_backend is not None:
+            fused_qk = qwen_backend.try_fused_qk_rmsnorm_rope(
+                txt_attn_phase.norm_added_q,
+                txt_attn_phase.norm_added_k,
+                txt_attn_phase.rope,
+                txt_query,
+                txt_key,
+                txt_freqs,
+                positions=txt_positions,
+            )
+        if fused_qk is not None:
+            txt_query, txt_key = fused_qk
+            del fused_qk
         else:
-            txt_query, txt_key = txt_attn_phase.rope.apply(txt_query, txt_key, txt_freqs, positions=txt_positions)
+            if txt_attn_phase.norm_added_q is not None:
+                txt_query = txt_attn_phase.norm_added_q.apply(txt_query)
+            if txt_attn_phase.norm_added_k is not None:
+                txt_key = txt_attn_phase.norm_added_k.apply(txt_key)
+
+            if txt_positions is None:
+                txt_query, txt_key = txt_attn_phase.rope.apply(txt_query, txt_key, txt_freqs)
+            else:
+                txt_query, txt_key = txt_attn_phase.rope.apply(txt_query, txt_key, txt_freqs, positions=txt_positions)
 
         return txt_query, txt_key, txt_value, seq_txt, txt_gate1, txt_mod2
 
@@ -255,8 +300,21 @@ class QwenImageTransformerInfer(BaseTransformerInfer):
     ):
         """Apply second modulation and FFN to both streams (compute_phases[4])"""
         # Process image stream - norm2 + MLP
-        img_normed2 = ffn_phase.img_norm2.apply(hidden_states)
-        img_modulated2, img_gate2 = self._modulate(img_normed2, img_mod2, modulate_index)
+        qwen_backend = get_qwen_image_dit_backend()
+        fused_mod2 = None
+        if qwen_backend is not None and modulate_index is not None:
+            fused_mod2 = qwen_backend.try_fused_layernorm_modulate_select01(
+                ffn_phase.img_norm2,
+                hidden_states,
+                img_mod2,
+                modulate_index,
+            )
+        if fused_mod2 is not None:
+            img_modulated2, img_gate2 = fused_mod2
+            del fused_mod2
+        else:
+            img_normed2 = ffn_phase.img_norm2.apply(hidden_states)
+            img_modulated2, img_gate2 = self._modulate(img_normed2, img_mod2, modulate_index)
         img_mlp_output = F.gelu(ffn_phase.img_mlp_0.apply(img_modulated2.squeeze(0)), approximate="tanh")
         img_mlp_output = ffn_phase.img_mlp_2.apply(img_mlp_output)
         hidden_states = hidden_states + img_gate2 * img_mlp_output
