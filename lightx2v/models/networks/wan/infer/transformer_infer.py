@@ -10,6 +10,7 @@ from lightx2v.models.networks.wan.conditioning import has_image_context
 from lightx2v.utils.envs import GET_DTYPE, GET_SENSITIVE_DTYPE
 from lightx2v.utils.registry_factory import ATTN_WEIGHT_REGISTER
 from lightx2v_platform.base.global_var import AI_DEVICE
+from lightx2v_platform.ops.norm import get_wan_layernorm_modulate_backend
 
 from .mxfp8_fuse import WanMxfp8FuseMixin
 from .triton_ops import fuse_scale_shift_kernel
@@ -205,13 +206,29 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
             e = (modulation + e.unsqueeze(1)).chunk(2, dim=1)
             e = [ei.squeeze(1) for ei in e]
 
-        x = weights.norm.apply(x)
+        wan_ln_mod = get_wan_layernorm_modulate_backend()
+        fused_x = (
+            wan_ln_mod.try_fused_layernorm_modulate(
+                weights.norm,
+                x,
+                e[1],
+                e[0],
+                infer_dtype=self.infer_dtype,
+                sensitive_layer_dtype=self.sensitive_layer_dtype,
+            )
+            if wan_ln_mod is not None
+            else None
+        )
+        if fused_x is not None:
+            x = fused_x
+        else:
+            x = weights.norm.apply(x)
 
-        if self.sensitive_layer_dtype != self.infer_dtype:
-            x = x.to(self.sensitive_layer_dtype)
-        x.mul_(1 + e[1].squeeze()).add_(e[0].squeeze())
-        if self.sensitive_layer_dtype != self.infer_dtype:
-            x = x.to(self.infer_dtype)
+            if self.sensitive_layer_dtype != self.infer_dtype:
+                x = x.to(self.sensitive_layer_dtype)
+            x.mul_(1 + e[1].squeeze()).add_(e[0].squeeze())
+            if self.sensitive_layer_dtype != self.infer_dtype:
+                x = x.to(self.infer_dtype)
 
         x = weights.head.apply(x)
 
@@ -277,6 +294,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         cos_sin = self.cos_sin
         norm1_quant = None
         norm1_scale = None
+        fused_norm1 = None
         if hasattr(phase, "smooth_norm1_weight"):
             norm1_weight = (1 + scale_msa.squeeze()) * phase.smooth_norm1_weight.tensor
             norm1_bias = shift_msa.squeeze() * phase.smooth_norm1_bias.tensor
@@ -285,23 +303,37 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
                 norm1_out = norm1_out.to(self.sensitive_layer_dtype)
             norm1_out.mul_(norm1_weight).add_(norm1_bias)
         else:
-            norm1_out = phase.norm1.apply(x)
-            if self.sensitive_layer_dtype != self.infer_dtype:
-                norm1_out = norm1_out.to(self.sensitive_layer_dtype)
-            if self._use_mxfp8_quant_fuse():
-                self._ensure_mxfp8_quant_fuse_ready(
-                    phase,
-                    norm1_out,
-                    scale_msa,
-                    shift_msa,
-                    module_names=("self_attn_q", "self_attn_k", "self_attn_v"),
-                )
-            if self._can_reuse_self_attn_mxfp8_quant(phase, norm1_out, scale_msa, shift_msa):
-                norm1_quant, norm1_scale = self._mxfp8_gemm.scaled_mxfp8_modulate_quant(norm1_out, scale_msa, shift_msa)
+            if not self._use_mxfp8_quant_fuse():
+                wan_ln_mod = get_wan_layernorm_modulate_backend()
+                if wan_ln_mod is not None:
+                    fused_norm1 = wan_ln_mod.try_fused_layernorm_modulate(
+                        phase.norm1,
+                        x,
+                        scale_msa,
+                        shift_msa,
+                        infer_dtype=self.infer_dtype,
+                        sensitive_layer_dtype=self.sensitive_layer_dtype,
+                    )
+            if fused_norm1 is not None:
+                norm1_out = fused_norm1
             else:
-                norm1_out = self.modulate_func(norm1_out, scale=scale_msa, shift=shift_msa).squeeze()
+                norm1_out = phase.norm1.apply(x)
+                if self.sensitive_layer_dtype != self.infer_dtype:
+                    norm1_out = norm1_out.to(self.sensitive_layer_dtype)
+                if self._use_mxfp8_quant_fuse():
+                    self._ensure_mxfp8_quant_fuse_ready(
+                        phase,
+                        norm1_out,
+                        scale_msa,
+                        shift_msa,
+                        module_names=("self_attn_q", "self_attn_k", "self_attn_v"),
+                    )
+                if self._can_reuse_self_attn_mxfp8_quant(phase, norm1_out, scale_msa, shift_msa):
+                    norm1_quant, norm1_scale = self._mxfp8_gemm.scaled_mxfp8_modulate_quant(norm1_out, scale_msa, shift_msa)
+                else:
+                    norm1_out = self.modulate_func(norm1_out, scale=scale_msa, shift=shift_msa).squeeze()
 
-        if self.sensitive_layer_dtype != self.infer_dtype:
+        if fused_norm1 is None and self.sensitive_layer_dtype != self.infer_dtype:
             norm1_out = norm1_out.to(self.infer_dtype)
 
         s, n, d = *norm1_out.shape[:1], self.num_heads, self.head_dim
@@ -438,36 +470,66 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         return x, attn_out
 
     def infer_ffn(self, phase, x, attn_out, c_shift_msa, c_scale_msa, c_gate_msa=None):
-        if attn_out is not None:
-            x.add_(attn_out)
-
-        if self.clean_cuda_cache:
-            del attn_out
-            torch_device_module.empty_cache()
-
         mxfp8_modulate_scale = None
         mxfp8_modulate_shift = None
-        if hasattr(phase, "smooth_norm2_weight"):
-            norm2_weight = (1 + c_scale_msa.squeeze()) * phase.smooth_norm2_weight.tensor
-            norm2_bias = c_shift_msa.squeeze() * phase.smooth_norm2_bias.tensor
-            norm2_out = phase.norm2.apply(x)
-            if self.sensitive_layer_dtype != self.infer_dtype:
-                norm2_out = norm2_out.to(self.sensitive_layer_dtype)
-            norm2_out.mul_(norm2_weight).add_(norm2_bias)
-        else:
-            norm2_out = phase.norm2.apply(x)
-            if self.sensitive_layer_dtype != self.infer_dtype:
-                norm2_out = norm2_out.to(self.sensitive_layer_dtype)
-            if self._use_mxfp8_quant_fuse():
-                self._ensure_mxfp8_quant_ffn_ready(phase, norm2_out, x, c_gate_msa, c_scale_msa, c_shift_msa)
-            if self._can_use_mxfp8_modulate_quant(norm2_out, c_scale_msa, c_shift_msa):
-                mxfp8_modulate_scale = c_scale_msa
-                mxfp8_modulate_shift = c_shift_msa
-            else:
-                norm2_out = self.modulate_func(norm2_out, scale=c_scale_msa, shift=c_shift_msa).squeeze()
+        fused_norm2 = None
+        if not hasattr(phase, "smooth_norm2_weight") and not self._use_mxfp8_quant_fuse():
+            wan_ln_mod = get_wan_layernorm_modulate_backend()
+            if wan_ln_mod is not None:
+                if attn_out is not None:
+                    fused_norm2 = wan_ln_mod.try_fused_residual_layernorm_modulate_inplace(
+                        phase.norm2,
+                        x,
+                        attn_out,
+                        c_scale_msa,
+                        c_shift_msa,
+                        infer_dtype=self.infer_dtype,
+                        sensitive_layer_dtype=self.sensitive_layer_dtype,
+                    )
+                else:
+                    fused_norm2 = wan_ln_mod.try_fused_layernorm_modulate(
+                        phase.norm2,
+                        x,
+                        c_scale_msa,
+                        c_shift_msa,
+                        infer_dtype=self.infer_dtype,
+                        sensitive_layer_dtype=self.sensitive_layer_dtype,
+                    )
 
-        if self.sensitive_layer_dtype != self.infer_dtype:
-            norm2_out = norm2_out.to(self.infer_dtype)
+        if fused_norm2 is not None:
+            if self.clean_cuda_cache:
+                del attn_out
+                torch_device_module.empty_cache()
+            norm2_out = fused_norm2
+        else:
+            if attn_out is not None:
+                x.add_(attn_out)
+
+            if self.clean_cuda_cache:
+                del attn_out
+                torch_device_module.empty_cache()
+
+            if hasattr(phase, "smooth_norm2_weight"):
+                norm2_weight = (1 + c_scale_msa.squeeze()) * phase.smooth_norm2_weight.tensor
+                norm2_bias = c_shift_msa.squeeze() * phase.smooth_norm2_bias.tensor
+                norm2_out = phase.norm2.apply(x)
+                if self.sensitive_layer_dtype != self.infer_dtype:
+                    norm2_out = norm2_out.to(self.sensitive_layer_dtype)
+                norm2_out.mul_(norm2_weight).add_(norm2_bias)
+            else:
+                norm2_out = phase.norm2.apply(x)
+                if self.sensitive_layer_dtype != self.infer_dtype:
+                    norm2_out = norm2_out.to(self.sensitive_layer_dtype)
+                if self._use_mxfp8_quant_fuse():
+                    self._ensure_mxfp8_quant_ffn_ready(phase, norm2_out, x, c_gate_msa, c_scale_msa, c_shift_msa)
+                if self._can_use_mxfp8_modulate_quant(norm2_out, c_scale_msa, c_shift_msa):
+                    mxfp8_modulate_scale = c_scale_msa
+                    mxfp8_modulate_shift = c_shift_msa
+                else:
+                    norm2_out = self.modulate_func(norm2_out, scale=c_scale_msa, shift=c_shift_msa).squeeze()
+
+            if self.sensitive_layer_dtype != self.infer_dtype:
+                norm2_out = norm2_out.to(self.infer_dtype)
 
         if self._use_mxfp8_quant_fuse():
             return self._infer_ffn_with_mxfp8_quant_fuse(
