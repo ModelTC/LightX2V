@@ -3,6 +3,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerInfer
+from lightx2v_platform.ops.norm import get_flux2_dit_backend
 
 
 class Flux2TransformerInfer(BaseTransformerInfer):
@@ -78,11 +79,21 @@ class Flux2TransformerInfer(BaseTransformerInfer):
 
         (shift_msa, scale_msa, gate_msa), (shift_mlp, scale_mlp, gate_mlp) = self._split_double_modulation(temb_mod_img)
         (c_shift_msa, c_scale_msa, c_gate_msa), (c_shift_mlp, c_scale_mlp, c_gate_mlp) = self._split_double_modulation(temb_mod_txt)
-        norm_hidden_states = block_weights.norm1.apply(hidden_states)
-        norm_hidden_states = (norm_hidden_states * (1 + scale_msa) + shift_msa).squeeze(0)
+        flux2_backend = get_flux2_dit_backend()
 
-        norm_encoder_hidden_states = block_weights.norm1_context.apply(encoder_hidden_states)
-        norm_encoder_hidden_states = (norm_encoder_hidden_states * (1 + c_scale_msa) + c_shift_msa).squeeze(0)
+        norm_hidden_states = None
+        if flux2_backend is not None:
+            norm_hidden_states = flux2_backend.try_fused_layernorm_modulate(block_weights.norm1, hidden_states, scale_msa, shift_msa)
+        if norm_hidden_states is None:
+            norm_hidden_states = block_weights.norm1.apply(hidden_states)
+            norm_hidden_states = (norm_hidden_states * (1 + scale_msa) + shift_msa).squeeze(0)
+
+        norm_encoder_hidden_states = None
+        if flux2_backend is not None:
+            norm_encoder_hidden_states = flux2_backend.try_fused_layernorm_modulate(block_weights.norm1_context, encoder_hidden_states, c_scale_msa, c_shift_msa)
+        if norm_encoder_hidden_states is None:
+            norm_encoder_hidden_states = block_weights.norm1_context.apply(encoder_hidden_states)
+            norm_encoder_hidden_states = (norm_encoder_hidden_states * (1 + c_scale_msa) + c_shift_msa).squeeze(0)
 
         img_query = block_weights.to_q.apply(norm_hidden_states)
         img_key = block_weights.to_k.apply(norm_hidden_states)
@@ -158,24 +169,50 @@ class Flux2TransformerInfer(BaseTransformerInfer):
         img_attn_output = block_weights.to_out.apply(img_attn_output)
         txt_attn_output = block_weights.to_add_out.apply(txt_attn_output)
 
-        gated_img_attn = gate_msa * img_attn_output
-        if img_attn_hook is not None:
-            img_attn_hook(gated_img_attn)
-        hidden_states = hidden_states + gated_img_attn
-        encoder_hidden_states = encoder_hidden_states + c_gate_msa * txt_attn_output
-        norm_hidden_states2 = block_weights.norm2.apply(hidden_states)
-        norm_hidden_states2 = (norm_hidden_states2 * (1 + scale_mlp) + shift_mlp).squeeze(0)
+        fused_img_resnorm = None
+        if img_attn_hook is None and flux2_backend is not None:
+            fused_img_resnorm = flux2_backend.try_fused_gated_residual_layernorm_modulate(block_weights.norm2, hidden_states, img_attn_output, gate_msa, scale_mlp, shift_mlp)
+        if fused_img_resnorm is not None:
+            hidden_states, norm_hidden_states2 = fused_img_resnorm
+            del fused_img_resnorm
+        else:
+            gated_img_attn = gate_msa * img_attn_output
+            if img_attn_hook is not None:
+                img_attn_hook(gated_img_attn)
+            hidden_states = hidden_states + gated_img_attn
+            norm_hidden_states2 = block_weights.norm2.apply(hidden_states)
+            norm_hidden_states2 = (norm_hidden_states2 * (1 + scale_mlp) + shift_mlp).squeeze(0)
+
         ff_output = block_weights.ff_net_0.apply(norm_hidden_states2)
-        ff_1, ff_2 = ff_output.chunk(2, dim=-1)
-        ff_output = F.silu(ff_1) * ff_2
+        fused_ff = flux2_backend.try_fused_swiglu(ff_output) if flux2_backend is not None else None
+        if fused_ff is not None:
+            ff_output = fused_ff
+            del fused_ff
+        else:
+            ff_1, ff_2 = ff_output.chunk(2, dim=-1)
+            ff_output = F.silu(ff_1) * ff_2
         ff_output = block_weights.ff_net_2.apply(ff_output)
         hidden_states = hidden_states + gate_mlp * ff_output
 
-        norm_encoder_hidden_states2 = block_weights.norm2_context.apply(encoder_hidden_states)
-        norm_encoder_hidden_states2 = (norm_encoder_hidden_states2 * (1 + c_scale_mlp) + c_shift_mlp).squeeze(0)
+        fused_txt_resnorm = None
+        if flux2_backend is not None:
+            fused_txt_resnorm = flux2_backend.try_fused_gated_residual_layernorm_modulate(block_weights.norm2_context, encoder_hidden_states, txt_attn_output, c_gate_msa, c_scale_mlp, c_shift_mlp)
+        if fused_txt_resnorm is not None:
+            encoder_hidden_states, norm_encoder_hidden_states2 = fused_txt_resnorm
+            del fused_txt_resnorm
+        else:
+            encoder_hidden_states = encoder_hidden_states + c_gate_msa * txt_attn_output
+            norm_encoder_hidden_states2 = block_weights.norm2_context.apply(encoder_hidden_states)
+            norm_encoder_hidden_states2 = (norm_encoder_hidden_states2 * (1 + c_scale_mlp) + c_shift_mlp).squeeze(0)
+
         context_ff_output = block_weights.ff_context_net_0.apply(norm_encoder_hidden_states2)
-        ctx_ff_1, ctx_ff_2 = context_ff_output.chunk(2, dim=-1)
-        context_ff_output = F.silu(ctx_ff_1) * ctx_ff_2
+        fused_ctx_ff = flux2_backend.try_fused_swiglu(context_ff_output) if flux2_backend is not None else None
+        if fused_ctx_ff is not None:
+            context_ff_output = fused_ctx_ff
+            del fused_ctx_ff
+        else:
+            ctx_ff_1, ctx_ff_2 = context_ff_output.chunk(2, dim=-1)
+            context_ff_output = F.silu(ctx_ff_1) * ctx_ff_2
         context_ff_output = block_weights.ff_context_net_2.apply(context_ff_output)
         encoder_hidden_states = encoder_hidden_states + c_gate_mlp * context_ff_output
         if encoder_hidden_states.dtype == torch.float16:
@@ -201,9 +238,14 @@ class Flux2TransformerInfer(BaseTransformerInfer):
         residual = hidden_states
 
         shift_msa, scale_msa, gate_msa = self._split_single_modulation(temb_mod)
+        flux2_backend = get_flux2_dit_backend()
 
-        norm_combined = block_weights.norm.apply(hidden_states)
-        norm_combined = (norm_combined * (1 + scale_msa) + shift_msa).squeeze(0)
+        norm_combined = None
+        if flux2_backend is not None:
+            norm_combined = flux2_backend.try_fused_layernorm_modulate(block_weights.norm, hidden_states, scale_msa, shift_msa)
+        if norm_combined is None:
+            norm_combined = block_weights.norm.apply(hidden_states)
+            norm_combined = (norm_combined * (1 + scale_msa) + shift_msa).squeeze(0)
 
         hidden_states_proj = block_weights.to_qkv_mlp_proj.apply(norm_combined)
         inner_dim = heads * head_dim
@@ -260,10 +302,11 @@ class Flux2TransformerInfer(BaseTransformerInfer):
                 model_cls=model_cls,
             )
 
-        mlp_1, mlp_2 = mlp_hidden_states.chunk(2, dim=-1)
-        mlp_hidden_states = F.silu(mlp_1) * mlp_2
-
-        combined_output = torch.cat([attn_output, mlp_hidden_states], dim=-1)
+        combined_output = flux2_backend.try_fused_swiglu_cat(attn_output, mlp_hidden_states) if flux2_backend is not None else None
+        if combined_output is None:
+            mlp_1, mlp_2 = mlp_hidden_states.chunk(2, dim=-1)
+            mlp_hidden_states = F.silu(mlp_1) * mlp_2
+            combined_output = torch.cat([attn_output, mlp_hidden_states], dim=-1)
         combined_output = block_weights.to_out.apply(combined_output)
 
         hidden_states = residual + gate_msa * combined_output
