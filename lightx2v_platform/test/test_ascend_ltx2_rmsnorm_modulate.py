@@ -219,7 +219,8 @@ def test_ltx2_rmsnorm_modulate_guards_overlap_and_norm_helper():
     finally:
         npu_mod._NPU_TRITON_READY = saved_ready
 
-    # Cold ACLGraph capture guard before warmup, allowed after warmup
+    # Cold ACLGraph capture guard before warmup, allowed after warmup, and
+    # still blocked for another device index even when device 0 is warmed.
     saved_warmed = set(npu_mod._WARMED_SPECS)
     try:
         npu_mod._WARMED_SPECS.clear()
@@ -228,6 +229,12 @@ def test_ltx2_rmsnorm_modulate_guards_overlap_and_norm_helper():
         _ = npu_mod.fused_rmsnorm_modulate(x, sc, sh)
         with mock.patch.object(torch.npu, "is_current_stream_capturing", return_value=True):
             assert npu_mod.can_use_fused_rmsnorm_modulate(x, sc, sh)
+        other_dev_idx = (x.device.index or 0) + 1
+        with (
+            mock.patch.object(npu_mod, "_npu_device_index", return_value=other_dev_idx),
+            mock.patch.object(torch.npu, "is_current_stream_capturing", return_value=True),
+        ):
+            assert not npu_mod.can_use_fused_rmsnorm_modulate(x, sc, sh)
     finally:
         npu_mod._WARMED_SPECS.clear()
         npu_mod._WARMED_SPECS.update(saved_warmed)

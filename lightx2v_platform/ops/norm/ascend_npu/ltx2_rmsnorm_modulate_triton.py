@@ -32,7 +32,7 @@ _SINGLE_PASS_MAX_C = 2048
 _BLOCK_R_NARROW = 4
 
 _NPU_TRITON_READY = False
-_WARMED_SPECS: set[tuple[torch.dtype, int, bool, bool, int, bool, bool]] = set()
+_WARMED_SPECS: set[tuple[int, torch.dtype, int, bool, bool, int, bool, bool]] = set()
 
 
 def _has_npu_triton_backend() -> bool:
@@ -254,7 +254,9 @@ def can_use_fused_rmsnorm_modulate(
             return False
 
     mod_mode, b_scale = layout[0], layout[1]
+    dev_idx = _npu_device_index(device)
     spec_key = (
+        dev_idx,
         dtype,
         c,
         weight is not None,
@@ -512,7 +514,8 @@ def fused_rmsnorm_modulate(
 
     w_arg = weight if weight is not None else x
     b_arg = bias if bias is not None else x
-    num_cores = _npu_vector_core_count(_npu_device_index(x.device))
+    dev_idx = _npu_device_index(x.device)
+    num_cores = _npu_vector_core_count(dev_idx)
     broadcast_4d = mod_mode == 2 and b_scale == 1
 
     with torch.npu.device(x.device):
@@ -576,6 +579,7 @@ def fused_rmsnorm_modulate(
 
     _WARMED_SPECS.add(
         (
+            dev_idx,
             x.dtype,
             c,
             weight is not None,
