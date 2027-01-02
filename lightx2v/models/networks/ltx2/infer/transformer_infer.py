@@ -17,6 +17,7 @@ from lightx2v.common.transformer_infer.transformer_infer import BaseTransformerI
 from lightx2v.models.networks.ltx2.infer.module_io import LTX2PreInferModuleOutput
 from lightx2v.models.networks.ltx2.infer.triton_ops import fuse_scale_shift_kernel
 from lightx2v.models.networks.ltx2.infer.utils import modulate_torch_naive
+from lightx2v_platform.ops.norm import get_ltx2_rmsnorm_modulate_backend
 
 
 class LTX2TransformerInfer(BaseTransformerInfer):
@@ -169,6 +170,20 @@ class LTX2TransformerInfer(BaseTransformerInfer):
 
         return gathered_context, gathered_k_pe
 
+    def _norm_and_modulate(
+        self,
+        norm,
+        x: torch.Tensor,
+        scale: torch.Tensor,
+        shift: torch.Tensor,
+    ) -> torch.Tensor:
+        backend = get_ltx2_rmsnorm_modulate_backend()
+        if backend is not None:
+            fused = backend.try_fused_rmsnorm_modulate_with_norm(norm, x, scale, shift)
+            if fused is not None:
+                return fused
+        return self.modulate_func(norm.apply(x), scale, shift)
+
     def _apply_text_cross_attention_adaln(
         self,
         x: torch.Tensor,
@@ -183,8 +198,11 @@ class LTX2TransformerInfer(BaseTransformerInfer):
     ) -> torch.Tensor:
         """Text cross-attention with per-block prompt AdaLN (ltx_core apply_cross_attention_adaln)."""
         q_shift, q_scale, q_gate = self._get_ada_values(scale_shift_table, timesteps, slice(6, 9))
-        norm_x = norm.apply(x.unsqueeze(0)).squeeze(0)
-        attn_input = norm_x * (1 + q_scale) + q_shift
+        backend = get_ltx2_rmsnorm_modulate_backend()
+        attn_input = backend.try_fused_rmsnorm_modulate_with_norm(norm, x, q_scale, q_shift) if backend is not None else None
+        if attn_input is None:
+            norm_x = norm.apply(x.unsqueeze(0)).squeeze(0)
+            attn_input = norm_x * (1 + q_scale) + q_shift
 
         d = prompt_scale_shift_table.shape[-1]
         pt = prompt_timestep.to(device=x.device, dtype=x.dtype)
@@ -393,7 +411,7 @@ class LTX2TransformerInfer(BaseTransformerInfer):
             slice(0, 3),
         )
 
-        norm_vx = self.modulate_func(block.norm.apply(vx), vscale_msa, vshift_msa)
+        norm_vx = self._norm_and_modulate(block.norm, vx, vscale_msa, vshift_msa)
         # Video self-attention
         vx = (
             vx
@@ -438,7 +456,7 @@ class LTX2TransformerInfer(BaseTransformerInfer):
             slice(0, 3),
         )
 
-        norm_ax = self.modulate_func(block.norm.apply(ax), ascale_msa, ashift_msa)
+        norm_ax = self._norm_and_modulate(block.norm, ax, ascale_msa, ashift_msa)
 
         # Audio self-attention
         ax = (
@@ -570,7 +588,7 @@ class LTX2TransformerInfer(BaseTransformerInfer):
             pre_infer_out.video_args.timesteps,
             slice(3, 6),
         )
-        vx_scaled = self.modulate_func(block.norm.apply(vx), vscale_mlp, vshift_mlp)
+        vx_scaled = self._norm_and_modulate(block.norm, vx, vscale_mlp, vshift_mlp)
         vx = vx + self._infer_ffn(block.compute_phases[6], vx_scaled) * vgate_mlp
         del vshift_mlp, vscale_mlp, vgate_mlp
 
@@ -580,7 +598,7 @@ class LTX2TransformerInfer(BaseTransformerInfer):
             pre_infer_out.audio_args.timesteps,
             slice(3, 6),
         )
-        ax_scaled = self.modulate_func(block.norm.apply(ax), ascale_mlp, ashift_mlp)
+        ax_scaled = self._norm_and_modulate(block.norm, ax, ascale_mlp, ashift_mlp)
         ax = ax + self._infer_ffn(block.compute_phases[7], ax_scaled) * agate_mlp
         del ashift_mlp, ascale_mlp, agate_mlp
 

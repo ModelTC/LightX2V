@@ -6,6 +6,7 @@ import triton.language as tl
 from torch import Tensor
 
 from lightx2v.models.networks.wan.infer.triton_ops import fuse_scale_shift_kernel as wan_fuse_scale_shift_kernel
+from lightx2v_platform.ops.norm import get_ltx2_rmsnorm_modulate_backend
 
 
 def fuse_scale_shift_kernel(
@@ -119,6 +120,10 @@ def fused_rmsnorm_modulate(
     Returns:
         调制后的张量，形状与 x 相同
     """
+    backend = get_ltx2_rmsnorm_modulate_backend()
+    if backend is not None and backend.can_use_fused_rmsnorm_modulate(x, scale, shift, weight=weight, bias=bias, eps=eps, out=out):
+        return backend.fused_rmsnorm_modulate(x, scale, shift, weight=weight, bias=bias, eps=eps, out=out)
+
     # Reshape to 2D for processing
     original_shape = x.shape
     if x.dim() == 3:
