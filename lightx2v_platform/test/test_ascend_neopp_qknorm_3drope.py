@@ -150,11 +150,8 @@ def test_platform_dispatch_and_cpu_rejection():
     if npu_mod.triton is not None:
         npu_mod._has_npu_triton_backend.cache_clear()
         try:
-            with mock.patch.object(
-                npu_mod.triton.runtime.driver.active,
-                "get_current_target",
-                return_value=types.SimpleNamespace(backend="cuda"),
-            ):
+            fake_driver = types.SimpleNamespace(active=types.SimpleNamespace(get_current_target=lambda: types.SimpleNamespace(backend="cuda")))
+            with mock.patch.object(npu_mod.triton.runtime, "driver", fake_driver):
                 assert not npu_mod._has_npu_triton_backend()
         finally:
             npu_mod._has_npu_triton_backend.cache_clear()
