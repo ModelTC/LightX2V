@@ -364,6 +364,34 @@ def test_wan_transformer_infer_integration_non_blocks_and_ffn():
         assert torch.equal(x_fused.cpu(), ref_x.cpu())
         torch.testing.assert_close(captured["ffn_in"].cpu(), ref_out.cpu(), atol=2e-2, rtol=2e-2)
 
+        # Verify clean_cuda_cache=True drops the fused activation before GELU / ffn_2 (no stale alias).
+        import weakref
+
+        norm2_ref = []
+        gelu_alive = []
+
+        class _Ffn0Weak:
+            def apply(self, t):
+                norm2_ref.append(weakref.ref(t))
+                return t * 1.0
+
+        class _Ffn2Check:
+            def apply(self, t):
+                gelu_alive.append(norm2_ref[0]() is not None)
+                return t
+
+        phase_clean = SimpleNamespace(norm2=norm2, ffn_0=_Ffn0Weak(), ffn_2=_Ffn2Check())
+        infer_clean = SimpleNamespace(
+            infer_dtype=torch.bfloat16,
+            sensitive_layer_dtype=torch.bfloat16,
+            clean_cuda_cache=True,
+            modulate_func=infer.modulate_func,
+            _use_mxfp8_quant_fuse=lambda: False,
+            _can_use_mxfp8_modulate_quant=lambda *a, **kw: False,
+        )
+        WanTransformerInfer.infer_ffn(infer_clean, phase_clean, x.clone(), attn_out.clone(), sh, sc)
+        assert gelu_alive == [False], "fused norm2_out alias was not released under clean_cuda_cache=True"
+
         # Also verify infer_non_blocks hits fused backend.
         head_captured = {}
 
@@ -381,5 +409,5 @@ def test_wan_transformer_infer_integration_non_blocks_and_ffn():
         e_chunks = (weights.head_modulation.tensor + e_in.unsqueeze(1)).chunk(2, dim=1)
         ref_nb, _ = _eager_wan_ln_mod(x, e_chunks[1], e_chunks[0], eps=1e-6, infer_dtype=torch.bfloat16, sensitive_layer_dtype=torch.bfloat16)
         WanTransformerInfer.infer_non_blocks(infer, weights, x.clone(), e_in)
-        assert hits["n"] == 2
+        assert hits["n"] == 3
         torch.testing.assert_close(head_captured["head_in"].cpu(), ref_nb.cpu(), atol=2e-2, rtol=2e-2)

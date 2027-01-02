@@ -294,7 +294,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
         cos_sin = self.cos_sin
         norm1_quant = None
         norm1_scale = None
-        fused_norm1 = None
+        used_fused_norm1 = False
         if hasattr(phase, "smooth_norm1_weight"):
             norm1_weight = (1 + scale_msa.squeeze()) * phase.smooth_norm1_weight.tensor
             norm1_bias = shift_msa.squeeze() * phase.smooth_norm1_bias.tensor
@@ -303,10 +303,11 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
                 norm1_out = norm1_out.to(self.sensitive_layer_dtype)
             norm1_out.mul_(norm1_weight).add_(norm1_bias)
         else:
+            norm1_out = None
             if not self._use_mxfp8_quant_fuse():
                 wan_ln_mod = get_wan_layernorm_modulate_backend()
                 if wan_ln_mod is not None:
-                    fused_norm1 = wan_ln_mod.try_fused_layernorm_modulate(
+                    norm1_out = wan_ln_mod.try_fused_layernorm_modulate(
                         phase.norm1,
                         x,
                         scale_msa,
@@ -314,9 +315,8 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
                         infer_dtype=self.infer_dtype,
                         sensitive_layer_dtype=self.sensitive_layer_dtype,
                     )
-            if fused_norm1 is not None:
-                norm1_out = fused_norm1
-            else:
+                    used_fused_norm1 = norm1_out is not None
+            if not used_fused_norm1:
                 norm1_out = phase.norm1.apply(x)
                 if self.sensitive_layer_dtype != self.infer_dtype:
                     norm1_out = norm1_out.to(self.sensitive_layer_dtype)
@@ -333,7 +333,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
                 else:
                     norm1_out = self.modulate_func(norm1_out, scale=scale_msa, shift=shift_msa).squeeze()
 
-        if fused_norm1 is None and self.sensitive_layer_dtype != self.infer_dtype:
+        if not used_fused_norm1 and self.sensitive_layer_dtype != self.infer_dtype:
             norm1_out = norm1_out.to(self.infer_dtype)
 
         s, n, d = *norm1_out.shape[:1], self.num_heads, self.head_dim
@@ -472,12 +472,13 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
     def infer_ffn(self, phase, x, attn_out, c_shift_msa, c_scale_msa, c_gate_msa=None):
         mxfp8_modulate_scale = None
         mxfp8_modulate_shift = None
-        fused_norm2 = None
+        norm2_out = None
+        used_fused_norm2 = False
         if not hasattr(phase, "smooth_norm2_weight") and not self._use_mxfp8_quant_fuse():
             wan_ln_mod = get_wan_layernorm_modulate_backend()
             if wan_ln_mod is not None:
                 if attn_out is not None:
-                    fused_norm2 = wan_ln_mod.try_fused_residual_layernorm_modulate_inplace(
+                    norm2_out = wan_ln_mod.try_fused_residual_layernorm_modulate_inplace(
                         phase.norm2,
                         x,
                         attn_out,
@@ -487,7 +488,7 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
                         sensitive_layer_dtype=self.sensitive_layer_dtype,
                     )
                 else:
-                    fused_norm2 = wan_ln_mod.try_fused_layernorm_modulate(
+                    norm2_out = wan_ln_mod.try_fused_layernorm_modulate(
                         phase.norm2,
                         x,
                         c_scale_msa,
@@ -495,12 +496,12 @@ class WanTransformerInfer(WanMxfp8FuseMixin, BaseTransformerInfer):
                         infer_dtype=self.infer_dtype,
                         sensitive_layer_dtype=self.sensitive_layer_dtype,
                     )
+                used_fused_norm2 = norm2_out is not None
 
-        if fused_norm2 is not None:
+        if used_fused_norm2:
             if self.clean_cuda_cache:
                 del attn_out
                 torch_device_module.empty_cache()
-            norm2_out = fused_norm2
         else:
             if attn_out is not None:
                 x.add_(attn_out)
